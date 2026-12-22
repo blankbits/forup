@@ -1,0 +1,99 @@
+"""DuckDB query helpers for Silver Hive-partitioned Parquet tick datasets.
+
+Because Silver files are partitioned by `year=/month=/date=` and sorted inside
+each file by `(ticker, sip_timestamp, ...)`, filtering on `date` and `ticker`
+automatically triggers both Hive partition pruning and Parquet row-group pruning.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import duckdb
+
+
+def silver_glob(storage_root: str | Path, dataset: str) -> str:
+    """Return the Hive-partitioned Parquet glob for `dataset`."""
+    root = str(storage_root).rstrip("/")
+    clean_dataset = dataset.strip("/")
+    return f"{root}/silver/{clean_dataset}/year=*/month=*/date=*/*.parquet"
+
+
+def connect_research(threads: int | None = None) -> duckdb.DuckDBPyConnection:
+    """Create an in-memory DuckDB connection ready for Parquet research."""
+    con = duckdb.connect(database=":memory:")
+    if threads is not None:
+        con.execute(f"SET threads = {int(threads)}")
+    return con
+
+
+def query_ticker_ticks(
+    con: duckdb.DuckDBPyConnection,
+    storage_root: str | Path,
+    dataset: str,
+    ticker: str,
+    start_date: dt.date,
+    end_date: dt.date,
+) -> duckdb.DuckDBPyRelation:
+    """Return a lazy DuckDB relation for a single ticker over `[start_date, end_date]`."""
+    glob_path = silver_glob(storage_root, dataset)
+    return con.sql(
+        """
+        SELECT *
+        FROM read_parquet($glob, hive_partitioning=true)
+        WHERE date BETWEEN $start_date AND $end_date
+          AND ticker = $ticker
+        """,
+        params={
+            "glob": glob_path,
+            "start_date": start_date,
+            "end_date": end_date,
+            "ticker": ticker,
+        },
+    )
+
+
+def asof_join_trades_to_quotes(
+    con: duckdb.DuckDBPyConnection,
+    storage_root: str | Path,
+    ticker: str,
+    trading_date: dt.date,
+) -> duckdb.DuckDBPyRelation:
+    """Align each trade with the prevailing NBBO quote at or before `sip_timestamp`."""
+    trades_glob = silver_glob(storage_root, "us_stocks_sip/trades_v1")
+    quotes_glob = silver_glob(storage_root, "us_stocks_sip/quotes_v1")
+    return con.sql(
+        """
+        WITH t AS (
+            SELECT ticker, sip_timestamp, participant_timestamp, price, size, exchange, conditions
+            FROM read_parquet($trades_glob, hive_partitioning=true)
+            WHERE date = $trading_date AND ticker = $ticker
+        ),
+        q AS (
+            SELECT ticker, sip_timestamp AS quote_sip_timestamp,
+                   bid_price, bid_size, ask_price, ask_size
+            FROM read_parquet($quotes_glob, hive_partitioning=true)
+            WHERE date = $trading_date AND ticker = $ticker
+        )
+        SELECT
+            t.*,
+            q.quote_sip_timestamp,
+            q.bid_price,
+            q.bid_size,
+            q.ask_price,
+            q.ask_size,
+            (q.bid_price + q.ask_price) / 2.0 AS mid_price
+        FROM t
+        ASOF JOIN q
+          ON t.ticker = q.ticker
+         AND t.sip_timestamp >= q.quote_sip_timestamp
+        ORDER BY t.sip_timestamp
+        """,
+        params={
+            "trades_glob": trades_glob,
+            "quotes_glob": quotes_glob,
+            "trading_date": trading_date,
+            "ticker": ticker,
+        },
+    )
