@@ -1,0 +1,92 @@
+import React from 'react';
+
+interface HelpModalProps {
+  onClose: () => void;
+}
+
+const COLUMN_DEFS = [
+  {
+    badge: 'Δ',
+    title: 'Δ BID / Δ ASK — Pulling & Stacking Deltas',
+    description:
+      'Cumulative net change in displayed resting size at each price level. Green (+N) indicates size added (stacking); red (-N) indicates size removed or filled (pulling). Off by default; click Clr Δ to reset.',
+  },
+  {
+    badge: 'Trd',
+    title: 'TRD B / TRD A — Inside Trade Prints',
+    description:
+      'Recent executed trade volume at each price level split by aggressor side: TRD B shows prints hitting the bid, and TRD A shows prints lifting the ask.',
+  },
+  {
+    badge: 'VAP',
+    title: 'VAP / LTQ — Volume-at-Price & Last Traded Quantity',
+    description:
+      'Horizontal volume profile histogram per price row. Green bars show buy-aggressor volume, red bars show sell-aggressor volume, the gold outline marks the Point of Control (POC), and the pill badge shows the Last Traded Quantity (LTQ).',
+  },
+  {
+    badge: 'Trail',
+    title: 'Touched BBO Trail',
+    description:
+      'Fading memory of recently visited best bid/offer sizes as the inside market shifts. Especially helpful on Level 1 NBBO feeds to visualize recent liquidity footprints.',
+  },
+  {
+    badge: 'Tape',
+    title: 'Time & Sales',
+    description:
+      'Collapsible sidebar streaming chronological prints with execution price, size, aggressor color (green buy / red sell), and exchange or venue code (e.g. XNAS, ARCA, NYSE, TRF).',
+  },
+  {
+    badge: 'M',
+    title: 'Markers Column & Navigation',
+    description:
+      'H = Session High, L = Session Low, V = Session VWAP, O = Session Open. Hovering displays the tick offset from the inside midpoint. Double-click the canvas, middle-click the canvas, click the Last Price, or press Space to recenter; scroll with the mouse wheel or vertical drag.',
+  },
+];
+
+export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
+  return (
+    <div className="modal-backdrop" onMouseDown={onClose}>
+      <div
+        className="modal-card help-modal-card"
+        onMouseDown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="help-modal-title"
+      >
+        <div className="modal-header">
+          <div className="modal-title" id="help-modal-title">
+            Price Ladder Columns &amp; Shortcuts
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            onClick={onClose}
+            aria-label="Close help"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="help-list">
+            {COLUMN_DEFS.map((item) => (
+              <div key={item.badge} className="help-row">
+                <span className="help-badge">{item.badge}</span>
+                <div className="help-content">
+                  <div className="help-item-title">{item.title}</div>
+                  <p className="help-item-desc">{item.description}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="modal-footer">
+          <button type="button" className="btn btn-primary" onClick={onClose}>
+            Got it
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -12,7 +12,6 @@ import {
   ROW_STRIDE,
   type InstrumentSpec,
   type LadderDisplayConfig,
-  type LaserLine,
   type PackedLadderFrame,
 } from '../types/market';
 import { formatSize, PriceLabelCache } from './priceUtils';
@@ -117,7 +116,6 @@ export class LadderCanvasRenderer {
   private layout: ColumnLayout;
 
   private latestFrame: PackedLadderFrame | null = null;
-  private laserLines = new Map<number, LaserLine>();
   private hoverRowIndex = -1;
   private dirty = false;
 
@@ -156,14 +154,6 @@ export class LadderCanvasRenderer {
     this.dirty = true;
   }
 
-  setLaserLines(lines: LaserLine[]): void {
-    this.laserLines.clear();
-    for (const l of lines) {
-      this.laserLines.set(l.tick, l);
-    }
-    this.dirty = true;
-  }
-
   setHoverY(offsetY: number | null): number {
     if (offsetY === null || offsetY < this.layout.headerHeight) {
       if (this.hoverRowIndex !== -1) {
@@ -178,22 +168,6 @@ export class LadderCanvasRenderer {
       this.dirty = true;
     }
     return idx;
-  }
-
-  getTickAtY(offsetY: number): number | null {
-    if (!this.latestFrame || offsetY < this.layout.headerHeight) return null;
-    const idx = Math.floor((offsetY - this.layout.headerHeight) / this.display.rowHeight);
-    if (idx < 0 || idx >= this.latestFrame.header.rowCount) return null;
-    return this.latestFrame.rows[idx * ROW_STRIDE];
-  }
-
-  getColumnAtX(offsetX: number): 'marker' | 'bid' | 'price' | 'ask' | 'vap' {
-    const l = this.layout;
-    if (offsetX < l.markerX + l.markerW) return 'marker';
-    if (offsetX < l.priceX) return 'bid';
-    if (offsetX < l.priceX + l.priceW) return 'price';
-    if (offsetX < l.vapX) return 'ask';
-    return 'vap';
   }
 
   resize(cssWidth: number, cssHeight: number): number {
@@ -611,21 +585,6 @@ export class LadderCanvasRenderer {
           ctx.textAlign = 'center';
           ctx.fillText(ltqText, l.vapX + 2 + pillW / 2, textY);
         }
-      }
-
-      // Laser line overlay (TT MD Trader signature price cue)
-      const laser = this.laserLines.get(tick);
-      if (laser) {
-        ctx.strokeStyle = laser.color;
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(0, y + 0.5);
-        ctx.lineTo(w, y + 0.5);
-        ctx.stroke();
-
-        // Compact laser tag on marker edge
-        ctx.fillStyle = laser.color;
-        ctx.fillRect(0, y + 1, 4, rowH - 2);
       }
 
       // Hover crosshair row highlight + tick distance badge

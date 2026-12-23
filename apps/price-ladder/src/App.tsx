@@ -1,15 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ConnectionModal } from './components/ConnectionModal';
+import { HelpModal } from './components/HelpModal';
 import { PriceLadderPanel } from './components/PriceLadderPanel';
 import { feedHub } from './engine/FeedHub';
 import { inferInstrumentSpec, INSTRUMENT_CATALOG } from './engine/priceUtils';
 import type {
   AssetClass,
   ConnectionState,
-  FeedSourceMode,
   InstrumentSpec,
   MassiveConnectionConfig,
-  SimSpeed,
 } from './types/market';
 
 interface LadderSlot {
@@ -74,6 +73,7 @@ export const App: React.FC = () => {
   );
   const [config, setConfig] = useState<MassiveConnectionConfig>(INITIAL_CONFIG);
   const [showConnModal, setShowConnModal] = useState(false);
+  const [showHelpModal, setShowHelpModal] = useState(false);
   const [serverHasKey, setServerHasKey] = useState(false);
   const [statusMap, setStatusMap] = useState<
     Partial<Record<AssetClass, { state: ConnectionState; message: string }>>
@@ -153,21 +153,6 @@ export const App: React.FC = () => {
     setConfig(next);
     feedHub.setConfig(next);
   }, []);
-
-  const setModeQuick = (mode: FeedSourceMode) => {
-    if (mode === 'massive-realtime' || mode === 'massive-delayed') {
-      if (!config.apiKey && !serverHasKey) {
-        setConfig((prev) => ({ ...prev, mode }));
-        setShowConnModal(true);
-        return;
-      }
-    }
-    applyConfig({ ...config, mode });
-  };
-
-  const setSimSpeed = (simSpeed: SimSpeed) => {
-    applyConfig({ ...config, simSpeed });
-  };
 
   const addLadderForSymbol = useCallback(
     (rawSymbol: string, explicitClass?: AssetClass | 'auto') => {
@@ -256,78 +241,21 @@ export const App: React.FC = () => {
     []
   );
 
-  const isSim = config.mode === 'sim-l2' || config.mode === 'sim-l1';
-
   return (
     <div className="app-shell">
+      <datalist id="massive-symbol-presets">
+        {INSTRUMENT_CATALOG.map((item) => (
+          <option key={item.symbol} value={item.symbol}>
+            {item.displayName} ({item.assetClass})
+          </option>
+        ))}
+      </datalist>
+
       <header className="top-bar">
         <div className="brand-group">
           <div className="brand-mark">
-            <span className="brand-icon">MD</span>
             <span>PRICE LADDER</span>
           </div>
-
-          <div className="segmented" role="group" aria-label="Feed mode">
-            <button
-              type="button"
-              className={config.mode === 'sim-l2' ? 'active' : ''}
-              onClick={() => setModeQuick('sim-l2')}
-              title="Simulated multi-level L2 book across Futures, Equities, Crypto, FX"
-            >
-              Sim L2
-            </button>
-            <button
-              type="button"
-              className={config.mode === 'sim-l1' ? 'active' : ''}
-              onClick={() => setModeQuick('sim-l1')}
-              title="Simulated Massive L1 NBBO + Trade Tape with Touched Trail"
-            >
-              Sim L1
-            </button>
-            <button
-              type="button"
-              className={config.mode === 'massive-delayed' ? 'active-live' : ''}
-              onClick={() => setModeQuick('massive-delayed')}
-              title="Connect to Massive Delayed WebSocket"
-            >
-              Massive Delayed
-            </button>
-            <button
-              type="button"
-              className={config.mode === 'massive-realtime' ? 'active-live' : ''}
-              onClick={() => setModeQuick('massive-realtime')}
-              title="Connect to Massive Real-Time WebSocket"
-            >
-              Massive Live
-            </button>
-          </div>
-
-          {isSim && (
-            <div className="segmented" role="group" aria-label="Simulator tick rate">
-              <button
-                type="button"
-                className={config.simSpeed === 'normal' ? 'active' : ''}
-                onClick={() => setSimSpeed('normal')}
-              >
-                Normal
-              </button>
-              <button
-                type="button"
-                className={config.simSpeed === 'active' ? 'active' : ''}
-                onClick={() => setSimSpeed('active')}
-              >
-                Active
-              </button>
-              <button
-                type="button"
-                className={config.simSpeed === 'stress' ? 'active-stress' : ''}
-                onClick={() => setSimSpeed('stress')}
-                title="High-frequency stress burst (thousands of book updates/sec)"
-              >
-                Stress Burst
-              </button>
-            </div>
-          )}
         </div>
 
         <div className="toolbar-right">
@@ -335,6 +263,7 @@ export const App: React.FC = () => {
             <input
               type="text"
               className="add-symbol-input"
+              list="massive-symbol-presets"
               placeholder="Add symbol…"
               value={newSymbol}
               onChange={(e) => setNewSymbol(e.target.value)}
@@ -364,25 +293,47 @@ export const App: React.FC = () => {
           <div className="telemetry-strip" aria-label="Rendering telemetry">
             <div className="telemetry-item">
               <span className="telemetry-label">FPS</span>
-              <span className={`telemetry-val ${telemetry.fps >= 55 ? 'good' : 'warn'}`}>
+              <span
+                className={`telemetry-val telemetry-val-fps ${
+                  telemetry.fps >= 55 ? 'good' : 'warn'
+                }`}
+              >
                 {telemetry.fps}
               </span>
             </div>
             <div className="telemetry-item">
               <span className="telemetry-label">PAINT</span>
-              <span className={`telemetry-val ${telemetry.paintMs < 2.5 ? 'good' : 'warn'}`}>
+              <span
+                className={`telemetry-val telemetry-val-paint ${
+                  telemetry.paintMs < 2.5 ? 'good' : 'warn'
+                }`}
+              >
                 {telemetry.paintMs.toFixed(2)}ms
               </span>
             </div>
             <div className="telemetry-item">
               <span className="telemetry-label">INGEST</span>
-              <span className="telemetry-val">{telemetry.msgPerSec.toLocaleString()}/s</span>
+              <span className="telemetry-val telemetry-val-ingest">
+                {telemetry.msgPerSec.toLocaleString()}/s
+              </span>
             </div>
             <div className="telemetry-item">
               <span className="telemetry-label">PARSE</span>
-              <span className="telemetry-val">{Math.round(telemetry.workerProcessUs)}µs</span>
+              <span className="telemetry-val telemetry-val-parse">
+                {Math.round(telemetry.workerProcessUs)}µs
+              </span>
             </div>
           </div>
+
+          <button
+            type="button"
+            className="btn btn-help"
+            onClick={() => setShowHelpModal(true)}
+            title="Price ladder column definitions & shortcuts"
+            aria-label="Help: column definitions"
+          >
+            ?
+          </button>
 
           <button
             type="button"
@@ -473,6 +424,8 @@ export const App: React.FC = () => {
           ))
         )}
       </main>
+
+      {showHelpModal && <HelpModal onClose={() => setShowHelpModal(false)} />}
 
       {showConnModal && (
         <ConnectionModal

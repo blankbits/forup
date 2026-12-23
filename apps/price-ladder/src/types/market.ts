@@ -107,13 +107,6 @@ export interface TimeSalesPrint {
   exchange: number;
 }
 
-export interface LaserLine {
-  id: string;
-  tick: number;
-  color: string;
-  label: string;
-}
-
 /**
  * Stride (number of float64 slots) per price row in the packed frame buffer.
  * Row layout (14 float64 values = 112 bytes per row):

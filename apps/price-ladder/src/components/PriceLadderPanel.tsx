@@ -7,7 +7,6 @@ import {
   formatSize,
   getExchangeLabel,
   inferInstrumentSpec,
-  INSTRUMENT_CATALOG,
   priceToTick,
 } from '../engine/priceUtils';
 import type {
@@ -17,7 +16,6 @@ import type {
   InstrumentSpec,
   LadderDisplayConfig,
   LadderFrameHeader,
-  LaserLine,
   TimeSalesPrint,
 } from '../types/market';
 
@@ -51,10 +49,8 @@ interface PriceLadderPanelProps {
   }) => void;
 }
 
-const LASER_COLORS = ['#38bdf8', '#f59e0b', '#e879f9', '#34d399'];
-
 const DEFAULT_DISPLAY: LadderDisplayConfig = {
-  showDeltaCols: true,
+  showDeltaCols: false,
   showTradeCols: true,
   showVapCol: true,
   showDepthBars: true,
@@ -93,9 +89,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   const [display, setDisplay] = useState<LadderDisplayConfig>(DEFAULT_DISPLAY);
   const [showTape, setShowTape] = useState(false);
-  const [customTicker, setCustomTicker] = useState('');
-  const [customAssetClass, setCustomAssetClass] = useState<AssetClass | 'auto'>('auto');
-  const [laserLines, setLaserLines] = useState<LaserLine[]>([]);
+  const [symbolInput, setSymbolInput] = useState(spec.symbol);
+  const [assetClassInput, setAssetClassInput] = useState<AssetClass>(spec.assetClass);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
 
   // Throttled 10Hz HUD state so React never re-renders on hot ticks
@@ -116,6 +111,12 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const recenterNow = useCallback(() => {
     feedHub.centerLadder(ladderId);
   }, [ladderId]);
+
+  // Keep consolidated symbol input + asset selector synced with active spec
+  useEffect(() => {
+    setSymbolInput(spec.symbol);
+    setAssetClassInput(spec.assetClass);
+  }, [spec.symbol, spec.assetClass]);
 
   // Mount Canvas Renderer & ResizeObserver
   useEffect(() => {
@@ -156,7 +157,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   // Update renderer spec & register instrument with worker
   useEffect(() => {
     centerTickRef.current = priceToTick(spec.referencePrice, spec.tickSize);
-    setLaserLines([]);
     setBootstrapError(null);
     rendererRef.current?.setSpec(spec);
 
@@ -280,11 +280,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     );
   }, [ladderId, display]);
 
-  // Sync laser lines into canvas renderer
-  useEffect(() => {
-    rendererRef.current?.setLaserLines(laserLines);
-  }, [laserLines]);
-
   // Throttled 10Hz HUD + telemetry refresh
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -324,21 +319,24 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [focused, recenterNow]);
 
-  const scrollByTicks = useCallback((deltaRows: number) => {
-    const nextCenter = centerTickRef.current - deltaRows * displayRef.current.groupMult;
-    centerTickRef.current = nextCenter;
-    if (displayRef.current.autoCenter) {
-      setDisplay((prev) => ({ ...prev, autoCenter: false }));
-    }
-    feedHub.updateViewport(
-      ladderId,
-      nextCenter,
-      rowCountRef.current,
-      displayRef.current.groupMult,
-      displayRef.current.showGhostTrail,
-      false
-    );
-  }, [ladderId]);
+  const scrollByTicks = useCallback(
+    (deltaRows: number) => {
+      const nextCenter = centerTickRef.current - deltaRows * displayRef.current.groupMult;
+      centerTickRef.current = nextCenter;
+      if (displayRef.current.autoCenter) {
+        setDisplay((prev) => ({ ...prev, autoCenter: false }));
+      }
+      feedHub.updateViewport(
+        ladderId,
+        nextCenter,
+        rowCountRef.current,
+        displayRef.current.groupMult,
+        displayRef.current.showGhostTrail,
+        false
+      );
+    },
+    [ladderId]
+  );
 
   // Attach native non-passive wheel listener so preventDefault never triggers console errors
   useEffect(() => {
@@ -406,28 +404,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     }
   };
 
-  const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
-    const moved = Math.abs(e.clientY - dragStartYRef.current);
+  const handleMouseUp = () => {
     isDraggingPanRef.current = false;
-
-    // Single click on Marker column (or Alt+Click anywhere) toggles a TT Laser Line
-    if (moved < 4 && e.button === 0) {
-      const rect = hostRef.current?.getBoundingClientRect();
-      const renderer = rendererRef.current;
-      if (!rect || !renderer) return;
-      const col = renderer.getColumnAtX(e.clientX - rect.left);
-      if (col === 'marker' || e.altKey) {
-        const tick = renderer.getTickAtY(e.clientY - rect.top);
-        if (tick !== null) {
-          setLaserLines((prev) => {
-            const exists = prev.find((l) => l.tick === tick);
-            if (exists) return prev.filter((l) => l.tick !== tick);
-            const color = LASER_COLORS[prev.length % LASER_COLORS.length];
-            return [...prev, { id: `${tick}`, tick, color, label: `${tick}` }];
-          });
-        }
-      }
-    }
   };
 
   const handleMouseLeave = () => {
@@ -435,16 +413,15 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     rendererRef.current?.setHoverY(null);
   };
 
-  const handleCustomSubmit = (e: React.FormEvent) => {
+  const handleSymbolSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = customTicker.trim().toUpperCase();
-    if (!cleaned) return;
-    const nextSpec = inferInstrumentSpec(
-      cleaned,
-      customAssetClass === 'auto' ? undefined : customAssetClass
-    );
+    const cleaned = symbolInput.trim().toUpperCase();
+    if (!cleaned) {
+      setSymbolInput(spec.symbol);
+      return;
+    }
+    const nextSpec = inferInstrumentSpec(cleaned, assetClassInput);
     onChangeSpec(nextSpec);
-    setCustomTicker('');
   };
 
   const lastPrice = hud?.lastPrice ?? 0;
@@ -461,24 +438,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   const bidVenue = hud ? getExchangeLabel(hud.bestBidExchange, spec.assetClass) : '';
   const askVenue = hud ? getExchangeLabel(hud.bestAskExchange, spec.assetClass) : '';
-
-  // Compute off-center drift so we show the floating Recenter pill when scrolled away from inside market
-  let recenterDir: 'up' | 'down' | null = null;
-  if (hud) {
-    const midTick =
-      hud.bestBidTick >= 0 && hud.bestAskTick >= 0
-        ? Math.round((hud.bestBidTick + hud.bestAskTick) / 2)
-        : hud.lastPrice > 0
-          ? priceToTick(hud.lastPrice, hud.tickSize)
-          : -1;
-    if (midTick >= 0) {
-      const driftTicks = midTick - hud.centerTick;
-      const threshold = Math.max(3, Math.floor(hud.rowCount * 0.18)) * Math.max(1, hud.groupMult);
-      if (Math.abs(driftTicks) >= threshold) {
-        recenterDir = driftTicks > 0 ? 'up' : 'down';
-      }
-    }
-  }
 
   const alertMessage =
     bootstrapError || (connectionStatus.state === 'error' ? connectionStatus.message : null);
@@ -509,46 +468,46 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               ⋮⋮
             </span>
 
-            <select
-              className="symbol-select"
-              aria-label="Select instrument"
-              value={
-                INSTRUMENT_CATALOG.some((c) => c.symbol === spec.symbol) ? spec.symbol : '__custom__'
-              }
-              onChange={(e) => {
-                const match = INSTRUMENT_CATALOG.find((c) => c.symbol === e.target.value);
-                if (match) onChangeSpec(match);
-              }}
+            <form
+              className="add-symbol-form ladder-symbol-form"
+              onSubmit={handleSymbolSubmit}
             >
-              {!INSTRUMENT_CATALOG.some((c) => c.symbol === spec.symbol) && (
-                <option value="__custom__">{spec.symbol}</option>
-              )}
-              <optgroup label="Equities">
-                {INSTRUMENT_CATALOG.filter((c) => c.assetClass === 'stocks').map((c) => (
-                  <option key={c.symbol} value={c.symbol}>
-                    {c.symbol} — {c.displayName}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Futures">
-                {INSTRUMENT_CATALOG.filter((c) => c.assetClass === 'futures').map((c) => (
-                  <option key={c.symbol} value={c.symbol}>
-                    {c.symbol} — {c.displayName}
-                  </option>
-                ))}
-              </optgroup>
-              <optgroup label="Crypto & Forex">
-                {INSTRUMENT_CATALOG.filter(
-                  (c) => c.assetClass === 'crypto' || c.assetClass === 'forex'
-                ).map((c) => (
-                  <option key={c.symbol} value={c.symbol}>
-                    {c.symbol} — {c.displayName}
-                  </option>
-                ))}
-              </optgroup>
-            </select>
-
-            <span className={`asset-badge asset-${spec.assetClass}`}>{spec.assetClass}</span>
+              <input
+                type="text"
+                className="add-symbol-input ladder-symbol-input"
+                list="massive-symbol-presets"
+                placeholder="Symbol…"
+                value={symbolInput}
+                onChange={(e) => setSymbolInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setSymbolInput(spec.symbol);
+                    e.currentTarget.blur();
+                  }
+                }}
+                aria-label="Symbol"
+              />
+              <select
+                className="add-symbol-select"
+                value={assetClassInput}
+                onChange={(e) => {
+                  const nextClass = e.target.value as AssetClass;
+                  setAssetClassInput(nextClass);
+                  const sym = symbolInput.trim().toUpperCase() || spec.symbol;
+                  onChangeSpec(inferInstrumentSpec(sym, nextClass));
+                }}
+                aria-label="Asset type"
+              >
+                <option value="stocks">Eq</option>
+                <option value="futures">Fut</option>
+                <option value="options">Opt</option>
+                <option value="crypto">Cry</option>
+                <option value="forex">FX</option>
+              </select>
+              <button type="submit" className="btn btn-xs btn-primary">
+                Go
+              </button>
+            </form>
           </div>
 
           <div className="control-group" style={{ flexShrink: 0 }}>
@@ -587,34 +546,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             </button>
           </div>
         </div>
-
-        <form className="symbol-custom-form" onSubmit={handleCustomSubmit}>
-          <input
-            className="symbol-input"
-            type="text"
-            placeholder="Switch symbol…"
-            value={customTicker}
-            onChange={(e) => setCustomTicker(e.target.value)}
-            aria-label="Switch ticker symbol"
-          />
-          <select
-            className="control-select"
-            value={customAssetClass}
-            onChange={(e) => setCustomAssetClass(e.target.value as AssetClass | 'auto')}
-            aria-label="Custom ticker asset class"
-            title="Asset class for custom ticker"
-          >
-            <option value="auto">Auto</option>
-            <option value="stocks">Eq</option>
-            <option value="futures">Fut</option>
-            <option value="options">Opt</option>
-            <option value="crypto">Cry</option>
-            <option value="forex">FX</option>
-          </select>
-          <button type="submit" className="btn btn-xs">
-            Go
-          </button>
-        </form>
 
         {alertMessage && (
           <div className="ladder-alert-banner" role="alert">
@@ -689,14 +620,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       {/* Ladder Action Controls */}
       <div className="ladder-controls">
         <div className="control-group">
-          <button
-            type="button"
-            className="btn btn-xs"
-            onClick={recenterNow}
-            title="Recenter ladder on midpoint (Space / Double-click / Middle-click)"
-          >
-            ◎ Center
-          </button>
           <button
             type="button"
             className={`btn btn-xs ${display.autoCenter ? 'btn-toggle-on' : ''}`}
@@ -792,9 +715,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             className="btn btn-ghost btn-xs"
             onClick={() => {
               feedHub.resetSession(ladderId);
-              setLaserLines([]);
             }}
-            title="Reset VAP profile & laser lines"
+            title="Reset VAP profile & session stats"
           >
             Reset
           </button>
@@ -814,20 +736,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           onMouseLeave={handleMouseLeave}
         >
           <canvas ref={canvasRef} />
-          {recenterDir && (
-            <button
-              type="button"
-              className={`recenter-pill ${recenterDir === 'up' ? 'top' : 'bottom'}`}
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                recenterNow();
-              }}
-              aria-label={`Recenter ${spec.symbol} ladder`}
-            >
-              {recenterDir === 'up' ? '↑ Recenter' : '↓ Recenter'}
-            </button>
-          )}
         </div>
 
         {showTape && (
@@ -857,7 +765,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       {/* Footer Hints */}
       <div className="ladder-footer">
         <span>Double-click / Mid-click / Space to center</span>
-        <span>Click M / Alt+Click Laser ({laserLines.length})</span>
+        <span>Wheel / Drag to scroll</span>
       </div>
     </section>
   );
