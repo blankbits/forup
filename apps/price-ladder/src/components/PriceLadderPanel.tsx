@@ -32,7 +32,6 @@ interface PriceLadderPanelProps {
   isDragging: boolean;
   dropEdge: 'before' | 'after' | null;
   feedMode: FeedSourceMode;
-  customApiKey: string;
   timeZone: string;
   connectionStatus: { state: ConnectionState; message: string };
   onFocus: () => void;
@@ -61,7 +60,7 @@ const DEFAULT_DISPLAY: LadderDisplayConfig = {
   showVapCol: true,
   showDepthBars: true,
   showGhostTrail: true,
-  autoCenter: false,
+  autoCenter: true,
   rowHeight: 18,
   groupMult: 1,
 };
@@ -76,7 +75,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   isDragging,
   dropEdge,
   feedMode,
-  customApiKey,
   timeZone,
   connectionStatus,
   onFocus,
@@ -220,18 +218,13 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     }
 
     let cancelled = false;
-    const headers: Record<string, string> = {};
-    if (customApiKey.trim()) {
-      headers['x-feed-api-key'] = customApiKey.trim();
-    }
-
     const qs = new URLSearchParams({
       provider: 'massive',
       symbol: spec.symbol,
       assetClass: spec.assetClass,
     });
 
-    fetch(`/api/bootstrap?${qs.toString()}`, { headers })
+    fetch(`/api/bootstrap?${qs.toString()}`)
       .then((res) => res.json())
       .then((data) => {
         if (cancelled) return;
@@ -289,7 +282,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [ladderId, spec.symbol, spec.assetClass, feedMode, customApiKey]);
+  }, [ladderId, spec.symbol, spec.assetClass, feedMode]);
 
   // Sync display config changes to renderer + worker
   useEffect(() => {

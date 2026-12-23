@@ -21,10 +21,23 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="modal-card"
+        onMouseDown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="data-sources-modal-title"
+      >
         <div className="modal-header">
-          <div className="modal-title">Market Data Feed &amp; Connection</div>
-          <button type="button" className="btn btn-ghost btn-xs" onClick={onClose}>
+          <div className="modal-title" id="data-sources-modal-title">
+            Data Sources
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost btn-xs"
+            onClick={onClose}
+            aria-label="Close data sources"
+          >
             ✕
           </button>
         </div>
@@ -32,7 +45,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
         <div className="modal-body">
           <div className="field-group">
             <label className="field-label" htmlFor="feed-mode-select">
-              Feed Source
+              Data Source
             </label>
             <select
               id="feed-mode-select"
@@ -42,67 +55,19 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 setDraft({ ...draft, mode: e.target.value as FeedSourceMode })
               }
             >
-              <option value="sim-l2">Simulator — Full L2 Depth Book (Multi-Asset)</option>
-              <option value="sim-l1">Simulator — Level 1 NBBO + Trade Tape</option>
-              <option value="massive-realtime">
-                Massive WebSocket — Real-Time (wss://socket.massive.com)
-              </option>
-              <option value="massive-delayed">
-                Massive WebSocket — Delayed (wss://delayed.massive.com)
-              </option>
-              <option value="custom-ws">Custom WebSocket Endpoint (L1 / L2 JSON)</option>
+              <option value="sim-l2">Simulator — L2 Depth Book</option>
+              <option value="sim-l1">Simulator — L1 NBBO + Tape</option>
+              <option value="massive-realtime">Massive — Real-Time</option>
+              <option value="massive-delayed">Massive — Delayed</option>
+              <option value="custom-ws">Custom WebSocket</option>
             </select>
           </div>
 
           {isMassive && (
             <>
               <div className="field-group">
-                <label className="field-label" htmlFor="route-select">
-                  Connection Transport
-                </label>
-                <select
-                  id="route-select"
-                  className="field-select"
-                  value={draft.route}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      route: e.target.value as 'relay' | 'direct',
-                    })
-                  }
-                >
-                  <option value="relay">
-                    Local Server Relay (/ws/feed) — Recommended
-                  </option>
-                  <option value="direct">Direct Browser WebSocket</option>
-                </select>
-              </div>
-
-              <div className="field-group">
-                <label className="field-label" htmlFor="feed-api-key-input">
-                  Provider API Key{' '}
-                  {serverHasKey && draft.route === 'relay'
-                    ? '(Optional — server environment key detected)'
-                    : '(Required for live/delayed streams)'}
-                </label>
-                <input
-                  id="feed-api-key-input"
-                  className="field-input"
-                  type="password"
-                  autoComplete="off"
-                  placeholder={
-                    serverHasKey && draft.route === 'relay'
-                      ? 'Leave blank to use server-configured key'
-                      : 'Enter provider API key…'
-                  }
-                  value={draft.apiKey}
-                  onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-                />
-              </div>
-
-              <div className="field-group">
                 <label className="field-label" htmlFor="futures-exchange-select">
-                  Futures Exchange Cluster (Business Plans Only)
+                  Futures Exchange
                 </label>
                 <select
                   id="futures-exchange-select"
@@ -115,7 +80,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                     })
                   }
                 >
-                  <option value="">Default (Individual / Consolidated Futures)</option>
+                  <option value="">Default (Consolidated)</option>
                   <option value="cme">CME</option>
                   <option value="cbot">CBOT</option>
                   <option value="comex">COMEX</option>
@@ -123,49 +88,34 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 </select>
               </div>
 
-              <div className="info-callout">
-                <strong>Massive Provider Note:</strong> Massive streams real-time{' '}
-                <strong>Level 1 NBBO/BBO quotes</strong> (<code>Q</code>, <code>XQ</code>,{' '}
-                <code>C</code>) and <strong>tick-by-tick trades</strong> (<code>T</code>,{' '}
-                <code>XT</code>) across Stocks, Futures, Options, Crypto, and Forex — not full
-                Level 2 depth. On live Massive feeds, this ladder renders live BBO size &amp;
-                exchange codes at exact ticks, optional fading <strong>Touched Trail</strong>{' '}
-                liquidity footprints, real-time <strong>VAP/LTQ</strong> histograms, and{' '}
-                <strong>Inside Bid/Ask Prints</strong>. Multi-level L2 depth frames are also
-                supported natively via Custom WS.
-              </div>
+              {serverHasKey ? (
+                <div className="info-callout">
+                  Uses the server-configured Massive key via the local relay. Streams Level 1 NBBO
+                  quotes and trades.
+                </div>
+              ) : (
+                <div className="info-callout info-callout-warn">
+                  No Massive API key is configured on the server. Set{' '}
+                  <code>MASSIVE_API_KEY</code> on the server to enable Massive streams.
+                </div>
+              )}
             </>
           )}
 
           {draft.mode === 'custom-ws' && (
-            <>
-              <div className="field-group">
-                <label className="field-label" htmlFor="custom-ws-url">
-                  WebSocket URL
-                </label>
-                <input
-                  id="custom-ws-url"
-                  className="field-input"
-                  type="text"
-                  placeholder="wss://your-feed.example.com/ws"
-                  value={draft.customWsUrl}
-                  onChange={(e) => setDraft({ ...draft, customWsUrl: e.target.value })}
-                />
-              </div>
-              <div className="field-group">
-                <label className="field-label" htmlFor="custom-ws-key">
-                  Optional Auth Key
-                </label>
-                <input
-                  id="custom-ws-key"
-                  className="field-input"
-                  type="password"
-                  placeholder="Leave blank if no auth handshake"
-                  value={draft.apiKey}
-                  onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-                />
-              </div>
-            </>
+            <div className="field-group">
+              <label className="field-label" htmlFor="custom-ws-url">
+                WebSocket URL
+              </label>
+              <input
+                id="custom-ws-url"
+                className="field-input"
+                type="text"
+                placeholder="wss://example.com/ws"
+                value={draft.customWsUrl}
+                onChange={(e) => setDraft({ ...draft, customWsUrl: e.target.value })}
+              />
+            </div>
           )}
         </div>
 
@@ -177,11 +127,11 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             type="button"
             className="btn btn-primary"
             onClick={() => {
-              onApply(draft);
+              onApply({ ...draft, route: 'relay', apiKey: '' });
               onClose();
             }}
           >
-            Apply &amp; Connect
+            Apply
           </button>
         </div>
       </div>

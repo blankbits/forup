@@ -170,8 +170,9 @@ export const App: React.FC = () => {
   }, []);
 
   const applyConfig = useCallback((next: FeedConnectionConfig) => {
-    setConfig(next);
-    feedHub.setConfig(next);
+    const normalized: FeedConnectionConfig = { ...next, route: 'relay', apiKey: '' };
+    setConfig(normalized);
+    feedHub.setConfig(normalized);
   }, []);
 
   const addLadderForSymbol = useCallback(
@@ -349,10 +350,10 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            className="btn btn-api-feed"
+            className="btn btn-data-sources"
             onClick={() => setShowConnModal(true)}
           >
-            API &amp; Feed
+            Data Sources
           </button>
         </div>
       </header>
@@ -409,7 +410,6 @@ export const App: React.FC = () => {
               isDragging={draggedId === slot.id}
               dropEdge={dropTarget?.id === slot.id ? dropTarget.edge : null}
               feedMode={config.mode}
-              customApiKey={config.apiKey}
               timeZone={timeZone}
               connectionStatus={
                 statusMap[slot.spec.assetClass] ?? {
