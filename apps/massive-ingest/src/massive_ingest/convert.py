@@ -133,7 +133,8 @@ def _run_duckdb_conversion(
 
     select_sql = (
         f"SELECT src.* FROM read_csv({_quote_sql_str(source_uri)}, "
-        f"header=true, compression='gzip', nullstr='', auto_detect=true{types_clause}) AS src"
+        f"header=true, compression='gzip', delim=',', quote='\"', escape='\"', "
+        f"nullstr='', auto_detect=true{types_clause}) AS src"
         f"{join_clause}{order_clause}"
     )
     copy_sql = (

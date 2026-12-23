@@ -173,3 +173,41 @@ def test_convert_handles_extra_or_missing_columns_gracefully(tmp_path: Path) -> 
 
     assert stats.row_count == 1
     assert "extra_flag" in stats.columns
+
+
+def test_convert_handles_late_quoted_conditions_field(tmp_path: Path) -> None:
+    header = (
+        "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,"
+        "conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,"
+        "tape,trf_timestamp\n"
+    )
+    # 25,000 unquoted rows first (beyond DuckDB's 20,480 sample_size), then a quoted "1,82" row.
+    unquoted = "AAAP,19,25.32,1400,7,25.29,1300,1,1,1797987600000000000,1,1797949801623148711,3,0\n"
+    late_quoted = (
+        'AAAP,19,25.32,1400,7,25.29,1300,"1,82",1,1797987600000000000,'
+        "8539104,1797949801623148711,3,0\n"
+    )
+    csv_gz = tmp_path / "quotes.csv.gz"
+    parquet_out = tmp_path / "quotes.parquet"
+    _write_gz(csv_gz, header + (unquoted * 25_000) + late_quoted)
+
+    stats = convert_csv_gz_to_parquet(
+        csv_gz_path=csv_gz,
+        parquet_path=parquet_out,
+        spec=get_dataset_spec("us_stocks_sip/quotes_v1"),
+        parquet_config=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=2),
+        temp_dir=tmp_path / "tmp",
+    )
+    assert stats.row_count == 25_001
+    con = duckdb.connect(":memory:")
+    try:
+        conds = {
+            r[0]
+            for r in con.execute(
+                f"SELECT DISTINCT conditions FROM read_parquet('{parquet_out}')"
+            ).fetchall()
+        }
+        assert conds == {"1", "1,82"}
+    finally:
+        con.close()
+

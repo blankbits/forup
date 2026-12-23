@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Massive Ingest — forup</title>
+    <link rel="stylesheet" href="/assets/app.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="brand-group">
+          <div class="brand-mark">
+            <span id="live-dot" class="brand-dot" aria-hidden="true"></span>
+            <span>MASSIVE INGEST</span>
+          </div>
+
+          <div class="tab-group" role="tablist" aria-label="Filter runs by status">
+            <button type="button" class="tab-btn active" data-filter="all">ALL</button>
+            <button type="button" class="tab-btn" data-filter="active">ACTIVE</button>
+            <button type="button" class="tab-btn" data-filter="paused">PAUSED</button>
+            <button type="button" class="tab-btn" data-filter="completed">DONE</button>
+            <button type="button" class="tab-btn" data-filter="failed">FAILED</button>
+          </div>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="filter-wrap">
+            <input
+              type="text"
+              id="search-input"
+              class="filter-input"
+              placeholder="Search run, symbol, universe, dataset…"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Search runs"
+            />
+            <span id="search-count" class="filter-count">0 / 0</span>
+          </div>
+
+          <button
+            type="button"
+            id="btn-auto-refresh"
+            class="btn btn-toggle active"
+            title="Toggle automatic 2s refresh"
+          >
+            <span class="dot-mini"></span>
+            <span>LIVE 2s</span>
+          </button>
+
+          <button type="button" id="btn-refresh" class="btn" title="Refresh now">
+            Refresh
+          </button>
+
+          <button type="button" id="btn-new-run" class="btn btn-primary">
+            + New Run
+          </button>
+
+          <button
+            type="button"
+            id="btn-help"
+            class="btn btn-help"
+            title="CLI reference and architecture"
+            aria-label="Help"
+          >
+            ?
+          </button>
+        </div>
+      </header>
+
+      <div id="telemetry-strip" class="telemetry-strip" aria-label="Data lake summary">
+        <span class="telemetry-pill muted-mono">Loading lake telemetry…</span>
+      </div>
+
+      <main class="workspace-main">
+        <section class="table-panel" aria-label="Ingestion runs">
+          <div id="error-banner" class="alert-banner hidden" role="alert"></div>
+
+          <div id="table-scroll" class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="name">
+                    RUN <span class="sort-indicator"></span>
+                  </th>
+                  <th class="sortable" data-sort="status">
+                    STATUS <span class="sort-indicator"></span>
+                  </th>
+                  <th>SCOPE</th>
+                  <th class="sortable" data-sort="dates">
+                    DATES <span class="sort-indicator"></span>
+                  </th>
+                  <th>DATASETS</th>
+                  <th class="sortable" data-sort="progress">
+                    PROGRESS <span class="sort-indicator"></span>
+                  </th>
+                  <th class="sortable" data-sort="silver_bytes">
+                    ROWS / SIZE <span class="sort-indicator"></span>
+                  </th>
+                  <th class="sortable" data-sort="updated_at_utc">
+                    UPDATED <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-actions">ACTIONS</th>
+                </tr>
+              </thead>
+              <tbody id="runs-tbody"></tbody>
+            </table>
+            <div id="table-empty" class="empty-state hidden"></div>
+          </div>
+
+          <footer class="table-footer">
+            <span id="footer-status">Connecting…</span>
+            <span id="footer-right" class="footer-right">
+              All mutations execute via massive-ingest CLI &middot; Raw ZSTD Parquet
+            </span>
+          </footer>
+        </section>
+      </main>
+    </div>
+
+    <!-- New Run Modal -->
+    <div id="new-run-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card new-run-modal-card">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <span class="modal-title">Launch Ingestion Run</span>
+            <span class="coverage-pill" id="backend-pill">cloud_run</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-close="new-run-modal"
+            aria-label="Close"
+          >
+            &times;
+          </button>
+        </div>
+
+        <form id="new-run-form" class="modal-body">
+          <div id="form-error" class="alert-banner inline-alert hidden" role="alert"></div>
+
+          <div class="form-row">
+            <label class="form-label" for="run-name">Run Name (optional)</label>
+            <input
+              type="text"
+              id="run-name"
+              class="form-input"
+              placeholder="e.g. SP500 Q4 2026 raw trades + quotes"
+            />
+          </div>
+
+          <div class="form-section">
+            <div class="form-label-row">
+              <span class="form-label">Universes (from market-metadata)</span>
+              <button type="button" id="btn-toggle-all-market" class="btn btn-ghost btn-xs">
+                Use Full Market (ALL)
+              </button>
+            </div>
+            <div id="universe-chips" class="chip-grid"></div>
+          </div>
+
+          <div class="form-row">
+            <label class="form-label" for="run-symbols">
+              Explicit Symbols (comma or space separated, combined with universes)
+            </label>
+            <input
+              type="text"
+              id="run-symbols"
+              class="form-input mono"
+              placeholder="e.g. AAPL, MSFT, NVDA, SPY, BRK.B"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+
+          <div class="form-section">
+            <div class="form-label-row">
+              <span class="form-label">Dates</span>
+              <div class="segmented">
+                <button type="button" class="seg-btn active" data-date-mode="range">Range</button>
+                <button type="button" class="seg-btn" data-date-mode="list">Date List</button>
+              </div>
+            </div>
+
+            <div id="date-range-fields" class="grid-2">
+              <div class="form-row compact">
+                <label class="form-sublabel" for="run-start">Start Date</label>
+                <input type="date" id="run-start" class="form-input mono" />
+              </div>
+              <div class="form-row compact">
+                <label class="form-sublabel" for="run-end">End Date</label>
+                <input type="date" id="run-end" class="form-input mono" />
+              </div>
+              <div class="preset-row">
+                <button type="button" class="btn btn-xs" data-preset="5d">Last 5d</button>
+                <button type="button" class="btn btn-xs" data-preset="30d">Last 30d</button>
+                <button type="button" class="btn btn-xs" data-preset="ytd">YTD</button>
+                <button type="button" class="btn btn-xs" data-preset="sp500">Full SP500</button>
+              </div>
+            </div>
+
+            <div id="date-list-fields" class="hidden">
+              <textarea
+                id="run-dates"
+                class="form-textarea mono"
+                rows="3"
+                placeholder="2026-12-18, 2026-12-21, 2026-12-22 or 2026-12-01..2026-12-05"
+              ></textarea>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <span class="form-label">Datasets (raw unaltered vendor fields in ZSTD Parquet)</span>
+            <div id="dataset-checks" class="dataset-grid"></div>
+          </div>
+
+          <div class="grid-3">
+            <div class="form-row compact">
+              <label class="form-sublabel" for="run-tasks">Parallel Tasks</label>
+              <input type="number" id="run-tasks" class="form-input mono" min="1" max="100" value="1" />
+            </div>
+            <div class="form-row compact">
+              <label class="form-sublabel" for="run-workers">Workers / Task</label>
+              <input type="number" id="run-workers" class="form-input mono" min="1" max="16" value="1" />
+            </div>
+            <div class="options-col">
+              <label class="check-inline">
+                <input type="checkbox" id="run-force" />
+                <span>Force re-ingest</span>
+              </label>
+              <label class="check-inline">
+                <input type="checkbox" id="run-dry-run" />
+                <span>Dry run only</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="cli-preview-box">
+            <div class="cli-preview-head">
+              <span>CLI COMMAND PREVIEW</span>
+              <button type="button" id="btn-copy-preview" class="btn btn-ghost btn-xs">
+                Copy
+              </button>
+            </div>
+            <code id="cli-preview" class="cli-preview-code"></code>
+          </div>
+        </form>
+
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close="new-run-modal">Cancel</button>
+          <button type="submit" form="new-run-form" id="btn-submit-run" class="btn btn-primary">
+            Launch Run
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Run Detail Modal -->
+    <div id="detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card detail-modal-card">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <span id="detail-title" class="modal-title">Run Details</span>
+            <span id="detail-status-badge" class="status-pill"></span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-close="detail-modal"
+            aria-label="Close"
+          >
+            &times;
+          </button>
+        </div>
+
+        <div id="detail-body" class="modal-body"></div>
+
+        <div class="modal-footer detail-footer">
+          <div id="detail-actions-left" class="btn-row"></div>
+          <button type="button" class="btn" data-close="detail-modal">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Help Modal -->
+    <div id="help-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card help-modal-card">
+        <div class="modal-header">
+          <span class="modal-title">Massive Ingest Reference</span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-close="help-modal"
+            aria-label="Close"
+          >
+            &times;
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="help-list">
+            <div class="help-row">
+              <span class="help-badge">CLI</span>
+              <div class="help-content">
+                <span class="help-item-title">Single Control Path</span>
+                <span class="help-item-desc">
+                  Every Start, Pause, Resume, and Delete action executes the
+                  <code>massive-ingest runs</code> CLI under the hood. Run directly from a terminal:
+                  <code>massive-ingest ingest --symbols AAPL MSFT --dates 2026-12-22</code>
+                </span>
+              </div>
+            </div>
+            <div class="help-row">
+              <span class="help-badge">RAW</span>
+              <div class="help-content">
+                <span class="help-item-title">Unaltered Trades &amp; Quotes</span>
+                <span class="help-item-desc">
+                  Defaults include raw <code>us_stocks_sip/trades_v1</code> and
+                  <code>us_stocks_sip/quotes_v1</code> alongside minute and daily bars. All vendor
+                  columns, condition codes, and nanosecond UTC timestamps are stored losslessly as
+                  sorted ZSTD Parquet.
+                </span>
+              </div>
+            </div>
+            <div class="help-row">
+              <span class="help-badge">SKIP</span>
+              <div class="help-content">
+                <span class="help-item-title">Verified Skip &amp; Union Expansion</span>
+                <span class="help-item-desc">
+                  Before downloading, existing Parquet objects are verified against receipts,
+                  sizes, and Massive ETags. Valid supersets (e.g., asking for <code>AAPL</code> when
+                  <code>SP500</code> exists) are skipped safely; new symbols are union-merged so
+                  previously ingested tickers are never dropped.
+                </span>
+              </div>
+            </div>
+            <div class="help-row">
+              <span class="help-badge">CTRL</span>
+              <div class="help-content">
+                <span class="help-item-title">Pause, Resume &amp; Delete</span>
+                <span class="help-item-desc">
+                  <strong>Pause</strong> signals running shards to checkpoint after their current
+                  file and exit cleanly. <strong>Resume</strong> launches a new generation that
+                  skips all already-verified files. <strong>Delete</strong> cancels active
+                  executions and removes run metadata (keeping ingested Parquet data safe).
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-primary" data-close="help-modal">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

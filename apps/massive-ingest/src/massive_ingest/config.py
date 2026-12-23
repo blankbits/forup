@@ -11,6 +11,14 @@ import yaml
 
 DEFAULT_STREAM_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 VALID_S3_READ_MODES = frozenset({"auto", "download", "stream"})
+VALID_RUN_BACKENDS = frozenset({"auto", "cloud_run", "local"})
+
+DEFAULT_DATASETS: tuple[str, ...] = (
+    "us_stocks_sip/day_aggs_v1",
+    "us_stocks_sip/minute_aggs_v1",
+    "us_stocks_sip/trades_v1",
+    "us_stocks_sip/quotes_v1",
+)
 
 
 @dataclass(frozen=True)
@@ -37,15 +45,10 @@ class UniverseConfig:
 @dataclass(frozen=True)
 class SyncConfig:
     lookback_days: int = 7
-    datasets: list[str] = field(
-        default_factory=lambda: [
-            "us_stocks_sip/day_aggs_v1",
-            "us_stocks_sip/minute_aggs_v1",
-            "us_stocks_sip/trades_v1",
-        ]
-    )
+    datasets: list[str] = field(default_factory=lambda: list(DEFAULT_DATASETS))
     max_retries: int = 3
     retry_backoff_seconds: float = 5.0
+    end_of_run_retries: int = 1
     workers: int = 1
     s3_read_mode: str = "auto"
     stream_threshold_bytes: int = DEFAULT_STREAM_THRESHOLD_BYTES
@@ -61,12 +64,21 @@ class ParquetConfig:
 
 
 @dataclass(frozen=True)
+class RunControlConfig:
+    backend: str = "auto"
+    gcp_project: str | None = None
+    gcp_region: str = "us-east1"
+    cloud_run_job: str = "forup-massive-ingest"
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     massive: MassiveConfig = field(default_factory=MassiveConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     universe: UniverseConfig = field(default_factory=UniverseConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     parquet: ParquetConfig = field(default_factory=ParquetConfig)
+    run_control: RunControlConfig = field(default_factory=RunControlConfig)
 
 
 def _parse_bool(value: str) -> bool:
@@ -111,6 +123,7 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
     universe_raw = raw.get("universe", {}) or {}
     sync_raw = raw.get("sync", {}) or {}
     parquet_raw = raw.get("parquet", {}) or {}
+    rc_raw = raw.get("run_control", {}) or {}
 
     massive = MassiveConfig(
         endpoint_url=os.getenv(
@@ -187,11 +200,19 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         valid = ", ".join(sorted(VALID_S3_READ_MODES))
         raise ValueError(f"Invalid s3_read_mode {s3_read_mode!r}; expected one of: {valid}")
 
-    workers = int(
-        os.getenv("FORUP_WORKERS", sync_raw.get("workers", SyncConfig.workers))
-    )
+    workers = int(os.getenv("FORUP_WORKERS", sync_raw.get("workers", SyncConfig.workers)))
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
+
+    end_of_run_retries = max(
+        0,
+        int(
+            os.getenv(
+                "FORUP_END_OF_RUN_RETRIES",
+                sync_raw.get("end_of_run_retries", SyncConfig.end_of_run_retries),
+            )
+        ),
+    )
 
     sync = SyncConfig(
         lookback_days=int(
@@ -205,6 +226,7 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         retry_backoff_seconds=float(
             sync_raw.get("retry_backoff_seconds", SyncConfig.retry_backoff_seconds)
         ),
+        end_of_run_retries=end_of_run_retries,
         workers=workers,
         s3_read_mode=s3_read_mode,
         stream_threshold_bytes=int(
@@ -233,12 +255,39 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         ),
     )
 
+    backend = (
+        os.getenv("FORUP_RUN_BACKEND", str(rc_raw.get("backend", RunControlConfig.backend)))
+        .strip()
+        .lower()
+    )
+    if backend not in VALID_RUN_BACKENDS:
+        valid_b = ", ".join(sorted(VALID_RUN_BACKENDS))
+        raise ValueError(f"Invalid run backend {backend!r}; expected one of: {valid_b}")
+
+    gcp_project = os.getenv("FORUP_GCP_PROJECT", rc_raw.get("gcp_project"))
+    if gcp_project is not None:
+        gcp_project = gcp_project.strip() or None
+
+    run_control = RunControlConfig(
+        backend=backend,
+        gcp_project=gcp_project,
+        gcp_region=os.getenv(
+            "FORUP_GCP_REGION",
+            str(rc_raw.get("gcp_region", RunControlConfig.gcp_region)),
+        ).strip(),
+        cloud_run_job=os.getenv(
+            "FORUP_CLOUD_RUN_JOB",
+            str(rc_raw.get("cloud_run_job", RunControlConfig.cloud_run_job)),
+        ).strip(),
+    )
+
     return PipelineConfig(
         massive=massive,
         storage=storage,
         universe=universe,
         sync=sync,
         parquet=parquet,
+        run_control=run_control,
     )
 
 

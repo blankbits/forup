@@ -1,16 +1,18 @@
 """Daily sync and parallel sharded historical backfill orchestrator.
 
 Flow per trading day file:
-1. List Massive S3 prefix for the date window (skips weekends/holidays naturally).
-2. Resolve point-in-time index constituents from `market-metadata` (when configured).
-3. Check per-dataset per-day receipt index (skip if ETag, schema_version, and universe_hash match).
+1. List Massive S3 prefix for the date window (skips weekends/holidays naturally) and
+   filter to explicit dates when provided.
+2. Resolve point-in-time index constituents from `market-metadata` and/or explicit symbols.
+3. Bulk-verify actual Silver Parquet objects + per-day receipts: skip valid files that
+   already cover the requested symbols; union-expand symbols so existing tickers are never lost.
 4. Round-robin shard pending `(trading_date, dataset)` work across Cloud Run Job tasks.
-5. Download `.csv.gz` (or stream huge files via DuckDB `httpfs`) with retries.
-6. Optionally archive raw `.csv.gz` to Bronze storage (disabled by default).
-7. Filter to point-in-time universe tickers and sort out-of-core via DuckDB into ZSTD Parquet.
-8. Delete local `.csv.gz` immediately to protect `/tmp` tmpfs before uploading Parquet.
-9. Upload Parquet to Silver Hive-partitioned storage.
-10. Write concurrency-safe per-day receipt immediately and clean up scratch directory.
+5. Support cooperative pause/cancel checkpoints via `RunShardTracker`.
+6. Download `.csv.gz` (or stream huge files via DuckDB `httpfs` with automatic download fallback).
+7. Filter to target tickers and sort out-of-core via DuckDB into lossless ZSTD Parquet.
+8. Immediately unlink `.csv.gz` to protect `/tmp` tmpfs and overlap async Silver upload (from reup)
+   when running sequential shards.
+9. Run an end-of-shard retry pass (from reup) for any transiently failed items.
 """
 
 from __future__ import annotations
@@ -22,12 +24,13 @@ import tempfile
 import threading
 import time
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from massive_ingest.config import PipelineConfig, resolve_refdata_uri
+from massive_ingest.config import PipelineConfig, StorageConfig, resolve_refdata_uri
 from massive_ingest.convert import (
     ConversionStats,
     convert_csv_gz_to_parquet,
@@ -40,8 +43,14 @@ from massive_ingest.storage import StorageBackend
 from massive_ingest.universe import (
     ResolvedUniverse,
     UniverseCatalog,
+    compute_universe_hash,
+    normalize_symbols,
     normalize_universe_names,
+    resolve_symbols_for_date,
 )
+
+if TYPE_CHECKING:
+    from massive_ingest.runs import RunShardTracker
 
 logger = logging.getLogger(__name__)
 MARKET_TZ = ZoneInfo("America/New_York")
@@ -53,6 +62,7 @@ class SyncSummary:
     start_date: dt.date
     end_date: dt.date
     universes: list[str] = field(default_factory=list)
+    symbols: list[str] = field(default_factory=list)
     shard_index: int = 0
     shard_count: int = 1
     discovered: int = 0
@@ -61,6 +71,8 @@ class SyncSummary:
     ingested: int = 0
     skipped: int = 0
     failed: int = 0
+    paused: bool = False
+    cancelled: bool = False
     total_rows: int = 0
     total_silver_bytes: int = 0
     failures: list[str] = field(default_factory=list)
@@ -121,6 +133,7 @@ class IngestionPipeline:
         *,
         datasets: list[str] | None = None,
         universes: Sequence[str] | None = None,
+        symbols: Sequence[str] | None = None,
         lookback_days: int | None = None,
         as_of_date: dt.date | None = None,
         shard_index: int = 0,
@@ -129,6 +142,8 @@ class IngestionPipeline:
         carry_forward_latest: bool | None = None,
         force: bool = False,
         dry_run: bool = False,
+        keep_bronze: bool | None = None,
+        run_tracker: RunShardTracker | None = None,
     ) -> SyncSummary:
         """Daily target: sync all newly published or restated files in the trailing lookback."""
         end_date = as_of_date or dt.datetime.now(MARKET_TZ).date()
@@ -139,12 +154,15 @@ class IngestionPipeline:
             end_date=end_date,
             datasets=datasets,
             universes=universes,
+            symbols=symbols,
             shard_index=shard_index,
             shard_count=shard_count,
             workers=workers,
             carry_forward_latest=carry_forward_latest,
             force=force,
             dry_run=dry_run,
+            keep_bronze=keep_bronze,
+            run_tracker=run_tracker,
         )
 
     def sync_range(
@@ -154,14 +172,18 @@ class IngestionPipeline:
         *,
         datasets: list[str] | None = None,
         universes: Sequence[str] | None = None,
+        symbols: Sequence[str] | None = None,
+        explicit_dates: frozenset[dt.date] | None = None,
         shard_index: int = 0,
         shard_count: int = 1,
         workers: int | None = None,
         carry_forward_latest: bool | None = None,
         force: bool = False,
         dry_run: bool = False,
+        keep_bronze: bool | None = None,
+        run_tracker: RunShardTracker | None = None,
     ) -> SyncSummary:
-        """Ingest all published files for configured datasets across `[start_date, end_date]`."""
+        """Ingest published files across `[start_date, end_date]` (or `explicit_dates`)."""
         if shard_count < 1:
             raise ValueError(f"shard_count must be >= 1, got {shard_count}")
         if not (0 <= shard_index < shard_count):
@@ -173,6 +195,7 @@ class IngestionPipeline:
         target_datasets = datasets or self._config.sync.datasets
         raw_universes = self._config.universe.names if universes is None else universes
         target_universes = normalize_universe_names(raw_universes)
+        target_symbols = normalize_symbols(symbols)
         allow_carry_forward = (
             self._config.universe.carry_forward_latest
             if carry_forward_latest is None
@@ -181,6 +204,9 @@ class IngestionPipeline:
         effective_workers = max(
             1,
             int(workers if workers is not None else self._config.sync.workers),
+        )
+        effective_keep_bronze = (
+            self._config.storage.keep_bronze if keep_bronze is None else keep_bronze
         )
 
         catalog: UniverseCatalog | None = None
@@ -192,55 +218,73 @@ class IngestionPipeline:
             start_date=start_date,
             end_date=end_date,
             universes=list(target_universes),
+            symbols=list(target_symbols),
             shard_index=shard_index,
             shard_count=shard_count,
         )
 
-        universe_cache: dict[dt.date, ResolvedUniverse] = {}
+        universe_cache: dict[dt.date, ResolvedUniverse | None] = {}
         pending_items: list[_WorkItem] = []
 
         for dataset_name in target_datasets:
             spec = get_dataset_spec(dataset_name)
             manifest = DatasetManifest.load(spec.prefix, self._storage)
+            silver_sizes = self._storage.list_files_with_sizes(f"silver/{spec.prefix}/")
 
             logger.info(
-                "Listing Massive files | dataset=%s start=%s end=%s universes=%s",
+                "Listing Massive files | dataset=%s start=%s end=%s universes=%s symbols=%d",
                 spec.prefix,
                 start_date,
                 end_date,
-                ",".join(target_universes) if target_universes else "ALL",
+                ",".join(target_universes) if target_universes else "NONE",
+                len(target_symbols),
             )
             remote_files = self._source.list_files(spec.prefix, start_date, end_date)
+            if explicit_dates is not None:
+                remote_files = [rf for rf in remote_files if rf.trading_date in explicit_dates]
             summary.discovered += len(remote_files)
 
             for remote in remote_files:
-                resolved: ResolvedUniverse | None = None
-                if catalog is not None and target_universes:
-                    resolved = universe_cache.get(remote.trading_date)
-                    if resolved is None:
-                        resolved = catalog.resolve(
-                            remote.trading_date,
-                            target_universes,
-                            carry_forward_latest=allow_carry_forward,
-                        )
-                        universe_cache[remote.trading_date] = resolved
+                if remote.trading_date not in universe_cache:
+                    universe_cache[remote.trading_date] = resolve_symbols_for_date(
+                        remote.trading_date,
+                        universes=target_universes,
+                        explicit_symbols=target_symbols,
+                        catalog=catalog,
+                        carry_forward_latest=allow_carry_forward,
+                    )
+                resolved = universe_cache[remote.trading_date]
+                silver_rel = silver_relative_path(spec.prefix, remote.trading_date)
 
-                should_ingest, reason = manifest.needs_ingest(
+                should_ingest, reason, merged_symbols = manifest.check_existing(
                     trading_date=remote.trading_date,
                     source_etag=remote.etag,
                     schema_version=spec.schema_version,
-                    universe_hash=resolved.universe_hash if resolved is not None else "",
+                    silver_rel_path=silver_rel,
+                    silver_sizes=silver_sizes,
+                    target_universe=resolved,
+                    catalog=catalog,
+                    catalog_loader=self._get_universe_catalog,
                     force=force,
                 )
                 if not should_ingest:
                     logger.debug(
-                        "Skipping up-to-date file | dataset=%s date=%s etag=%s",
+                        "Skipping verified file | dataset=%s date=%s reason=%s",
                         spec.prefix,
                         remote.trading_date,
-                        remote.etag,
+                        reason,
                     )
                     summary.skipped += 1
                     continue
+
+                if merged_symbols is not None and resolved is not None:
+                    resolved = ResolvedUniverse(
+                        universes=resolved.universes,
+                        symbols=merged_symbols,
+                        universe_hash=compute_universe_hash(resolved.universes, merged_symbols),
+                        carried_forward=resolved.carried_forward,
+                        explicit_symbols=resolved.explicit_symbols,
+                    )
 
                 pending_items.append(
                     _WorkItem(
@@ -271,11 +315,18 @@ class IngestionPipeline:
             summary.skipped,
             effective_workers,
         )
+        if run_tracker is not None:
+            run_tracker.set_plan(
+                discovered=summary.discovered,
+                pending_total=summary.pending_total,
+                planned=summary.shard_planned,
+                skipped=summary.skipped,
+            )
 
         if dry_run:
             for item in shard_items:
                 u_label = (
-                    f"{','.join(item.resolved_universe.universes)} "
+                    f"{','.join(item.resolved_universe.universes) or 'SYMBOLS'} "
                     f"({len(item.resolved_universe.symbols)} tickers)"
                     if item.resolved_universe is not None
                     else "ALL"
@@ -290,57 +341,287 @@ class IngestionPipeline:
                     u_label,
                 )
                 summary.ingested += 1
+            if run_tracker is not None:
+                run_tracker.finish(status="completed")
             return summary
 
         duckdb_threads_per_worker = max(1, self._config.parquet.duckdb_threads // effective_workers)
         manifest_lock = threading.Lock()
+        max_passes = 1 + max(0, int(self._config.sync.end_of_run_retries))
 
-        def _process(item: _WorkItem) -> ManifestEntry:
-            entry = self._ingest_single_file(
-                remote=item.remote,
-                spec=item.spec,
-                reason=item.reason,
-                resolved_universe=item.resolved_universe,
-                duckdb_threads=duckdb_threads_per_worker,
-            )
-            with manifest_lock:
-                item.manifest.save_entry(entry)
-            return entry
+        def _commit_upload(
+            item: _WorkItem,
+            local_parquet: Path,
+            work_dir: Path,
+            entry_partial: ManifestEntry,
+            upload_metadata: dict[str, str],
+            read_mode: str,
+            download_s: float,
+            convert_s: float,
+        ) -> ManifestEntry:
+            try:
+                silver_rel = silver_relative_path(item.spec.prefix, item.remote.trading_date)
+                t_up = time.monotonic()
+                silver_uri = self._storage.upload_file(
+                    local_parquet,
+                    silver_rel,
+                    metadata=upload_metadata,
+                )
+                upload_s = time.monotonic() - t_up
+                entry = ManifestEntry(
+                    trading_date=entry_partial.trading_date,
+                    dataset=entry_partial.dataset,
+                    source_key=entry_partial.source_key,
+                    source_etag=entry_partial.source_etag,
+                    source_size_bytes=entry_partial.source_size_bytes,
+                    source_last_modified=entry_partial.source_last_modified,
+                    bronze_uri=entry_partial.bronze_uri,
+                    silver_uri=silver_uri,
+                    silver_size_bytes=entry_partial.silver_size_bytes,
+                    row_count=entry_partial.row_count,
+                    distinct_tickers=entry_partial.distinct_tickers,
+                    schema_version=entry_partial.schema_version,
+                    ingested_at_utc=dt.datetime.now(dt.UTC).isoformat(),
+                    universes=entry_partial.universes,
+                    universe_hash=entry_partial.universe_hash,
+                    expected_tickers=entry_partial.expected_tickers,
+                    missing_tickers=entry_partial.missing_tickers,
+                    universe_carried_forward=entry_partial.universe_carried_forward,
+                    explicit_symbols=entry_partial.explicit_symbols,
+                    covered_symbols=entry_partial.covered_symbols,
+                )
+                with manifest_lock:
+                    item.manifest.save_entry(entry)
 
-        if effective_workers == 1 or len(shard_items) <= 1:
-            for item in shard_items:
-                try:
-                    entry = _process(item)
-                except Exception as exc:  # noqa: BLE001
-                    msg = f"{item.spec.prefix} {item.remote.trading_date}: {exc}"
-                    logger.exception("Failed ingesting %s", msg)
-                    summary.failed += 1
-                    summary.failures.append(msg)
-                    continue
-                summary.ingested += 1
-                summary.total_rows += entry.row_count
-                summary.total_silver_bytes += entry.silver_size_bytes
-        else:
-            with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-                future_to_item = {pool.submit(_process, item): item for item in shard_items}
-                for future in as_completed(future_to_item):
-                    item = future_to_item[future]
+                ticker_info = (
+                    f"{entry.distinct_tickers}/{entry.expected_tickers}"
+                    if entry.expected_tickers is not None
+                    else str(entry.distinct_tickers)
+                )
+                logger.info(
+                    "Ingested Silver Parquet | dataset=%s date=%s mode=%s rows=%d "
+                    "tickers=%s silver_bytes=%d download_s=%.1f convert_s=%.1f upload_s=%.1f",
+                    item.spec.prefix,
+                    item.remote.trading_date,
+                    read_mode,
+                    entry.row_count,
+                    ticker_info,
+                    entry.silver_size_bytes,
+                    download_s,
+                    convert_s,
+                    upload_s,
+                )
+                return entry
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        remaining = list(shard_items)
+        for pass_idx in range(max_passes):
+            if not remaining:
+                break
+            failed_this_pass: list[_WorkItem] = []
+
+            if effective_workers == 1 or len(remaining) <= 1:
+                # Overlap Silver upload with downloading/converting next item (borrowed from reup).
+                in_flight: tuple[_WorkItem, Future[ManifestEntry]] | None = None
+
+                def _drain_upload(
+                    pair: tuple[_WorkItem, Future[ManifestEntry]] | None,
+                    *,
+                    _pass_idx: int = pass_idx,
+                    _failed: list[_WorkItem] = failed_this_pass,
+                ) -> None:
+                    if pair is None:
+                        return
+                    prev_item, fut = pair
                     try:
-                        entry = future.result()
+                        entry = fut.result()
                     except Exception as exc:  # noqa: BLE001
-                        msg = f"{item.spec.prefix} {item.remote.trading_date}: {exc}"
-                        logger.exception("Failed ingesting %s", msg)
-                        summary.failed += 1
-                        summary.failures.append(msg)
-                        continue
+                        msg = f"{prev_item.spec.prefix} {prev_item.remote.trading_date}: {exc}"
+                        logger.exception("Failed uploading %s", msg)
+                        if _pass_idx + 1 < max_passes:
+                            _failed.append(prev_item)
+                        else:
+                            summary.failed += 1
+                            summary.failures.append(msg)
+                            if run_tracker is not None:
+                                run_tracker.record_failed(
+                                    dataset=prev_item.spec.prefix,
+                                    trading_date=prev_item.remote.trading_date.isoformat(),
+                                    error=str(exc),
+                                )
+                        return
                     summary.ingested += 1
                     summary.total_rows += entry.row_count
                     summary.total_silver_bytes += entry.silver_size_bytes
+                    if run_tracker is not None:
+                        run_tracker.record_ingested(
+                            dataset=prev_item.spec.prefix,
+                            trading_date=prev_item.remote.trading_date.isoformat(),
+                            reason=prev_item.reason,
+                            rows=entry.row_count,
+                            silver_bytes=entry.silver_size_bytes,
+                        )
+
+                with ThreadPoolExecutor(max_workers=1) as upload_pool:
+                    for item in remaining:
+                        if run_tracker is not None:
+                            ctrl = run_tracker.check_control()
+                            if ctrl == "pause":
+                                summary.paused = True
+                                break
+                            if ctrl == "cancel":
+                                summary.cancelled = True
+                                break
+                            if pass_idx > 0:
+                                run_tracker.record_retry(
+                                    dataset=item.spec.prefix,
+                                    trading_date=item.remote.trading_date.isoformat(),
+                                    attempt=pass_idx,
+                                )
+                        try:
+                            prepared = self._prepare_silver_parquet(
+                                remote=item.remote,
+                                spec=item.spec,
+                                reason=item.reason,
+                                resolved_universe=item.resolved_universe,
+                                duckdb_threads=duckdb_threads_per_worker,
+                                keep_bronze=effective_keep_bronze,
+                                run_tracker=run_tracker,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            msg = f"{item.spec.prefix} {item.remote.trading_date}: {exc}"
+                            logger.exception("Failed ingesting %s", msg)
+                            if pass_idx + 1 < max_passes:
+                                failed_this_pass.append(item)
+                            else:
+                                summary.failed += 1
+                                summary.failures.append(msg)
+                                if run_tracker is not None:
+                                    run_tracker.record_failed(
+                                        dataset=item.spec.prefix,
+                                        trading_date=item.remote.trading_date.isoformat(),
+                                        error=str(exc),
+                                    )
+                            continue
+
+                        # Drain previous upload first (at most 1 Parquet in /tmp).
+                        _drain_upload(in_flight)
+                        if run_tracker is not None:
+                            run_tracker.set_phase(
+                                item.spec.prefix,
+                                item.remote.trading_date.isoformat(),
+                                "uploading",
+                            )
+                        local_pq, work_dir, entry_partial, up_meta, read_mode, dl_s, conv_s = (
+                            prepared
+                        )
+                        fut = upload_pool.submit(
+                            _commit_upload,
+                            item,
+                            local_pq,
+                            work_dir,
+                            entry_partial,
+                            up_meta,
+                            read_mode,
+                            dl_s,
+                            conv_s,
+                        )
+                        in_flight = (item, fut)
+                    _drain_upload(in_flight)
+            else:
+                def _run_item(
+                    item: _WorkItem,
+                    *,
+                    _pass_idx: int = pass_idx,
+                ) -> ManifestEntry | None:
+                    if run_tracker is not None:
+                        ctrl = run_tracker.check_control()
+                        if ctrl == "pause":
+                            summary.paused = True
+                            return None
+                        if ctrl == "cancel":
+                            summary.cancelled = True
+                            return None
+                        if _pass_idx > 0:
+                            run_tracker.record_retry(
+                                dataset=item.spec.prefix,
+                                trading_date=item.remote.trading_date.isoformat(),
+                                attempt=_pass_idx,
+                            )
+                    prepared = self._prepare_silver_parquet(
+                        remote=item.remote,
+                        spec=item.spec,
+                        reason=item.reason,
+                        resolved_universe=item.resolved_universe,
+                        duckdb_threads=duckdb_threads_per_worker,
+                        keep_bronze=effective_keep_bronze,
+                        run_tracker=run_tracker,
+                    )
+                    if run_tracker is not None:
+                        run_tracker.set_phase(
+                            item.spec.prefix,
+                            item.remote.trading_date.isoformat(),
+                            "uploading",
+                        )
+                    local_pq, work_dir, entry_partial, up_meta, read_mode, dl_s, conv_s = prepared
+                    return _commit_upload(
+                        item, local_pq, work_dir, entry_partial, up_meta, read_mode, dl_s, conv_s
+                    )
+
+                with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                    future_to_item = {pool.submit(_run_item, item): item for item in remaining}
+                    for future in as_completed(future_to_item):
+                        item = future_to_item[future]
+                        try:
+                            entry = future.result()
+                        except Exception as exc:  # noqa: BLE001
+                            msg = f"{item.spec.prefix} {item.remote.trading_date}: {exc}"
+                            logger.exception("Failed ingesting %s", msg)
+                            if pass_idx + 1 < max_passes:
+                                failed_this_pass.append(item)
+                            else:
+                                summary.failed += 1
+                                summary.failures.append(msg)
+                                if run_tracker is not None:
+                                    run_tracker.record_failed(
+                                        dataset=item.spec.prefix,
+                                        trading_date=item.remote.trading_date.isoformat(),
+                                        error=str(exc),
+                                    )
+                            continue
+                        if entry is None:
+                            continue
+                        summary.ingested += 1
+                        summary.total_rows += entry.row_count
+                        summary.total_silver_bytes += entry.silver_size_bytes
+                        if run_tracker is not None:
+                            run_tracker.record_ingested(
+                                dataset=item.spec.prefix,
+                                trading_date=item.remote.trading_date.isoformat(),
+                                reason=item.reason,
+                                rows=entry.row_count,
+                                silver_bytes=entry.silver_size_bytes,
+                            )
+
+            if summary.paused or summary.cancelled:
+                break
+            remaining = failed_this_pass
+
+        if run_tracker is not None:
+            if summary.cancelled:
+                run_tracker.finish(status="cancelled")
+            elif summary.paused:
+                run_tracker.finish(status="paused")
+            elif summary.failed > 0:
+                run_tracker.finish(status="failed", error=summary.failures[0])
+            else:
+                run_tracker.finish(status="completed")
 
         return summary
 
-    def _should_stream_s3(self, remote: RemoteFlatFile) -> bool:
-        if self._config.storage.keep_bronze:
+    def _should_stream_s3(self, remote: RemoteFlatFile, *, keep_bronze: bool) -> bool:
+        if keep_bronze:
             return False
         if not isinstance(self._source, MassiveS3Client) and not (
             hasattr(self._source, "s3_credentials_for_duckdb")
@@ -354,20 +635,24 @@ class IngestionPipeline:
             return remote.size_bytes > self._config.sync.stream_threshold_bytes
         return False
 
-    def _ingest_single_file(
+    def _prepare_silver_parquet(
         self,
         remote: RemoteFlatFile,
         spec: DatasetSpec,
         reason: str,
         resolved_universe: ResolvedUniverse | None,
         duckdb_threads: int,
-    ) -> ManifestEntry:
-        """Download (or stream), convert/filter to Silver Parquet, upload, and return receipt."""
+        keep_bronze: bool,
+        run_tracker: RunShardTracker | None,
+    ) -> tuple[Path, Path, ManifestEntry, dict[str, str], str, float, float]:
+        """Download (or stream) and convert/filter to local Silver Parquet."""
         universes_label = (
-            ",".join(resolved_universe.universes) if resolved_universe is not None else "ALL"
+            ",".join(resolved_universe.universes) or "SYMBOLS"
+            if resolved_universe is not None
+            else "ALL"
         )
         logger.info(
-            "Ingesting file | dataset=%s date=%s reason=%s remote_bytes=%d universes=%s",
+            "Ingesting file | dataset=%s date=%s reason=%s remote_bytes=%d scope=%s",
             spec.prefix,
             remote.trading_date,
             reason,
@@ -378,6 +663,7 @@ class IngestionPipeline:
         if base_scratch:
             Path(base_scratch).mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix="forup_", dir=base_scratch))
+        cleanup_on_error = True
 
         try:
             local_csv_gz = work_dir / f"{remote.trading_date:%Y-%m-%d}.csv.gz"
@@ -386,40 +672,66 @@ class IngestionPipeline:
 
             bronze_uri: str | None = None
             download_s = 0.0
+            convert_s = 0.0
+            read_mode = "download"
+            stats: ConversionStats | None = None
             allowed_tickers = (
                 resolved_universe.symbols if resolved_universe is not None else None
             )
 
-            if self._should_stream_s3(remote):
-                t_hdr = time.monotonic()
-                header = self._source.read_gzip_header(remote.key)  # type: ignore[attr-defined]
-                s3_creds = self._source.s3_credentials_for_duckdb()  # type: ignore[attr-defined]
-                download_s = time.monotonic() - t_hdr
+            if self._should_stream_s3(remote, keep_bronze=keep_bronze):
+                try:
+                    if run_tracker is not None:
+                        run_tracker.set_phase(
+                            spec.prefix, remote.trading_date.isoformat(), "streaming"
+                        )
+                    t_hdr = time.monotonic()
+                    header = self._source.read_gzip_header(remote.key)  # type: ignore[attr-defined]
+                    s3_creds = self._source.s3_credentials_for_duckdb()  # type: ignore[attr-defined]
+                    download_s = time.monotonic() - t_hdr
 
-                t_conv = time.monotonic()
-                stats: ConversionStats = convert_s3_csv_gz_to_parquet(
-                    s3_key=remote.key,
-                    header=header,
-                    s3_creds=s3_creds,
-                    parquet_path=local_parquet,
-                    spec=spec,
-                    parquet_config=self._config.parquet,
-                    temp_dir=duckdb_tmp,
-                    allowed_tickers=allowed_tickers,
-                    duckdb_threads=duckdb_threads,
-                )
-                convert_s = time.monotonic() - t_conv
-                read_mode = "stream"
-            else:
+                    t_conv = time.monotonic()
+                    stats = convert_s3_csv_gz_to_parquet(
+                        s3_key=remote.key,
+                        header=header,
+                        s3_creds=s3_creds,
+                        parquet_path=local_parquet,
+                        spec=spec,
+                        parquet_config=self._config.parquet,
+                        temp_dir=duckdb_tmp,
+                        allowed_tickers=allowed_tickers,
+                        duckdb_threads=duckdb_threads,
+                    )
+                    convert_s = time.monotonic() - t_conv
+                    read_mode = "stream"
+                except Exception as exc:  # noqa: BLE001
+                    if self._config.sync.s3_read_mode == "stream":
+                        raise
+                    logger.warning(
+                        "DuckDB httpfs stream failed for %s (%s); falling back to download",
+                        remote.key,
+                        exc,
+                    )
+                    stats = None
+
+            if stats is None:
+                if run_tracker is not None:
+                    run_tracker.set_phase(
+                        spec.prefix, remote.trading_date.isoformat(), "downloading"
+                    )
                 t_dl = time.monotonic()
                 self._download_with_retries(remote.key, local_csv_gz)
                 download_s = time.monotonic() - t_dl
 
-                if self._config.storage.keep_bronze:
+                if keep_bronze:
                     bronze_rel = bronze_relative_path(spec.prefix, remote.trading_date)
                     bronze_uri = self._storage.upload_file(local_csv_gz, bronze_rel)
                     logger.info("Uploaded Bronze raw archive | uri=%s", bronze_uri)
 
+                if run_tracker is not None:
+                    run_tracker.set_phase(
+                        spec.prefix, remote.trading_date.isoformat(), "converting"
+                    )
                 t_conv = time.monotonic()
                 stats = convert_csv_gz_to_parquet(
                     csv_gz_path=local_csv_gz,
@@ -435,46 +747,6 @@ class IngestionPipeline:
                 local_csv_gz.unlink(missing_ok=True)
                 read_mode = "download"
 
-            silver_rel = silver_relative_path(spec.prefix, remote.trading_date)
-            upload_metadata: dict[str, str] = {
-                "trading_date": remote.trading_date.isoformat(),
-                "source_etag": remote.etag,
-                "schema_version": str(spec.schema_version),
-                "universes": (
-                    ",".join(resolved_universe.universes)
-                    if resolved_universe is not None
-                    else ""
-                ),
-                "universe_hash": (
-                    resolved_universe.universe_hash if resolved_universe is not None else ""
-                ),
-            }
-            t_up = time.monotonic()
-            silver_uri = self._storage.upload_file(
-                local_parquet,
-                silver_rel,
-                metadata=upload_metadata,
-            )
-            upload_s = time.monotonic() - t_up
-
-            ticker_info = (
-                f"{stats.distinct_tickers}/{stats.expected_tickers}"
-                if stats.expected_tickers is not None
-                else str(stats.distinct_tickers)
-            )
-            logger.info(
-                "Ingested Silver Parquet | dataset=%s date=%s mode=%s rows=%d "
-                "tickers=%s silver_bytes=%d download_s=%.1f convert_s=%.1f upload_s=%.1f",
-                spec.prefix,
-                remote.trading_date,
-                read_mode,
-                stats.row_count,
-                ticker_info,
-                stats.parquet_size_bytes,
-                download_s,
-                convert_s,
-                upload_s,
-            )
             if stats.missing_tickers:
                 sample = ", ".join(stats.missing_tickers[:10])
                 extra = (
@@ -491,7 +763,23 @@ class IngestionPipeline:
                     extra,
                 )
 
-            return ManifestEntry(
+            upload_metadata: dict[str, str] = {
+                "trading_date": remote.trading_date.isoformat(),
+                "source_etag": remote.etag,
+                "schema_version": str(spec.schema_version),
+                "universes": (
+                    ",".join(resolved_universe.universes)
+                    if resolved_universe is not None
+                    else ""
+                ),
+                "universe_hash": (
+                    resolved_universe.universe_hash if resolved_universe is not None else ""
+                ),
+            }
+            covered_symbols = (
+                resolved_universe.symbols if resolved_universe is not None else ()
+            )
+            entry_partial = ManifestEntry(
                 trading_date=remote.trading_date.isoformat(),
                 dataset=spec.prefix,
                 source_key=remote.key,
@@ -499,12 +787,12 @@ class IngestionPipeline:
                 source_size_bytes=remote.size_bytes,
                 source_last_modified=remote.last_modified,
                 bronze_uri=bronze_uri,
-                silver_uri=silver_uri,
+                silver_uri="",
                 silver_size_bytes=stats.parquet_size_bytes,
                 row_count=stats.row_count,
                 distinct_tickers=stats.distinct_tickers,
                 schema_version=spec.schema_version,
-                ingested_at_utc=dt.datetime.now(dt.UTC).isoformat(),
+                ingested_at_utc="",
                 universes=resolved_universe.universes if resolved_universe is not None else (),
                 universe_hash=(
                     resolved_universe.universe_hash if resolved_universe is not None else ""
@@ -514,9 +802,24 @@ class IngestionPipeline:
                 universe_carried_forward=(
                     resolved_universe.carried_forward if resolved_universe is not None else False
                 ),
+                explicit_symbols=(
+                    resolved_universe.explicit_symbols if resolved_universe is not None else ()
+                ),
+                covered_symbols=covered_symbols,
+            )
+            cleanup_on_error = False
+            return (
+                local_parquet,
+                work_dir,
+                entry_partial,
+                upload_metadata,
+                read_mode,
+                download_s,
+                convert_s,
             )
         finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+            if cleanup_on_error:
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     def _download_with_retries(self, key: str, destination: Path) -> None:
         max_retries = max(self._config.sync.max_retries, 1)
@@ -544,3 +847,7 @@ class IngestionPipeline:
 
         assert last_exc is not None
         raise last_exc
+
+
+# Ensure unused imports check stays clean if StorageConfig is referenced elsewhere.
+_STORAGE_CONFIG_TYPE = StorageConfig

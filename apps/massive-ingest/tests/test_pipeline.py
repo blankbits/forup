@@ -342,3 +342,117 @@ def test_cli_accepts_config_after_subcommand_and_backfill_flags() -> None:
     assert bf_args.shard_count == 8
     assert bf_args.workers == 3
     assert bf_args.no_carry_forward is True
+
+
+def test_explicit_symbols_dates_superset_skip_union_pause_and_retry(tmp_path: Path) -> None:
+    from massive_ingest.runs import RunShardTracker
+
+    trades_ds = "us_stocks_sip/trades_v1"
+    quotes_ds = "us_stocks_sip/quotes_v1"
+    d1 = dt.date(2026, 12, 18)
+    d2 = dt.date(2026, 12, 21)
+    d3 = dt.date(2026, 12, 22)
+
+    class _FlakySource(FakeMassiveSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_once_keys: set[str] = set()
+
+        def download_file(self, key: str, destination: Path) -> None:
+            if key in self.fail_once_keys:
+                self.fail_once_keys.remove(key)
+                raise RuntimeError("transient network drop")
+            super().download_file(key, destination)
+
+    source = _FlakySource()
+    trades_csv = (
+        "ticker,conditions,correction,exchange,id,participant_timestamp,price,"
+        "sequence_number,sip_timestamp,size,tape,trf_id,trf_timestamp\n"
+        "AAPL,37,,12,t1,1766068200000000100,250.5,1,1766068200000000200,100,3,,\n"
+        "MSFT,37,,12,t2,1766068200000000150,450.0,1,1766068200000000250,100,3,,\n"
+        "TSLA,37,,12,t3,1766068200000000180,350.0,1,1766068200000000280,100,3,,\n"
+    )
+    quotes_csv = (
+        "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,"
+        "conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,"
+        "tape,trf_timestamp\n"
+        "AAPL,12,250.6,5,11,250.4,7,1,,1766068200000000050,1,1766068200000000100,3,\n"
+        "MSFT,12,450.1,4,11,449.9,6,1,,1766068200000000060,1,1766068200000000110,3,\n"
+        "TSLA,12,350.2,3,11,349.8,2,1,,1766068200000000070,1,1766068200000000120,3,\n"
+    )
+    for d in (d1, d2, d3):
+        source.put_csv(trades_ds, d, trades_csv, etag=f"t-{d}")
+        source.put_csv(quotes_ds, d, quotes_csv, etag=f"q-{d}")
+
+    # Inject transient failure on d3 quotes to verify end-of-run retry pass recovers it.
+    source.fail_once_keys.add(f"{quotes_ds}/2026/12/2026-12-22.csv.gz")
+
+    storage = LocalStorage(tmp_path / "lake")
+    config = PipelineConfig(
+        storage=StorageConfig(root_uri=storage.root_uri, keep_bronze=False),
+        universe=UniverseConfig(names=[]),
+        sync=SyncConfig(
+            datasets=[trades_ds, quotes_ds],
+            max_retries=1,
+            end_of_run_retries=1,
+            workers=1,
+        ),
+        parquet=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+    )
+    pipeline = IngestionPipeline(config=config, source=source, storage=storage)
+
+    # 1. Explicit dates (skip d2!) and explicit symbols (AAPL, MSFT) -> recovers transient error.
+    s1 = pipeline.sync_range(
+        d1,
+        d3,
+        explicit_dates=frozenset({d1, d3}),
+        symbols=["AAPL", "MSFT"],
+    )
+    assert s1.discovered == 4
+    assert s1.ingested == 4
+    assert s1.failed == 0
+    assert not storage.exists(silver_relative_path(trades_ds, d2))
+
+    # 2. Requesting subset (AAPL) skips all 4 valid files safely.
+    s2 = pipeline.sync_range(
+        d1,
+        d3,
+        explicit_dates=frozenset({d1, d3}),
+        symbols=["AAPL"],
+    )
+    assert s2.ingested == 0
+    assert s2.skipped == 4
+
+    # 3. Requesting new symbol (TSLA) union-expands existing (AAPL, MSFT) -> (AAPL, MSFT, TSLA).
+    s3 = pipeline.sync_range(
+        d1,
+        d1,
+        datasets=[trades_ds],
+        symbols=["TSLA"],
+    )
+    assert s3.ingested == 1
+    con = duckdb.connect(":memory:")
+    try:
+        p = storage.uri_for(silver_relative_path(trades_ds, d1))
+        tickers = [r[0] for r in con.execute(f"SELECT ticker FROM read_parquet('{p}')").fetchall()]
+        assert tickers == ["AAPL", "MSFT", "TSLA"]
+    finally:
+        con.close()
+
+    # 4. Cooperative pause stops cleanly before starting new items.
+    storage.write_text(
+        "_meta/_runs/run-pause-test/run.json",
+        '{"run_id":"run-pause-test","control":"pause","status":"pausing","generation":1}',
+    )
+    tracker = RunShardTracker(storage, "run-pause-test", shard_index=0, shard_count=1)
+    s4 = pipeline.sync_range(
+        d2,
+        d2,
+        datasets=[trades_ds, quotes_ds],
+        symbols=["AAPL"],
+        run_tracker=tracker,
+    )
+    assert s4.paused is True
+    assert s4.ingested == 0
+    assert tracker.progress.status == "paused"
+

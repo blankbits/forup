@@ -1,37 +1,51 @@
-"""Command-line interface for Massive flat-files market-data ingestion.
+"""Command-line interface for Massive flat-files market-data ingestion and run control.
 
 Examples:
-    # Daily incremental sync (run by Cloud Scheduler or local cron)
-    massive-ingest sync
+    # Ingest raw trades + quotes for specific symbols and dates (verifies & skips valid files)
+    massive-ingest ingest --symbols AAPL MSFT --dates 2026-12-18 2026-12-22
 
-    # Preview what would be synced without downloading
-    massive-ingest sync --dry-run
+    # Ingest S&P 500 + explicit symbols across a date range
+    massive-ingest ingest --universes SP500 --symbols SPY QQQ --start 2026-01-01 --end 2026-12-22
 
-    # Historical range backfill filtered to point-in-time S&P 500 constituents
-    massive-ingest backfill --start 2020-01-01 --end 2026-12-21 --universes SP500
+    # Manage background/Cloud Run runs (also called by the Web UX at forup-mi.cloud.run)
+    massive-ingest runs list
+    massive-ingest runs start --universes SP500 --start 2026-12-18 --end 2026-12-22 --tasks 4
+    massive-ingest runs pause <run_id>
+    massive-ingest runs resume <run_id>
+    massive-ingest runs delete <run_id>
 
-    # Unfiltered full-market backfill
-    massive-ingest backfill --start 2026-12-01 --end 2026-12-21 --universes all
-
-    # Inspect per-day receipt status
-    massive-ingest status
+    # Start the monitoring & control Web UX
+    massive-ingest serve --host 0.0.0.0 --port 8080
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import logging
 import os
 import sys
 from pathlib import Path
 
-from massive_ingest.config import PipelineConfig, UniverseConfig, load_config, resolve_refdata_uri
+from massive_ingest.config import (
+    PipelineConfig,
+    RunControlConfig,
+    UniverseConfig,
+    load_config,
+    resolve_refdata_uri,
+)
 from massive_ingest.manifest import DatasetManifest
 from massive_ingest.massive_s3 import MassiveS3Client
 from massive_ingest.pipeline import IngestionPipeline, SyncSummary
+from massive_ingest.runs import RunManager, RunShardTracker, RunSpec
 from massive_ingest.storage import create_storage_backend
-from massive_ingest.universe import UniverseCatalog, normalize_universe_names
+from massive_ingest.universe import (
+    UniverseCatalog,
+    normalize_symbols,
+    normalize_universe_names,
+    parse_dates_spec,
+)
 
 
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
@@ -81,6 +95,17 @@ def _parse_date(value: str) -> dt.date:
         raise argparse.ArgumentTypeError(f"Expected YYYY-MM-DD date, got: {value}") from exc
 
 
+def _read_tokens_file(path: Path | None) -> list[str]:
+    if path is None:
+        return []
+    tokens: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if stripped:
+            tokens.append(stripped)
+    return tokens
+
+
 def _format_bytes(num_bytes: int) -> str:
     size = float(num_bytes)
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -91,10 +116,20 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _print_summary(summary: SyncSummary) -> None:
-    universe_label = ",".join(summary.universes) if summary.universes else "ALL"
+    scope_parts: list[str] = []
+    if summary.universes:
+        scope_parts.append(",".join(summary.universes))
+    if summary.symbols:
+        scope_parts.append(f"+{len(summary.symbols)}sym")
+    scope_label = " ".join(scope_parts) if scope_parts else "ALL"
+    state_note = ""
+    if summary.cancelled:
+        state_note = " [CANCELLED]"
+    elif summary.paused:
+        state_note = " [PAUSED]"
     print(
-        f"Sync complete [{summary.start_date} .. {summary.end_date}] "
-        f"universes={universe_label} shard={summary.shard_index}/{summary.shard_count} | "
+        f"Sync complete{state_note} [{summary.start_date} .. {summary.end_date}] "
+        f"scope={scope_label} shard={summary.shard_index}/{summary.shard_count} | "
         f"discovered={summary.discovered} pending={summary.pending_total} "
         f"planned={summary.shard_planned} ingested={summary.ingested} "
         f"skipped={summary.skipped} failed={summary.failed} "
@@ -106,34 +141,71 @@ def _print_summary(summary: SyncSummary) -> None:
 
 def _resolve_config_with_cli(config: PipelineConfig, args: argparse.Namespace) -> PipelineConfig:
     refdata_uri = getattr(args, "refdata_uri", None)
-    if refdata_uri:
+    backend = getattr(args, "backend", None)
+    if refdata_uri or backend:
         return PipelineConfig(
             massive=config.massive,
             storage=config.storage,
             universe=UniverseConfig(
-                refdata_uri=refdata_uri,
+                refdata_uri=refdata_uri or config.universe.refdata_uri,
                 names=config.universe.names,
                 carry_forward_latest=config.universe.carry_forward_latest,
             ),
             sync=config.sync,
             parquet=config.parquet,
+            run_control=RunControlConfig(
+                backend=backend or config.run_control.backend,
+                gcp_project=config.run_control.gcp_project,
+                gcp_region=config.run_control.gcp_region,
+                cloud_run_job=config.run_control.cloud_run_job,
+            ),
         )
     return config
+
+
+def _resolve_symbols_and_universes(
+    config: PipelineConfig,
+    args: argparse.Namespace,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    symbol_tokens = list(getattr(args, "symbols", None) or ())
+    symbol_tokens.extend(_read_tokens_file(getattr(args, "symbols_file", None)))
+    target_symbols = normalize_symbols(symbol_tokens)
+
+    raw_universes = getattr(args, "universes", None)
+    if raw_universes is not None:
+        target_universes = normalize_universe_names(raw_universes)
+    elif target_symbols:
+        # Explicit --symbols alone should NOT implicitly pull the default SP500 universe.
+        target_universes = ()
+    else:
+        target_universes = normalize_universe_names(config.universe.names)
+
+    return target_universes, target_symbols
 
 
 def _build_pipeline(
     config: PipelineConfig,
     args: argparse.Namespace,
-) -> tuple[IngestionPipeline, tuple[str, ...]]:
+) -> tuple[IngestionPipeline, tuple[str, ...], tuple[str, ...], RunShardTracker | None]:
     source = MassiveS3Client(config.massive)
     storage = create_storage_backend(config.storage.root_uri)
-    raw_universes = args.universes if args.universes is not None else config.universe.names
-    target_universes = normalize_universe_names(raw_universes)
+    target_universes, target_symbols = _resolve_symbols_and_universes(config, args)
 
     catalog: UniverseCatalog | None = None
     if target_universes:
         refdata_uri = resolve_refdata_uri(config.storage.root_uri, config.universe.refdata_uri)
         catalog = UniverseCatalog.load(refdata_uri)
+
+    run_tracker: RunShardTracker | None = None
+    run_id = getattr(args, "run_id", None)
+    if run_id:
+        run_tracker = RunShardTracker(
+            storage,
+            run_id,
+            shard_index=args.shard_index,
+            shard_count=args.shard_count,
+            generation=getattr(args, "generation", 1),
+        )
 
     pipeline = IngestionPipeline(
         config=config,
@@ -141,15 +213,17 @@ def _build_pipeline(
         storage=storage,
         universe_catalog=catalog,
     )
-    return pipeline, target_universes
+    return pipeline, target_universes, target_symbols, run_tracker
 
 
 def _cmd_sync(args: argparse.Namespace, config: PipelineConfig) -> int:
-    pipeline, target_universes = _build_pipeline(config, args)
+    pipeline, target_universes, target_symbols, run_tracker = _build_pipeline(config, args)
     carry_forward = False if args.no_carry_forward else None
+    keep_bronze = True if getattr(args, "keep_bronze", False) else None
     summary = pipeline.sync_recent(
         datasets=args.datasets,
         universes=list(target_universes),
+        symbols=list(target_symbols),
         lookback_days=args.lookback_days,
         as_of_date=args.as_of,
         shard_index=args.shard_index,
@@ -158,25 +232,39 @@ def _cmd_sync(args: argparse.Namespace, config: PipelineConfig) -> int:
         carry_forward_latest=carry_forward,
         force=args.force,
         dry_run=args.dry_run,
+        keep_bronze=keep_bronze,
+        run_tracker=run_tracker,
     )
     _print_summary(summary)
     return 1 if summary.failed > 0 else 0
 
 
-def _cmd_backfill(args: argparse.Namespace, config: PipelineConfig) -> int:
-    pipeline, target_universes = _build_pipeline(config, args)
+def _cmd_ingest(args: argparse.Namespace, config: PipelineConfig) -> int:
+    date_tokens = list(getattr(args, "dates", None) or ())
+    date_tokens.extend(_read_tokens_file(getattr(args, "dates_file", None)))
+    start_date, end_date, explicit_dates = parse_dates_spec(
+        date_tokens or None,
+        start=args.start,
+        end=args.end,
+    )
+    pipeline, target_universes, target_symbols, run_tracker = _build_pipeline(config, args)
     carry_forward = False if args.no_carry_forward else None
+    keep_bronze = True if getattr(args, "keep_bronze", False) else None
     summary = pipeline.sync_range(
-        start_date=args.start,
-        end_date=args.end,
+        start_date=start_date,
+        end_date=end_date,
         datasets=args.datasets,
         universes=list(target_universes),
+        symbols=list(target_symbols),
+        explicit_dates=explicit_dates,
         shard_index=args.shard_index,
         shard_count=args.shard_count,
         workers=args.workers,
         carry_forward_latest=carry_forward,
         force=args.force,
         dry_run=args.dry_run,
+        keep_bronze=keep_bronze,
+        run_tracker=run_tracker,
     )
     _print_summary(summary)
     return 1 if summary.failed > 0 else 0
@@ -196,15 +284,138 @@ def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
         total_silver = sum(fp.silver_size_bytes for fp in manifest.fingerprints.values())
         universe_sets = sorted(
             {
-                ",".join(fp.universes) if fp.universes else "ALL"
+                ",".join(fp.universes) if fp.universes else "SYMBOLS/ALL"
                 for fp in manifest.fingerprints.values()
             }
         )
         print(
             f"  {dataset}: {len(dates)} days ({dates[0]} .. {dates[-1]}), "
-            f"universes=[{'; '.join(universe_sets)}], "
+            f"scope=[{'; '.join(universe_sets)}], "
             f"{total_rows:,} rows, {_format_bytes(total_silver)} silver"
         )
+    return 0
+
+
+def _emit_json(payload: object) -> None:
+    print(json.dumps(payload, indent=2))
+
+
+def _cmd_runs(
+    args: argparse.Namespace,
+    config: PipelineConfig,
+    config_path: Path | None,
+) -> int:
+    manager = RunManager.from_config(
+        config,
+        backend_override=getattr(args, "backend", None),
+        config_path=config_path,
+    )
+    action = args.runs_command
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "list":
+        runs = manager.list_runs(reconcile=True)
+        if as_json:
+            _emit_json({"backend": manager.backend_name, "runs": runs})
+        elif not runs:
+            print("No ingestion runs recorded.")
+        else:
+            for r in runs:
+                s = r["summary"]
+                print(
+                    f"{r['run_id']}  {r['status']:<10}  "
+                    f"ing={s['ingested']} skip={s['skipped']} fail={s['failed']} "
+                    f"rows={s['rows']:,}  {r['name']}"
+                )
+        return 0
+
+    if action == "show":
+        data = manager.get_run(args.run_id, reconcile=True)
+        if as_json:
+            _emit_json(data)
+        else:
+            s = data["summary"]
+            print(f"Run:     {data['run_id']} ({data['name']})")
+            print(
+                f"Status:  {data['status']} "
+                f"(control={data['control']}, gen={data['generation']})"
+            )
+            print(f"Command: {data['cli_command']}")
+            print(
+                f"Totals:  discovered={s['discovered']} planned={s['planned']} "
+                f"ingested={s['ingested']} skipped={s['skipped']} failed={s['failed']} "
+                f"rows={s['rows']:,} silver={_format_bytes(s['silver_bytes'])}"
+            )
+        return 0
+
+    if action == "start":
+        date_tokens = list(args.dates or ())
+        date_tokens.extend(_read_tokens_file(args.dates_file))
+        target_universes, target_symbols = _resolve_symbols_and_universes(config, args)
+        spec = RunSpec(
+            datasets=tuple(args.datasets or config.sync.datasets),
+            universes=target_universes,
+            symbols=target_symbols,
+            dates=tuple(date_tokens),
+            start_date=args.start.isoformat() if args.start else None,
+            end_date=args.end.isoformat() if args.end else None,
+            tasks=args.tasks,
+            workers=args.workers or config.sync.workers,
+            force=args.force,
+            keep_bronze=args.keep_bronze,
+            carry_forward_latest=not args.no_carry_forward,
+            dry_run=args.dry_run,
+            name=args.name or "",
+        )
+        data = manager.start_run(spec)
+        if as_json:
+            _emit_json(data)
+        else:
+            print(f"Started run {data['run_id']} [{data['status']}] via {data['backend']}")
+            print(f"  {data['cli_command']}")
+        return 0
+
+    if action == "pause":
+        data = manager.pause_run(args.run_id)
+        if as_json:
+            _emit_json(data)
+        else:
+            print(f"Pause requested for {data['run_id']} (status={data['status']})")
+        return 0
+
+    if action == "resume":
+        data = manager.resume_run(args.run_id)
+        if as_json:
+            _emit_json(data)
+        else:
+            print(f"Resumed {data['run_id']} (gen={data['generation']}, status={data['status']})")
+        return 0
+
+    if action == "delete":
+        data = manager.delete_run(args.run_id)
+        if as_json:
+            _emit_json(data)
+        else:
+            print(f"Deleted run {data['run_id']} (deleted={data['deleted']})")
+        return 0
+
+    raise ValueError(f"Unknown runs command: {action}")
+
+
+def _cmd_serve(
+    args: argparse.Namespace,
+    config: PipelineConfig,
+    config_path: Path | None,
+) -> int:
+    from massive_ingest.web import serve
+
+    serve(
+        config=config,
+        host=args.host,
+        port=args.port,
+        config_path=config_path,
+        backend_override=args.backend,
+    )
     return 0
 
 
@@ -224,14 +435,12 @@ def _add_global_flags(target: argparse.ArgumentParser, *, is_subparser: bool) ->
     )
 
 
-def _add_run_flags(target: argparse.ArgumentParser) -> None:
-    default_shard_index = int(os.getenv("CLOUD_RUN_TASK_INDEX", "0"))
-    default_shard_count = int(os.getenv("CLOUD_RUN_TASK_COUNT", "1"))
+def _add_scope_flags(target: argparse.ArgumentParser) -> None:
     target.add_argument(
         "--datasets",
         nargs="+",
         default=None,
-        help="Override configured dataset list (e.g. us_stocks_sip/trades_v1).",
+        help="Override configured dataset list (default includes raw trades_v1 + quotes_v1).",
     )
     target.add_argument(
         "--universes",
@@ -240,10 +449,47 @@ def _add_run_flags(target: argparse.ArgumentParser) -> None:
         help="Index names from market-metadata (e.g. SP500 NDX), or 'all' for unfiltered.",
     )
     target.add_argument(
+        "--symbols",
+        nargs="+",
+        default=None,
+        help="Arbitrary ticker symbols (space- or comma-separated, e.g. AAPL MSFT BRK.B).",
+    )
+    target.add_argument(
+        "--symbols-file",
+        type=Path,
+        default=None,
+        help="Path to file containing ticker symbols (one per line or comma-separated).",
+    )
+    target.add_argument(
         "--refdata-uri",
         default=None,
         help="Override market-metadata refdata URI (local path or gs://.../refdata).",
     )
+    target.add_argument(
+        "--no-carry-forward",
+        action="store_true",
+        help="Fail instead of carrying forward open-ended constituents past coverage_end.",
+    )
+    target.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-ingest even if existing Parquet file and receipt are verified valid.",
+    )
+    target.add_argument(
+        "--keep-bronze",
+        action="store_true",
+        help="Also archive full-market raw .csv.gz files under bronze/.",
+    )
+    target.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify existing files and list what would be ingested without writing.",
+    )
+
+
+def _add_exec_flags(target: argparse.ArgumentParser) -> None:
+    default_shard_index = int(os.getenv("CLOUD_RUN_TASK_INDEX", "0"))
+    default_shard_count = int(os.getenv("CLOUD_RUN_TASK_COUNT", "1"))
     target.add_argument(
         "--shard-index",
         type=int,
@@ -263,26 +509,39 @@ def _add_run_flags(target: argparse.ArgumentParser) -> None:
         help="Intra-task worker threads (default from config).",
     )
     target.add_argument(
-        "--no-carry-forward",
-        action="store_true",
-        help="Fail instead of carrying forward open-ended constituents past coverage_end.",
+        "--run-id",
+        default=None,
+        help="Optional run ID for reporting live shard progress & pause/cancel checkpoints.",
     )
     target.add_argument(
-        "--force",
-        action="store_true",
-        help="Re-ingest even if ETag, schema_version, and universe_hash match.",
+        "--generation",
+        type=int,
+        default=1,
+        help="Run generation counter (incremented on resume).",
+    )
+
+
+def _add_date_flags(target: argparse.ArgumentParser) -> None:
+    target.add_argument(
+        "--dates",
+        nargs="+",
+        default=None,
+        help="Explicit dates or spans (e.g. 2026-12-18 2026-12-21 or 2026-12-01..2026-12-05).",
     )
     target.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="List files that would be ingested without downloading or writing.",
+        "--dates-file",
+        type=Path,
+        default=None,
+        help="Path to file containing dates (one per line or comma-separated).",
     )
+    target.add_argument("--start", type=_parse_date, default=None, help="Range start YYYY-MM-DD.")
+    target.add_argument("--end", type=_parse_date, default=None, help="Range end YYYY-MM-DD.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="massive-ingest",
-        description="Massive flat-files ingestion and quant data pipeline.",
+        description="Massive flat-files ingestion CLI, run controller, and Web UX.",
     )
     _add_global_flags(parser, is_subparser=False)
 
@@ -293,35 +552,61 @@ def build_parser() -> argparse.ArgumentParser:
         help="Daily incremental sync over the trailing lookback window.",
     )
     _add_global_flags(sync_parser, is_subparser=True)
-    sync_parser.add_argument(
-        "--lookback-days",
-        type=int,
-        default=None,
-        help="Override trailing calendar days to scan (default from config).",
-    )
-    sync_parser.add_argument(
-        "--as-of",
-        type=_parse_date,
-        default=None,
-        help="Override reference date YYYY-MM-DD (default: today in America/New_York).",
-    )
-    _add_run_flags(sync_parser)
+    sync_parser.add_argument("--lookback-days", type=int, default=None)
+    sync_parser.add_argument("--as-of", type=_parse_date, default=None)
+    _add_scope_flags(sync_parser)
+    _add_exec_flags(sync_parser)
 
-    backfill_parser = subparsers.add_parser(
-        "backfill",
-        help="Backfill an explicit inclusive date range.",
-    )
-    _add_global_flags(backfill_parser, is_subparser=True)
-    backfill_parser.add_argument("--start", type=_parse_date, required=True, help="YYYY-MM-DD")
-    backfill_parser.add_argument("--end", type=_parse_date, required=True, help="YYYY-MM-DD")
-    _add_run_flags(backfill_parser)
+    for name, help_text in (
+        ("ingest", "Ingest symbols and/or universes for an explicit date list or range."),
+        ("backfill", "Alias for `ingest`: backfill an explicit date range or list."),
+    ):
+        p = subparsers.add_parser(name, help=help_text)
+        _add_global_flags(p, is_subparser=True)
+        _add_date_flags(p)
+        _add_scope_flags(p)
+        _add_exec_flags(p)
 
     status_parser = subparsers.add_parser(
         "status",
-        help="Summarize ingested dates, universes, row counts, and Parquet sizes from receipts.",
+        help="Summarize ingested dates, scope, row counts, and Parquet sizes from receipts.",
     )
     _add_global_flags(status_parser, is_subparser=True)
     status_parser.add_argument("--datasets", nargs="+", default=None)
+
+    runs_parser = subparsers.add_parser(
+        "runs",
+        help="List, inspect, start, pause, resume, and delete ingestion runs.",
+    )
+    _add_global_flags(runs_parser, is_subparser=True)
+    runs_sub = runs_parser.add_subparsers(dest="runs_command", required=True)
+
+    for r_action in ("list", "show", "pause", "resume", "delete"):
+        rp = runs_sub.add_parser(r_action)
+        _add_global_flags(rp, is_subparser=True)
+        rp.add_argument("--backend", choices=("auto", "cloud_run", "local"), default=None)
+        rp.add_argument("--json", action="store_true")
+        if r_action != "list":
+            rp.add_argument("run_id")
+
+    start_rp = runs_sub.add_parser("start", help="Launch a new ingestion run.")
+    _add_global_flags(start_rp, is_subparser=True)
+    start_rp.add_argument("--name", default=None)
+    start_rp.add_argument("--tasks", type=int, default=1)
+    start_rp.add_argument("--workers", type=int, default=None)
+    start_rp.add_argument("--backend", choices=("auto", "cloud_run", "local"), default=None)
+    start_rp.add_argument("--json", action="store_true")
+    _add_date_flags(start_rp)
+    _add_scope_flags(start_rp)
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Serve the Massive Ingest monitoring & control Web UX.",
+    )
+    _add_global_flags(serve_parser, is_subparser=True)
+    serve_parser.add_argument("--host", default="0.0.0.0")
+    serve_parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8080")))
+    serve_parser.add_argument("--backend", choices=("auto", "cloud_run", "local"), default=None)
 
     return parser
 
@@ -335,12 +620,21 @@ def main(argv: list[str] | None = None) -> int:
     config_path = args.config if args.config is not None else _default_config_path()
     config = _resolve_config_with_cli(load_config(config_path), args)
 
-    if args.command == "sync":
-        return _cmd_sync(args, config)
-    if args.command == "backfill":
-        return _cmd_backfill(args, config)
-    if args.command == "status":
-        return _cmd_status(args, config)
+    try:
+        if args.command == "sync":
+            return _cmd_sync(args, config)
+        if args.command in {"ingest", "backfill"}:
+            return _cmd_ingest(args, config)
+        if args.command == "status":
+            return _cmd_status(args, config)
+        if args.command == "runs":
+            return _cmd_runs(args, config, config_path)
+        if args.command == "serve":
+            return _cmd_serve(args, config, config_path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     parser.error(f"Unknown command: {args.command}")
     return 2
 

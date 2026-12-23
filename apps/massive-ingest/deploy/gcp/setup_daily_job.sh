@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
-# Deploy `forup-massive-ingest` as a Cloud Run Job backed by GCS Autoclass (ARCHIVE terminal class).
+# Deploy `forup-massive-ingest` Cloud Run Job (8 vCPU / 32Gi, sized for raw trades + quotes)
+# and the `massive-ingest` Web UX Cloud Run Service (`forup-mi.cloud.run`).
 #
 # By default, this script does NOT enable Cloud Scheduler or create a cron trigger.
 # When you are ready for daily scheduled runs, run:
 #   ./apps/massive-ingest/deploy/gcp/enable_daily_schedule.sh
-# Or pass ENABLE_SCHEDULER=true to this script.
-#
-# Prerequisites:
-#   1. `gcloud auth` active (or connected credentials) and PROJECT_ID set.
-#   2. Secret Manager secrets created for Massive credentials:
-#        massive-api-key, massive-s3-access-key-id, massive-s3-secret-access-key
 
 set -euo pipefail
 
@@ -22,21 +17,22 @@ REGION="${REGION:-us-east1}"
 BUCKET_NAME="${BUCKET_NAME:-${PROJECT_ID}-forup-market-data}"
 AR_REPO="${AR_REPO:-forup}"
 JOB_NAME="${JOB_NAME:-forup-massive-ingest}"
+SERVICE_NAME="${SERVICE_NAME:-massive-ingest}"
+DOMAIN="${DOMAIN:-forup-mi.cloud.run}"
 SA_NAME="${SA_NAME:-forup-massive-ingest}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/massive-ingest:latest"
 
 # Sizing note:
-# - day_aggs + minute_aggs + trades_v1 (~3 GB .csv.gz/day full market, filtered to S&P 500):
-#   16Gi memory, 4 CPU is comfortable.
-# - For quotes_v1 (~9 GB .csv.gz/day), DuckDB httpfs streaming avoids filling /tmp tmpfs.
-JOB_MEMORY="${JOB_MEMORY:-16Gi}"
-JOB_CPU="${JOB_CPU:-4}"
+# - Raw trades_v1 (~3 GB/day) + raw quotes_v1 (~9 GB/day): 32Gi memory, 8 CPU.
+JOB_MEMORY="${JOB_MEMORY:-32Gi}"
+JOB_CPU="${JOB_CPU:-8}"
 JOB_TIMEOUT="${JOB_TIMEOUT:-3600s}"
 JOB_PARALLELISM="${JOB_PARALLELISM:-20}"
-DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-10GB}"
+DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-20GB}"
 UNIVERSES="${UNIVERSES:-SP500}"
 SYNC_REFDATA="${SYNC_REFDATA:-true}"
+DEPLOY_WEB="${DEPLOY_WEB:-true}"
 ENABLE_SCHEDULER="${ENABLE_SCHEDULER:-false}"
 
 echo "==> 1. Ensure GCS bucket exists with Autoclass (ARCHIVE terminal class): gs://${BUCKET_NAME}"
@@ -127,15 +123,41 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
   --quiet
 
+if [[ "${DEPLOY_WEB}" == "true" ]]; then
+  echo "==> 8. Grant job-scoped roles/run.developer on ${JOB_NAME} to ${SA_EMAIL}"
+  gcloud run jobs add-iam-policy-binding "${JOB_NAME}" \
+    --project="${PROJECT_ID}" \
+    --billing-project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/run.developer" \
+    --quiet
+
+  echo "==> 9. Deploy Web UX Cloud Run Service: ${SERVICE_NAME} (${DOMAIN})"
+  CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --billing-project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --image="${IMAGE}" \
+    --command=massive-ingest \
+    --args="serve,--host,0.0.0.0,--port,8080" \
+    --service-account="${SA_EMAIL}" \
+    --cpu=1 \
+    --memory=1Gi \
+    --allow-unauthenticated \
+    --labels=managed-by=antigravity \
+    --domain="${DOMAIN}" \
+    --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_REFDATA_URI=gs://${BUCKET_NAME}/refdata,FORUP_RUN_BACKEND=cloud_run,FORUP_GCP_PROJECT=${PROJECT_ID},FORUP_GCP_REGION=${REGION},FORUP_CLOUD_RUN_JOB=${JOB_NAME},FORUP_KEEP_BRONZE=false" \
+    --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
+    --quiet
+fi
+
 if [[ "${ENABLE_SCHEDULER}" == "true" ]]; then
-  echo "==> 8. Enabling daily Cloud Scheduler trigger"
+  echo "==> 10. Enabling daily Cloud Scheduler trigger"
   PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" JOB_NAME="${JOB_NAME}" SA_NAME="${SA_NAME}" \
     "${SCRIPT_DIR}/enable_daily_schedule.sh"
 else
-  echo "==> 8. Skipping Cloud Scheduler setup (ENABLE_SCHEDULER=false)."
+  echo "==> 10. Skipping Cloud Scheduler setup (ENABLE_SCHEDULER=false)."
   echo "    To enable daily cron later, run:"
   echo "      PROJECT_ID=${PROJECT_ID} ${SCRIPT_DIR}/enable_daily_schedule.sh"
 fi
-
-echo "==> Done! Run a manual backfill with:"
-echo "    PROJECT_ID=${PROJECT_ID} ${SCRIPT_DIR}/run_backfill.sh --start 2026-12-18 --end 2026-12-22 --universes ${UNIVERSES}"

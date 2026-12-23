@@ -4,6 +4,7 @@ All pipeline paths are expressed relative to a configured `root_uri`:
 - Bronze (opt-in):  bronze/{dataset}/{YYYY}/{MM}/{YYYY-MM-DD}.csv.gz
 - Silver Parquet:   silver/{dataset}/year={YYYY}/month={MM}/date={YYYY-MM-DD}/data.parquet
 - Per-day receipt:  _meta/{dataset}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json
+- Run control:      _meta/_runs/{run_id}/{run.json,shards/shard-NNNN.json}
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from typing import Protocol
 
 GCS_UPLOAD_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
 GCS_UPLOAD_TIMEOUT_SECONDS = 600
+_PARQUET_MAGIC = b"PAR1"
 
 
 class StorageBackend(Protocol):
@@ -46,6 +48,16 @@ class StorageBackend(Protocol):
     ) -> str: ...
 
     def list_metadata(self, relative_prefix: str) -> dict[str, dict[str, str]]: ...
+
+    def list_files_with_sizes(self, relative_prefix: str) -> dict[str, int]: ...
+
+    def delete_prefix(self, relative_prefix: str) -> int: ...
+
+    def verify_parquet_file(
+        self,
+        relative_path: str,
+        expected_size: int | None = None,
+    ) -> tuple[bool, str]: ...
 
 
 class LocalStorage:
@@ -132,6 +144,57 @@ class LocalStorage:
             rel = path.relative_to(self._root).as_posix()
             results[rel] = {}
         return results
+
+    def list_files_with_sizes(self, relative_prefix: str) -> dict[str, int]:
+        target = self._resolve(relative_prefix)
+        if not target.exists():
+            return {}
+        results: dict[str, int] = {}
+        if target.is_file():
+            rel = target.relative_to(self._root).as_posix()
+            results[rel] = target.stat().st_size
+            return results
+        for path in sorted(p for p in target.rglob("*") if p.is_file()):
+            rel = path.relative_to(self._root).as_posix()
+            results[rel] = path.stat().st_size
+        return results
+
+    def delete_prefix(self, relative_prefix: str) -> int:
+        target = self._resolve(relative_prefix)
+        if not target.exists():
+            return 0
+        deleted = 0
+        if target.is_file():
+            target.unlink()
+            return 1
+        for path in sorted((p for p in target.rglob("*") if p.is_file()), reverse=True):
+            path.unlink()
+            deleted += 1
+        shutil.rmtree(target, ignore_errors=True)
+        return deleted
+
+    def verify_parquet_file(
+        self,
+        relative_path: str,
+        expected_size: int | None = None,
+    ) -> tuple[bool, str]:
+        target = self._resolve(relative_path)
+        if not target.is_file():
+            return False, "missing_silver"
+        size = target.stat().st_size
+        if size <= 0:
+            return False, "empty_silver"
+        if expected_size is not None and size != expected_size:
+            return False, "size_mismatch"
+        if size < 8:
+            return False, "corrupt_parquet"
+        with target.open("rb") as fh:
+            head = fh.read(4)
+            fh.seek(-4, os.SEEK_END)
+            tail = fh.read(4)
+        if head != _PARQUET_MAGIC or tail != _PARQUET_MAGIC:
+            return False, "corrupt_parquet"
+        return True, "ok"
 
 
 class GCSStorage:
@@ -230,6 +293,40 @@ class GCSStorage:
             rel = self._strip_prefix(blob.name)
             results[rel] = {str(k): str(v) for k, v in (blob.metadata or {}).items()}
         return dict(sorted(results.items()))
+
+    def list_files_with_sizes(self, relative_prefix: str) -> dict[str, int]:
+        prefix = self._blob_name(relative_prefix)
+        results: dict[str, int] = {}
+        for blob in self._client.list_blobs(self._bucket_name, prefix=prefix):
+            if blob.name.endswith("/"):
+                continue
+            rel = self._strip_prefix(blob.name)
+            results[rel] = int(blob.size or 0)
+        return dict(sorted(results.items()))
+
+    def delete_prefix(self, relative_prefix: str) -> int:
+        prefix = self._blob_name(relative_prefix)
+        blobs = list(self._client.list_blobs(self._bucket_name, prefix=prefix))
+        deleted = 0
+        for blob in blobs:
+            blob.delete()
+            deleted += 1
+        return deleted
+
+    def verify_parquet_file(
+        self,
+        relative_path: str,
+        expected_size: int | None = None,
+    ) -> tuple[bool, str]:
+        blob = self._bucket.get_blob(self._blob_name(relative_path))
+        if blob is None:
+            return False, "missing_silver"
+        size = int(blob.size or 0)
+        if size <= 0:
+            return False, "empty_silver"
+        if expected_size is not None and size != expected_size:
+            return False, "size_mismatch"
+        return True, "ok"
 
 
 def create_storage_backend(root_uri: str) -> StorageBackend:

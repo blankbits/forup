@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "forup-massive-ingest"
-version = "0.1.0"
-description = "Daily Massive S3 flat-files to Bronze/Silver Parquet ingestion pipeline."
+version = "0.2.0"
+description = "Massive S3 flat-files ingestion pipeline, CLI run controller, and Web UX."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,7 +16,9 @@ dependencies = [
 
 [project.optional-dependencies]
 gcs = [
+    "google-auth>=2.30.0",
     "google-cloud-storage>=2.18.0",
+    "requests>=2.31.0",
 ]
 research = [
     "polars>=1.12.0",

@@ -32,18 +32,21 @@ universe:
 sync:
   # Daily sync scans the trailing N calendar days (covers weekends, holidays, and vendor restatements).
   lookback_days: 7
-  # Datasets to ingest on each run. Comment/uncomment or override via --datasets / FORUP_DATASETS.
+  # Datasets to ingest by default: includes both raw trades_v1 and raw quotes_v1.
+  # Override via --datasets / FORUP_DATASETS.
   datasets:
     - us_stocks_sip/day_aggs_v1
     - us_stocks_sip/minute_aggs_v1
     - us_stocks_sip/trades_v1
-    # - us_stocks_sip/quotes_v1  # Enable explicitly when ready for NBBO ticks
+    - us_stocks_sip/quotes_v1
   max_retries: 3
   retry_backoff_seconds: 5.0
+  # End-of-shard retry passes for transiently failed items (inspired by reup's run_stage).
+  end_of_run_retries: 1
   # Intra-task parallel workers (use 1 for large tick datasets, higher for bar datasets).
   workers: 1
-  # How to read Massive S3 files: "auto" (stream files > stream_threshold_bytes via DuckDB httpfs),
-  # "download" (always multipart boto3 download + immediate unlink), or "stream".
+  # How to read Massive S3 files: "auto" (stream files > stream_threshold_bytes via DuckDB httpfs
+  # with automatic fallback to multipart download), "download", or "stream".
   s3_read_mode: "auto"
   stream_threshold_bytes: 4294967296
 

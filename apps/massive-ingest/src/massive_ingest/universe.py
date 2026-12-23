@@ -1,8 +1,8 @@
-"""Point-in-time index constituent catalog loaded from `apps/market-metadata` refdata.
+"""Point-in-time index constituent catalog, symbol/date parsing, and universe resolution.
 
 Reads `_meta/manifest.json` and `silver/universe_memberships.parquet` once per run
 via `StorageBackend` (local disk or GCS ADC) and serves fast in-memory lookups for
-one or more universes (taking the sorted deduplicated union of tickers).
+one or more universes combined with any arbitrary list of explicit ticker symbols.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ class ResolvedUniverse:
     symbols: tuple[str, ...]
     universe_hash: str
     carried_forward: bool = False
+    explicit_symbols: tuple[str, ...] = ()
 
 
 def normalize_universe_names(names: Sequence[str] | None) -> tuple[str, ...]:
@@ -70,6 +71,84 @@ def normalize_universe_names(names: Sequence[str] | None) -> tuple[str, ...]:
     if len(tokens) == 1 and tokens[0].lower() in {"all", "none"}:
         return ()
     return tuple(sorted({token.upper() for token in tokens}))
+
+
+def normalize_symbols(symbols: Sequence[str] | None) -> tuple[str, ...]:
+    """Normalize arbitrary ticker symbols into a sorted deduplicated uppercase tuple."""
+    if not symbols:
+        return ()
+    tokens: set[str] = set()
+    for raw in symbols:
+        for part in str(raw).replace(";", ",").split(","):
+            for piece in part.split():
+                cleaned = piece.strip().upper()
+                if cleaned:
+                    tokens.add(cleaned)
+    return tuple(sorted(tokens))
+
+
+def parse_dates_spec(
+    dates: Sequence[str] | None = None,
+    *,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+) -> tuple[dt.date, dt.date, frozenset[dt.date] | None]:
+    """Parse explicit date lists/spans and/or `[start, end]` bounds.
+
+    Returns `(min_date, max_date, explicit_dates)` where `explicit_dates` is `None`
+    for a contiguous `[start, end]` range and a `frozenset[dt.date]` when explicit
+    date tokens are provided.
+    """
+    explicit: set[dt.date] = set()
+
+    if dates:
+        for raw in dates:
+            for part in str(raw).replace(";", ",").split(","):
+                for token in part.split():
+                    cleaned = token.strip()
+                    if not cleaned:
+                        continue
+                    span_sep = ".." if ".." in cleaned else (":" if ":" in cleaned else None)
+                    if span_sep is not None:
+                        left_raw, right_raw = cleaned.split(span_sep, 1)
+                        try:
+                            d_start = dt.date.fromisoformat(left_raw.strip())
+                            d_end = dt.date.fromisoformat(right_raw.strip())
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"Invalid date span {cleaned!r}; expected YYYY-MM-DD..YYYY-MM-DD"
+                            ) from exc
+                        if d_end < d_start:
+                            raise ValueError(f"Date span end precedes start: {cleaned!r}")
+                        cur = d_start
+                        while cur <= d_end:
+                            explicit.add(cur)
+                            cur += dt.timedelta(days=1)
+                    else:
+                        try:
+                            explicit.add(dt.date.fromisoformat(cleaned))
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"Invalid date {cleaned!r}; expected YYYY-MM-DD"
+                            ) from exc
+
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise ValueError("Both --start and --end must be provided when specifying a range.")
+        if end < start:
+            raise ValueError(f"End date ({end}) precedes start date ({start}).")
+        if not explicit:
+            return start, end, None
+        cur = start
+        while cur <= end:
+            explicit.add(cur)
+            cur += dt.timedelta(days=1)
+
+    if not explicit:
+        raise ValueError("Provide --dates (or --dates-file) and/or --start with --end.")
+
+    ordered = sorted(explicit)
+    return ordered[0], ordered[-1], frozenset(ordered)
 
 
 def compute_universe_hash(universes: Sequence[str], symbols: Sequence[str]) -> str:
@@ -102,10 +181,12 @@ class UniverseCatalog:
         coverage_by_universe: dict[str, tuple[dt.date, dt.date]],
         *,
         source_uri: str = "",
+        universe_metadata: dict[str, dict] | None = None,
     ) -> None:
         self._intervals = intervals_by_universe
         self._coverage = coverage_by_universe
         self._source_uri = source_uri
+        self._universe_metadata = universe_metadata or {}
         self._warned_carry_forward: set[str] = set()
 
     @property
@@ -115,6 +196,23 @@ class UniverseCatalog:
     @property
     def available_universes(self) -> tuple[str, ...]:
         return tuple(sorted(self._coverage))
+
+    def list_universe_summaries(self) -> list[dict]:
+        items: list[dict] = []
+        for uid in self.available_universes:
+            cov_start, cov_end = self._coverage[uid]
+            meta = self._universe_metadata.get(uid, {})
+            items.append(
+                {
+                    "universe_id": uid,
+                    "coverage_start": cov_start.isoformat(),
+                    "coverage_end": cov_end.isoformat(),
+                    "active_count": meta.get("active_count"),
+                    "distinct_symbols": meta.get("distinct_symbols"),
+                    "description": str(meta.get("description") or ""),
+                }
+            )
+        return items
 
     def coverage(self, universe_id: str) -> tuple[dt.date, dt.date]:
         uid = universe_id.strip().upper()
@@ -146,12 +244,14 @@ class UniverseCatalog:
             )
 
         coverage_by_universe: dict[str, tuple[dt.date, dt.date]] = {}
+        universe_metadata: dict[str, dict] = {}
         for uid, info in raw_universes.items():
             norm_uid = str(uid).strip().upper()
             coverage_by_universe[norm_uid] = (
                 dt.date.fromisoformat(str(info["coverage_start"])),
                 dt.date.fromisoformat(str(info["coverage_end"])),
             )
+            universe_metadata[norm_uid] = dict(info) if isinstance(info, dict) else {}
 
         intervals_by_universe: dict[str, list[UniverseInterval]] = defaultdict(list)
         with tempfile.TemporaryDirectory(prefix="forup_refdata_") as tmpdir:
@@ -188,6 +288,7 @@ class UniverseCatalog:
             intervals_by_universe=dict(intervals_by_universe),
             coverage_by_universe=coverage_by_universe,
             source_uri=backend.root_uri,
+            universe_metadata=universe_metadata,
         )
 
     def resolve(
@@ -245,3 +346,45 @@ class UniverseCatalog:
             universe_hash=compute_universe_hash(norm_universes, symbols),
             carried_forward=carried_forward,
         )
+
+
+def resolve_symbols_for_date(
+    trading_date: dt.date,
+    *,
+    universes: Sequence[str] = (),
+    explicit_symbols: Sequence[str] = (),
+    catalog: UniverseCatalog | None = None,
+    carry_forward_latest: bool = True,
+) -> ResolvedUniverse | None:
+    """Resolve the combined symbol set from universes and/or explicit tickers.
+
+    Returns `None` when both `universes` and `explicit_symbols` are empty (unfiltered).
+    """
+    norm_universes = normalize_universe_names(universes)
+    norm_symbols = normalize_symbols(explicit_symbols)
+    if not norm_universes and not norm_symbols:
+        return None
+
+    symbol_set: set[str] = set(norm_symbols)
+    carried_forward = False
+    if norm_universes:
+        if catalog is None:
+            raise ValueError(
+                f"UniverseCatalog is required to resolve universes: {', '.join(norm_universes)}"
+            )
+        resolved = catalog.resolve(
+            trading_date,
+            norm_universes,
+            carry_forward_latest=carry_forward_latest,
+        )
+        symbol_set.update(resolved.symbols)
+        carried_forward = resolved.carried_forward
+
+    merged = tuple(sorted(symbol_set))
+    return ResolvedUniverse(
+        universes=norm_universes,
+        symbols=merged,
+        universe_hash=compute_universe_hash(norm_universes, merged),
+        carried_forward=carried_forward,
+        explicit_symbols=norm_symbols,
+    )

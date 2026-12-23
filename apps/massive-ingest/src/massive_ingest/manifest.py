@@ -1,4 +1,4 @@
-"""Concurrency-safe per-day ingestion receipts and legacy manifest reader.
+"""Concurrency-safe per-day ingestion receipts, integrity checks, and legacy manifest reader.
 
 Stores one immutable JSON receipt per ingested `(dataset, trading_date)` at:
     _meta/{dataset}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json
@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from massive_ingest.storage import StorageBackend
+from massive_ingest.universe import ResolvedUniverse, UniverseCatalog
 
 MANIFEST_FORMAT_VERSION = 2
 
@@ -79,6 +81,8 @@ class ManifestEntry:
     expected_tickers: int | None = None
     missing_tickers: tuple[str, ...] = ()
     universe_carried_forward: bool = False
+    explicit_symbols: tuple[str, ...] = ()
+    covered_symbols: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -101,6 +105,8 @@ class ManifestEntry:
             "expected_tickers": self.expected_tickers,
             "missing_tickers": list(self.missing_tickers),
             "universe_carried_forward": self.universe_carried_forward,
+            "explicit_symbols": list(self.explicit_symbols),
+            "covered_symbols": list(self.covered_symbols),
         }
 
     def to_blob_metadata(self) -> dict[str, str]:
@@ -153,6 +159,8 @@ class ManifestEntry:
             expected_tickers=_parse_int_or_none(data.get("expected_tickers")),
             missing_tickers=_parse_str_tuple(data.get("missing_tickers")),
             universe_carried_forward=bool(data.get("universe_carried_forward", False)),
+            explicit_symbols=_parse_str_tuple(data.get("explicit_symbols")),
+            covered_symbols=_parse_str_tuple(data.get("covered_symbols")),
         )
 
 
@@ -235,6 +243,139 @@ class DatasetManifest:
                 manifest.fingerprints[date_str] = entry.to_fingerprint()
 
         return manifest
+
+    def read_entry(self, trading_date: dt.date | str) -> ManifestEntry | None:
+        """Load the full `ManifestEntry` JSON for `trading_date`, caching it in memory."""
+        date_str = trading_date.isoformat() if isinstance(trading_date, dt.date) else trading_date
+        if date_str in self.entries:
+            return self.entries[date_str]
+        raw_text = self._storage.read_text(receipt_relative_path(self.dataset, date_str))
+        if not raw_text:
+            return None
+        entry = ManifestEntry.from_dict(json.loads(raw_text))
+        self.entries[date_str] = entry
+        self.fingerprints[date_str] = entry.to_fingerprint()
+        return entry
+
+    def _existing_symbols_for_entry(
+        self,
+        trading_date: dt.date,
+        entry: ManifestEntry | None,
+        catalog: UniverseCatalog | None,
+        catalog_loader: Callable[[], UniverseCatalog] | None = None,
+    ) -> set[str] | None:
+        if entry is None:
+            return None
+        if entry.covered_symbols:
+            return set(entry.covered_symbols)
+        result: set[str] = set(entry.explicit_symbols)
+        if entry.universes:
+            active_catalog = catalog
+            if active_catalog is None and catalog_loader is not None:
+                try:
+                    active_catalog = catalog_loader()
+                except Exception:  # noqa: BLE001
+                    return None
+            if active_catalog is not None:
+                try:
+                    resolved = active_catalog.resolve(
+                        trading_date,
+                        entry.universes,
+                        carry_forward_latest=True,
+                    )
+                    result.update(resolved.symbols)
+                except Exception:  # noqa: BLE001
+                    return None
+        if not result and entry.universes:
+            return None
+        return result
+
+    def check_existing(
+        self,
+        trading_date: dt.date,
+        source_etag: str,
+        schema_version: int,
+        *,
+        silver_rel_path: str,
+        silver_sizes: dict[str, int] | None = None,
+        target_universe: ResolvedUniverse | None = None,
+        catalog: UniverseCatalog | None = None,
+        catalog_loader: Callable[[], UniverseCatalog] | None = None,
+        force: bool = False,
+    ) -> tuple[bool, str, tuple[str, ...] | None]:
+        """Verify receipt + actual Silver object integrity and avoid clobbering symbols.
+
+        Returns `(should_ingest, reason, merged_symbols)` where `merged_symbols` is set
+        when expanding an existing filtered day so previously ingested symbols are kept.
+        """
+        if force:
+            return True, "forced", None
+
+        existing = self.fingerprints.get(trading_date.isoformat())
+        if existing is None:
+            return True, "new", None
+
+        # Verify actual Silver Parquet object on storage (borrowed from reup).
+        if silver_sizes is not None:
+            actual_size = silver_sizes.get(silver_rel_path)
+            if actual_size is None:
+                return True, "missing_silver", None
+            if actual_size <= 0:
+                return True, "empty_silver", None
+            if existing.silver_size_bytes > 0 and actual_size != existing.silver_size_bytes:
+                return True, "size_mismatch", None
+            if not self._storage.root_uri.startswith("gs://"):
+                ok, v_reason = self._storage.verify_parquet_file(
+                    silver_rel_path,
+                    expected_size=existing.silver_size_bytes or None,
+                )
+                if not ok:
+                    return True, v_reason, None
+        else:
+            ok, v_reason = self._storage.verify_parquet_file(
+                silver_rel_path,
+                expected_size=existing.silver_size_bytes or None,
+            )
+            if not ok:
+                return True, v_reason, None
+
+        if existing.row_count == 0 and (existing.expected_tickers or 0) > 0:
+            return True, "empty_rows", None
+        if existing.schema_version != schema_version:
+            return True, f"schema_upgraded({existing.schema_version}->{schema_version})", None
+        if source_etag and existing.source_etag != source_etag:
+            return True, "restated_etag", None
+
+        # Target is unfiltered full market.
+        if target_universe is None:
+            if existing.universe_hash == "" and not existing.universes:
+                return False, "up_to_date", None
+            return True, "expanding_to_all", None
+
+        # Target is filtered: fast hash match.
+        if existing.universe_hash == target_universe.universe_hash:
+            return False, "up_to_date", None
+
+        # Existing file is unfiltered full market -> covers any requested symbols!
+        if existing.universe_hash == "" and not existing.universes:
+            return False, "already_covered_all", None
+
+        # Check superset coverage or union-expand so existing symbols are never lost.
+        entry = self.read_entry(trading_date)
+        existing_symbols = self._existing_symbols_for_entry(
+            trading_date,
+            entry,
+            catalog,
+            catalog_loader=catalog_loader,
+        )
+        target_set = set(target_universe.symbols)
+        if existing_symbols is not None:
+            if target_set.issubset(existing_symbols):
+                return False, "already_covered", None
+            merged = tuple(sorted(existing_symbols | target_set))
+            return True, "expanding_symbols", merged
+
+        return True, "universe_changed", None
 
     def needs_ingest(
         self,
