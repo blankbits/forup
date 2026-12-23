@@ -67,3 +67,20 @@ Massive publishes each trading day's Flat Files by ~11:00 AM ET the following da
 pytest
 ruff check src tests examples
 ```
+
+## Live Price Ladder (`apps/price-ladder`)
+
+[`apps/price-ladder`](apps/price-ladder) is a standalone, low-latency browser price ladder inspired by Trading Technologies' MD Trader® UX. It runs a dedicated Web Worker with zero-copy `Float64Array` frame transfers to an HTML5 Canvas 2D renderer, supports arbitrary side-by-side rearrangeable ladders (drag-and-drop or `←`/`→`), and offers click-to-recenter controls (double-click, middle-click, Last Price click, `Space`, or floating `Recenter` pill).
+
+Its Node.js backend ([`apps/price-ladder/server.js`](apps/price-ladder/server.js)) exposes:
+- `/ws/massive`: multiplexed WebSocket relay shared per `(cluster, API key)` with reference-counted topic routing.
+- `/api/bootstrap`: REST bootstrap endpoint using `Authorization: Bearer` to seed session OHLC/VWAP, current NBBO quote, and recent trades.
+
+Both endpoints read `MASSIVE_API_KEY` from the environment (locally via `.env`, or mounted from Google Cloud Secret Manager `massive-api-key` on Cloud Run).
+
+```bash
+cd apps/price-ladder
+bun install && bun run test && bun run build
+MASSIVE_API_KEY=your_key npm start
+```
+

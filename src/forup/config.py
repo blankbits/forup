@@ -146,3 +146,16 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         sync=sync,
         parquet=parquet,
     )
+
+
+def get_massive_api_key(required: bool = True) -> str | None:
+    """Return MASSIVE_API_KEY from the environment without storing it on config dataclasses."""
+    value = os.getenv("MASSIVE_API_KEY", "").strip()
+    if value:
+        return value
+    if required:
+        raise ValueError(
+            "Missing Massive API key. Set MASSIVE_API_KEY in your environment or .env file."
+        )
+    return None
+

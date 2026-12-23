@@ -1,0 +1,306 @@
+import { describe, expect, it } from 'vitest';
+import { OrderBookEngine } from '../OrderBookEngine';
+import {
+  buildMassiveSubscribeParams,
+  getMassiveWsUrl,
+  parseMassivePayload,
+} from '../massiveProtocol';
+import {
+  formatPrice,
+  inferInstrumentSpec,
+  priceToTick,
+  tickToPrice,
+} from '../priceUtils';
+import {
+  ROW_FLAG_BEST_ASK,
+  ROW_FLAG_BEST_BID,
+  ROW_FLAG_GHOST_BID,
+  ROW_FLAG_LAST_TRADE,
+  ROW_STRIDE,
+} from '../../types/market';
+
+describe('priceUtils cross-asset tick math & formatting', () => {
+  it('avoids floating point drift for futures and equities ticks', () => {
+    const esTick = priceToTick(6042.75, 0.25);
+    expect(esTick).toBe(24171);
+    expect(tickToPrice(esTick, 0.25)).toBe(6042.75);
+
+    const eqTick = priceToTick(138.42, 0.01);
+    expect(eqTick).toBe(13842);
+    expect(tickToPrice(eqTick, 0.01)).toBe(138.42);
+  });
+
+  it('formats CME 10Y Treasury half-32nd prices authentically', () => {
+    expect(formatPrice(110.5, 6, 'treasury32_half')).toBe("110'160");
+    expect(formatPrice(110 + 16.5 / 32, 6, 'treasury32_half')).toBe("110'165");
+    expect(formatPrice(110 + 31.5 / 32, 6, 'treasury32_half')).toBe("110'315");
+  });
+
+  it('infers asset classes across futures, equities, options, crypto, forex', () => {
+    expect(inferInstrumentSpec('ESH7').assetClass).toBe('futures');
+    expect(inferInstrumentSpec('NQZ6').tickSize).toBe(0.25);
+    expect(inferInstrumentSpec('AAPL').assetClass).toBe('stocks');
+    expect(inferInstrumentSpec('O:SPY261218C00600000').assetClass).toBe('options');
+    expect(inferInstrumentSpec('BTC-USD').assetClass).toBe('crypto');
+    expect(inferInstrumentSpec('EUR-USD').assetClass).toBe('forex');
+  });
+});
+
+describe('massiveProtocol normalizer', () => {
+  it('builds exact Massive subscription topics per asset class', () => {
+    expect(buildMassiveSubscribeParams('stocks', ['AAPL', 'NVDA'])).toBe(
+      'Q.AAPL,T.AAPL,Q.NVDA,T.NVDA'
+    );
+    expect(buildMassiveSubscribeParams('futures', ['ESH7'])).toBe('Q.ESH7,T.ESH7');
+    expect(buildMassiveSubscribeParams('crypto', ['BTC-USD'])).toBe('XQ.BTC-USD,XT.BTC-USD');
+    expect(buildMassiveSubscribeParams('forex', ['EUR-USD'])).toBe('C.EUR/USD');
+  });
+
+  it('resolves Massive realtime, delayed, and futures exchange cluster URLs', () => {
+    expect(getMassiveWsUrl('stocks', 'massive-realtime')).toBe(
+      'wss://socket.massive.com/stocks'
+    );
+    expect(getMassiveWsUrl('futures', 'massive-delayed')).toBe(
+      'wss://delayed.massive.com/futures'
+    );
+    expect(getMassiveWsUrl('futures', 'massive-realtime', '', 'cme')).toBe(
+      'wss://socket.massive.com/cme/futures'
+    );
+  });
+
+  it('parses batched Massive Stocks, Futures, Crypto, and L2 payloads into unified events', () => {
+    const raw = JSON.stringify([
+      {
+        ev: 'Q',
+        sym: 'NVDA',
+        bp: 138.41,
+        bs: 400,
+        bx: 12,
+        ap: 138.42,
+        as: 250,
+        ax: 11,
+        t: 1734103628360,
+      },
+      {
+        ev: 'Q',
+        sym: 'ESH7',
+        bp: 6042.25,
+        bs: 55,
+        bt: 1734103628360,
+        ap: 6042.5,
+        as: 61,
+        at: 1734103628355,
+        t: 1734103628361,
+      },
+      {
+        ev: 'T',
+        sym: 'ESH7',
+        p: 6042.5,
+        s: 12,
+        t: 1734103628362,
+      },
+      {
+        ev: 'XT',
+        pair: 'BTC-USD',
+        p: 96420.5,
+        s: 0.45,
+        c: [2],
+        x: 1,
+        t: 1734103628363,
+      },
+      {
+        ev: 'L2',
+        sym: 'ESH7',
+        snapshot: true,
+        bids: [[6042.25, 50], [6042.0, 80]],
+        asks: [[6042.5, 45], [6042.75, 90]],
+        t: 1734103628364,
+      },
+    ]);
+
+    const events = parseMassivePayload(raw, 1734103628370);
+    expect(events).toHaveLength(5);
+    expect(events[0].kind).toBe('quote');
+    expect(events[1].kind).toBe('quote');
+    expect(events[2].kind).toBe('trade');
+    expect(events[3]).toMatchObject({ kind: 'trade', symbol: 'BTC-USD', sideHint: 1 });
+    expect(events[4]).toMatchObject({ kind: 'depth', symbol: 'ESH7', snapshot: true });
+  });
+});
+
+describe('OrderBookEngine binary frame packing', () => {
+  it('tracks L1 NBBO, touched ghost trail, VAP, and packs deterministic Float64Array rows', () => {
+    const spec = inferInstrumentSpec('ESH7');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+
+    engine.applyQuote({
+      kind: 'quote',
+      symbol: 'ESH7',
+      bidPrice: 6042.25,
+      bidSize: 40,
+      askPrice: 6042.5,
+      askSize: 35,
+      bidExchange: 0,
+      askExchange: 0,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+
+    // Trade lifts the ask -> positive buy aggressor
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'ESH7',
+      price: 6042.5,
+      size: 15,
+      exchange: 0,
+      sideHint: 0,
+      timestampMs: now + 5,
+      exchangeTimestampMs: now + 5,
+      receivedAtMs: now + 5,
+    });
+
+    // Bid moves up one tick, leaving 6042.25 as a ghost touched level
+    engine.applyQuote({
+      kind: 'quote',
+      symbol: 'ESH7',
+      bidPrice: 6042.5,
+      bidSize: 22,
+      askPrice: 6042.75,
+      askSize: 30,
+      bidExchange: 0,
+      askExchange: 0,
+      timestampMs: now + 10,
+      exchangeTimestampMs: now + 10,
+      receivedAtMs: now + 10,
+    });
+
+    const centerTick = priceToTick(6042.5, 0.25);
+    const frame = engine.packFrame('test', centerTick, 11, 1, true, now + 20, 1200, 18);
+
+    expect(frame.header.bestBidPrice).toBe(6042.5);
+    expect(frame.header.bestAskPrice).toBe(6042.75);
+    expect(frame.header.totalVolume).toBe(15);
+    expect(frame.header.lastSide).toBe(1);
+    expect(frame.rows.length).toBe(11 * ROW_STRIDE);
+
+    // Inspect center row (6042.50 = bestBid + lastTrade)
+    const centerIdx = 5 * ROW_STRIDE;
+    expect(frame.rows[centerIdx + 1]).toBe(6042.5);
+    expect(frame.rows[centerIdx + 2]).toBe(22);
+    expect(frame.rows[centerIdx + 8]).toBe(15); // vapBuy
+    expect(frame.rows[centerIdx + 12] & ROW_FLAG_BEST_BID).not.toBe(0);
+    expect(frame.rows[centerIdx + 12] & ROW_FLAG_LAST_TRADE).not.toBe(0);
+
+    // Row above center (6042.75 = bestAsk)
+    const askIdx = 4 * ROW_STRIDE;
+    expect(frame.rows[askIdx + 1]).toBe(6042.75);
+    expect(frame.rows[askIdx + 3]).toBe(30);
+    expect(frame.rows[askIdx + 12] & ROW_FLAG_BEST_ASK).not.toBe(0);
+
+    // Row below center (6042.25 = ghost bid trail)
+    const ghostIdx = 6 * ROW_STRIDE;
+    expect(frame.rows[ghostIdx + 1]).toBe(6042.25);
+    expect(frame.rows[ghostIdx + 2]).toBe(40);
+    expect(frame.rows[ghostIdx + 12] & ROW_FLAG_GHOST_BID).not.toBe(0);
+  });
+
+  it('aggregates multiple price ticks cleanly when groupMult > 1', () => {
+    const spec = inferInstrumentSpec('NVDA');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+
+    engine.applyDepth({
+      kind: 'depth',
+      symbol: 'NVDA',
+      snapshot: true,
+      bids: [
+        { price: 138.4, size: 100 },
+        { price: 138.41, size: 200 },
+        { price: 138.42, size: 300 },
+      ],
+      asks: [{ price: 138.45, size: 500 }],
+      timestampMs: now,
+      receivedAtMs: now,
+    });
+
+    const centerTick = priceToTick(138.4, 0.01);
+    const frame = engine.packFrame('eq', centerTick, 5, 5, false, now + 5, 100, 10);
+    // Center row bucket covers [138.40 .. 138.44] -> 100 + 200 + 300 = 600 shares
+    const centerIdx = 2 * ROW_STRIDE;
+    expect(frame.rows[centerIdx + 1]).toBe(138.4);
+    expect(frame.rows[centerIdx + 2]).toBe(600);
+  });
+
+  it('seeds session OHLC/VWAP, initial quote, and recent trades via applyBootstrap', () => {
+    const spec = inferInstrumentSpec('SPY');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+
+    engine.applyBootstrap({
+      session: {
+        open: 599.1,
+        high: 602.5,
+        low: 598.4,
+        volume: 12_500_000,
+        vwap: 600.85,
+      },
+      quote: {
+        kind: 'quote',
+        symbol: 'SPY',
+        bidPrice: 601.18,
+        bidSize: 300,
+        askPrice: 601.19,
+        askSize: 400,
+        bidExchange: 12,
+        askExchange: 11,
+        timestampMs: now - 100,
+        exchangeTimestampMs: now - 100,
+        receivedAtMs: now - 100,
+      },
+      trades: [
+        {
+          kind: 'trade',
+          symbol: 'SPY',
+          price: 601.18,
+          size: 100,
+          exchange: 12,
+          sideHint: 0,
+          timestampMs: now - 50,
+          exchangeTimestampMs: now - 50,
+          receivedAtMs: now - 50,
+        },
+        {
+          kind: 'trade',
+          symbol: 'SPY',
+          price: 601.19,
+          size: 250,
+          exchange: 11,
+          sideHint: 0,
+          timestampMs: now - 20,
+          exchangeTimestampMs: now - 20,
+          receivedAtMs: now - 20,
+        },
+      ],
+    });
+
+    const centerTick = priceToTick(601.18, 0.01);
+    const frame = engine.packFrame('spy', centerTick, 9, 1, true, now, 50, 12);
+
+    expect(frame.header.bestBidPrice).toBe(601.18);
+    expect(frame.header.bestAskPrice).toBe(601.19);
+    expect(frame.header.lastPrice).toBe(601.19);
+    expect(frame.header.lastSize).toBe(250);
+    expect(frame.header.lastSide).toBe(1);
+    expect(frame.header.openPrice).toBe(599.1);
+    expect(frame.header.highPrice).toBe(602.5);
+    expect(frame.header.lowPrice).toBe(598.4);
+    expect(frame.header.totalVolume).toBe(12_500_000);
+    expect(frame.header.vwap).toBeCloseTo(600.85, 2);
+    expect(frame.recentPrints).toHaveLength(2);
+    expect(frame.recentPrints[0].price).toBe(601.19);
+    expect(frame.recentPrints[0].side).toBe(1);
+    expect(frame.recentPrints[1].side).toBe(-1);
+  });
+});

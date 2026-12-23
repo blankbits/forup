@@ -3,10 +3,11 @@
 #
 # Review variables below before running. Prerequisites:
 #   1. `gcloud auth` active and target project selected.
-#   2. Secret Manager secrets created for Massive S3 credentials:
+#   2. Secret Manager secrets created for Massive credentials:
+#        gcloud secrets create massive-api-key --replication-policy=automatic
 #        gcloud secrets create massive-s3-access-key-id --replication-policy=automatic
 #        gcloud secrets create massive-s3-secret-access-key --replication-policy=automatic
-#      (add secret versions with your Massive S3 keys from https://massive.com/dashboard)
+#      (add secret versions with your Massive keys from https://massive.com/dashboard)
 #
 # Massive publishes daily Flat Files by ~11:00 AM ET on T+1.
 # This schedule runs Tue-Sat at 12:30 PM America/New_York (catching Mon-Fri sessions + restatements).
@@ -83,11 +84,12 @@ gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="roles/storage.objectAdmin"
 
-for SECRET_NAME in massive-s3-access-key-id massive-s3-secret-access-key; do
+for SECRET_NAME in massive-api-key massive-s3-access-key-id massive-s3-secret-access-key; do
   gcloud secrets add-iam-policy-binding "${SECRET_NAME}" \
     --project="${PROJECT_ID}" \
     --member="serviceAccount:${SA_EMAIL}" \
-    --role="roles/secretmanager.secretAccessor"
+    --role="roles/secretmanager.secretAccessor" \
+    --quiet
 done
 
 echo "==> 7. Deploy Cloud Run Job: ${JOB_NAME}"
@@ -101,7 +103,8 @@ gcloud run jobs deploy "${JOB_NAME}" \
   --task-timeout="${JOB_TIMEOUT}" \
   --max-retries=1 \
   --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_DUCKDB_MEMORY_LIMIT=${DUCKDB_MEMORY_LIMIT},FORUP_DUCKDB_THREADS=${JOB_CPU}" \
-  --set-secrets="MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest"
+  --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
+  --quiet
 
 echo "==> 8. Schedule daily execution via Cloud Scheduler (Tue-Sat 12:30 PM ET)"
 JOB_URI="https://${REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${PROJECT_ID}/jobs/${JOB_NAME}:run"
