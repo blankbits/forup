@@ -322,6 +322,7 @@ class MarketMetadata:
             result.append(
                 {
                     "universe_id": uid,
+                    "name": str(info.get("name") or uid),
                     "coverage_start": info["coverage_start"],
                     "coverage_end": info["coverage_end"],
                     "row_count": int(info.get("row_count", 0)),

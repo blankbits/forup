@@ -233,8 +233,10 @@ def test_list_universes_rows_and_symbol_history(built_refdata: Path) -> None:
     assert len(universes) == 1
     sp500 = universes[0]
     assert sp500["universe_id"] == "SP500"
+    assert sp500["name"] == "S&P 500"
     assert sp500["active_count"] == 503
     assert "S&P 500" in str(sp500["description"])
+    assert "massive" not in str(sp500["description"]).lower()
     assert isinstance(sp500["reference_sources"], list)
 
     rows = meta.universe_members_rows("SP500", as_of="2026-12-22")

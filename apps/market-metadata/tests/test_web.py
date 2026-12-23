@@ -48,6 +48,10 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert status == 200
     assert "text/html" in headers["content-type"]
     assert b"MARKET METADATA" in body
+    assert b'id="universe-select"' in body
+    assert b'id="date-input"' in body
+    assert b"DEFINED UNIVERSES" not in body
+    assert b"telemetry-strip" not in body
 
     status, headers, body = _http_get(f"{base_url}/assets/app.css")
     assert status == 200
@@ -82,10 +86,12 @@ def test_health_and_universes_endpoints(web_server: tuple[str, Path]) -> None:
     assert len(payload["universes"]) == 1
     sp500 = payload["universes"][0]
     assert sp500["universe_id"] == "SP500"
+    assert sp500["name"] == "S&P 500"
     assert sp500["coverage_start"] == "2015-12-29"
     assert sp500["coverage_end"] == "2026-12-22"
     assert sp500["active_count"] == 503
     assert "S&P 500" in sp500["description"]
+    assert "massive" not in sp500["description"].lower()
     assert len(sp500["reference_sources"]) >= 1
 
 

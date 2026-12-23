@@ -14,29 +14,62 @@
             <span class="brand-dot" aria-hidden="true"></span>
             <span>MARKET METADATA</span>
           </div>
-          <div id="meta-pill" class="top-pill" title="Active universe and snapshot date">
-            Loading…
+          <div class="selectors-group">
+            <select
+              id="universe-select"
+              class="toolbar-select"
+              aria-label="Select universe"
+            ></select>
+            <input
+              type="date"
+              id="date-input"
+              class="toolbar-date"
+              aria-label="As-of date"
+            />
           </div>
         </div>
 
         <div class="toolbar-right">
-          <div class="telemetry-strip" aria-label="Universe snapshot telemetry">
-            <div class="telemetry-item">
-              <span class="telemetry-label">ROWS</span>
-              <span id="stat-rows" class="telemetry-val telemetry-val-rows">—</span>
-            </div>
-            <div class="telemetry-item">
-              <span class="telemetry-label">FIGI</span>
-              <span id="stat-figi" class="telemetry-val telemetry-val-figi">—</span>
-            </div>
-            <div class="telemetry-item">
-              <span class="telemetry-label">CIK</span>
-              <span id="stat-cik" class="telemetry-val telemetry-val-cik">—</span>
-            </div>
-            <div class="telemetry-item">
-              <span class="telemetry-label">QUERY</span>
-              <span id="stat-query" class="telemetry-val telemetry-val-query">—</span>
-            </div>
+          <div class="filter-wrap">
+            <input
+              type="text"
+              id="filter-input"
+              class="filter-input"
+              placeholder="Filter symbol, name, FIGI, CIK…"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Filter constituents"
+            />
+            <span id="filter-count" class="filter-count">0 / 0</span>
+            <button
+              type="button"
+              id="btn-clear-filter"
+              class="btn btn-ghost btn-xs hidden"
+              title="Clear filter"
+              aria-label="Clear filter"
+            >
+              &times;
+            </button>
+          </div>
+
+          <div class="export-actions">
+            <button
+              type="button"
+              id="btn-copy-tsv"
+              class="btn"
+              title="Copy exact canonical TSV to clipboard"
+            >
+              Copy TSV
+            </button>
+            <a
+              id="btn-download-tsv"
+              class="btn btn-primary"
+              href="#"
+              download
+              title="Download canonical TSV file"
+            >
+              Download TSV
+            </a>
           </div>
 
           <button
@@ -51,112 +84,9 @@
         </div>
       </header>
 
-      <nav
-        id="mobile-universe-tabs"
-        class="mobile-universe-tabs"
-        aria-label="Defined universes"
-      ></nav>
-
-      <main class="workspace-grid">
-        <aside class="sidebar-panel" aria-label="Defined universes">
-          <div class="sidebar-header">
-            <span class="panel-title">DEFINED UNIVERSES</span>
-            <span id="universe-count-badge" class="count-badge">0</span>
-          </div>
-          <div id="universe-list" class="universe-list"></div>
-          <div class="sidebar-footer">
-            <span id="manifest-built-at" class="muted-mono">Manifest: —</span>
-          </div>
-        </aside>
-
+      <main class="workspace-main">
         <section class="table-panel" aria-label="Universe constituents">
-          <div class="controls-header">
-            <div class="controls-top-row">
-              <div class="universe-heading-group">
-                <h1 id="active-universe-title" class="universe-title">—</h1>
-                <span id="active-coverage-pill" class="coverage-pill">—</span>
-              </div>
-              <p id="active-universe-desc" class="universe-desc"></p>
-            </div>
-
-            <div class="controls-bar">
-              <div class="date-control-group">
-                <label for="date-input" class="control-label">AS OF</label>
-                <div class="date-stepper">
-                  <button
-                    type="button"
-                    id="btn-prev-day"
-                    class="btn btn-xs"
-                    title="Previous calendar day"
-                    aria-label="Previous day"
-                  >
-                    &#9664;
-                  </button>
-                  <input type="date" id="date-input" class="date-input" aria-label="As-of date" />
-                  <button
-                    type="button"
-                    id="btn-next-day"
-                    class="btn btn-xs"
-                    title="Next calendar day"
-                    aria-label="Next day"
-                  >
-                    &#9654;
-                  </button>
-                </div>
-                <div class="quick-dates">
-                  <button type="button" id="btn-date-start" class="btn btn-xs">Start</button>
-                  <button type="button" id="btn-date-2020" class="btn btn-xs">2020-01-01</button>
-                  <button type="button" id="btn-date-latest" class="btn btn-xs">Latest</button>
-                </div>
-              </div>
-
-              <div class="filter-export-group">
-                <div class="filter-wrap">
-                  <input
-                    type="text"
-                    id="filter-input"
-                    class="filter-input"
-                    placeholder="Filter symbol, name, FIGI, CIK…"
-                    autocomplete="off"
-                    spellcheck="false"
-                    aria-label="Filter constituents"
-                  />
-                  <span id="filter-count" class="filter-count">0 / 0</span>
-                  <button
-                    type="button"
-                    id="btn-clear-filter"
-                    class="btn btn-ghost btn-xs hidden"
-                    title="Clear filter"
-                    aria-label="Clear filter"
-                  >
-                    &times;
-                  </button>
-                </div>
-
-                <div class="export-actions">
-                  <button
-                    type="button"
-                    id="btn-copy-tsv"
-                    class="btn"
-                    title="Copy exact canonical TSV to clipboard"
-                  >
-                    Copy TSV
-                  </button>
-                  <a
-                    id="btn-download-tsv"
-                    class="btn btn-primary"
-                    href="#"
-                    download
-                    title="Download canonical TSV file"
-                  >
-                    Download TSV
-                  </a>
-                </div>
-              </div>
-            </div>
-
-            <div id="error-banner" class="alert-banner hidden" role="alert"></div>
-          </div>
+          <div id="error-banner" class="alert-banner hidden" role="alert"></div>
 
           <div id="table-scroll" class="table-scroll">
             <table class="data-table">
@@ -194,7 +124,7 @@
           </div>
 
           <footer class="table-footer">
-            <span id="footer-status">Click any row to inspect membership history.</span>
+            <span id="footer-status">Loading universes…</span>
             <span class="footer-right">Half-open [valid_from, valid_to) &middot; ZSTD Parquet</span>
           </footer>
         </section>

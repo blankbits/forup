@@ -344,6 +344,7 @@ def build_refdata(
         universe_stats[universe_id] = stats
         cov_payload = json.loads((seed_dir / "coverage.json").read_text(encoding="utf-8"))
         universe_manifests[universe_id] = {
+            "name": str(cov_payload.get("name") or universe_id),
             "coverage_start": stats.coverage_start,
             "coverage_end": stats.coverage_end,
             "row_count": stats.row_count,

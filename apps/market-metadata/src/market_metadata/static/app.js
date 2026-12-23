@@ -1,6 +1,5 @@
 const state = {
   universes: [],
-  builtAtUtc: null,
   activeUniverseId: null,
   asOfDate: '',
   rows: [],
@@ -14,24 +13,8 @@ const state = {
 };
 
 const el = {
-  metaPill: document.getElementById('meta-pill'),
-  statRows: document.getElementById('stat-rows'),
-  statFigi: document.getElementById('stat-figi'),
-  statCik: document.getElementById('stat-cik'),
-  statQuery: document.getElementById('stat-query'),
-  universeCountBadge: document.getElementById('universe-count-badge'),
-  universeList: document.getElementById('universe-list'),
-  mobileTabs: document.getElementById('mobile-universe-tabs'),
-  manifestBuiltAt: document.getElementById('manifest-built-at'),
-  activeTitle: document.getElementById('active-universe-title'),
-  activeCoveragePill: document.getElementById('active-coverage-pill'),
-  activeDesc: document.getElementById('active-universe-desc'),
+  universeSelect: document.getElementById('universe-select'),
   dateInput: document.getElementById('date-input'),
-  btnPrevDay: document.getElementById('btn-prev-day'),
-  btnNextDay: document.getElementById('btn-next-day'),
-  btnDateStart: document.getElementById('btn-date-start'),
-  btnDate2020: document.getElementById('btn-date-2020'),
-  btnDateLatest: document.getElementById('btn-date-latest'),
   filterInput: document.getElementById('filter-input'),
   filterCount: document.getElementById('filter-count'),
   btnClearFilter: document.getElementById('btn-clear-filter'),
@@ -61,10 +44,6 @@ function createEl(tag, className, text) {
   return node;
 }
 
-function getActiveUniverse() {
-  return state.universes.find((u) => u.universe_id === state.activeUniverseId) || null;
-}
-
 function syncUrlParams() {
   if (!state.activeUniverseId) return;
   const params = new URLSearchParams(window.location.search);
@@ -76,12 +55,6 @@ function syncUrlParams() {
   }
   const next = `${window.location.pathname}?${params.toString()}`;
   window.history.replaceState(null, '', next);
-}
-
-function addDaysIso(isoDate, deltaDays) {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const utc = new Date(Date.UTC(y, m - 1, d + deltaDays));
-  return utc.toISOString().slice(0, 10);
 }
 
 function clampDate(isoDate, start, end) {
@@ -114,83 +87,19 @@ function updateExportLink() {
   );
 }
 
-function updateQuickDateButtons() {
-  const uni = getActiveUniverse();
-  if (!uni) return;
-
-  const has2020 = uni.coverage_start <= '2020-01-01' && '2020-01-01' <= uni.coverage_end;
-  el.btnDate2020.classList.toggle('hidden', !has2020);
-  el.btnDateStart.classList.toggle('btn-active-date', state.asOfDate === uni.coverage_start);
-  el.btnDate2020.classList.toggle('btn-active-date', state.asOfDate === '2020-01-01');
-  el.btnDateLatest.classList.toggle('btn-active-date', state.asOfDate === uni.coverage_end);
-  el.btnPrevDay.disabled = !state.asOfDate || state.asOfDate <= uni.coverage_start;
-  el.btnNextDay.disabled = !state.asOfDate || state.asOfDate >= uni.coverage_end;
-}
-
-function renderUniverseSelectors() {
-  el.universeCountBadge.textContent = String(state.universes.length);
-  el.universeList.replaceChildren();
-  el.mobileTabs.replaceChildren();
-
+function populateUniverseSelect() {
+  el.universeSelect.replaceChildren();
   for (const uni of state.universes) {
-    const isActive = uni.universe_id === state.activeUniverseId;
-    const figiPct =
-      uni.figi_total_rows > 0
-        ? `${((100 * uni.figi_resolved_rows) / uni.figi_total_rows).toFixed(1)}%`
-        : '—';
-
-    const card = createEl('button', `universe-card${isActive ? ' active' : ''}`);
-    card.type = 'button';
-    card.addEventListener('click', () => selectUniverse(uni.universe_id));
-
-    const top = createEl('div', 'universe-card-top');
-    const idWrap = createEl('div', 'universe-card-id-wrap');
-    idWrap.append(createEl('span', 'status-dot'), createEl('span', 'universe-card-id', uni.universe_id));
-    top.append(idWrap, createEl('span', 'status-pill', `${uni.active_count} active`));
-    card.append(top);
-
-    if (uni.description) {
-      card.append(createEl('div', 'universe-card-desc', uni.description));
-    }
-
-    const grid = createEl('div', 'universe-card-grid');
-
-    const covMetric = createEl('div', 'card-metric span-2');
-    covMetric.append(
-      createEl('span', 'card-metric-label', 'COVERAGE'),
-      createEl('span', 'card-metric-val', `${uni.coverage_start} .. ${uni.coverage_end}`)
-    );
-
-    const ivMetric = createEl('div', 'card-metric');
-    ivMetric.append(
-      createEl('span', 'card-metric-label', 'INTERVALS'),
-      createEl('span', 'card-metric-val', uni.row_count.toLocaleString())
-    );
-
-    const symMetric = createEl('div', 'card-metric');
-    symMetric.append(
-      createEl('span', 'card-metric-label', 'SYMBOLS'),
-      createEl('span', 'card-metric-val', uni.distinct_symbols.toLocaleString())
-    );
-
-    const figiMetric = createEl('div', 'card-metric span-2');
-    figiMetric.append(
-      createEl('span', 'card-metric-label', 'FIGI COVERAGE'),
-      createEl(
-        'span',
-        'card-metric-val',
-        `${uni.figi_resolved_rows.toLocaleString()} / ${uni.figi_total_rows.toLocaleString()} (${figiPct})`
-      )
-    );
-
-    grid.append(covMetric, ivMetric, symMetric, figiMetric);
-    card.append(grid);
-    el.universeList.append(card);
-
-    const pill = createEl('button', `mobile-tab-pill${isActive ? ' active' : ''}`, uni.universe_id);
-    pill.type = 'button';
-    pill.addEventListener('click', () => selectUniverse(uni.universe_id));
-    el.mobileTabs.append(pill);
+    const label =
+      uni.name && uni.name !== uni.universe_id
+        ? `${uni.universe_id} — ${uni.name}`
+        : uni.universe_id;
+    const opt = createEl('option', '', label);
+    opt.value = uni.universe_id;
+    el.universeSelect.append(opt);
+  }
+  if (state.activeUniverseId) {
+    el.universeSelect.value = state.activeUniverseId;
   }
 }
 
@@ -323,23 +232,13 @@ async function loadMembers(universeId, asOfDate) {
     el.dateInput.value = state.asOfDate;
     el.dateInput.min = state.coverageStart;
     el.dateInput.max = state.coverageEnd;
-    el.metaPill.textContent = `${universeId} · ${state.asOfDate}`;
 
-    const figiPct = data.count > 0 ? Math.round((100 * data.figi_count) / data.count) : 0;
-    const cikPct = data.count > 0 ? Math.round((100 * data.cik_count) / data.count) : 0;
-    el.statRows.textContent = String(data.count);
-    el.statFigi.textContent = `${data.figi_count}/${data.count}`;
-    el.statFigi.className = `telemetry-val telemetry-val-figi ${figiPct === 100 ? 'good' : 'warn'}`;
-    el.statCik.textContent = `${data.cik_count}/${data.count}`;
-    el.statCik.className = `telemetry-val telemetry-val-cik ${cikPct === 100 ? 'good' : ''}`;
-    el.statQuery.textContent = `${Number(data.query_ms).toFixed(1)}ms`;
-    el.statQuery.className = `telemetry-val telemetry-val-query ${data.query_ms < 100 ? 'good' : 'warn'}`;
-
-    updateQuickDateButtons();
     updateExportLink();
     syncUrlParams();
     renderTable();
-    el.footerStatus.textContent = `${data.count} constituents in ${universeId} on ${state.asOfDate}. Click any row for membership history.`;
+    el.footerStatus.textContent =
+      `${data.universe_id} · ${data.count} constituents as of ${data.as_of_date} · ` +
+      `Coverage ${data.coverage_start} .. ${data.coverage_end} · Click any row for history`;
   } catch (err) {
     if (err.name === 'AbortError') return;
     showError(`Network error loading constituents: ${err.message}`);
@@ -360,15 +259,11 @@ function selectUniverse(universeId, requestedDate) {
     : uni.coverage_end;
   state.asOfDate = targetDate;
 
-  el.activeTitle.textContent = uni.universe_id;
-  el.activeCoveragePill.textContent = `${uni.coverage_start} .. ${uni.coverage_end}`;
-  el.activeDesc.textContent = uni.description || '';
+  el.universeSelect.value = uni.universe_id;
   el.dateInput.min = uni.coverage_start;
   el.dateInput.max = uni.coverage_end;
   el.dateInput.value = targetDate;
 
-  renderUniverseSelectors();
-  updateQuickDateButtons();
   updateExportLink();
   loadMembers(uni.universe_id, targetDate);
 }
@@ -494,38 +389,14 @@ async function copyTsvToClipboard() {
 }
 
 function bindEvents() {
+  el.universeSelect.addEventListener('change', () => {
+    if (!el.universeSelect.value) return;
+    selectUniverse(el.universeSelect.value);
+  });
+
   el.dateInput.addEventListener('change', () => {
     if (!state.activeUniverseId || !el.dateInput.value) return;
     loadMembers(state.activeUniverseId, el.dateInput.value);
-  });
-
-  el.btnPrevDay.addEventListener('click', () => {
-    const uni = getActiveUniverse();
-    if (!uni || !state.asOfDate) return;
-    const prev = clampDate(addDaysIso(state.asOfDate, -1), uni.coverage_start, uni.coverage_end);
-    if (prev !== state.asOfDate) loadMembers(uni.universe_id, prev);
-  });
-
-  el.btnNextDay.addEventListener('click', () => {
-    const uni = getActiveUniverse();
-    if (!uni || !state.asOfDate) return;
-    const next = clampDate(addDaysIso(state.asOfDate, 1), uni.coverage_start, uni.coverage_end);
-    if (next !== state.asOfDate) loadMembers(uni.universe_id, next);
-  });
-
-  el.btnDateStart.addEventListener('click', () => {
-    const uni = getActiveUniverse();
-    if (uni) loadMembers(uni.universe_id, uni.coverage_start);
-  });
-
-  el.btnDate2020.addEventListener('click', () => {
-    const uni = getActiveUniverse();
-    if (uni) loadMembers(uni.universe_id, '2020-01-01');
-  });
-
-  el.btnDateLatest.addEventListener('click', () => {
-    const uni = getActiveUniverse();
-    if (uni) loadMembers(uni.universe_id, uni.coverage_end);
   });
 
   el.filterInput.addEventListener('input', () => {
@@ -584,16 +455,9 @@ async function init() {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
 
     state.universes = data.universes || [];
-    state.builtAtUtc = data.built_at_utc || null;
-
-    if (state.builtAtUtc) {
-      const compact = String(state.builtAtUtc).replace('T', ' ').slice(0, 19);
-      el.manifestBuiltAt.textContent = `Built ${compact} UTC`;
-    }
-
     if (state.universes.length === 0) {
       showError('No universes are defined in _meta/manifest.json.');
-      el.metaPill.textContent = 'No universes';
+      el.footerStatus.textContent = 'No universes available.';
       return;
     }
 
@@ -603,10 +467,11 @@ async function init() {
     const initial =
       state.universes.find((u) => u.universe_id === reqUid) || state.universes[0];
 
+    populateUniverseSelect();
     selectUniverse(initial.universe_id, reqDate || initial.coverage_end);
   } catch (err) {
     showError(`Failed to load universes: ${err.message}`);
-    el.metaPill.textContent = 'Error';
+    el.footerStatus.textContent = 'Failed to load universes.';
   }
 }
 
