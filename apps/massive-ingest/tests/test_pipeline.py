@@ -1,4 +1,4 @@
-"""End-to-end tests for daily sync, restatement re-ingestion, and research queries."""
+"""End-to-end tests for daily sync, universe-filtered sharded backfill, workers, and CLI."""
 
 from __future__ import annotations
 
@@ -6,11 +6,23 @@ import datetime as dt
 import gzip
 from pathlib import Path
 
-from massive_ingest.config import ParquetConfig, PipelineConfig, StorageConfig, SyncConfig
+import duckdb
+
+from massive_ingest.cli import build_parser
+from massive_ingest.config import (
+    ParquetConfig,
+    PipelineConfig,
+    StorageConfig,
+    SyncConfig,
+    UniverseConfig,
+)
 from massive_ingest.massive_s3 import RemoteFlatFile, iter_year_months, parse_date_from_key
 from massive_ingest.pipeline import IngestionPipeline, bronze_relative_path, silver_relative_path
 from massive_ingest.query import asof_join_trades_to_quotes, connect_research, query_ticker_ticks
 from massive_ingest.storage import LocalStorage
+from massive_ingest.universe import UniverseCatalog
+
+from .test_universe import write_test_refdata
 
 
 class FakeMassiveSource:
@@ -105,6 +117,7 @@ def test_daily_sync_idempotency_restatement_and_asof_query(tmp_path: Path) -> No
     storage = LocalStorage(tmp_path / "lake")
     config = PipelineConfig(
         storage=StorageConfig(root_uri=storage.root_uri, keep_bronze=True),
+        universe=UniverseConfig(names=[]),
         sync=SyncConfig(lookback_days=7, datasets=[trades_ds, quotes_ds], max_retries=2),
         parquet=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=2),
     )
@@ -170,11 +183,162 @@ def test_daily_sync_idempotency_restatement_and_asof_query(tmp_path: Path) -> No
 
         joined = asof_join_trades_to_quotes(con, storage.root_uri, "AAPL", d1).fetchall()
         assert len(joined) == 2
-        # Columns: ticker, sip_ts, part_ts, price, size, exchange, conditions,
-        #          quote_sip_ts, bid_price, bid_size, ask_price, ask_size, mid_price
         assert joined[0][3] == 250.55
         assert joined[0][8] == 250.40
         assert joined[0][10] == 250.60
         assert joined[0][12] == 250.50
     finally:
         con.close()
+
+
+def test_point_in_time_multi_index_sharded_backfill_and_workers(tmp_path: Path) -> None:
+    refdata_dir = write_test_refdata(tmp_path / "refdata")
+    catalog = UniverseCatalog.load(refdata_dir)
+    day_ds = "us_stocks_sip/day_aggs_v1"
+    min_ds = "us_stocks_sip/minute_aggs_v1"
+
+    d1 = dt.date(2026, 12, 18)  # SP500={AAPL, OLD}, NDX={AAPL, QQQX}
+    d2 = dt.date(2026, 12, 21)  # SP500={AAPL, NEW}, NDX={AAPL, QQQX}
+
+    source = FakeMassiveSource()
+    csv_body = (
+        "ticker,volume,open,close,high,low,window_start,transactions\n"
+        "AAPL,1000,250.0,251.0,252.0,249.0,1766068200000000000,50\n"
+        "OLD,500,50.0,51.0,52.0,49.0,1766068200000000000,10\n"
+        "NEW,600,60.0,61.0,62.0,59.0,1766068200000000000,12\n"
+        "QQQX,700,70.0,71.0,72.0,69.0,1766068200000000000,15\n"
+        "JUNK,900,1.0,1.1,1.2,0.9,1766068200000000000,20\n"
+    )
+    for ds in (day_ds, min_ds):
+        for d in (d1, d2):
+            source.put_csv(ds, d, csv_body, etag=f"{ds}-{d}-v1")
+
+    storage = LocalStorage(tmp_path / "lake")
+    config = PipelineConfig(
+        storage=StorageConfig(root_uri=storage.root_uri, keep_bronze=False),
+        universe=UniverseConfig(refdata_uri=str(refdata_dir), names=["SP500"]),
+        sync=SyncConfig(datasets=[day_ds, min_ds], workers=2),
+        parquet=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=4),
+    )
+    pipeline = IngestionPipeline(
+        config=config,
+        source=source,
+        storage=storage,
+        universe_catalog=catalog,
+    )
+
+    # Dry-run checks the simultaneous shard plan seen by Cloud Run tasks starting together.
+    dry_plans = [
+        pipeline.sync_range(
+            d1,
+            d2,
+            universes=["SP500", "NDX"],
+            shard_index=idx,
+            shard_count=3,
+            dry_run=True,
+        )
+        for idx in range(3)
+    ]
+    assert [s.pending_total for s in dry_plans] == [4, 4, 4]
+    assert [s.shard_planned for s in dry_plans] == [2, 1, 1]
+
+    # Run all 3 shards concurrently against a shared StorageBackend (zero receipt clobbering).
+    # Use a barrier so all 3 shards complete planning before any shard writes receipts.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(3)
+
+    class _BarrierStorage(LocalStorage):
+        def list_metadata(self, relative_prefix: str) -> dict[str, dict[str, str]]:
+            res = super().list_metadata(relative_prefix)
+            if relative_prefix.endswith("/days/") and "minute_aggs_v1" in relative_prefix:
+                barrier.wait(timeout=10)
+            return res
+
+    barrier_storage = _BarrierStorage(tmp_path / "lake")
+    barrier_pipeline = IngestionPipeline(
+        config=config,
+        source=source,
+        storage=barrier_storage,
+        universe_catalog=catalog,
+    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        summaries = list(
+            pool.map(
+                lambda idx: barrier_pipeline.sync_range(
+                    d1,
+                    d2,
+                    universes=["SP500", "NDX"],
+                    shard_index=idx,
+                    shard_count=3,
+                    workers=2,
+                ),
+                range(3),
+            )
+        )
+    assert [s.shard_planned for s in summaries] == [2, 1, 1]
+    assert sum(s.ingested for s in summaries) == 4
+    assert sum(s.failed for s in summaries) == 0
+
+    # No Bronze raw .csv.gz files uploaded when keep_bronze=False.
+    assert not storage.exists(bronze_relative_path(day_ds, d1))
+
+    # Verify point-in-time constituent filtering inside Silver Parquet.
+    con = duckdb.connect(":memory:")
+    try:
+        p1 = storage.uri_for(silver_relative_path(day_ds, d1))
+        p2 = storage.uri_for(silver_relative_path(day_ds, d2))
+        d1_tickers = [
+            row[0] for row in con.execute(f"SELECT ticker FROM read_parquet('{p1}')").fetchall()
+        ]
+        d2_tickers = [
+            row[0] for row in con.execute(f"SELECT ticker FROM read_parquet('{p2}')").fetchall()
+        ]
+        assert d1_tickers == ["AAPL", "OLD", "QQQX"]
+        assert d2_tickers == ["AAPL", "NEW", "QQQX"]
+    finally:
+        con.close()
+
+    # Re-running the same range is fully idempotent across all 4 items.
+    rerun = pipeline.sync_range(d1, d2, universes=["SP500", "NDX"])
+    assert rerun.discovered == 4
+    assert rerun.pending_total == 0
+    assert rerun.ingested == 0
+    assert rerun.skipped == 4
+
+
+def test_cli_accepts_config_after_subcommand_and_backfill_flags() -> None:
+    parser = build_parser()
+
+    sync_args = parser.parse_args(["sync", "--config", "/app/config/pipeline.yaml"])
+    assert sync_args.command == "sync"
+    assert sync_args.config == Path("/app/config/pipeline.yaml")
+
+    bf_args = parser.parse_args(
+        [
+            "backfill",
+            "--start",
+            "2020-01-01",
+            "--end",
+            "2026-12-22",
+            "--universes",
+            "SP500",
+            "NDX",
+            "--shard-index",
+            "2",
+            "--shard-count",
+            "8",
+            "--workers",
+            "3",
+            "--no-carry-forward",
+        ]
+    )
+    assert bf_args.command == "backfill"
+    assert bf_args.start == dt.date(2020, 1, 1)
+    assert bf_args.end == dt.date(2026, 12, 22)
+    assert bf_args.universes == ["SP500", "NDX"]
+    assert bf_args.shard_index == 2
+    assert bf_args.shard_count == 8
+    assert bf_args.workers == 3
+    assert bf_args.no_carry_forward is True

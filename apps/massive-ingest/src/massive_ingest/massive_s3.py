@@ -10,19 +10,29 @@ only trading days actually published by Massive appear in the prefix listing.
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import os
 import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlparse
 
 import boto3
+from boto3.s3.transfer import TransferConfig
 from botocore.config import Config as BotoConfig
 
 from massive_ingest.config import MassiveConfig
 
 _FILENAME_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\.csv\.gz$")
+_HEADER_RANGE_BYTES = 65_536
+_TRANSFER_CONFIG = TransferConfig(
+    multipart_threshold=16 * 1024 * 1024,
+    multipart_chunksize=16 * 1024 * 1024,
+    max_concurrency=8,
+)
 
 
 @dataclass(frozen=True)
@@ -35,6 +45,18 @@ class RemoteFlatFile:
     etag: str
     size_bytes: int
     last_modified: str
+
+
+@dataclass(frozen=True)
+class DuckDBS3Credentials:
+    """Connection settings for streaming Massive S3 objects directly from DuckDB `httpfs`."""
+
+    endpoint_host: str
+    bucket: str
+    region: str
+    key_id: str
+    secret_key: str
+    use_ssl: bool
 
 
 class MassiveSource(Protocol):
@@ -94,7 +116,11 @@ class MassiveS3Client:
                 "MASSIVE_S3_SECRET_ACCESS_KEY in your environment."
             )
 
+        self._endpoint_url = config.endpoint_url
         self._bucket = config.bucket
+        self._region = config.region
+        self._key_id = key_id
+        self._secret_key = secret_key
         self._client = boto3.client(
             "s3",
             endpoint_url=config.endpoint_url,
@@ -104,9 +130,41 @@ class MassiveS3Client:
             config=BotoConfig(
                 signature_version="s3v4",
                 s3={"addressing_style": "path"},
+                max_pool_connections=32,
                 retries={"max_attempts": 5, "mode": "standard"},
             ),
         )
+
+    def s3_credentials_for_duckdb(self) -> DuckDBS3Credentials:
+        """Return endpoint/auth tuple for DuckDB `httpfs` streaming."""
+        parsed = urlparse(self._endpoint_url)
+        endpoint_host = parsed.netloc or parsed.path
+        use_ssl = parsed.scheme.lower() != "http"
+        return DuckDBS3Credentials(
+            endpoint_host=endpoint_host,
+            bucket=self._bucket,
+            region=self._region,
+            key_id=self._key_id,
+            secret_key=self._secret_key,
+            use_ssl=use_ssl,
+        )
+
+    def read_gzip_header(self, key: str) -> list[str]:
+        """Read only the CSV header line from a remote `.csv.gz` using a byte-range GET."""
+        resp = self._client.get_object(
+            Bucket=self._bucket,
+            Key=key,
+            Range=f"bytes=0-{_HEADER_RANGE_BYTES - 1}",
+        )
+        compressed_chunk = resp["Body"].read()
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw_text = decompressor.decompress(compressed_chunk).decode("utf-8", errors="replace")
+        first_line = raw_text.splitlines()[0] if raw_text else ""
+        if not first_line:
+            return []
+        reader = csv.reader([first_line])
+        header = next(reader, [])
+        return [col.strip() for col in header if col.strip()]
 
     def list_files(
         self,
@@ -150,6 +208,11 @@ class MassiveS3Client:
         return discovered
 
     def download_file(self, key: str, destination: Path) -> None:
-        """Stream-download an object from Massive S3 to `destination`."""
+        """Stream-download an object from Massive S3 using multipart transfers."""
         destination.parent.mkdir(parents=True, exist_ok=True)
-        self._client.download_file(self._bucket, key, str(destination))
+        self._client.download_file(
+            self._bucket,
+            key,
+            str(destination),
+            Config=_TRANSFER_CONFIG,
+        )

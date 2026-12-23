@@ -1,9 +1,9 @@
 """Storage backends supporting both local filesystem and Google Cloud Storage (GCS).
 
 All pipeline paths are expressed relative to a configured `root_uri`:
-- Bronze raw archive:  bronze/{dataset}/{YYYY}/{MM}/{YYYY-MM-DD}.csv.gz
-- Silver Parquet:      silver/{dataset}/year={YYYY}/month={MM}/date={YYYY-MM-DD}/data.parquet
-- Dataset manifest:    _meta/{dataset}/manifest.json
+- Bronze (opt-in):  bronze/{dataset}/{YYYY}/{MM}/{YYYY-MM-DD}.csv.gz
+- Silver Parquet:   silver/{dataset}/year={YYYY}/month={MM}/date={YYYY-MM-DD}/data.parquet
+- Per-day receipt:  _meta/{dataset}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json
 """
 
 from __future__ import annotations
@@ -12,6 +12,9 @@ import os
 import shutil
 from pathlib import Path
 from typing import Protocol
+
+GCS_UPLOAD_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
+GCS_UPLOAD_TIMEOUT_SECONDS = 600
 
 
 class StorageBackend(Protocol):
@@ -24,11 +27,25 @@ class StorageBackend(Protocol):
 
     def exists(self, relative_path: str) -> bool: ...
 
-    def upload_file(self, local_path: Path, relative_path: str) -> str: ...
+    def download_file(self, relative_path: str, local_path: Path) -> Path: ...
+
+    def upload_file(
+        self,
+        local_path: Path,
+        relative_path: str,
+        metadata: dict[str, str] | None = None,
+    ) -> str: ...
 
     def read_text(self, relative_path: str) -> str | None: ...
 
-    def write_text(self, relative_path: str, content: str) -> str: ...
+    def write_text(
+        self,
+        relative_path: str,
+        content: str,
+        metadata: dict[str, str] | None = None,
+    ) -> str: ...
+
+    def list_metadata(self, relative_prefix: str) -> dict[str, dict[str, str]]: ...
 
 
 class LocalStorage:
@@ -52,7 +69,21 @@ class LocalStorage:
     def exists(self, relative_path: str) -> bool:
         return self._resolve(relative_path).is_file()
 
-    def upload_file(self, local_path: Path, relative_path: str) -> str:
+    def download_file(self, relative_path: str, local_path: Path) -> Path:
+        src = self._resolve(relative_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Object not found: {src}")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, local_path)
+        return local_path
+
+    def upload_file(
+        self,
+        local_path: Path,
+        relative_path: str,
+        metadata: dict[str, str] | None = None,
+    ) -> str:
+        del metadata  # Local filesystem has no portable blob metadata store.
         dest = self._resolve(relative_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
@@ -70,7 +101,13 @@ class LocalStorage:
             return None
         return target.read_text(encoding="utf-8")
 
-    def write_text(self, relative_path: str, content: str) -> str:
+    def write_text(
+        self,
+        relative_path: str,
+        content: str,
+        metadata: dict[str, str] | None = None,
+    ) -> str:
+        del metadata
         dest = self._resolve(relative_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
@@ -81,6 +118,20 @@ class LocalStorage:
             if tmp.exists():
                 tmp.unlink()
         return str(dest)
+
+    def list_metadata(self, relative_prefix: str) -> dict[str, dict[str, str]]:
+        target = self._resolve(relative_prefix)
+        if not target.exists():
+            return {}
+        results: dict[str, dict[str, str]] = {}
+        if target.is_file():
+            rel = target.relative_to(self._root).as_posix()
+            results[rel] = {}
+            return results
+        for path in sorted(p for p in target.rglob("*") if p.is_file()):
+            rel = path.relative_to(self._root).as_posix()
+            results[rel] = {}
+        return results
 
 
 class GCSStorage:
@@ -118,15 +169,38 @@ class GCSStorage:
         clean = relative_path.lstrip("/")
         return f"{self._prefix}/{clean}" if self._prefix else clean
 
+    def _strip_prefix(self, blob_name: str) -> str:
+        if self._prefix:
+            prefix = f"{self._prefix}/"
+            if blob_name.startswith(prefix):
+                return blob_name[len(prefix) :]
+        return blob_name
+
     def uri_for(self, relative_path: str) -> str:
         return f"gs://{self._bucket_name}/{self._blob_name(relative_path)}"
 
     def exists(self, relative_path: str) -> bool:
         return bool(self._bucket.blob(self._blob_name(relative_path)).exists())
 
-    def upload_file(self, local_path: Path, relative_path: str) -> str:
+    def download_file(self, relative_path: str, local_path: Path) -> Path:
         blob = self._bucket.blob(self._blob_name(relative_path))
-        blob.upload_from_filename(str(local_path))
+        if not blob.exists():
+            raise FileNotFoundError(f"GCS object not found: {self.uri_for(relative_path)}")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        blob.download_to_filename(str(local_path))
+        return local_path
+
+    def upload_file(
+        self,
+        local_path: Path,
+        relative_path: str,
+        metadata: dict[str, str] | None = None,
+    ) -> str:
+        blob = self._bucket.blob(self._blob_name(relative_path))
+        blob.chunk_size = GCS_UPLOAD_CHUNK_SIZE
+        if metadata is not None:
+            blob.metadata = metadata
+        blob.upload_from_filename(str(local_path), timeout=GCS_UPLOAD_TIMEOUT_SECONDS)
         return self.uri_for(relative_path)
 
     def read_text(self, relative_path: str) -> str | None:
@@ -135,10 +209,27 @@ class GCSStorage:
             return None
         return str(blob.download_as_text(encoding="utf-8"))
 
-    def write_text(self, relative_path: str, content: str) -> str:
+    def write_text(
+        self,
+        relative_path: str,
+        content: str,
+        metadata: dict[str, str] | None = None,
+    ) -> str:
         blob = self._bucket.blob(self._blob_name(relative_path))
+        if metadata is not None:
+            blob.metadata = metadata
         blob.upload_from_string(content, content_type="application/json")
         return self.uri_for(relative_path)
+
+    def list_metadata(self, relative_prefix: str) -> dict[str, dict[str, str]]:
+        prefix = self._blob_name(relative_prefix)
+        results: dict[str, dict[str, str]] = {}
+        for blob in self._client.list_blobs(self._bucket_name, prefix=prefix):
+            if blob.name.endswith("/"):
+                continue
+            rel = self._strip_prefix(blob.name)
+            results[rel] = {str(k): str(v) for k, v in (blob.metadata or {}).items()}
+        return dict(sorted(results.items()))
 
 
 def create_storage_backend(root_uri: str) -> StorageBackend:

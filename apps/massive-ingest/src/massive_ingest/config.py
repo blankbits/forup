@@ -9,6 +9,9 @@ from typing import Any
 
 import yaml
 
+DEFAULT_STREAM_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+VALID_S3_READ_MODES = frozenset({"auto", "download", "stream"})
+
 
 @dataclass(frozen=True)
 class MassiveConfig:
@@ -20,8 +23,15 @@ class MassiveConfig:
 @dataclass(frozen=True)
 class StorageConfig:
     root_uri: str = "./data"
-    keep_bronze: bool = True
+    keep_bronze: bool = False
     scratch_dir: str | None = None
+
+
+@dataclass(frozen=True)
+class UniverseConfig:
+    refdata_uri: str | None = None
+    names: list[str] = field(default_factory=lambda: ["SP500"])
+    carry_forward_latest: bool = True
 
 
 @dataclass(frozen=True)
@@ -36,6 +46,9 @@ class SyncConfig:
     )
     max_retries: int = 3
     retry_backoff_seconds: float = 5.0
+    workers: int = 1
+    s3_read_mode: str = "auto"
+    stream_threshold_bytes: int = DEFAULT_STREAM_THRESHOLD_BYTES
 
 
 @dataclass(frozen=True)
@@ -51,12 +64,36 @@ class ParquetConfig:
 class PipelineConfig:
     massive: MassiveConfig = field(default_factory=MassiveConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
+    universe: UniverseConfig = field(default_factory=UniverseConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     parquet: ParquetConfig = field(default_factory=ParquetConfig)
 
 
 def _parse_bool(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _parse_universes_env(raw_value: str) -> list[str]:
+    items = [item.strip() for item in raw_value.split(",") if item.strip()]
+    if not items:
+        return []
+    if len(items) == 1 and items[0].lower() in {"all", "none"}:
+        return []
+    return items
+
+
+def resolve_refdata_uri(storage_root_uri: str, configured_refdata_uri: str | None) -> str:
+    """Resolve market-metadata refdata root URI from config/env or storage root convention."""
+    if configured_refdata_uri and configured_refdata_uri.strip():
+        return configured_refdata_uri.strip().rstrip("/")
+    env_uri = os.getenv("FORUP_REFDATA_URI", "").strip()
+    if env_uri:
+        return env_uri.rstrip("/")
+    trimmed = storage_root_uri.rstrip("/")
+    if trimmed.endswith("/massive"):
+        parent = trimmed[: -len("/massive")].rstrip("/")
+        return f"{parent}/refdata"
+    return f"{trimmed}/refdata"
 
 
 def load_config(config_path: str | Path | None = None) -> PipelineConfig:
@@ -71,6 +108,7 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
 
     massive_raw = raw.get("massive", {}) or {}
     storage_raw = raw.get("storage", {}) or {}
+    universe_raw = raw.get("universe", {}) or {}
     sync_raw = raw.get("sync", {}) or {}
     parquet_raw = raw.get("parquet", {}) or {}
 
@@ -102,12 +140,59 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         scratch_dir=os.getenv("FORUP_SCRATCH_DIR", storage_raw.get("scratch_dir")),
     )
 
+    refdata_env = os.getenv("FORUP_REFDATA_URI")
+    refdata_uri = (
+        refdata_env.strip() or None
+        if refdata_env is not None
+        else universe_raw.get("refdata_uri", UniverseConfig.refdata_uri)
+    )
+    universes_env = os.getenv("FORUP_UNIVERSES")
+    if universes_env is not None:
+        universe_names = _parse_universes_env(universes_env)
+    else:
+        raw_names = universe_raw.get("names", UniverseConfig().names)
+        if isinstance(raw_names, str):
+            universe_names = _parse_universes_env(raw_names)
+        elif raw_names is None:
+            universe_names = []
+        else:
+            universe_names = [str(item).strip() for item in raw_names if str(item).strip()]
+            if len(universe_names) == 1 and universe_names[0].lower() in {"all", "none"}:
+                universe_names = []
+
+    carry_forward_default = bool(
+        universe_raw.get("carry_forward_latest", UniverseConfig.carry_forward_latest)
+    )
+    carry_forward_env = os.getenv("FORUP_CARRY_FORWARD_LATEST")
+    universe = UniverseConfig(
+        refdata_uri=refdata_uri,
+        names=universe_names,
+        carry_forward_latest=_parse_bool(carry_forward_env)
+        if carry_forward_env is not None
+        else carry_forward_default,
+    )
+
     datasets_env = os.getenv("FORUP_DATASETS")
     datasets = (
         [d.strip() for d in datasets_env.split(",") if d.strip()]
         if datasets_env
         else list(sync_raw.get("datasets", SyncConfig().datasets))
     )
+    s3_read_mode = (
+        os.getenv("FORUP_S3_READ_MODE", str(sync_raw.get("s3_read_mode", SyncConfig.s3_read_mode)))
+        .strip()
+        .lower()
+    )
+    if s3_read_mode not in VALID_S3_READ_MODES:
+        valid = ", ".join(sorted(VALID_S3_READ_MODES))
+        raise ValueError(f"Invalid s3_read_mode {s3_read_mode!r}; expected one of: {valid}")
+
+    workers = int(
+        os.getenv("FORUP_WORKERS", sync_raw.get("workers", SyncConfig.workers))
+    )
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+
     sync = SyncConfig(
         lookback_days=int(
             os.getenv(
@@ -119,6 +204,14 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         max_retries=int(sync_raw.get("max_retries", SyncConfig.max_retries)),
         retry_backoff_seconds=float(
             sync_raw.get("retry_backoff_seconds", SyncConfig.retry_backoff_seconds)
+        ),
+        workers=workers,
+        s3_read_mode=s3_read_mode,
+        stream_threshold_bytes=int(
+            os.getenv(
+                "FORUP_STREAM_THRESHOLD_BYTES",
+                sync_raw.get("stream_threshold_bytes", SyncConfig.stream_threshold_bytes),
+            )
         ),
     )
 
@@ -143,6 +236,7 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
     return PipelineConfig(
         massive=massive,
         storage=storage,
+        universe=universe,
         sync=sync,
         parquet=parquet,
     )
@@ -158,4 +252,3 @@ def get_massive_api_key(required: bool = True) -> str | None:
             "Missing Massive API key. Set MASSIVE_API_KEY in your environment or .env file."
         )
     return None
-

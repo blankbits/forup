@@ -1,4 +1,4 @@
-# Daily Massive Flat Files -> Bronze (.csv.gz) + Silver (sorted ZSTD Parquet) pipeline config.
+# Massive Flat Files -> Point-in-time filtered Silver (sorted ZSTD Parquet) pipeline config.
 # Secrets (MASSIVE_S3_ACCESS_KEY_ID / MASSIVE_S3_SECRET_ACCESS_KEY) are read from environment variables.
 
 massive:
@@ -7,26 +7,45 @@ massive:
   region: "us-east-1"
 
 storage:
-  # Local filesystem path (e.g. "./data") or GCS URI (e.g. "gs://forup-market-data/massive").
+  # Local filesystem path (e.g. "./data") or GCS URI (e.g. "gs://blankbits-forup-market-data/massive").
   # Can be overridden with FORUP_STORAGE_URI.
   root_uri: "./data"
-  # Archive immutable vendor .csv.gz files under bronze/ before converting to Parquet.
-  # Set false for straight-to-Parquet mode during early prototyping.
-  keep_bronze: true
+  # Raw full-market .csv.gz Bronze archive is disabled by default to minimize storage cost.
+  # Override with FORUP_KEEP_BRONZE=true if you ever want full-market raw archives.
+  keep_bronze: false
   # Scratch directory for downloads and DuckDB out-of-core sort spills (auto temp dir if omitted).
   scratch_dir: null
+
+universe:
+  # market-metadata refdata URI (local path or gs://.../refdata).
+  # If null, resolves to <storage_root parent>/refdata when root ends in /massive,
+  # or <storage_root>/refdata otherwise. Overridden by FORUP_REFDATA_URI.
+  refdata_uri: null
+  # Default point-in-time index universes to ingest (union across multiple names).
+  # Set to [] (or pass --universes all / FORUP_UNIVERSES=all) for unfiltered full market.
+  names:
+    - SP500
+  # When true, dates after coverage_end reuse the latest open-ended constituents with a warning
+  # so future daily runs never break if metadata lags behind. Dates before coverage_start fail.
+  carry_forward_latest: true
 
 sync:
   # Daily sync scans the trailing N calendar days (covers weekends, holidays, and vendor restatements).
   lookback_days: 7
-  # Datasets to ingest on each daily run. Comment/uncomment based on your Massive plan.
+  # Datasets to ingest on each run. Comment/uncomment or override via --datasets / FORUP_DATASETS.
   datasets:
     - us_stocks_sip/day_aggs_v1
     - us_stocks_sip/minute_aggs_v1
     - us_stocks_sip/trades_v1
-    # - us_stocks_sip/quotes_v1  # ~9 GB/day compressed (~2.2 TB/yr); enable when ready for NBBO ticks
+    # - us_stocks_sip/quotes_v1  # Enable explicitly when ready for NBBO ticks
   max_retries: 3
   retry_backoff_seconds: 5.0
+  # Intra-task parallel workers (use 1 for large tick datasets, higher for bar datasets).
+  workers: 1
+  # How to read Massive S3 files: "auto" (stream files > stream_threshold_bytes via DuckDB httpfs),
+  # "download" (always multipart boto3 download + immediate unlink), or "stream".
+  s3_read_mode: "auto"
+  stream_threshold_bytes: 4294967296
 
 parquet:
   compression: "ZSTD"

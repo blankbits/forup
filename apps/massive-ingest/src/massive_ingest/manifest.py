@@ -1,21 +1,62 @@
-"""Idempotent per-dataset ingestion manifest.
+"""Concurrency-safe per-day ingestion receipts and legacy manifest reader.
 
-Tracks every ingested trading day along with Massive's source ETag, schema
-version, Bronze/Silver URIs, row count, and output file size. This enables:
-- Safe daily re-runs that skip already-ingested trading days.
-- Automatic re-ingestion if Massive restates a historical file (ETag changes).
-- Automatic re-conversion if a dataset's `schema_version` is bumped.
+Stores one immutable JSON receipt per ingested `(dataset, trading_date)` at:
+    _meta/{dataset}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json
+
+On GCS, compact fingerprint fields are also attached as object custom metadata so
+`DatasetManifest.load()` can plan thousands of pending days in a handful of
+`list_blobs` calls without downloading individual JSON receipts.
+
+Also reads legacy single-file `_meta/{dataset}/manifest.json` entries for
+backward compatibility when upgrading existing lakes.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from massive_ingest.storage import StorageBackend
 
-MANIFEST_FORMAT_VERSION = 1
+MANIFEST_FORMAT_VERSION = 2
+
+
+def receipt_relative_path(dataset: str, trading_date: dt.date | str) -> str:
+    clean = dataset.strip("/")
+    day = trading_date if isinstance(trading_date, dt.date) else dt.date.fromisoformat(trading_date)
+    return f"_meta/{clean}/days/{day:%Y}/{day:%m}/{day:%Y-%m-%d}.json"
+
+
+def _parse_int_or_none(value: object) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)
+
+
+def _parse_str_tuple(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return tuple(item.strip() for item in value.split(",") if item.strip())
+    if isinstance(value, (list, tuple)):
+        return tuple(str(item).strip() for item in value if str(item).strip())
+    return ()
+
+
+@dataclass(frozen=True)
+class ManifestFingerprint:
+    """Compact metadata fingerprint used for fast pending-work planning."""
+
+    trading_date: str
+    source_etag: str
+    schema_version: int
+    universe_hash: str = ""
+    universes: tuple[str, ...] = ()
+    row_count: int = 0
+    silver_size_bytes: int = 0
+    distinct_tickers: int | None = None
+    expected_tickers: int | None = None
 
 
 @dataclass(frozen=True)
@@ -33,6 +74,63 @@ class ManifestEntry:
     distinct_tickers: int | None
     schema_version: int
     ingested_at_utc: str
+    universes: tuple[str, ...] = ()
+    universe_hash: str = ""
+    expected_tickers: int | None = None
+    missing_tickers: tuple[str, ...] = ()
+    universe_carried_forward: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "format_version": MANIFEST_FORMAT_VERSION,
+            "trading_date": self.trading_date,
+            "dataset": self.dataset,
+            "source_key": self.source_key,
+            "source_etag": self.source_etag,
+            "source_size_bytes": self.source_size_bytes,
+            "source_last_modified": self.source_last_modified,
+            "bronze_uri": self.bronze_uri,
+            "silver_uri": self.silver_uri,
+            "silver_size_bytes": self.silver_size_bytes,
+            "row_count": self.row_count,
+            "distinct_tickers": self.distinct_tickers,
+            "schema_version": self.schema_version,
+            "ingested_at_utc": self.ingested_at_utc,
+            "universes": list(self.universes),
+            "universe_hash": self.universe_hash,
+            "expected_tickers": self.expected_tickers,
+            "missing_tickers": list(self.missing_tickers),
+            "universe_carried_forward": self.universe_carried_forward,
+        }
+
+    def to_blob_metadata(self) -> dict[str, str]:
+        meta = {
+            "trading_date": self.trading_date,
+            "source_etag": self.source_etag,
+            "schema_version": str(self.schema_version),
+            "universe_hash": self.universe_hash,
+            "universes": ",".join(self.universes),
+            "row_count": str(self.row_count),
+            "silver_size_bytes": str(self.silver_size_bytes),
+        }
+        if self.distinct_tickers is not None:
+            meta["distinct_tickers"] = str(self.distinct_tickers)
+        if self.expected_tickers is not None:
+            meta["expected_tickers"] = str(self.expected_tickers)
+        return meta
+
+    def to_fingerprint(self) -> ManifestFingerprint:
+        return ManifestFingerprint(
+            trading_date=self.trading_date,
+            source_etag=self.source_etag,
+            schema_version=self.schema_version,
+            universe_hash=self.universe_hash,
+            universes=self.universes,
+            row_count=self.row_count,
+            silver_size_bytes=self.silver_size_bytes,
+            distinct_tickers=self.distinct_tickers,
+            expected_tickers=self.expected_tickers,
+        )
 
     @classmethod
     def from_dict(cls, data: dict) -> ManifestEntry:
@@ -47,45 +145,95 @@ class ManifestEntry:
             silver_uri=str(data["silver_uri"]),
             silver_size_bytes=int(data["silver_size_bytes"]),
             row_count=int(data["row_count"]),
-            distinct_tickers=(
-                int(data["distinct_tickers"])
-                if data.get("distinct_tickers") is not None
-                else None
-            ),
+            distinct_tickers=_parse_int_or_none(data.get("distinct_tickers")),
             schema_version=int(data.get("schema_version", 1)),
             ingested_at_utc=str(data["ingested_at_utc"]),
+            universes=_parse_str_tuple(data.get("universes")),
+            universe_hash=str(data.get("universe_hash", "")),
+            expected_tickers=_parse_int_or_none(data.get("expected_tickers")),
+            missing_tickers=_parse_str_tuple(data.get("missing_tickers")),
+            universe_carried_forward=bool(data.get("universe_carried_forward", False)),
         )
 
 
+def _fingerprint_from_blob_metadata(meta: dict[str, str]) -> ManifestFingerprint | None:
+    trading_date = meta.get("trading_date", "").strip()
+    if not trading_date or "source_etag" not in meta or "schema_version" not in meta:
+        return None
+    return ManifestFingerprint(
+        trading_date=trading_date,
+        source_etag=str(meta["source_etag"]),
+        schema_version=int(meta["schema_version"]),
+        universe_hash=str(meta.get("universe_hash", "")),
+        universes=_parse_str_tuple(meta.get("universes")),
+        row_count=int(meta.get("row_count", 0) or 0),
+        silver_size_bytes=int(meta.get("silver_size_bytes", 0) or 0),
+        distinct_tickers=_parse_int_or_none(meta.get("distinct_tickers")),
+        expected_tickers=_parse_int_or_none(meta.get("expected_tickers")),
+    )
+
+
 class DatasetManifest:
-    """In-memory view of `_meta/{dataset}/manifest.json` backed by StorageBackend."""
+    """In-memory view of `_meta/{dataset}/days/...` receipts backed by StorageBackend."""
 
     def __init__(
         self,
         dataset: str,
         storage: StorageBackend,
         entries: dict[str, ManifestEntry] | None = None,
+        fingerprints: dict[str, ManifestFingerprint] | None = None,
     ) -> None:
         self.dataset = dataset.strip("/")
         self._storage = storage
         self.entries: dict[str, ManifestEntry] = entries or {}
+        self.fingerprints: dict[str, ManifestFingerprint] = fingerprints or {
+            date_str: entry.to_fingerprint() for date_str, entry in self.entries.items()
+        }
+
+    @property
+    def legacy_relative_path(self) -> str:
+        return f"_meta/{self.dataset}/manifest.json"
 
     @property
     def relative_path(self) -> str:
-        return f"_meta/{self.dataset}/manifest.json"
+        return self.legacy_relative_path
+
+    @property
+    def days_prefix(self) -> str:
+        return f"_meta/{self.dataset}/days/"
 
     @classmethod
     def load(cls, dataset: str, storage: StorageBackend) -> DatasetManifest:
         manifest = cls(dataset=dataset, storage=storage)
-        raw_text = storage.read_text(manifest.relative_path)
-        if not raw_text:
-            return manifest
-        payload = json.loads(raw_text)
-        raw_entries = payload.get("entries", {})
-        manifest.entries = {
-            date_str: ManifestEntry.from_dict(entry_dict)
-            for date_str, entry_dict in raw_entries.items()
-        }
+
+        # 1. Fast scan of per-day receipt objects.
+        listed = storage.list_metadata(manifest.days_prefix)
+        for rel_path, blob_meta in listed.items():
+            if not rel_path.endswith(".json"):
+                continue
+            fp = _fingerprint_from_blob_metadata(blob_meta)
+            if fp is not None:
+                manifest.fingerprints[fp.trading_date] = fp
+                continue
+            raw_text = storage.read_text(rel_path)
+            if not raw_text:
+                continue
+            payload = json.loads(raw_text)
+            entry = ManifestEntry.from_dict(payload)
+            manifest.entries[entry.trading_date] = entry
+            manifest.fingerprints[entry.trading_date] = entry.to_fingerprint()
+
+        # 2. Merge legacy single-file manifest entries not already superseded by per-day receipts.
+        legacy_raw = storage.read_text(manifest.legacy_relative_path)
+        if legacy_raw:
+            payload = json.loads(legacy_raw)
+            for date_str, entry_dict in (payload.get("entries", {}) or {}).items():
+                if date_str in manifest.fingerprints:
+                    continue
+                entry = ManifestEntry.from_dict(entry_dict)
+                manifest.entries[date_str] = entry
+                manifest.fingerprints[date_str] = entry.to_fingerprint()
+
         return manifest
 
     def needs_ingest(
@@ -93,34 +241,41 @@ class DatasetManifest:
         trading_date: dt.date,
         source_etag: str,
         schema_version: int,
+        *,
+        universe_hash: str = "",
         force: bool = False,
     ) -> tuple[bool, str]:
         """Return `(should_ingest, reason)` for a candidate remote flat file."""
         if force:
             return True, "forced"
-        existing = self.entries.get(trading_date.isoformat())
+        existing = self.fingerprints.get(trading_date.isoformat())
         if existing is None:
             return True, "new"
         if existing.schema_version != schema_version:
             return True, f"schema_upgraded({existing.schema_version}->{schema_version})"
+        if existing.universe_hash != universe_hash:
+            return True, "universe_changed"
         if source_etag and existing.source_etag != source_etag:
             return True, "restated_etag"
         return False, "up_to_date"
 
     def record(self, entry: ManifestEntry) -> None:
         self.entries[entry.trading_date] = entry
+        self.fingerprints[entry.trading_date] = entry.to_fingerprint()
 
-    def save(self) -> str:
-        payload = {
-            "format_version": MANIFEST_FORMAT_VERSION,
-            "dataset": self.dataset,
-            "updated_at_utc": dt.datetime.now(dt.UTC).isoformat(),
-            "entries": {
-                date_str: asdict(self.entries[date_str])
-                for date_str in sorted(self.entries)
-            },
-        }
+    def save_entry(self, entry: ManifestEntry) -> str:
+        """Atomically persist a single per-day receipt (safe across parallel shards/workers)."""
+        self.record(entry)
+        rel_path = receipt_relative_path(self.dataset, entry.trading_date)
         return self._storage.write_text(
-            self.relative_path,
-            json.dumps(payload, indent=2, sort_keys=False) + "\n",
+            rel_path,
+            json.dumps(entry.to_dict(), indent=2, sort_keys=False) + "\n",
+            metadata=entry.to_blob_metadata(),
         )
+
+    def save(self) -> list[str]:
+        """Persist per-day receipts for all full `ManifestEntry` records held in memory."""
+        written: list[str] = []
+        for date_str in sorted(self.entries):
+            written.append(self.save_entry(self.entries[date_str]))
+        return written
