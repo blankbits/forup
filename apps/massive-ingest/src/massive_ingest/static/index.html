@@ -110,7 +110,7 @@
           <footer class="table-footer">
             <span id="footer-status">Connecting…</span>
             <span class="footer-right">
-              Full US equities market &middot; Raw ZSTD Parquet &middot; CLI-driven
+              Full US equities market &middot; Parquet V2 ZSTD-9 &middot; 1s NBBO &middot; CLI-driven
             </span>
           </footer>
         </section>
@@ -391,9 +391,10 @@
                   Runs <code>massive-ingest runs clear</code> to delete run history records under
                   <code>_meta/_runs/</code>. Active runs keep running unless only active runs exist
                   and you confirm cancelling them. Ingested Silver Parquet data in GCS is
-                  <strong>never</strong> deleted. The <code>RUNS</code> view polls automatically
-                  (every 3s while active, 12s when idle), and reloading the browser tab or switching
-                  to <code>INGESTED</code> refreshes the GCS lake index.
+                  <strong>never</strong> deleted. The <code>RUNS</code> view polls adaptively
+                  (3s while active, 60s when idle, paused when the tab is hidden or after 10 min
+                  idle so Cloud Run scales to zero). Reloading the tab or switching to
+                  <code>INGESTED</code> refreshes the GCS lake index.
                 </span>
               </div>
             </div>
@@ -413,10 +414,12 @@
               <div class="help-content">
                 <span class="help-item-title">Full US Market Storage Tree</span>
                 <span class="help-item-desc">
-                  Stores one lossless ZSTD Parquet file per <code>(dataset, trading_date)</code>
-                  under <code>silver/&lt;dataset&gt;/year=/month=/date=/data.parquet</code>
-                  covering the full US equities market. Point-in-time index membership filtering
-                  (e.g. S&amp;P 500) happens at query time via <code>market-metadata</code>.
+                  Stores one Parquet V2 ZSTD-9 file per <code>(dataset, trading_date)</code> under
+                  <code>silver/&lt;dataset&gt;/year=/month=/date=/data.parquet</code> covering the
+                  full US equities market. <code>quotes_v1</code> stores cleaned, causal
+                  right-closed 1-second sparse NBBO snapshots; point-in-time index membership
+                  filtering (e.g. S&amp;P 500) happens at query time via
+                  <code>market-metadata</code>.
                 </span>
               </div>
             </div>

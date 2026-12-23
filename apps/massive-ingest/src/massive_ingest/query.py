@@ -107,7 +107,7 @@ def asof_join_trades_to_quotes(
     trades_dataset: str = "us_stocks_sip/trades_v1",
     quotes_dataset: str = "us_stocks_sip/quotes_v1",
 ) -> duckdb.DuckDBPyRelation:
-    """Align each trade with the prevailing NBBO quote at or before `sip_timestamp`."""
+    """Align each trade causally with the latest completed 1s NBBO snapshot."""
     trades_glob = silver_glob(storage_root, trades_dataset)
     quotes_glob = silver_glob(storage_root, quotes_dataset)
     return con.sql(
@@ -118,23 +118,29 @@ def asof_join_trades_to_quotes(
             WHERE date = $trading_date AND ticker = $ticker
         ),
         q AS (
-            SELECT ticker, sip_timestamp AS quote_sip_timestamp,
-                   bid_price, bid_size, ask_price, ask_size
+            SELECT ticker,
+                   bucket_end_ts AS quote_bucket_end_ts,
+                   last_sip_timestamp AS quote_sip_timestamp,
+                   bid_price, bid_size, ask_price, ask_size,
+                   quote_updates, is_locked
             FROM read_parquet($quotes_glob, hive_partitioning=true)
             WHERE date = $trading_date AND ticker = $ticker
         )
         SELECT
             t.*,
+            q.quote_bucket_end_ts,
             q.quote_sip_timestamp,
             q.bid_price,
             q.bid_size,
             q.ask_price,
             q.ask_size,
-            (q.bid_price + q.ask_price) / 2.0 AS mid_price
+            (q.bid_price + q.ask_price) / 2.0 AS mid_price,
+            q.quote_updates,
+            q.is_locked
         FROM t
         ASOF JOIN q
           ON t.ticker = q.ticker
-         AND t.sip_timestamp >= q.quote_sip_timestamp
+         AND t.sip_timestamp >= q.quote_bucket_end_ts
         ORDER BY t.sip_timestamp
         """,
         params={

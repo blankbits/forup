@@ -1,14 +1,21 @@
-"""Out-of-core `.csv.gz` -> ZSTD Parquet conversion powered by DuckDB.
+"""Out-of-core `.csv.gz` -> ZSTD Parquet V2 conversion powered by DuckDB.
 
 Key design choices for quant tick data:
-- Strictly lossless: preserves all raw columns, condition codes, and nanosecond
-  UTC timestamps as `BIGINT` (never `DOUBLE`) for the full US equities market.
-- Sorted by `(ticker, sip_timestamp, ...)` inside each daily Parquet file for
-  files up to `sort_max_source_bytes` so Parquet row-group min/max statistics
-  skip 95-99%+ of data on single-ticker queries.
-- Huge multi-GB files (e.g. full-market `quotes_v1`) can pass `skip_sort=True`
-  to stream directly with `preserve_insertion_order = true`, avoiding OOM on
-  Cloud Run `/tmp` tmpfs while keeping Massive's native ordering.
+- Lossless compression: Parquet V2 (`DELTA_BINARY_PACKED` on nanosecond
+  timestamps/sequences, `BYTE_STREAM_SPLIT` on floats) + ZSTD level 9 +
+  compact integer column widths, preserving all raw columns, condition codes,
+  and nanosecond UTC timestamps as `BIGINT` (never `DOUBLE`).
+- Optional sparse 1-second NBBO sampling (`sampling_mode="nbbo_1s"`):
+  cleans quote conditions, positive two-sided prices/sizes, crossed/stub
+  markets *before* bucketing; groups into right-closed causal buckets
+  `((sip_timestamp // 1e9) + 1) * 1e9` with deterministic
+  `(sip_timestamp, sequence_number)` tie-breaking, `quote_updates` count,
+  and `is_locked` flag.
+- Sorted by `(ticker, sip_timestamp, ...)` / `(ticker, bucket_end_ts)` so
+  Parquet row-group min/max statistics skip 95-99%+ of data on single-ticker
+  queries.
+- Huge non-sampled multi-GB files can pass `skip_sort=True` to stream directly
+  with `preserve_insertion_order = true`, avoiding OOM on Cloud Run `/tmp` tmpfs.
 - Optional direct S3 streaming via DuckDB `httpfs` to avoid filling `/tmp`.
 """
 
@@ -25,11 +32,18 @@ from pathlib import Path
 import duckdb
 
 from massive_ingest.config import ParquetConfig
-from massive_ingest.datasets import DatasetSpec
+from massive_ingest.datasets import (
+    NBBO_1S_OUTPUT_COLUMNS,
+    NBBO_VALID_QUOTE_CONDITIONS,
+    DatasetSpec,
+)
 from massive_ingest.massive_s3 import DuckDBS3Credentials
 from massive_ingest.storage import verify_local_parquet
 
 _CANCEL_POLL_INTERVAL_SECONDS = 0.25
+_NBBO_REQUIRED_COLUMNS = frozenset(
+    {"ticker", "sip_timestamp", "bid_price", "ask_price", "bid_size", "ask_size"}
+)
 
 
 class ConversionCancelledError(RuntimeError):
@@ -60,6 +74,107 @@ def _quote_sql_str(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _build_nbbo_1s_select_sql(
+    *,
+    source_uri: str,
+    header_set: set[str],
+    types_clause: str,
+    sort_output: bool,
+) -> str:
+    """Build DuckDB SQL for cleaned, causal right-closed 1s sparse NBBO snapshots."""
+    seq_expr = (
+        'COALESCE(src."sequence_number", -1::BIGINT)'
+        if "sequence_number" in header_set
+        else "-1::BIGINT"
+    )
+    bid_ex_expr = 'src."bid_exchange"' if "bid_exchange" in header_set else "NULL::SMALLINT"
+    ask_ex_expr = 'src."ask_exchange"' if "ask_exchange" in header_set else "NULL::SMALLINT"
+    tape_expr = 'src."tape"' if "tape" in header_set else "NULL::TINYINT"
+
+    cond_filter = ""
+    if "conditions" in header_set:
+        valid_codes_sql = ", ".join(_quote_sql_str(code) for code in NBBO_VALID_QUOTE_CONDITIONS)
+        cond_filter = f"""
+              AND (
+                  src."conditions" IS NULL
+                  OR trim(src."conditions") = ''
+                  OR list_bool_and(
+                      list_transform(
+                          string_split(trim(src."conditions"), ','),
+                          lambda c: trim(c, ' []') IN ({valid_codes_sql})
+                      )
+                  )
+              )"""
+
+    order_clause = " ORDER BY ticker, bucket_end_ts" if sort_output else ""
+
+    return f"""
+        WITH cleaned AS (
+            SELECT
+                src."ticker" AS ticker,
+                ((src."sip_timestamp" // 1000000000) + 1) * 1000000000 AS bucket_end_ts,
+                src."sip_timestamp" AS sip_timestamp,
+                {seq_expr} AS seq_key,
+                src."bid_price" AS bid_price,
+                src."bid_size" AS bid_size,
+                src."ask_price" AS ask_price,
+                src."ask_size" AS ask_size,
+                {bid_ex_expr} AS bid_exchange,
+                {ask_ex_expr} AS ask_exchange,
+                {tape_expr} AS tape
+            FROM read_csv(
+                {_quote_sql_str(source_uri)},
+                header=true, compression='gzip', delim=',', quote='"', escape='"',
+                nullstr='', auto_detect=true{types_clause}
+            ) AS src
+            WHERE src."ticker" IS NOT NULL
+              AND src."sip_timestamp" IS NOT NULL
+              AND src."bid_price" > 0
+              AND src."ask_price" > 0
+              AND src."bid_size" > 0
+              AND src."ask_size" > 0
+              AND src."bid_price" <= src."ask_price"
+              AND NOT (src."bid_price" <= 0.01 AND src."ask_price" >= 100.0)
+              AND src."ask_price" <= src."bid_price" * 100.0{cond_filter}
+        ),
+        sampled AS (
+            SELECT
+                ticker,
+                bucket_end_ts,
+                max(sip_timestamp) AS last_sip_timestamp,
+                arg_max(
+                    struct_pack(
+                        bid_price := bid_price,
+                        bid_size := bid_size,
+                        ask_price := ask_price,
+                        ask_size := ask_size,
+                        bid_exchange := bid_exchange,
+                        ask_exchange := ask_exchange,
+                        tape := tape
+                    ),
+                    struct_pack(ts := sip_timestamp, seq := seq_key)
+                ) AS snap,
+                count(*)::UINTEGER AS quote_updates
+            FROM cleaned
+            GROUP BY ticker, bucket_end_ts
+        )
+        SELECT
+            ticker,
+            bucket_end_ts,
+            last_sip_timestamp,
+            snap.bid_price AS bid_price,
+            snap.bid_size AS bid_size,
+            snap.ask_price AS ask_price,
+            snap.ask_size AS ask_size,
+            snap.bid_exchange AS bid_exchange,
+            snap.ask_exchange AS ask_exchange,
+            snap.tape AS tape,
+            quote_updates,
+            (snap.bid_price = snap.ask_price) AS is_locked
+        FROM sampled{order_clause}
+    """
+
+
 def _run_duckdb_conversion(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -86,6 +201,7 @@ def _run_duckdb_conversion(
     }
     active_sort_cols = [col for col in spec.sort_columns if col in header_set]
     ticker_col = spec.ticker_column
+    use_nbbo_1s = spec.sampling_mode == "nbbo_1s" and _NBBO_REQUIRED_COLUMNS.issubset(header_set)
 
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
     temp_dir.mkdir(parents=True, exist_ok=True)
@@ -96,7 +212,8 @@ def _run_duckdb_conversion(
     con.execute(f"SET memory_limit = {_quote_sql_str(parquet_config.duckdb_memory_limit)}")
     con.execute(f"SET threads = {max(threads, 1)}")
     con.execute(f"SET temp_directory = {_quote_sql_str(str(temp_dir))}")
-    con.execute(f"SET preserve_insertion_order = {'true' if skip_sort else 'false'}")
+    preserve_order = skip_sort and not use_nbbo_1s
+    con.execute(f"SET preserve_insertion_order = {'true' if preserve_order else 'false'}")
 
     types_clause = ""
     if active_types:
@@ -106,25 +223,39 @@ def _run_duckdb_conversion(
         )
         types_clause = f", types={{{pairs}}}"
 
-    order_clause = ""
-    if not skip_sort and active_sort_cols:
-        order_clause = " ORDER BY " + ", ".join(f"src.{_quote_ident(c)}" for c in active_sort_cols)
-
+    parquet_version = parquet_config.parquet_version.upper()
     compression = parquet_config.compression.upper()
     copy_options = [
         "FORMAT PARQUET",
+        f"PARQUET_VERSION {parquet_version}",
         f"COMPRESSION {_quote_sql_str(compression)}",
         f"ROW_GROUP_SIZE {int(parquet_config.row_group_size)}",
     ]
     if compression == "ZSTD":
         copy_options.append(f"COMPRESSION_LEVEL {int(parquet_config.compression_level)}")
 
-    select_sql = (
-        f"SELECT src.* FROM read_csv({_quote_sql_str(source_uri)}, "
-        f"header=true, compression='gzip', delim=',', quote='\"', escape='\"', "
-        f"nullstr='', auto_detect=true{types_clause}) AS src"
-        f"{order_clause}"
-    )
+    if use_nbbo_1s:
+        select_sql = _build_nbbo_1s_select_sql(
+            source_uri=source_uri,
+            header_set=header_set,
+            types_clause=types_clause,
+            sort_output=not skip_sort,
+        )
+        output_columns: tuple[str, ...] = NBBO_1S_OUTPUT_COLUMNS
+    else:
+        order_clause = ""
+        if not skip_sort and active_sort_cols:
+            order_clause = " ORDER BY " + ", ".join(
+                f"src.{_quote_ident(c)}" for c in active_sort_cols
+            )
+        select_sql = (
+            f"SELECT src.* FROM read_csv({_quote_sql_str(source_uri)}, "
+            f"header=true, compression='gzip', delim=',', quote='\"', escape='\"', "
+            f"nullstr='', auto_detect=true{types_clause}) AS src"
+            f"{order_clause}"
+        )
+        output_columns = tuple(header)
+
     copy_sql = (
         f"COPY ({select_sql}) TO {_quote_sql_str(str(tmp_parquet))} "
         f"({', '.join(copy_options)})"
@@ -184,7 +315,7 @@ def _run_duckdb_conversion(
             row_count=int(row_count),
             distinct_tickers=distinct_tickers,
             parquet_size_bytes=parquet_size,
-            columns=tuple(header),
+            columns=output_columns,
         )
     except Exception:
         tmp_parquet.unlink(missing_ok=True)
@@ -208,7 +339,7 @@ def convert_csv_gz_to_parquet(
     skip_sort: bool = False,
     should_cancel: Callable[[], bool] | None = None,
 ) -> ConversionStats:
-    """Convert a local Massive `.csv.gz` file into a ZSTD-compressed Parquet file."""
+    """Convert a local Massive `.csv.gz` file into a ZSTD Parquet V2 file."""
     header = _read_csv_gz_header(csv_gz_path)
     con = duckdb.connect(database=":memory:")
     try:

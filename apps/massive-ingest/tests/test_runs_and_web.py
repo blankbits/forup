@@ -17,6 +17,7 @@ from massive_ingest.config import (
     StorageConfig,
     SyncConfig,
 )
+from massive_ingest.datasets import get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.runs import (
     BackendStatus,
@@ -205,7 +206,7 @@ def _seed_ingested_file(
             silver_size_bytes=len(payload),
             row_count=row_count,
             distinct_tickers=distinct_tickers,
-            schema_version=1,
+            schema_version=get_dataset_spec(dataset).schema_version,
             ingested_at_utc=ingested_at_utc,
             full_market=full_market,
         )
@@ -312,6 +313,10 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     assert status == 200
     assert "javascript" in headers["content-type"]
     assert headers["cache-control"] == "no-store"
+    assert b"POLL_ACTIVE_MS" in body
+    assert b"POLL_IDLE_MS" in body
+    assert b"IDLE_SLEEP_AFTER_MS" in body
+    assert b"visibilitychange" in body
 
     # Path traversal blocked.
     status, _headers, _body = _http_req(f"{base_url}/assets/../web.py")

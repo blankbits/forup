@@ -112,7 +112,10 @@ def test_daily_sync_idempotency_restatement_and_asof_query(tmp_path: Path) -> No
             "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,"
             "conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,"
             "tape,trf_timestamp\n"
-            "AAPL,12,250.60,5,11,250.40,7,1,,1766068200000000050,1,1766068200000000100,3,\n"
+            # Prior second (bucket_end_ts = 1766068200000000000): valid for trades at .0000002/.4
+            "AAPL,12,250.60,5,11,250.40,7,1,,1766068199450000000,1,1766068199500000000,3,\n"
+            # Same second (bucket_end_ts = 1766068201000000000): MUST NOT leak back into trades!
+            "AAPL,12,260.20,5,11,260.00,7,1,,1766068200450000000,2,1766068200500000000,3,\n"
         ),
         etag="quotes-d1-v1",
     )
@@ -175,7 +178,7 @@ def test_daily_sync_idempotency_restatement_and_asof_query(tmp_path: Path) -> No
     assert third.ingested == 2  # restated d1 trades + new d2 trades
     assert third.skipped == 1  # unchanged d1 quotes
 
-    # 5. Verify Hive-partitioned query & trade-to-NBBO ASOF JOIN.
+    # 5. Verify Hive-partitioned query & causal trade-to-1s-NBBO ASOF JOIN (no look-ahead).
     con = connect_research(threads=2)
     try:
         aapl_rows = query_ticker_ticks(
@@ -183,12 +186,17 @@ def test_daily_sync_idempotency_restatement_and_asof_query(tmp_path: Path) -> No
         ).fetchall()
         assert len(aapl_rows) == 3
 
-        joined = asof_join_trades_to_quotes(con, storage.root_uri, "AAPL", d1).fetchall()
+        rel = asof_join_trades_to_quotes(con, storage.root_uri, "AAPL", d1)
+        cols = rel.columns
+        joined = [dict(zip(cols, r, strict=True)) for r in rel.fetchall()]
         assert len(joined) == 2
-        assert joined[0][3] == 250.55
-        assert joined[0][8] == 250.40
-        assert joined[0][10] == 250.60
-        assert joined[0][12] == 250.50
+        for rec in joined:
+            assert rec["quote_bucket_end_ts"] == 1766068200000000000
+            assert rec["bid_price"] == 250.40
+            assert rec["ask_price"] == 250.60
+            assert rec["mid_price"] == 250.50
+        assert joined[0]["price"] == 250.55
+        assert joined[1]["price"] == 250.60
     finally:
         con.close()
 

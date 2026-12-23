@@ -12,6 +12,7 @@ import yaml
 DEFAULT_STREAM_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_SORT_MAX_SOURCE_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB
 VALID_S3_READ_MODES = frozenset({"auto", "download", "stream"})
+VALID_PARQUET_VERSIONS = frozenset({"V1", "V2"})
 VALID_RUN_BACKENDS = frozenset({"auto", "cloud_run", "local"})
 
 DEFAULT_DATASETS: tuple[str, ...] = (
@@ -50,8 +51,9 @@ class SyncConfig:
 
 @dataclass(frozen=True)
 class ParquetConfig:
+    parquet_version: str = "V2"
     compression: str = "ZSTD"
-    compression_level: int = 3
+    compression_level: int = 9
     row_group_size: int = 500_000
     duckdb_memory_limit: str = "4GB"
     duckdb_threads: int = 4
@@ -189,10 +191,28 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         ),
     )
 
+    parquet_version = (
+        os.getenv(
+            "FORUP_PARQUET_VERSION",
+            str(parquet_raw.get("parquet_version", ParquetConfig.parquet_version)),
+        )
+        .strip()
+        .upper()
+    )
+    if parquet_version not in VALID_PARQUET_VERSIONS:
+        valid_pv = ", ".join(sorted(VALID_PARQUET_VERSIONS))
+        raise ValueError(
+            f"Invalid parquet_version {parquet_version!r}; expected one of: {valid_pv}"
+        )
+
     parquet = ParquetConfig(
+        parquet_version=parquet_version,
         compression=str(parquet_raw.get("compression", ParquetConfig.compression)),
         compression_level=int(
-            parquet_raw.get("compression_level", ParquetConfig.compression_level)
+            os.getenv(
+                "FORUP_PARQUET_COMPRESSION_LEVEL",
+                parquet_raw.get("compression_level", ParquetConfig.compression_level),
+            )
         ),
         row_group_size=int(parquet_raw.get("row_group_size", ParquetConfig.row_group_size)),
         duckdb_memory_limit=os.getenv(

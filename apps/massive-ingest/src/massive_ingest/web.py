@@ -52,16 +52,16 @@ DATASET_CATALOG: list[dict[str, Any]] = [
         "label": "Trades (Raw Ticks)",
         "short": "trades_v1",
         "description": (
-            "Full US market SIP trade ticks (price, size, exchange, conditions, ns timestamps)"
+            "Full US market SIP trade ticks (lossless Parquet V2 ZSTD-9, ns timestamps)"
         ),
         "default": True,
     },
     {
         "id": "us_stocks_sip/quotes_v1",
-        "label": "Quotes (Raw NBBO)",
+        "label": "Quotes (1s NBBO)",
         "short": "quotes_v1",
         "description": (
-            "Full US market SIP NBBO quotes (bid/ask price, size, exchange, ns timestamps)"
+            "Full US market 1-second sparse NBBO snapshots (cleaned, causal right-closed buckets)"
         ),
         "default": True,
     },

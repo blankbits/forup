@@ -1,4 +1,4 @@
-"""Tests for out-of-core DuckDB .csv.gz -> sorted ZSTD Parquet conversion."""
+"""Tests for out-of-core DuckDB .csv.gz -> sorted ZSTD Parquet V2 and 1s NBBO conversion."""
 
 from __future__ import annotations
 
@@ -56,6 +56,7 @@ def test_convert_trades_preserves_types_sorting_and_nulls(tmp_path: Path) -> Non
         assert schema["trf_timestamp"] == "BIGINT"
         assert schema["sequence_number"] == "BIGINT"
         assert schema["price"] == "DOUBLE"
+        assert schema["size"] == "UINTEGER"
         assert schema["conditions"] == "VARCHAR"
         assert schema["exchange"] == "SMALLINT"
         assert schema["tape"] == "TINYINT"
@@ -74,14 +75,14 @@ def test_convert_trades_preserves_types_sorting_and_nulls(tmp_path: Path) -> Non
         assert rows[1][3] is None
         assert rows[2][2] == "12,37"
 
-        # Verify ZSTD compression was written.
-        compressions = {
-            row[0]
-            for row in con.execute(
-                f"SELECT DISTINCT compression FROM parquet_metadata('{parquet_out}')"
-            ).fetchall()
-        }
-        assert compressions == {"ZSTD"}
+        # Verify Parquet V2 DELTA_BINARY_PACKED encoding & ZSTD compression.
+        meta_rows = con.execute(
+            f"SELECT path_in_schema, encodings, compression "
+            f"FROM parquet_metadata('{parquet_out}')"
+        ).fetchall()
+        assert {row[2] for row in meta_rows} == {"ZSTD"}
+        by_col = {row[0]: row[1] for row in meta_rows}
+        assert "DELTA_BINARY_PACKED" in by_col["sip_timestamp"]
     finally:
         con.close()
 
@@ -172,16 +173,91 @@ def test_convert_handles_late_quoted_conditions_field(tmp_path: Path) -> None:
         parquet_config=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=2),
         temp_dir=tmp_path / "tmp",
     )
-    assert stats.row_count == 25_001
+    # All 25,001 quotes share the same ticker & second; "1,82" is valid (SIPGenerated).
+    assert stats.row_count == 1
+    assert stats.distinct_tickers == 1
     con = duckdb.connect(":memory:")
     try:
-        conds = {
-            r[0]
-            for r in con.execute(
-                f"SELECT DISTINCT conditions FROM read_parquet('{parquet_out}')"
-            ).fetchall()
-        }
-        assert conds == {"1", "1,82"}
+        row = con.execute(
+            f"SELECT bucket_end_ts, last_sip_timestamp, quote_updates "
+            f"FROM read_parquet('{parquet_out}')"
+        ).fetchone()
+        assert row == (1797949802000000000, 1797949801623148711, 25_001)
     finally:
         con.close()
 
+
+def test_convert_quotes_1s_nbbo_cleaning_causality_and_tiebreak(tmp_path: Path) -> None:
+    csv_text = (
+        "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,"
+        "conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,"
+        "tape,trf_timestamp\n"
+        # BRK.A ($700k+) must NOT be dropped by stub filter.
+        "BRK.A,12,700500.00,1,11,700000.00,1,0,,1766068200500000000,1,1766068200500000000,1,\n"
+        # Sec 0: same-ns tie-broken deterministically by sequence_number=2 winning.
+        "AAPL,12,250.60,5,11,250.40,7,1,,1766068200000000050,1,1766068200000000100,3,\n"
+        'AAPL,12,250.62,8,11,250.42,9,"1,88",,1766068200000000060,2,1766068200000000100,3,\n'
+        # Sec 0: NonFirm (20), crossed, zero/one-sided, and stub quotes ignored BEFORE bucketing.
+        "AAPL,12,260.00,1,11,240.00,1,20,,1766068200900000000,3,1766068200900000000,3,\n"
+        "AAPL,12,250.00,1,11,251.00,1,1,,1766068200950000000,4,1766068200950000000,3,\n"
+        "AAPL,12,250.50,1,11,0.00,0,1,,1766068200955000000,5,1766068200955000000,3,\n"
+        "AAPL,12,199999.99,1,11,0.01,1,1,,1766068200960000000,6,1766068200960000000,3,\n"
+        # Sec 1: locked market (bid == ask) kept with is_locked=True.
+        "AAPL,12,250.50,3,11,250.50,4,,,1766068201100000000,7,1766068201100000000,3,\n"
+    )
+    csv_gz = tmp_path / "quotes_clean.csv.gz"
+    parquet_out = tmp_path / "quotes_1s.parquet"
+    _write_gz(csv_gz, csv_text)
+
+    stats = convert_csv_gz_to_parquet(
+        csv_gz_path=csv_gz,
+        parquet_path=parquet_out,
+        spec=get_dataset_spec("us_stocks_sip/quotes_v1"),
+        parquet_config=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=2),
+        temp_dir=tmp_path / "tmp",
+    )
+    assert stats.row_count == 3
+    assert stats.distinct_tickers == 2
+
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(f"SELECT * FROM read_parquet('{parquet_out}')").fetchall()
+        cols = [d[0] for d in con.description]
+        records = [dict(zip(cols, r, strict=True)) for r in rows]
+
+        # Sorted by (ticker, bucket_end_ts)
+        assert [(r["ticker"], r["bucket_end_ts"]) for r in records] == [
+            ("AAPL", 1766068201000000000),
+            ("AAPL", 1766068202000000000),
+            ("BRK.A", 1766068201000000000),
+        ]
+        # Right-closed causal buckets strictly after last_sip_timestamp
+        for rec in records:
+            assert rec["bucket_end_ts"] > rec["last_sip_timestamp"]
+
+        aapl_s0, aapl_s1, brka = records
+        assert aapl_s0["bid_price"] == 250.42
+        assert aapl_s0["bid_size"] == 9
+        assert aapl_s0["ask_price"] == 250.62
+        assert aapl_s0["ask_size"] == 8
+        assert aapl_s0["quote_updates"] == 2
+        assert aapl_s0["is_locked"] is False
+
+        assert aapl_s1["bid_price"] == 250.50
+        assert aapl_s1["ask_price"] == 250.50
+        assert aapl_s1["quote_updates"] == 1
+        assert aapl_s1["is_locked"] is True
+
+        assert brka["bid_price"] == 700000.0
+        assert brka["ask_price"] == 700500.0
+        assert brka["quote_updates"] == 1
+
+        meta_rows = con.execute(
+            f"SELECT path_in_schema, encodings, compression "
+            f"FROM parquet_metadata('{parquet_out}')"
+        ).fetchall()
+        assert {row[2] for row in meta_rows} == {"ZSTD"}
+        by_col = {row[0]: row[1] for row in meta_rows}
+        assert "DELTA_BINARY_PACKED" in by_col["bucket_end_ts"]
+    finally:
+        con.close()

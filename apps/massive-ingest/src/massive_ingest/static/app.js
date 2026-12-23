@@ -1,3 +1,7 @@
+const POLL_ACTIVE_MS = 3000;
+const POLL_IDLE_MS = 60000;
+const IDLE_SLEEP_AFTER_MS = 10 * 60 * 1000;
+
 const state = {
   view: 'runs', // 'runs' | 'ingested'
   meta: null,
@@ -9,6 +13,11 @@ const state = {
   selectedRunId: null,
   dateMode: 'range',
   pollTimer: null,
+  pollInFlight: false,
+  pollingPausedForIdle: false,
+  lastInteractionMs: Date.now(),
+  lastBackend: '',
+  lastUpdatedTime: '',
   // Ingested browser state
   ingested: null,
   ingestedPrefix: '',
@@ -938,10 +947,35 @@ async function refreshMeta(force = false) {
   }
 }
 
+function stopPollTimer() {
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+function updateFooterPollStatus() {
+  const count = state.runs.length;
+  const backendSuffix = state.lastBackend ? ` · backend=${state.lastBackend}` : '';
+  if (state.pollingPausedForIdle) {
+    els.footerStatus.textContent =
+      `Idle · auto-refresh paused (interact or reload to resume) · ${count} run(s)${backendSuffix}`;
+    return;
+  }
+  const hasActive = state.runs.some((r) => isActiveStatus(r.status));
+  const rateLabel = hasActive ? 'auto-refresh 3s' : 'idle refresh 60s';
+  const timePrefix = state.lastUpdatedTime ? `Updated ${state.lastUpdatedTime}` : 'Ready';
+  els.footerStatus.textContent = `${timePrefix} · ${count} run(s) · ${rateLabel}${backendSuffix}`;
+}
+
 async function refreshRuns() {
+  if (state.pollInFlight) return;
+  state.pollInFlight = true;
   try {
     const data = await apiJson('/api/runs');
     state.runs = data.runs || [];
+    state.lastBackend = data.backend || '';
+    state.lastUpdatedTime = new Date().toLocaleTimeString();
     const totalIngested = state.runs.reduce((acc, r) => acc + (r.summary?.ingested || 0), 0);
     if (state.lastIngestedTotal !== null && totalIngested !== state.lastIngestedTotal) {
       state.lakeDirty = true;
@@ -949,22 +983,33 @@ async function refreshRuns() {
     state.lastIngestedTotal = totalIngested;
     showBanner('');
     renderRunsTable();
-    els.footerStatus.textContent = `Updated ${new Date().toLocaleTimeString()} · ${state.runs.length} run(s) · backend=${data.backend}`;
     if (state.selectedRunId && !els.detailModal.classList.contains('hidden')) {
       const match = state.runs.find((r) => r.run_id === state.selectedRunId);
       if (match) renderRunDetail(match);
     }
   } catch (err) {
     showBanner(`Failed fetching runs: ${err.message}`);
+  } finally {
+    state.pollInFlight = false;
   }
   scheduleQuietPoll();
 }
 
 function scheduleQuietPoll() {
-  if (state.pollTimer) clearTimeout(state.pollTimer);
+  stopPollTimer();
+  if (document.hidden) return;
   const hasActive = state.runs.some((r) => isActiveStatus(r.status));
-  const delayMs = hasActive ? 3000 : 12000;
+  if (!hasActive && Date.now() - state.lastInteractionMs >= IDLE_SLEEP_AFTER_MS) {
+    state.pollingPausedForIdle = true;
+    updateFooterPollStatus();
+    return;
+  }
+  state.pollingPausedForIdle = false;
+  updateFooterPollStatus();
+  if (state.view !== 'runs' && !hasActive) return;
+  const delayMs = hasActive ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   state.pollTimer = setTimeout(() => {
+    if (document.hidden) return;
     if (state.view === 'runs') {
       refreshRuns();
     } else {
@@ -975,6 +1020,8 @@ function scheduleQuietPoll() {
 
 function switchView(view) {
   state.view = view;
+  state.lastInteractionMs = Date.now();
+  state.pollingPausedForIdle = false;
   document.querySelectorAll('.view-tab-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === view);
   });
@@ -984,8 +1031,10 @@ function switchView(view) {
   if (view === 'ingested') {
     state.lakeDirty = false;
     refreshIngested(true);
+    scheduleQuietPoll();
   } else {
     renderRunsTable();
+    refreshRuns();
   }
 }
 
@@ -1185,5 +1234,40 @@ function wireEvents() {
 
 (async function init() {
   wireEvents();
+
+  let lastActivityTrackMs = 0;
+  const onUserActivity = () => {
+    const now = Date.now();
+    if (now - lastActivityTrackMs < 5000 && !state.pollingPausedForIdle) return;
+    lastActivityTrackMs = now;
+    state.lastInteractionMs = now;
+    if (state.pollingPausedForIdle) {
+      state.pollingPausedForIdle = false;
+      if (!document.hidden && state.view === 'runs') {
+        refreshRuns();
+      } else {
+        scheduleQuietPoll();
+      }
+    }
+  };
+  ['pointerdown', 'keydown', 'focus'].forEach((evName) => {
+    window.addEventListener(evName, onUserActivity, { passive: true });
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopPollTimer();
+      return;
+    }
+    state.lastInteractionMs = Date.now();
+    state.pollingPausedForIdle = false;
+    if (state.view === 'runs') {
+      refreshRuns();
+    } else {
+      refreshIngested(false);
+      scheduleQuietPoll();
+    }
+  });
+
   await Promise.all([refreshMeta(true), refreshRuns()]);
 })();

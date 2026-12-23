@@ -712,8 +712,17 @@ class IngestionPipeline:
         if should_cancel is not None and should_cancel():
             raise RunCancelledError("Ingestion cancelled before file start")
 
-        skip_sort = remote.size_bytes > self._config.parquet.sort_max_source_bytes
-        sort_mode = "stream_order" if skip_sort else "sorted"
+        is_nbbo_1s = spec.sampling_mode == "nbbo_1s"
+        skip_sort = (
+            False
+            if is_nbbo_1s
+            else (remote.size_bytes > self._config.parquet.sort_max_source_bytes)
+        )
+        sort_mode = (
+            "nbbo_1s_sorted"
+            if is_nbbo_1s
+            else ("stream_order" if skip_sort else "sorted")
+        )
         logger.info(
             "Ingesting file | dataset=%s date=%s reason=%s remote_bytes=%d sort=%s",
             spec.prefix,

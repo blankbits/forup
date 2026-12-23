@@ -39,13 +39,15 @@ sync:
   stream_threshold_bytes: 4294967296
 
 parquet:
+  # Parquet V2 enables DELTA_BINARY_PACKED for ns timestamps/sequences and BYTE_STREAM_SPLIT.
+  parquet_version: "V2"
   compression: "ZSTD"
-  compression_level: 3
+  compression_level: 9
   row_group_size: 500000
   # Bound DuckDB memory so multi-GB trade/quote days spill cleanly to disk instead of OOMing.
   duckdb_memory_limit: "4GB"
   duckdb_threads: 4
-  # Files <= 3 GiB are explicitly sorted via ORDER BY; larger files (e.g. full-market quotes_v1)
-  # stream with preserve_insertion_order=true to avoid OOM on Cloud Run /tmp tmpfs while keeping
-  # Massive's native (ticker, sip_timestamp) order.
+  # Files <= 3 GiB are explicitly sorted via ORDER BY; larger non-sampled files stream with
+  # preserve_insertion_order=true to avoid OOM on Cloud Run /tmp tmpfs.
+  # us_stocks_sip/quotes_v1 uses sparse 1s NBBO sampling and is always sorted by (ticker, bucket_end_ts).
   sort_max_source_bytes: 3221225472
