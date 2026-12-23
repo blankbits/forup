@@ -103,14 +103,6 @@ code {
   white-space: nowrap;
 }
 
-.brand-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent-cyan);
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
-}
-
 .selectors-group {
   display: flex;
   align-items: center;
@@ -141,7 +133,7 @@ code {
   background-repeat: no-repeat;
   background-position: right 9px center;
   background-size: 12px 12px;
-  min-width: 156px;
+  min-width: 96px;
 }
 
 .toolbar-select option {

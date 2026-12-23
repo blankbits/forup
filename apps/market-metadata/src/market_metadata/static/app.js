@@ -90,11 +90,7 @@ function updateExportLink() {
 function populateUniverseSelect() {
   el.universeSelect.replaceChildren();
   for (const uni of state.universes) {
-    const label =
-      uni.name && uni.name !== uni.universe_id
-        ? `${uni.universe_id} — ${uni.name}`
-        : uni.universe_id;
-    const opt = createEl('option', '', label);
+    const opt = createEl('option', '', uni.universe_id);
     opt.value = uni.universe_id;
     el.universeSelect.append(opt);
   }
