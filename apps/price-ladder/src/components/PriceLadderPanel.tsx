@@ -602,9 +602,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       ? hud.bestAskTick - hud.bestBidTick
       : 0;
 
-  const totalDepth = (hud?.totalBidDepth ?? 0) + (hud?.totalAskDepth ?? 0);
-  const bidRatioPct = totalDepth > 0 ? Math.round(((hud?.totalBidDepth ?? 0) / totalDepth) * 100) : 50;
-
   const bidVenue = hud ? getExchangeLabel(hud.bestBidExchange, spec.assetClass) : '';
   const askVenue = hud ? getExchangeLabel(hud.bestAskExchange, spec.assetClass) : '';
 
@@ -773,17 +770,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               </div>
             )}
           </div>
-        </div>
-
-        {/* Order Book Imbalance Pressure Bar */}
-        <div className="imbalance-bar-wrap" title="Visible Bid vs Ask Liquidity Imbalance">
-          <span style={{ color: '#60a5fa', minWidth: 32 }}>{bidRatioPct}%</span>
-          <div className="imbalance-track">
-            <div className="imbalance-bid-fill" style={{ width: `${bidRatioPct}%` }} />
-          </div>
-          <span style={{ color: '#f87171', minWidth: 32, textAlign: 'right' }}>
-            {100 - bidRatioPct}%
-          </span>
         </div>
       </div>
 
