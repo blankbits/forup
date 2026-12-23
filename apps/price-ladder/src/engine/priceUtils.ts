@@ -227,6 +227,17 @@ export function formatTickSize(tickSize: number): string {
   return fixed.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
 }
 
+/** Format an epoch millisecond timestamp as local HH:MM:SS.mmm. */
+export function formatTimestampMs(timestampMs: number): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '—';
+  const d = new Date(timestampMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(d.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
 /** Convert floating-point price to exact integer tick index. */
 export function priceToTick(price: number, tickSize: number): number {
   return Math.round(price / tickSize);

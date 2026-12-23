@@ -7,6 +7,7 @@ import {
   formatPrice,
   formatSize,
   formatTickSize,
+  formatTimestampMs,
   getExchangeLabel,
   inferInstrumentSpec,
   priceToTick,
@@ -877,12 +878,17 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         {showTape && (
           <aside className="tape-panel" aria-label="Time and Sales">
             <div className="tape-header">
-              <span>TIME &amp; SALES</span>
-              <span className="tape-col-right">SZ</span>
+              <span>TIME</span>
+              <span>PRICE</span>
+              <span className="tape-col-right">QTY</span>
+              <span className="tape-col-right" title="Running total volume traded at this price">
+                VAP
+              </span>
               <span className="tape-col-right">VENUE</span>
             </div>
             <div className="tape-list">
               {prints.map((p) => {
+                const timeLabel = formatTimestampMs(p.timestampMs);
                 const priceLabel = formatPrice(p.price, spec.decimals, spec.priceFormat);
                 const venueLabel = getExchangeLabel(p.exchange, spec.assetClass);
                 return (
@@ -890,8 +896,17 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                     key={p.id}
                     className={`tape-row ${p.side >= 0 ? 'buy' : 'sell'}`}
                   >
+                    <span className="tape-time" title={timeLabel}>
+                      {timeLabel}
+                    </span>
                     <span title={priceLabel}>{priceLabel}</span>
                     <span className="tape-col-right">{formatSize(p.size, spec.assetClass)}</span>
+                    <span
+                      className="tape-vap tape-col-right"
+                      title="Running total traded at this price"
+                    >
+                      {formatSize(p.cumAtPrice, spec.assetClass)}
+                    </span>
                     <span className="tape-venue tape-col-right" title={venueLabel}>
                       {venueLabel}
                     </span>

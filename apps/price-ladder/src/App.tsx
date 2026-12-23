@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ConnectionModal } from './components/ConnectionModal';
 import { HelpModal } from './components/HelpModal';
 import { PriceLadderPanel } from './components/PriceLadderPanel';
+import { TopBarClock } from './components/TopBarClock';
 import { feedHub } from './engine/FeedHub';
 import {
   ASSET_CLASS_OPTIONS,
@@ -244,6 +245,7 @@ export const App: React.FC = () => {
           <div className="brand-mark">
             <span>PRICE LADDER VIEWER</span>
           </div>
+          <TopBarClock />
         </div>
 
         <div className="toolbar-right">

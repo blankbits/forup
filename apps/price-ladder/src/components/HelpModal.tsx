@@ -27,7 +27,7 @@ const COLUMN_DEFS = [
     badge: 'Tape',
     title: 'Time & Sales',
     description:
-      'Collapsible bottom panel streaming chronological prints with execution price, size, aggressor color (green buy / red sell), and exchange or venue code (e.g. XNAS, ARCA, NYSE, TRF). Shown by default; click Reset to restore default columns.',
+      'Collapsible bottom panel streaming chronological prints with TIME, PRICE, QTY, VAP (running total volume traded at that price), aggressor color (green buy / red sell), and VENUE code (e.g. XNAS, ARCA, NYSE, TRF). Shown by default; click Reset to restore default columns.',
   },
   {
     badge: 'M',

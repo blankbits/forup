@@ -91,6 +91,20 @@ select {
   white-space: nowrap;
 }
 
+.top-clock {
+  padding: 3px 8px;
+  background: #070b11;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .toolbar-right {
   display: flex;
   align-items: center;
@@ -614,10 +628,10 @@ select {
 .tape-header {
   height: 24px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(52px, auto) minmax(42px, auto);
+  grid-template-columns: minmax(70px, auto) minmax(0, 1fr) minmax(38px, auto) minmax(44px, auto) minmax(34px, auto);
   align-items: center;
-  gap: 8px;
-  padding: 0 8px;
+  gap: 6px;
+  padding: 0 7px;
   background: #101620;
   border-bottom: 1px solid #243042;
   font-size: 10px;
@@ -637,10 +651,10 @@ select {
 
 .tape-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(52px, auto) minmax(42px, auto);
+  grid-template-columns: minmax(70px, auto) minmax(0, 1fr) minmax(38px, auto) minmax(44px, auto) minmax(34px, auto);
   align-items: center;
-  gap: 8px;
-  padding: 2px 8px;
+  gap: 6px;
+  padding: 2px 7px;
   border-bottom: 1px solid #121822;
 }
 
@@ -662,6 +676,15 @@ select {
 
 .tape-row.sell {
   color: #fca5a5;
+}
+
+.tape-row .tape-time {
+  color: #8ea1bc;
+  font-size: 9.5px;
+}
+
+.tape-row .tape-vap {
+  color: #c7d4e6;
 }
 
 .tape-row .tape-venue {
@@ -914,6 +937,12 @@ select {
   .brand-group {
     order: 1;
     margin-right: auto;
+    min-width: 0;
+  }
+
+  .top-clock {
+    font-size: 10px;
+    padding: 2px 6px;
   }
 
   .toolbar-right {
@@ -1045,5 +1074,21 @@ select {
 
   .mobile-tab-pill {
     min-height: 32px;
+  }
+}
+
+@media (max-width: 420px) {
+  .brand-group {
+    gap: 6px;
+  }
+
+  .brand-mark {
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+  }
+
+  .btn-api-feed {
+    font-size: 10.5px;
+    padding: 0 6px;
   }
 }

@@ -9,6 +9,7 @@ import {
   formatPrice,
   formatSize,
   formatTickSize,
+  formatTimestampMs,
   getExchangeLabel,
   inferInstrumentSpec,
   priceToTick,
@@ -43,6 +44,14 @@ describe('priceUtils cross-asset tick math & formatting', () => {
     expect(formatTickSize(0.015625)).toBe('1/64');
     expect(formatTickSize(0.03125)).toBe('1/32');
     expect(formatTickSize(0.00001)).toBe('0.00001');
+  });
+
+  it('formats millisecond print timestamps as HH:MM:SS.mmm', () => {
+    expect(formatTimestampMs(Date.UTC(2026, 11, 22, 14, 30, 5, 42))).toMatch(
+      /^\d{2}:\d{2}:\d{2}\.\d{3}$/
+    );
+    expect(formatTimestampMs(0)).toBe('—');
+    expect(formatTimestampMs(Number.NaN)).toBe('—');
   });
 
   it('infers asset classes across futures, equities, options, crypto, forex, indices, and bonds', () => {
@@ -324,5 +333,52 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(frame.recentPrints[0].price).toBe(601.19);
     expect(frame.recentPrints[0].side).toBe(1);
     expect(frame.recentPrints[1].side).toBe(-1);
+  });
+
+  it('tracks running cumAtPrice volume per price level on Time & Sales prints', () => {
+    const spec = inferInstrumentSpec('SPY');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 601.19,
+      size: 100,
+      exchange: 12,
+      sideHint: 1,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 601.18,
+      size: 50,
+      exchange: 11,
+      sideHint: -1,
+      timestampMs: now + 10,
+      exchangeTimestampMs: now + 10,
+      receivedAtMs: now + 10,
+    });
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 601.19,
+      size: 250,
+      exchange: 12,
+      sideHint: 1,
+      timestampMs: now + 20,
+      exchangeTimestampMs: now + 20,
+      receivedAtMs: now + 20,
+    });
+
+    const centerTick = priceToTick(601.19, 0.01);
+    const frame = engine.packFrame('spy', centerTick, 9, 1, false, now + 30, 10, 5);
+    expect(frame.recentPrints).toHaveLength(3);
+    expect(frame.recentPrints[0]).toMatchObject({ price: 601.19, size: 250, cumAtPrice: 350 });
+    expect(frame.recentPrints[1]).toMatchObject({ price: 601.18, size: 50, cumAtPrice: 50 });
+    expect(frame.recentPrints[2]).toMatchObject({ price: 601.19, size: 100, cumAtPrice: 100 });
   });
 });

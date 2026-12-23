@@ -111,6 +111,7 @@ export interface TimeSalesPrint {
   id: number;
   price: number;
   size: number;
+  cumAtPrice: number;
   side: -1 | 0 | 1;
   timestampMs: number;
   exchange: number;

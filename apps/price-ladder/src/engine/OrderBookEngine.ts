@@ -415,6 +415,7 @@ export class OrderBookEngine {
       id: ++this.printId,
       price: tr.price,
       size: tr.size,
+      cumAtPrice: totalAtTick,
       side,
       timestampMs: tr.timestampMs,
       exchange: tr.exchange,
