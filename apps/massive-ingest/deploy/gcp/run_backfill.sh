@@ -3,11 +3,11 @@
 #
 # Example:
 #   PROJECT_ID=blankbits ./apps/massive-ingest/deploy/gcp/run_backfill.sh \
-#     --start 2020-01-01 --end 2026-12-22 --universes SP500 --tasks 40
+#     --start 2020-01-01 --end 2026-12-22 --tasks 40
 #
-#   # Multiple indexes (comma- or space-separated) and custom datasets:
+#   # Custom datasets:
 #   PROJECT_ID=blankbits ./apps/massive-ingest/deploy/gcp/run_backfill.sh \
-#     --start 2024-01-01 --end 2024-12-31 --universes "SP500 NDX" \
+#     --start 2024-01-01 --end 2024-12-31 \
 #     --datasets "us_stocks_sip/day_aggs_v1 us_stocks_sip/minute_aggs_v1" --tasks 10 --wait
 
 set -euo pipefail
@@ -18,7 +18,6 @@ JOB_NAME="${JOB_NAME:-forup-massive-ingest}"
 
 START_DATE=""
 END_DATE=""
-UNIVERSES=""
 DATASETS=""
 TASKS="1"
 WORKERS=""
@@ -35,10 +34,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --end)
       END_DATE="$2"
-      shift 2
-      ;;
-    --universes)
-      UNIVERSES="$2"
       shift 2
       ;;
     --datasets)
@@ -90,13 +85,6 @@ if [[ -z "${START_DATE}" || -z "${END_DATE}" ]]; then
 fi
 
 ARG_PARTS=("backfill" "--start" "${START_DATE}" "--end" "${END_DATE}")
-
-if [[ -n "${UNIVERSES}" ]]; then
-  ARG_PARTS+=("--universes")
-  # Allow either comma-separated ("SP500,NDX") or space-separated ("SP500 NDX").
-  read -r -a U_ARR <<< "${UNIVERSES//,/ }"
-  ARG_PARTS+=("${U_ARR[@]}")
-fi
 
 if [[ -n "${DATASETS}" ]]; then
   ARG_PARTS+=("--datasets")

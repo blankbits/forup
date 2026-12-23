@@ -1,4 +1,5 @@
-# Massive Flat Files -> Point-in-time filtered Silver (sorted ZSTD Parquet) pipeline config.
+# Massive Flat Files -> Full US Equities Market lossless Silver (ZSTD Parquet) config.
+# Point-in-time index universe filtering happens at query time via `market-metadata`.
 # Secrets (MASSIVE_S3_ACCESS_KEY_ID / MASSIVE_S3_SECRET_ACCESS_KEY) are read from environment variables.
 
 massive:
@@ -15,19 +16,6 @@ storage:
   keep_bronze: false
   # Scratch directory for downloads and DuckDB out-of-core sort spills (auto temp dir if omitted).
   scratch_dir: null
-
-universe:
-  # market-metadata refdata URI (local path or gs://.../refdata).
-  # If null, resolves to <storage_root parent>/refdata when root ends in /massive,
-  # or <storage_root>/refdata otherwise. Overridden by FORUP_REFDATA_URI.
-  refdata_uri: null
-  # Default point-in-time index universes to ingest (union across multiple names).
-  # Set to [] (or pass --universes all / FORUP_UNIVERSES=all) for unfiltered full market.
-  names:
-    - SP500
-  # When true, dates after coverage_end reuse the latest open-ended constituents with a warning
-  # so future daily runs never break if metadata lags behind. Dates before coverage_start fail.
-  carry_forward_latest: true
 
 sync:
   # Daily sync scans the trailing N calendar days (covers weekends, holidays, and vendor restatements).
@@ -57,3 +45,7 @@ parquet:
   # Bound DuckDB memory so multi-GB trade/quote days spill cleanly to disk instead of OOMing.
   duckdb_memory_limit: "4GB"
   duckdb_threads: 4
+  # Files <= 3 GiB are explicitly sorted via ORDER BY; larger files (e.g. full-market quotes_v1)
+  # stream with preserve_insertion_order=true to avoid OOM on Cloud Run /tmp tmpfs while keeping
+  # Massive's native (ticker, sip_timestamp) order.
+  sort_max_source_bytes: 3221225472

@@ -31,11 +31,7 @@ from typing import Any, Protocol
 
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig, RunControlConfig
 from massive_ingest.storage import StorageBackend, create_storage_backend
-from massive_ingest.universe import (
-    normalize_symbols,
-    normalize_universe_names,
-    parse_dates_spec,
-)
+from massive_ingest.universe import parse_dates_spec
 
 logger = logging.getLogger(__name__)
 
@@ -83,8 +79,6 @@ def generate_run_id() -> str:
 @dataclass(frozen=True)
 class RunSpec:
     datasets: tuple[str, ...]
-    universes: tuple[str, ...] = ()
-    symbols: tuple[str, ...] = ()
     dates: tuple[str, ...] = ()
     start_date: str | None = None
     end_date: str | None = None
@@ -92,15 +86,12 @@ class RunSpec:
     workers: int = 1
     force: bool = False
     keep_bronze: bool = False
-    carry_forward_latest: bool = True
     dry_run: bool = False
     name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "datasets": list(self.datasets),
-            "universes": list(self.universes),
-            "symbols": list(self.symbols),
             "dates": list(self.dates),
             "start_date": self.start_date,
             "end_date": self.end_date,
@@ -108,17 +99,15 @@ class RunSpec:
             "workers": self.workers,
             "force": self.force,
             "keep_bronze": self.keep_bronze,
-            "carry_forward_latest": self.carry_forward_latest,
             "dry_run": self.dry_run,
             "name": self.name,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RunSpec:
+        # Silently ignores legacy keys (universes, symbols, carry_forward_latest).
         return cls(
             datasets=tuple(str(x) for x in (data.get("datasets") or DEFAULT_DATASETS)),
-            universes=tuple(str(x) for x in (data.get("universes") or ())),
-            symbols=tuple(str(x) for x in (data.get("symbols") or ())),
             dates=tuple(str(x) for x in (data.get("dates") or ())),
             start_date=str(data["start_date"]) if data.get("start_date") else None,
             end_date=str(data["end_date"]) if data.get("end_date") else None,
@@ -126,7 +115,6 @@ class RunSpec:
             workers=max(1, int(data.get("workers", 1))),
             force=bool(data.get("force", False)),
             keep_bronze=bool(data.get("keep_bronze", False)),
-            carry_forward_latest=bool(data.get("carry_forward_latest", True)),
             dry_run=bool(data.get("dry_run", False)),
             name=str(data.get("name") or ""),
         )
@@ -136,9 +124,6 @@ def validate_and_normalize_spec(spec: RunSpec) -> RunSpec:
     datasets = tuple(dict.fromkeys(d.strip("/") for d in spec.datasets if d.strip()))
     if not datasets:
         raise ValueError("Select at least one dataset to ingest.")
-
-    universes = normalize_universe_names(spec.universes)
-    symbols = normalize_symbols(spec.symbols)
 
     start_d = dt.date.fromisoformat(spec.start_date) if spec.start_date else None
     end_d = dt.date.fromisoformat(spec.end_date) if spec.end_date else None
@@ -154,8 +139,6 @@ def validate_and_normalize_spec(spec: RunSpec) -> RunSpec:
 
     return RunSpec(
         datasets=datasets,
-        universes=universes,
-        symbols=symbols,
         dates=explicit_iso,
         start_date=start_iso,
         end_date=end_iso,
@@ -163,14 +146,13 @@ def validate_and_normalize_spec(spec: RunSpec) -> RunSpec:
         workers=workers,
         force=bool(spec.force),
         keep_bronze=bool(spec.keep_bronze),
-        carry_forward_latest=bool(spec.carry_forward_latest),
         dry_run=bool(spec.dry_run),
         name=name,
     )
 
 
 def build_ingest_cli_args(spec: RunSpec, *, run_id: str, generation: int) -> list[str]:
-    """Build exact `massive-ingest ingest ...` CLI arguments for a run."""
+    """Build exact `massive-ingest ingest ...` CLI arguments for a full-market run."""
     args: list[str] = ["ingest", "--run-id", run_id, "--generation", str(generation)]
 
     if spec.dates:
@@ -178,21 +160,10 @@ def build_ingest_cli_args(spec: RunSpec, *, run_id: str, generation: int) -> lis
     elif spec.start_date and spec.end_date:
         args.extend(["--start", spec.start_date, "--end", spec.end_date])
 
-    if spec.universes and spec.symbols:
-        args.extend(["--universes", *spec.universes, "--symbols", *spec.symbols])
-    elif spec.universes:
-        args.extend(["--universes", *spec.universes])
-    elif spec.symbols:
-        args.extend(["--symbols", *spec.symbols])
-    else:
-        args.extend(["--universes", "all"])
-
     args.extend(["--datasets", *spec.datasets])
 
     if spec.workers > 1:
         args.extend(["--workers", str(spec.workers)])
-    if not spec.carry_forward_latest:
-        args.append("--no-carry-forward")
     if spec.force:
         args.append("--force")
     if spec.keep_bronze:
@@ -872,13 +843,12 @@ class RunManager:
         generation = 1
         cli_args = build_ingest_cli_args(norm_spec, run_id=run_id, generation=generation)
         now = _utc_now()
-        default_name = (
-            norm_spec.name
-            or (
-                f"{','.join(norm_spec.universes or norm_spec.symbols or ('ALL',))} "
-                f"{norm_spec.start_date}..{norm_spec.end_date}"
-            )
+        ds_label = (
+            ",".join(d.rsplit("/", 1)[-1] for d in norm_spec.datasets)
+            if len(norm_spec.datasets) <= 2
+            else f"{len(norm_spec.datasets)} datasets"
         )
+        default_name = norm_spec.name or f"{ds_label} {norm_spec.start_date}..{norm_spec.end_date}"
         record = RunRecord(
             run_id=run_id,
             name=default_name,

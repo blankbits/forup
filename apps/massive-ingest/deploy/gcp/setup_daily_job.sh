@@ -30,8 +30,6 @@ JOB_CPU="${JOB_CPU:-8}"
 JOB_TIMEOUT="${JOB_TIMEOUT:-3600s}"
 JOB_PARALLELISM="${JOB_PARALLELISM:-20}"
 DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-20GB}"
-UNIVERSES="${UNIVERSES:-SP500}"
-SYNC_REFDATA="${SYNC_REFDATA:-true}"
 DEPLOY_WEB="${DEPLOY_WEB:-true}"
 ENABLE_SCHEDULER="${ENABLE_SCHEDULER:-false}"
 
@@ -48,17 +46,7 @@ if ! gcloud storage buckets describe "gs://${BUCKET_NAME}" \
     --quiet
 fi
 
-if [[ "${SYNC_REFDATA}" == "true" ]]; then
-  echo "==> 2. Build and upload market-metadata refdata to gs://${BUCKET_NAME}/refdata"
-  if [[ ! -x "${METADATA_DIR}/.venv/bin/market-metadata" ]]; then
-    uv venv "${METADATA_DIR}/.venv"
-    uv pip install --python "${METADATA_DIR}/.venv/bin/python" -e "${METADATA_DIR}[gcs]"
-  fi
-  "${METADATA_DIR}/.venv/bin/market-metadata" build \
-    --storage-uri "gs://${BUCKET_NAME}/refdata"
-fi
-
-echo "==> 3. Ensure Artifact Registry repo exists: ${AR_REPO}"
+echo "==> 2. Ensure Artifact Registry repo exists: ${AR_REPO}"
 if ! gcloud artifacts repositories describe "${AR_REPO}" \
   --project="${PROJECT_ID}" --billing-project="${PROJECT_ID}" \
   --location="${REGION}" --quiet >/dev/null 2>&1; then
@@ -70,7 +58,7 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" \
     --quiet
 fi
 
-echo "==> 4. Build and push container image via Cloud Build: ${IMAGE}"
+echo "==> 3. Build and push container image via Cloud Build: ${IMAGE}"
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit \
   --project="${PROJECT_ID}" \
   --billing-project="${PROJECT_ID}" \
@@ -80,7 +68,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit \
   "${APP_DIR}" \
   --quiet
 
-echo "==> 5. Ensure dedicated service account exists: ${SA_EMAIL}"
+echo "==> 4. Ensure dedicated service account exists: ${SA_EMAIL}"
 if ! gcloud iam service-accounts describe "${SA_EMAIL}" \
   --project="${PROJECT_ID}" --billing-project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
   gcloud iam service-accounts create "${SA_NAME}" \
@@ -90,7 +78,7 @@ if ! gcloud iam service-accounts describe "${SA_EMAIL}" \
     --quiet
 fi
 
-echo "==> 6. Grant least-privilege IAM (GCS bucket objectAdmin + Secret Manager accessor)"
+echo "==> 5. Grant least-privilege IAM (GCS bucket objectAdmin + Secret Manager accessor)"
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
   --project="${PROJECT_ID}" \
   --billing-project="${PROJECT_ID}" \
@@ -107,7 +95,7 @@ for SECRET_NAME in massive-api-key massive-s3-access-key-id massive-s3-secret-ac
     --quiet
 done
 
-echo "==> 7. Deploy Cloud Run Job: ${JOB_NAME}"
+echo "==> 6. Deploy Cloud Run Job: ${JOB_NAME}"
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --project="${PROJECT_ID}" \
   --billing-project="${PROJECT_ID}" \
@@ -119,12 +107,12 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --task-timeout="${JOB_TIMEOUT}" \
   --max-retries=1 \
   --parallelism="${JOB_PARALLELISM}" \
-  --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_REFDATA_URI=gs://${BUCKET_NAME}/refdata,FORUP_UNIVERSES=${UNIVERSES},FORUP_KEEP_BRONZE=false,FORUP_DUCKDB_MEMORY_LIMIT=${DUCKDB_MEMORY_LIMIT},FORUP_DUCKDB_THREADS=${JOB_CPU}" \
+  --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_KEEP_BRONZE=false,FORUP_DUCKDB_MEMORY_LIMIT=${DUCKDB_MEMORY_LIMIT},FORUP_DUCKDB_THREADS=${JOB_CPU}" \
   --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
   --quiet
 
 if [[ "${DEPLOY_WEB}" == "true" ]]; then
-  echo "==> 8. Grant job-scoped roles/run.developer on ${JOB_NAME} to ${SA_EMAIL}"
+  echo "==> 7. Grant job-scoped roles/run.developer on ${JOB_NAME} to ${SA_EMAIL}"
   gcloud run jobs add-iam-policy-binding "${JOB_NAME}" \
     --project="${PROJECT_ID}" \
     --billing-project="${PROJECT_ID}" \
@@ -133,7 +121,7 @@ if [[ "${DEPLOY_WEB}" == "true" ]]; then
     --role="roles/run.developer" \
     --quiet
 
-  echo "==> 9. Deploy Web UX Cloud Run Service: ${SERVICE_NAME} (${DOMAIN})"
+  echo "==> 8. Deploy Web UX Cloud Run Service: ${SERVICE_NAME} (${DOMAIN})"
   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}" \
     --project="${PROJECT_ID}" \
     --billing-project="${PROJECT_ID}" \
@@ -147,17 +135,17 @@ if [[ "${DEPLOY_WEB}" == "true" ]]; then
     --allow-unauthenticated \
     --labels=managed-by=antigravity \
     --domain="${DOMAIN}" \
-    --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_REFDATA_URI=gs://${BUCKET_NAME}/refdata,FORUP_RUN_BACKEND=cloud_run,FORUP_GCP_PROJECT=${PROJECT_ID},FORUP_GCP_REGION=${REGION},FORUP_CLOUD_RUN_JOB=${JOB_NAME},FORUP_KEEP_BRONZE=false" \
+    --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_RUN_BACKEND=cloud_run,FORUP_GCP_PROJECT=${PROJECT_ID},FORUP_GCP_REGION=${REGION},FORUP_CLOUD_RUN_JOB=${JOB_NAME},FORUP_KEEP_BRONZE=false" \
     --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
     --quiet
 fi
 
 if [[ "${ENABLE_SCHEDULER}" == "true" ]]; then
-  echo "==> 10. Enabling daily Cloud Scheduler trigger"
+  echo "==> 9. Enabling daily Cloud Scheduler trigger"
   PROJECT_ID="${PROJECT_ID}" REGION="${REGION}" JOB_NAME="${JOB_NAME}" SA_NAME="${SA_NAME}" \
     "${SCRIPT_DIR}/enable_daily_schedule.sh"
 else
-  echo "==> 10. Skipping Cloud Scheduler setup (ENABLE_SCHEDULER=false)."
+  echo "==> 9. Skipping Cloud Scheduler setup (ENABLE_SCHEDULER=false)."
   echo "    To enable daily cron later, run:"
   echo "      PROJECT_ID=${PROJECT_ID} ${SCRIPT_DIR}/enable_daily_schedule.sh"
 fi

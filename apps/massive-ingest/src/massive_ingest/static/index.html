@@ -86,7 +86,6 @@
                   <th class="sortable" data-sort="status">
                     STATUS <span class="sort-indicator"></span>
                   </th>
-                  <th>SCOPE</th>
                   <th class="sortable" data-sort="dates">
                     DATES <span class="sort-indicator"></span>
                   </th>
@@ -111,7 +110,7 @@
           <footer class="table-footer">
             <span id="footer-status">Connecting…</span>
             <span class="footer-right">
-              All mutations execute via massive-ingest CLI &middot; Raw ZSTD Parquet
+              Full US equities market &middot; Raw ZSTD Parquet &middot; CLI-driven
             </span>
           </footer>
         </section>
@@ -131,29 +130,9 @@
           <div class="table-panel">
             <div class="panel-subbar ingested-subbar">
               <div id="ingested-breadcrumb" class="breadcrumb"></div>
-              <div class="symbol-filter-group">
-                <input
-                  type="text"
-                  id="ingested-symbol-input"
-                  class="filter-input symbol-filter-input"
-                  placeholder="Filter symbol(s), e.g. AAPL, MSFT…"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-label="Filter ingested files by symbol"
-                />
-                <button
-                  type="button"
-                  id="btn-clear-symbol-filter"
-                  class="btn btn-ghost btn-xs hidden"
-                  title="Clear symbol filter"
-                >
-                  &times;
-                </button>
-              </div>
             </div>
 
             <div id="ingested-error-banner" class="alert-banner hidden" role="alert"></div>
-            <div id="symbol-summary-bar" class="symbol-summary-bar hidden"></div>
 
             <div class="table-scroll">
               <table class="data-table">
@@ -171,7 +150,9 @@
                     <th class="ing-sortable" data-ing-sort="ingested_at_utc">
                       INGESTED (UTC) <span class="sort-indicator"></span>
                     </th>
-                    <th>SCOPE / SYMBOLS</th>
+                    <th class="ing-sortable" data-ing-sort="distinct_tickers">
+                      TICKERS <span class="sort-indicator"></span>
+                    </th>
                     <th class="ing-sortable" data-ing-sort="row_count">
                       ROWS <span class="sort-indicator"></span>
                     </th>
@@ -199,7 +180,7 @@
       <div class="modal-card new-run-modal-card">
         <div class="modal-header">
           <div class="modal-title-group">
-            <span class="modal-title">Launch Ingestion Run</span>
+            <span class="modal-title">Launch Full-Market Ingestion Run</span>
             <span class="coverage-pill" id="backend-pill">cloud_run</span>
           </div>
           <button
@@ -221,31 +202,7 @@
               type="text"
               id="run-name"
               class="form-input"
-              placeholder="e.g. SP500 Q4 2026 raw trades + quotes"
-            />
-          </div>
-
-          <div class="form-section">
-            <div class="form-label-row">
-              <span class="form-label">Universes (from market-metadata)</span>
-              <button type="button" id="btn-toggle-all-market" class="btn btn-ghost btn-xs">
-                Use Full Market (ALL)
-              </button>
-            </div>
-            <div id="universe-chips" class="chip-grid"></div>
-          </div>
-
-          <div class="form-row">
-            <label class="form-label" for="run-symbols">
-              Explicit Symbols (comma or space separated, combined with universes)
-            </label>
-            <input
-              type="text"
-              id="run-symbols"
-              class="form-input mono"
-              placeholder="e.g. AAPL, MSFT, NVDA, SPY, BRK.B"
-              autocomplete="off"
-              spellcheck="false"
+              placeholder="e.g. 2026 Q4 full US market trades + quotes"
             />
           </div>
 
@@ -271,7 +228,8 @@
                 <button type="button" class="btn btn-xs" data-preset="5d">Last 5d</button>
                 <button type="button" class="btn btn-xs" data-preset="30d">Last 30d</button>
                 <button type="button" class="btn btn-xs" data-preset="ytd">YTD</button>
-                <button type="button" class="btn btn-xs" data-preset="sp500">Full SP500</button>
+                <button type="button" class="btn btn-xs" data-preset="1y">1Y</button>
+                <button type="button" class="btn btn-xs" data-preset="10y">10Y</button>
               </div>
             </div>
 
@@ -286,7 +244,7 @@
           </div>
 
           <div class="form-section">
-            <span class="form-label">Datasets (raw unaltered vendor fields in ZSTD Parquet)</span>
+            <span class="form-label">Datasets (full US market, lossless ZSTD Parquet)</span>
             <div id="dataset-checks" class="dataset-grid"></div>
           </div>
 
@@ -456,23 +414,23 @@
             <div class="help-row">
               <span class="help-badge">TREE</span>
               <div class="help-content">
-                <span class="help-item-title">Ingested Browser Tab</span>
+                <span class="help-item-title">Full US Market Storage Tree</span>
                 <span class="help-item-desc">
-                  Mirrors the <code>silver/&lt;dataset&gt;/year=/month=/date=/</code> storage tree
-                  with ingestion timestamps. Filter by one or more symbols (e.g.,
-                  <code>AAPL, MSFT</code>) to see every ingested trading date per dataset covering
-                  those symbols.
+                  Stores one lossless ZSTD Parquet file per <code>(dataset, trading_date)</code>
+                  under <code>silver/&lt;dataset&gt;/year=/month=/date=/data.parquet</code>
+                  covering the full US equities market. Point-in-time index membership filtering
+                  (e.g. S&amp;P 500) happens at query time via <code>market-metadata</code>.
                 </span>
               </div>
             </div>
             <div class="help-row">
               <span class="help-badge">SKIP</span>
               <div class="help-content">
-                <span class="help-item-title">Dynamic Skip Estimator &amp; Safe Skips</span>
+                <span class="help-item-title">Dynamic Skip Estimator &amp; Legacy Upgrades</span>
                 <span class="help-item-desc">
-                  While configuring a new run, the modal estimates what fraction of files are
-                  already validly ingested and will be skipped. Supersets are preserved safely; new
-                  symbols are union-merged rather than overwriting existing tickers.
+                  While configuring a new run, the modal shows what fraction of files are already
+                  valid full-market ingests and will be skipped. Legacy symbol/universe-filtered
+                  files are flagged in amber and automatically upgraded to full market once.
                 </span>
               </div>
             </div>

@@ -1,18 +1,21 @@
-"""Command-line interface for Massive flat-files market-data ingestion and run control.
+"""Command-line interface for Massive flat-files full-market ingestion and run control.
 
 Examples:
-    # Ingest raw trades + quotes for specific symbols and dates (verifies & skips valid files)
-    massive-ingest ingest --symbols AAPL MSFT --dates 2026-12-18 2026-12-22
+    # Ingest full US equities market (trades + quotes + bars) for explicit dates
+    massive-ingest ingest --dates 2026-12-18 2026-12-22
 
-    # Ingest S&P 500 + explicit symbols across a date range
-    massive-ingest ingest --universes SP500 --symbols SPY QQQ --start 2026-01-01 --end 2026-12-22
+    # Backfill a date range for specific datasets
+    massive-ingest ingest --start 2026-01-01 --end 2026-12-22 \
+        --datasets us_stocks_sip/trades_v1 us_stocks_sip/quotes_v1
 
     # Manage background/Cloud Run runs (also called by the Web UX at forup-mi.cloud.run)
     massive-ingest runs list
-    massive-ingest runs start --universes SP500 --start 2026-12-18 --end 2026-12-22 --tasks 4
+    massive-ingest runs start --name "2026 Q4" --start 2026-10-01 --end 2026-12-22 --tasks 10
+    massive-ingest runs show <run_id>
     massive-ingest runs pause <run_id>
     massive-ingest runs resume <run_id>
     massive-ingest runs delete <run_id>
+    massive-ingest runs clear [--all]
 
     # Start the monitoring & control Web UX
     massive-ingest serve --host 0.0.0.0 --port 8080
@@ -30,24 +33,13 @@ import sys
 import threading
 from pathlib import Path
 
-from massive_ingest.config import (
-    PipelineConfig,
-    RunControlConfig,
-    UniverseConfig,
-    load_config,
-    resolve_refdata_uri,
-)
+from massive_ingest.config import PipelineConfig, RunControlConfig, load_config
 from massive_ingest.manifest import DatasetManifest
 from massive_ingest.massive_s3 import MassiveS3Client
 from massive_ingest.pipeline import IngestionPipeline, SyncSummary
 from massive_ingest.runs import RunManager, RunShardTracker, RunSpec
 from massive_ingest.storage import create_storage_backend
-from massive_ingest.universe import (
-    UniverseCatalog,
-    normalize_symbols,
-    normalize_universe_names,
-    parse_dates_spec,
-)
+from massive_ingest.universe import parse_dates_spec
 
 
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
@@ -118,12 +110,6 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _print_summary(summary: SyncSummary) -> None:
-    scope_parts: list[str] = []
-    if summary.universes:
-        scope_parts.append(",".join(summary.universes))
-    if summary.symbols:
-        scope_parts.append(f"+{len(summary.symbols)}sym")
-    scope_label = " ".join(scope_parts) if scope_parts else "ALL"
     state_note = ""
     if summary.cancelled:
         state_note = " [CANCELLED]"
@@ -131,7 +117,7 @@ def _print_summary(summary: SyncSummary) -> None:
         state_note = " [PAUSED]"
     print(
         f"Sync complete{state_note} [{summary.start_date} .. {summary.end_date}] "
-        f"scope={scope_label} shard={summary.shard_index}/{summary.shard_count} | "
+        f"shard={summary.shard_index}/{summary.shard_count} | "
         f"discovered={summary.discovered} pending={summary.pending_total} "
         f"planned={summary.shard_planned} ingested={summary.ingested} "
         f"skipped={summary.skipped} failed={summary.failed} "
@@ -142,21 +128,15 @@ def _print_summary(summary: SyncSummary) -> None:
 
 
 def _resolve_config_with_cli(config: PipelineConfig, args: argparse.Namespace) -> PipelineConfig:
-    refdata_uri = getattr(args, "refdata_uri", None)
     backend = getattr(args, "backend", None)
-    if refdata_uri or backend:
+    if backend:
         return PipelineConfig(
             massive=config.massive,
             storage=config.storage,
-            universe=UniverseConfig(
-                refdata_uri=refdata_uri or config.universe.refdata_uri,
-                names=config.universe.names,
-                carry_forward_latest=config.universe.carry_forward_latest,
-            ),
             sync=config.sync,
             parquet=config.parquet,
             run_control=RunControlConfig(
-                backend=backend or config.run_control.backend,
+                backend=backend,
                 gcp_project=config.run_control.gcp_project,
                 gcp_region=config.run_control.gcp_region,
                 cloud_run_job=config.run_control.cloud_run_job,
@@ -165,38 +145,12 @@ def _resolve_config_with_cli(config: PipelineConfig, args: argparse.Namespace) -
     return config
 
 
-def _resolve_symbols_and_universes(
-    config: PipelineConfig,
-    args: argparse.Namespace,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    symbol_tokens = list(getattr(args, "symbols", None) or ())
-    symbol_tokens.extend(_read_tokens_file(getattr(args, "symbols_file", None)))
-    target_symbols = normalize_symbols(symbol_tokens)
-
-    raw_universes = getattr(args, "universes", None)
-    if raw_universes is not None:
-        target_universes = normalize_universe_names(raw_universes)
-    elif target_symbols:
-        # Explicit --symbols alone should NOT implicitly pull the default SP500 universe.
-        target_universes = ()
-    else:
-        target_universes = normalize_universe_names(config.universe.names)
-
-    return target_universes, target_symbols
-
-
 def _build_pipeline(
     config: PipelineConfig,
     args: argparse.Namespace,
-) -> tuple[IngestionPipeline, tuple[str, ...], tuple[str, ...], RunShardTracker | None]:
+) -> tuple[IngestionPipeline, RunShardTracker | None]:
     source = MassiveS3Client(config.massive)
     storage = create_storage_backend(config.storage.root_uri)
-    target_universes, target_symbols = _resolve_symbols_and_universes(config, args)
-
-    catalog: UniverseCatalog | None = None
-    if target_universes:
-        refdata_uri = resolve_refdata_uri(config.storage.root_uri, config.universe.refdata_uri)
-        catalog = UniverseCatalog.load(refdata_uri)
 
     run_tracker: RunShardTracker | None = None
     run_id = getattr(args, "run_id", None)
@@ -209,13 +163,8 @@ def _build_pipeline(
             generation=getattr(args, "generation", 1),
         )
 
-    pipeline = IngestionPipeline(
-        config=config,
-        source=source,
-        storage=storage,
-        universe_catalog=catalog,
-    )
-    return pipeline, target_universes, target_symbols, run_tracker
+    pipeline = IngestionPipeline(config=config, source=source, storage=storage)
+    return pipeline, run_tracker
 
 
 def _run_with_signal_cancel(fn):
@@ -246,20 +195,16 @@ def _run_with_signal_cancel(fn):
 
 
 def _cmd_sync(args: argparse.Namespace, config: PipelineConfig) -> int:
-    pipeline, target_universes, target_symbols, run_tracker = _build_pipeline(config, args)
-    carry_forward = False if args.no_carry_forward else None
+    pipeline, run_tracker = _build_pipeline(config, args)
     keep_bronze = True if getattr(args, "keep_bronze", False) else None
     summary = _run_with_signal_cancel(
         lambda cancel_event: pipeline.sync_recent(
             datasets=args.datasets,
-            universes=list(target_universes),
-            symbols=list(target_symbols),
             lookback_days=args.lookback_days,
             as_of_date=args.as_of,
             shard_index=args.shard_index,
             shard_count=args.shard_count,
             workers=args.workers,
-            carry_forward_latest=carry_forward,
             force=args.force,
             dry_run=args.dry_run,
             keep_bronze=keep_bronze,
@@ -279,21 +224,17 @@ def _cmd_ingest(args: argparse.Namespace, config: PipelineConfig) -> int:
         start=args.start,
         end=args.end,
     )
-    pipeline, target_universes, target_symbols, run_tracker = _build_pipeline(config, args)
-    carry_forward = False if args.no_carry_forward else None
+    pipeline, run_tracker = _build_pipeline(config, args)
     keep_bronze = True if getattr(args, "keep_bronze", False) else None
     summary = _run_with_signal_cancel(
         lambda cancel_event: pipeline.sync_range(
             start_date=start_date,
             end_date=end_date,
             datasets=args.datasets,
-            universes=list(target_universes),
-            symbols=list(target_symbols),
             explicit_dates=explicit_dates,
             shard_index=args.shard_index,
             shard_count=args.shard_count,
             workers=args.workers,
-            carry_forward_latest=carry_forward,
             force=args.force,
             dry_run=args.dry_run,
             keep_bronze=keep_bronze,
@@ -317,15 +258,10 @@ def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
         dates = sorted(manifest.fingerprints)
         total_rows = sum(fp.row_count for fp in manifest.fingerprints.values())
         total_silver = sum(fp.silver_size_bytes for fp in manifest.fingerprints.values())
-        universe_sets = sorted(
-            {
-                ",".join(fp.universes) if fp.universes else "SYMBOLS/ALL"
-                for fp in manifest.fingerprints.values()
-            }
-        )
+        legacy_count = sum(1 for fp in manifest.fingerprints.values() if not fp.full_market)
+        legacy_note = f" ({legacy_count} legacy filtered)" if legacy_count else ""
         print(
-            f"  {dataset}: {len(dates)} days ({dates[0]} .. {dates[-1]}), "
-            f"scope=[{'; '.join(universe_sets)}], "
+            f"  {dataset}: {len(dates)} days ({dates[0]} .. {dates[-1]}){legacy_note}, "
             f"{total_rows:,} rows, {_format_bytes(total_silver)} silver"
         )
     return 0
@@ -386,11 +322,8 @@ def _cmd_runs(
     if action == "start":
         date_tokens = list(args.dates or ())
         date_tokens.extend(_read_tokens_file(args.dates_file))
-        target_universes, target_symbols = _resolve_symbols_and_universes(config, args)
         spec = RunSpec(
             datasets=tuple(args.datasets or config.sync.datasets),
-            universes=target_universes,
-            symbols=target_symbols,
             dates=tuple(date_tokens),
             start_date=args.start.isoformat() if args.start else None,
             end_date=args.end.isoformat() if args.end else None,
@@ -398,7 +331,6 @@ def _cmd_runs(
             workers=args.workers or config.sync.workers,
             force=args.force,
             keep_bronze=args.keep_bronze,
-            carry_forward_latest=not args.no_carry_forward,
             dry_run=args.dry_run,
             name=args.name or "",
         )
@@ -490,37 +422,9 @@ def _add_scope_flags(target: argparse.ArgumentParser) -> None:
         help="Override configured dataset list (default includes raw trades_v1 + quotes_v1).",
     )
     target.add_argument(
-        "--universes",
-        nargs="+",
-        default=None,
-        help="Index names from market-metadata (e.g. SP500 NDX), or 'all' for unfiltered.",
-    )
-    target.add_argument(
-        "--symbols",
-        nargs="+",
-        default=None,
-        help="Arbitrary ticker symbols (space- or comma-separated, e.g. AAPL MSFT BRK.B).",
-    )
-    target.add_argument(
-        "--symbols-file",
-        type=Path,
-        default=None,
-        help="Path to file containing ticker symbols (one per line or comma-separated).",
-    )
-    target.add_argument(
-        "--refdata-uri",
-        default=None,
-        help="Override market-metadata refdata URI (local path or gs://.../refdata).",
-    )
-    target.add_argument(
-        "--no-carry-forward",
-        action="store_true",
-        help="Fail instead of carrying forward open-ended constituents past coverage_end.",
-    )
-    target.add_argument(
         "--force",
         action="store_true",
-        help="Re-ingest even if existing Parquet file and receipt are verified valid.",
+        help="Re-ingest even if existing full-market Parquet file and receipt are verified.",
     )
     target.add_argument(
         "--keep-bronze",
@@ -588,7 +492,7 @@ def _add_date_flags(target: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="massive-ingest",
-        description="Massive flat-files ingestion CLI, run controller, and Web UX.",
+        description="Massive flat-files full-market ingestion CLI, run controller, and Web UX.",
     )
     _add_global_flags(parser, is_subparser=False)
 
@@ -605,7 +509,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_exec_flags(sync_parser)
 
     for name, help_text in (
-        ("ingest", "Ingest symbols and/or universes for an explicit date list or range."),
+        ("ingest", "Ingest full-market data for an explicit date list or range."),
         ("backfill", "Alias for `ingest`: backfill an explicit date range or list."),
     ):
         p = subparsers.add_parser(name, help=help_text)
@@ -616,14 +520,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     status_parser = subparsers.add_parser(
         "status",
-        help="Summarize ingested dates, scope, row counts, and Parquet sizes from receipts.",
+        help="Summarize ingested dates, row counts, and Parquet sizes from receipts.",
     )
     _add_global_flags(status_parser, is_subparser=True)
     status_parser.add_argument("--datasets", nargs="+", default=None)
 
     runs_parser = subparsers.add_parser(
         "runs",
-        help="List, inspect, start, pause, resume, and delete ingestion runs.",
+        help="List, inspect, start, pause, resume, delete, and clear ingestion runs.",
     )
     _add_global_flags(runs_parser, is_subparser=True)
     runs_sub = runs_parser.add_subparsers(dest="runs_command", required=True)
@@ -649,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also cancel and clear active runs (by default active runs are kept).",
     )
 
-    start_rp = runs_sub.add_parser("start", help="Launch a new ingestion run.")
+    start_rp = runs_sub.add_parser("start", help="Launch a new full-market ingestion run.")
     _add_global_flags(start_rp, is_subparser=True)
     start_rp.add_argument("--name", default=None)
     start_rp.add_argument("--tasks", type=int, default=1)

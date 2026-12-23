@@ -16,7 +16,6 @@ from massive_ingest.config import (
     RunControlConfig,
     StorageConfig,
     SyncConfig,
-    UniverseConfig,
 )
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.runs import (
@@ -27,10 +26,7 @@ from massive_ingest.runs import (
     RunSpec,
 )
 from massive_ingest.storage import LocalStorage
-from massive_ingest.universe import compute_universe_hash
 from massive_ingest.web import create_server
-
-from .test_universe import write_test_refdata
 
 
 class _FakeBackend:
@@ -63,7 +59,6 @@ def test_run_manager_lifecycle_start_pause_resume_delete(tmp_path: Path) -> None
         RunSpec(
             name="Trades + Quotes test",
             datasets=("us_stocks_sip/trades_v1", "us_stocks_sip/quotes_v1"),
-            symbols=("aapl", "msft"),
             dates=("2026-12-18", "2026-12-22"),
             tasks=2,
             workers=1,
@@ -72,8 +67,9 @@ def test_run_manager_lifecycle_start_pause_resume_delete(tmp_path: Path) -> None
     run_id = started["run_id"]
     assert started["status"] == "running"
     assert started["generation"] == 1
-    assert started["spec"]["symbols"] == ["AAPL", "MSFT"]
     assert "us_stocks_sip/quotes_v1" in started["cli_command"]
+    assert "--symbols" not in started["cli_command"]
+    assert "--universes" not in started["cli_command"]
     assert len(backend.launches) == 1
 
     tracker = RunShardTracker(storage, run_id, shard_index=0, shard_count=2, generation=1)
@@ -116,9 +112,7 @@ def test_run_manager_clear_runs_preserves_data_and_active_runs(tmp_path: Path) -
         storage,
         "us_stocks_sip/trades_v1",
         "2026-12-18",
-        universes=("SP500",),
-        explicit_symbols=(),
-        covered_symbols=("AAPL",),
+        distinct_tickers=10500,
         row_count=10,
         ingested_at_utc="2026-12-23T15:00:00+00:00",
     )
@@ -129,7 +123,6 @@ def test_run_manager_clear_runs_preserves_data_and_active_runs(tmp_path: Path) -
         RunSpec(
             name="Active run",
             datasets=("us_stocks_sip/trades_v1",),
-            symbols=("AAPL",),
             dates=("2026-12-18",),
         )
     )
@@ -137,7 +130,6 @@ def test_run_manager_clear_runs_preserves_data_and_active_runs(tmp_path: Path) -
         RunSpec(
             name="Finished run",
             datasets=("us_stocks_sip/trades_v1",),
-            symbols=("AAPL",),
             dates=("2026-12-18",),
         )
     )
@@ -187,11 +179,10 @@ def _seed_ingested_file(
     dataset: str,
     trading_date: str,
     *,
-    universes: tuple[str, ...],
-    explicit_symbols: tuple[str, ...],
-    covered_symbols: tuple[str, ...],
+    distinct_tickers: int,
     row_count: int,
     ingested_at_utc: str,
+    full_market: bool = True,
 ) -> None:
     y, m, _d = trading_date.split("-")
     rel = f"silver/{dataset}/year={y}/month={m}/date={trading_date}/data.parquet"
@@ -213,15 +204,10 @@ def _seed_ingested_file(
             silver_uri=storage.uri_for(rel),
             silver_size_bytes=len(payload),
             row_count=row_count,
-            distinct_tickers=len(covered_symbols),
+            distinct_tickers=distinct_tickers,
             schema_version=1,
             ingested_at_utc=ingested_at_utc,
-            universes=universes,
-            universe_hash=compute_universe_hash(universes, covered_symbols),
-            expected_tickers=len(covered_symbols),
-            missing_tickers=(),
-            explicit_symbols=explicit_symbols,
-            covered_symbols=covered_symbols,
+            full_market=full_market,
         )
     )
 
@@ -230,53 +216,46 @@ def _seed_ingested_file(
 def web_env(tmp_path: Path):
     lake_dir = tmp_path / "lake"
     storage = LocalStorage(lake_dir)
-    refdata_dir = write_test_refdata(tmp_path / "refdata")
     cfg_path = tmp_path / "pipeline.yaml"
     cfg_path.write_text(
         (
             f'storage:\n  root_uri: "{lake_dir}"\n  keep_bronze: false\n'
-            f'universe:\n  refdata_uri: "{refdata_dir}"\n  names: [SP500]\n'
             f'run_control:\n  backend: "local"\n'
         ),
         encoding="utf-8",
     )
 
-    # Seed ingested SP500 trades on 2026-12-18 (AAPL, OLD) and 2026-12-21 (AAPL, NEW),
-    # plus quotes on 2026-12-21 for (AAPL, MSFT).
+    # Seed two full-market trades files and one legacy filtered quotes file.
     _seed_ingested_file(
         storage,
         "us_stocks_sip/trades_v1",
         "2026-12-18",
-        universes=("SP500",),
-        explicit_symbols=(),
-        covered_symbols=("AAPL", "OLD"),
+        distinct_tickers=10200,
         row_count=100,
         ingested_at_utc="2026-12-23T15:00:00+00:00",
+        full_market=True,
     )
     _seed_ingested_file(
         storage,
         "us_stocks_sip/trades_v1",
         "2026-12-21",
-        universes=("SP500",),
-        explicit_symbols=(),
-        covered_symbols=("AAPL", "NEW"),
+        distinct_tickers=10300,
         row_count=120,
         ingested_at_utc="2026-12-23T15:05:00+00:00",
+        full_market=True,
     )
     _seed_ingested_file(
         storage,
         "us_stocks_sip/quotes_v1",
         "2026-12-21",
-        universes=(),
-        explicit_symbols=("AAPL", "MSFT"),
-        covered_symbols=("AAPL", "MSFT"),
+        distinct_tickers=2,
         row_count=500,
         ingested_at_utc="2026-12-23T15:10:00+00:00",
+        full_market=False,
     )
 
     config = PipelineConfig(
         storage=StorageConfig(root_uri=str(lake_dir), keep_bronze=False),
-        universe=UniverseConfig(refdata_uri=str(refdata_dir), names=["SP500"]),
         sync=SyncConfig(),
         parquet=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
         run_control=RunControlConfig(backend="local"),
@@ -299,10 +278,10 @@ def web_env(tmp_path: Path):
         thread.join(timeout=5)
 
 
-def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
+def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None:
     base_url = web_env
 
-    # 1. Verify requested UI removals and new additions.
+    # 1. Verify simplified full-market UI (no refresh, no universe/symbol selectors).
     status, headers, body = _http_req(f"{base_url}/")
     assert status == 200
     assert "text/html" in headers["content-type"]
@@ -314,6 +293,9 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
     assert b"telemetry-strip" not in body
     assert b"btn-refresh" not in body
     assert b">Refresh<" not in body
+    assert b"universe-chips" not in body
+    assert b"run-symbols" not in body
+    assert b"ingested-symbol-input" not in body
     assert b"btn-clear-history" in body
     assert b'data-view="ingested"' in body
     assert b"ingested-view" in body
@@ -334,7 +316,7 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
     status, _headers, _body = _http_req(f"{base_url}/assets/../web.py")
     assert status == 404
 
-    # 2. Ingested browser returns mirrored storage tree and ingested_at_utc.
+    # 2. Ingested browser returns mirrored storage tree, ingested_at_utc, and full_market flag.
     status, _headers, body = _http_req(f"{base_url}/api/ingested")
     assert status == 200
     ing = json.loads(body)
@@ -342,39 +324,21 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
     assert ing["tree"]["name"] == "silver"
     assert ing["tree"]["children"][0]["name"] == "us_stocks_sip"
     assert ing["files"][0]["ingested_at_utc"]
+    by_key = {(f["dataset"], f["trading_date"]): f for f in ing["files"]}
+    assert by_key[("us_stocks_sip/trades_v1", "2026-12-21")]["full_market"] is True
+    assert by_key[("us_stocks_sip/quotes_v1", "2026-12-21")]["full_market"] is False
 
-    # Filter by AAPL -> sees trades_v1 (2 dates) and quotes_v1 (1 date).
-    status, _headers, body = _http_req(f"{base_url}/api/ingested?symbol=AAPL")
-    assert status == 200
-    aapl = json.loads(body)
-    assert aapl["total_files"] == 3
-    summary = aapl["symbol_summary"][0]
-    assert summary["symbol"] == "AAPL"
-    assert summary["datasets"]["us_stocks_sip/trades_v1"] == ["2026-12-21", "2026-12-18"]
-    assert summary["datasets"]["us_stocks_sip/quotes_v1"] == ["2026-12-21"]
-
-    # Filter by OLD -> only trades_v1 on 2026-12-18.
-    status, _headers, body = _http_req(f"{base_url}/api/ingested?symbol=OLD")
-    assert status == 200
-    old = json.loads(body)
-    assert old["total_files"] == 1
-    assert old["files"][0]["dataset"] == "us_stocks_sip/trades_v1"
-    assert old["files"][0]["trading_date"] == "2026-12-18"
-
-    # File inspector symbols endpoint.
-    status, _headers, body = _http_req(
+    # Removed endpoint returns 404.
+    status, _headers, _body = _http_req(
         f"{base_url}/api/ingested/symbols?dataset=us_stocks_sip/trades_v1&date=2026-12-18"
     )
-    assert status == 200
-    detail = json.loads(body)
-    assert detail["symbols"] == ["AAPL", "OLD"]
+    assert status == 404
 
-    # 3. Dynamic skip-fraction estimator.
+    # 3. Dynamic skip-fraction estimator flags legacy filtered file for upgrade.
     status, _headers, body = _http_req(
         f"{base_url}/api/runs/estimate",
         method="POST",
         payload={
-            "symbols": ["AAPL"],
             "dates": ["2026-12-18", "2026-12-21"],
             "datasets": ["us_stocks_sip/trades_v1", "us_stocks_sip/quotes_v1"],
         },
@@ -382,16 +346,16 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
     assert status == 200
     est = json.loads(body)
     assert est["total_files"] == 4
-    assert est["skipped_files"] == 3
-    assert est["to_ingest_files"] == 1
-    assert est["skip_percent"] == 75.0
+    assert est["skipped_files"] == 2
+    assert est["to_ingest_files"] == 2
+    assert est["legacy_upgrade_files"] == 1
+    assert est["skip_percent"] == 50.0
 
     # Force mode yields 0% skipped.
     status, _headers, body = _http_req(
         f"{base_url}/api/runs/estimate",
         method="POST",
         payload={
-            "symbols": ["AAPL"],
             "dates": ["2026-12-18", "2026-12-21"],
             "datasets": ["us_stocks_sip/trades_v1", "us_stocks_sip/quotes_v1"],
             "force": True,
@@ -411,7 +375,6 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
             method="POST",
             payload={
                 "name": f"Web dry run {idx}",
-                "symbols": ["AAPL", "MSFT"],
                 "dates": ["2026-12-22"],
                 "datasets": ["us_stocks_sip/trades_v1", "us_stocks_sip/quotes_v1"],
                 "dry_run": True,

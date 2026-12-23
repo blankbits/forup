@@ -12,6 +12,9 @@ from pathlib import Path
 
 import duckdb
 
+from massive_ingest.config import resolve_refdata_uri
+from massive_ingest.universe import MEMBERSHIPS_REL_PATH
+
 
 def silver_glob(storage_root: str | Path, dataset: str) -> str:
     """Return the Hive-partitioned Parquet glob for `dataset`."""
@@ -50,6 +53,47 @@ def query_ticker_ticks(
             "start_date": start_date,
             "end_date": end_date,
             "ticker": ticker,
+        },
+    )
+
+
+def query_universe_ticks(
+    con: duckdb.DuckDBPyConnection,
+    storage_root: str | Path,
+    dataset: str,
+    universe_id: str,
+    start_date: dt.date,
+    end_date: dt.date,
+    *,
+    refdata_uri: str | Path | None = None,
+) -> duckdb.DuckDBPyRelation:
+    """Filter full-market Silver Parquet to point-in-time `market-metadata` constituents."""
+    glob_path = silver_glob(storage_root, dataset)
+    resolved_refdata = resolve_refdata_uri(
+        str(storage_root),
+        str(refdata_uri) if refdata_uri is not None else None,
+    )
+    memberships_path = f"{resolved_refdata}/{MEMBERSHIPS_REL_PATH}"
+    return con.sql(
+        """
+        SELECT t.*
+        FROM read_parquet($glob, hive_partitioning=true) AS t
+        SEMI JOIN (
+            SELECT symbol, valid_from, valid_to
+            FROM read_parquet($memberships_path)
+            WHERE upper(universe_id) = $universe_id
+        ) AS m
+          ON t.ticker = m.symbol
+         AND CAST(t.date AS DATE) >= CAST(m.valid_from AS DATE)
+         AND (m.valid_to IS NULL OR CAST(t.date AS DATE) < CAST(m.valid_to AS DATE))
+        WHERE t.date BETWEEN $start_date AND $end_date
+        """,
+        params={
+            "glob": glob_path,
+            "memberships_path": memberships_path,
+            "universe_id": universe_id.strip().upper(),
+            "start_date": start_date,
+            "end_date": end_date,
         },
     )
 

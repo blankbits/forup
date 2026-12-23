@@ -23,21 +23,14 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
 
-from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig, resolve_refdata_uri
+from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.datasets import get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.massive_s3 import MassiveS3Client, iter_year_months
 from massive_ingest.pipeline import silver_relative_path
 from massive_ingest.runs import RunManager, validate_run_id
 from massive_ingest.storage import create_storage_backend
-from massive_ingest.universe import (
-    CoverageError,
-    UniverseCatalog,
-    normalize_symbols,
-    normalize_universe_names,
-    parse_dates_spec,
-    resolve_symbols_for_date,
-)
+from massive_ingest.universe import parse_dates_spec
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -59,7 +52,7 @@ DATASET_CATALOG: list[dict[str, Any]] = [
         "label": "Trades (Raw Ticks)",
         "short": "trades_v1",
         "description": (
-            "Unaltered SIP trade ticks (price, size, exchange, conditions, ns timestamps)"
+            "Full US market SIP trade ticks (price, size, exchange, conditions, ns timestamps)"
         ),
         "default": True,
     },
@@ -68,7 +61,7 @@ DATASET_CATALOG: list[dict[str, Any]] = [
         "label": "Quotes (Raw NBBO)",
         "short": "quotes_v1",
         "description": (
-            "Unaltered SIP NBBO quote updates (bid/ask price, size, exchange, ns timestamps)"
+            "Full US market SIP NBBO quotes (bid/ask price, size, exchange, ns timestamps)"
         ),
         "default": True,
     },
@@ -304,7 +297,6 @@ def _make_handler(
         backend_override=backend_override,
         config_path=config_path,
     )
-    refdata_uri = resolve_refdata_uri(config.storage.root_uri, config.universe.refdata_uri)
 
     index_lock = threading.Lock()
     index_cache: dict[str, Any] = {"ts": 0.0, "data": None}
@@ -364,16 +356,6 @@ def _make_handler(
             ):
                 return index_cache["data"]
 
-        catalog: UniverseCatalog | None = None
-        universes_summary: list[dict[str, Any]] = []
-        universe_error: str | None = None
-        try:
-            catalog = UniverseCatalog.load(refdata_uri)
-            universes_summary = catalog.list_universe_summaries()
-        except Exception as exc:  # noqa: BLE001
-            universe_error = str(exc)
-            logger.warning("Failed loading market-metadata catalog: %s", exc)
-
         known_dataset_ids = [item["id"] for item in DATASET_CATALOG]
         for ds in config.sync.datasets:
             if ds not in known_dataset_ids:
@@ -382,7 +364,6 @@ def _make_handler(
         manifests: dict[str, DatasetManifest] = {}
         silver_sizes_by_ds: dict[str, dict[str, int]] = {}
         records: list[dict[str, Any]] = []
-        symbol_sets_by_key: dict[tuple[str, str], frozenset[str] | None] = {}
         lake_summary: list[dict[str, Any]] = []
         total_rows = 0
         total_silver_bytes = 0
@@ -411,7 +392,7 @@ def _make_handler(
                 )
                 continue
 
-            # Fetch full receipt JSONs in parallel so we always have ingested_at_utc & symbols.
+            # Fetch full receipt JSONs in parallel so ingested_at_utc & source size are present.
             missing_entries = [d for d in dates if d not in manifest.entries]
             if missing_entries:
                 with ThreadPoolExecutor(max_workers=16) as pool:
@@ -435,31 +416,6 @@ def _make_handler(
                     and (expected_size <= 0 or actual_size == expected_size)
                 )
 
-                universes_list = list(entry.universes if entry is not None else fp.universes)
-                explicit_list = list(entry.explicit_symbols if entry is not None else ())
-                u_hash = entry.universe_hash if entry is not None else fp.universe_hash
-                is_full_market = u_hash == "" and not universes_list
-
-                covered_set: frozenset[str] | None = None
-                if not is_full_market:
-                    sym_acc: set[str] = set()
-                    if entry is not None and entry.covered_symbols:
-                        sym_acc.update(entry.covered_symbols)
-                    else:
-                        sym_acc.update(explicit_list)
-                        if universes_list and catalog is not None:
-                            try:
-                                resolved = catalog.resolve(
-                                    trading_date,
-                                    universes_list,
-                                    carry_forward_latest=True,
-                                )
-                                sym_acc.update(resolved.symbols)
-                            except Exception:  # noqa: BLE001
-                                pass
-                    covered_set = frozenset(sym_acc)
-
-                symbol_sets_by_key[(ds_id, d_str)] = covered_set
                 row_count = entry.row_count if entry is not None else fp.row_count
                 silver_bytes = (
                     actual_size
@@ -468,12 +424,7 @@ def _make_handler(
                 )
                 ds_rows += row_count
                 ds_bytes += silver_bytes
-                preview = sorted(covered_set)[:8] if covered_set is not None else []
-                sym_count = (
-                    len(covered_set)
-                    if covered_set is not None
-                    else (entry.distinct_tickers if entry is not None else fp.distinct_tickers)
-                )
+                full_market = entry.full_market if entry is not None else fp.full_market
 
                 records.append(
                     {
@@ -486,19 +437,11 @@ def _make_handler(
                         "ingested_at_utc": (
                             entry.ingested_at_utc if entry is not None else fp.ingested_at_utc
                         ),
-                        "universes": universes_list,
-                        "explicit_symbols": explicit_list,
-                        "is_full_market": is_full_market,
-                        "symbol_count": sym_count,
-                        "symbol_preview": preview,
+                        "full_market": full_market,
                         "row_count": row_count,
                         "distinct_tickers": (
                             entry.distinct_tickers if entry is not None else fp.distinct_tickers
                         ),
-                        "expected_tickers": (
-                            entry.expected_tickers if entry is not None else fp.expected_tickers
-                        ),
-                        "missing_tickers": list(entry.missing_tickers) if entry is not None else [],
                         "silver_size_bytes": silver_bytes,
                         "source_size_bytes": (
                             entry.source_size_bytes if entry is not None else 0
@@ -523,13 +466,9 @@ def _make_handler(
 
         records.sort(key=lambda r: (r["trading_date"], r["dataset"]), reverse=True)
         index_data = {
-            "catalog": catalog,
-            "universes": universes_summary,
-            "universe_error": universe_error,
             "manifests": manifests,
             "silver_sizes": silver_sizes_by_ds,
             "records": records,
-            "symbol_sets": symbol_sets_by_key,
             "lake_summary": lake_summary,
             "totals": {"rows": total_rows, "silver_bytes": total_silver_bytes},
         }
@@ -540,59 +479,26 @@ def _make_handler(
 
     def _build_ingested_payload(query: dict[str, list[str]]) -> dict[str, Any]:
         force_refresh = query.get("refresh", [""])[0] == "1"
-        raw_symbols = query.get("symbol", [""])[0]
         raw_prefix = query.get("prefix", [""])[0].strip().lstrip("/")
         raw_dataset = query.get("dataset", [""])[0].strip("/")
 
         idx = _load_lake_index(force_refresh=force_refresh)
-        filter_symbols = normalize_symbols([raw_symbols]) if raw_symbols.strip() else ()
-        symbol_sets: dict[tuple[str, str], frozenset[str] | None] = idx["symbol_sets"]
-
         matched: list[dict[str, Any]] = []
-        per_symbol_dates: dict[str, dict[str, set[str]]] = {
-            sym: {} for sym in filter_symbols
-        }
-
         for rec in idx["records"]:
             if raw_dataset and rec["dataset"] != raw_dataset:
                 continue
             if raw_prefix and not rec["storage_path"].startswith(raw_prefix):
                 continue
-
-            covered = symbol_sets.get((rec["dataset"], rec["trading_date"]))
-            if filter_symbols:
-                present_syms: list[str] = []
-                for sym in filter_symbols:
-                    if covered is None or sym in covered:
-                        present_syms.append(sym)
-                        ds_map = per_symbol_dates[sym]
-                        ds_map.setdefault(rec["dataset"], set()).add(rec["trading_date"])
-                if not present_syms:
-                    continue
-
             matched.append(rec)
-
-        symbol_summary = [
-            {
-                "symbol": sym,
-                "datasets": {
-                    ds: sorted(date_set, reverse=True)
-                    for ds, date_set in sorted(per_symbol_dates[sym].items())
-                },
-            }
-            for sym in filter_symbols
-        ]
 
         return {
             "storage_uri": storage.root_uri,
-            "symbol_filter": list(filter_symbols),
             "prefix_filter": raw_prefix,
             "dataset_filter": raw_dataset,
             "total_files": len(matched),
             "total_rows": sum(int(r["row_count"]) for r in matched),
             "total_silver_bytes": sum(int(r["silver_size_bytes"]) for r in matched),
             "tree": _build_storage_tree(matched),
-            "symbol_summary": symbol_summary,
             "files": matched,
         }
 
@@ -603,20 +509,6 @@ def _make_handler(
         datasets = list(dict.fromkeys(str(d).strip("/") for d in raw_datasets if str(d).strip()))
         if not datasets:
             return int(HTTPStatus.BAD_REQUEST), {"error": "Select at least one dataset."}
-
-        raw_universes = body.get("universes")
-        target_universes = (
-            normalize_universe_names([str(u) for u in raw_universes])
-            if isinstance(raw_universes, list) and raw_universes
-            else ()
-        )
-        raw_syms = body.get("symbols")
-        if isinstance(raw_syms, str):
-            target_symbols = normalize_symbols([raw_syms]) if raw_syms.strip() else ()
-        elif isinstance(raw_syms, list):
-            target_symbols = normalize_symbols([str(s) for s in raw_syms])
-        else:
-            target_symbols = ()
 
         raw_dates = body.get("dates")
         date_tokens: list[str] | None = None
@@ -635,18 +527,11 @@ def _make_handler(
             return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
 
         force = bool(body.get("force", False))
-        carry_forward = body.get("carry_forward_latest") is not False
         force_refresh = bool(body.get("refresh", False))
 
         idx = _load_lake_index(force_refresh=force_refresh)
-        catalog: UniverseCatalog | None = idx["catalog"]
         manifests: dict[str, DatasetManifest] = idx["manifests"]
         silver_sizes_by_ds: dict[str, dict[str, int]] = idx["silver_sizes"]
-
-        if target_universes and catalog is None:
-            return int(HTTPStatus.BAD_REQUEST), {
-                "error": idx["universe_error"] or "market-metadata catalog unavailable."
-            }
 
         months = iter_year_months(min_d, max_d)
         use_s3_calendar = len(months) <= _MAX_S3_ESTIMATE_MONTHS
@@ -654,12 +539,11 @@ def _make_handler(
 
         # Precompute fallback NYSE trading dates once for multi-year ranges.
         fallback_dates = _estimate_trading_dates(min_d, max_d, explicit)
-        universe_cache: dict[dt.date, Any] = {}
 
         total_files = 0
         skipped_files = 0
         to_ingest_files = 0
-        expanding_files = 0
+        legacy_upgrade_files = 0
         by_dataset: list[dict[str, Any]] = []
         all_dates_seen: set[dt.date] = set()
 
@@ -696,57 +580,42 @@ def _make_handler(
             ds_total = 0
             ds_skipped = 0
             ds_ingest = 0
-            ds_expanding = 0
+            ds_legacy = 0
 
             for trading_date in ds_dates:
                 all_dates_seen.add(trading_date)
-                if trading_date not in universe_cache:
-                    try:
-                        universe_cache[trading_date] = resolve_symbols_for_date(
-                            trading_date,
-                            universes=target_universes,
-                            explicit_symbols=target_symbols,
-                            catalog=catalog,
-                            carry_forward_latest=carry_forward,
-                        )
-                    except CoverageError as exc:
-                        return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
-                resolved = universe_cache[trading_date]
-
                 ds_total += 1
                 if force or manifest is None:
                     ds_ingest += 1
                     continue
 
                 silver_rel = silver_relative_path(ds_id, trading_date)
-                should_ingest, reason, _merged = manifest.check_existing(
+                should_ingest, reason = manifest.check_existing(
                     trading_date=trading_date,
                     source_etag=etag_by_date.get(trading_date, ""),
                     schema_version=spec.schema_version,
                     silver_rel_path=silver_rel,
                     silver_sizes=silver_sizes,
-                    target_universe=resolved,
-                    catalog=catalog,
                     force=False,
                 )
                 if not should_ingest:
                     ds_skipped += 1
                 else:
                     ds_ingest += 1
-                    if reason == "expanding_symbols":
-                        ds_expanding += 1
+                    if reason == "legacy_filtered":
+                        ds_legacy += 1
 
             total_files += ds_total
             skipped_files += ds_skipped
             to_ingest_files += ds_ingest
-            expanding_files += ds_expanding
+            legacy_upgrade_files += ds_legacy
             by_dataset.append(
                 {
                     "dataset": ds_id,
                     "total": ds_total,
                     "skipped": ds_skipped,
                     "to_ingest": ds_ingest,
-                    "expanding": ds_expanding,
+                    "legacy_upgrade": ds_legacy,
                 }
             )
 
@@ -755,7 +624,7 @@ def _make_handler(
             "total_files": total_files,
             "skipped_files": skipped_files,
             "to_ingest_files": to_ingest_files,
-            "expanding_files": expanding_files,
+            "legacy_upgrade_files": legacy_upgrade_files,
             "skip_fraction": round(skip_fraction, 4),
             "skip_percent": round(skip_fraction * 100.0, 1),
             "calendar_source": calendar_source,
@@ -848,20 +717,6 @@ def _make_handler(
             if name:
                 cli_args.extend(["--name", name])
 
-            universes = body.get("universes")
-            if isinstance(universes, list) and universes:
-                cleaned_u = [str(u).strip() for u in universes if str(u).strip()]
-                if cleaned_u:
-                    cli_args.extend(["--universes", *cleaned_u])
-
-            symbols = body.get("symbols")
-            if isinstance(symbols, str) and symbols.strip():
-                cli_args.extend(["--symbols", symbols.strip()])
-            elif isinstance(symbols, list) and symbols:
-                cleaned_s = [str(s).strip() for s in symbols if str(s).strip()]
-                if cleaned_s:
-                    cli_args.extend(["--symbols", *cleaned_s])
-
             dates = body.get("dates")
             start_date = str(body.get("start_date") or "").strip()
             end_date = str(body.get("end_date") or "").strip()
@@ -905,8 +760,6 @@ def _make_handler(
                 cli_args.append("--keep-bronze")
             if body.get("dry_run"):
                 cli_args.append("--dry-run")
-            if body.get("carry_forward_latest") is False:
-                cli_args.append("--no-carry-forward")
 
             status, payload = _invoke_cli_runs(
                 cli_args,
@@ -943,7 +796,6 @@ def _make_handler(
                         "service": "massive-ingest",
                         "backend": manager.backend_name,
                         "storage_uri": storage.root_uri,
-                        "refdata_uri": refdata_uri,
                     },
                 )
                 return
@@ -955,12 +807,9 @@ def _make_handler(
                     HTTPStatus.OK,
                     {
                         "storage_uri": storage.root_uri,
-                        "refdata_uri": refdata_uri,
                         "backend": manager.backend_name,
                         "default_datasets": list(DEFAULT_DATASETS),
                         "datasets": DATASET_CATALOG,
-                        "universes": idx["universes"],
-                        "universe_error": idx["universe_error"],
                         "lake_summary": idx["lake_summary"],
                         "totals": idx["totals"],
                         "keep_bronze_default": config.storage.keep_bronze,
@@ -970,38 +819,6 @@ def _make_handler(
 
             if path == "/api/ingested":
                 self._send_json(HTTPStatus.OK, _build_ingested_payload(query))
-                return
-
-            if path == "/api/ingested/symbols":
-                ds_id = query.get("dataset", [""])[0].strip("/")
-                d_str = query.get("date", [""])[0].strip()
-                if not ds_id or not d_str:
-                    self._send_error_json(
-                        HTTPStatus.BAD_REQUEST,
-                        "Query parameters 'dataset' and 'date' are required.",
-                    )
-                    return
-                idx = _load_lake_index(force_refresh=False)
-                rec = next(
-                    (
-                        r
-                        for r in idx["records"]
-                        if r["dataset"] == ds_id and r["trading_date"] == d_str
-                    ),
-                    None,
-                )
-                if rec is None:
-                    self._send_error_json(HTTPStatus.NOT_FOUND, "Ingested file not found.")
-                    return
-                covered = idx["symbol_sets"].get((ds_id, d_str))
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "file": rec,
-                        "is_full_market": covered is None,
-                        "symbols": sorted(covered) if covered is not None else [],
-                    },
-                )
                 return
 
             if path == "/api/runs":

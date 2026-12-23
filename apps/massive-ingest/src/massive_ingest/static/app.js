@@ -8,20 +8,16 @@ const state = {
   sortDir: 'desc',
   selectedRunId: null,
   dateMode: 'range',
-  selectedUniverses: new Set(['SP500']),
-  allMarket: false,
   pollTimer: null,
   // Ingested browser state
   ingested: null,
   ingestedPrefix: '',
-  ingestedSymbol: '',
   ingestedSortKey: 'trading_date',
   ingestedSortDir: 'desc',
   expandedFolders: new Set(['silver/', 'silver/us_stocks_sip/']),
   // Estimator state
   estimateTimer: null,
   estimateAbort: null,
-  symbolFilterTimer: null,
   lakeDirty: false,
   lastIngestedTotal: null,
 };
@@ -43,10 +39,7 @@ const els = {
   storageTree: document.getElementById('storage-tree'),
   btnTreeRoot: document.getElementById('btn-tree-root'),
   ingestedBreadcrumb: document.getElementById('ingested-breadcrumb'),
-  ingestedSymbolInput: document.getElementById('ingested-symbol-input'),
-  btnClearSymbolFilter: document.getElementById('btn-clear-symbol-filter'),
   ingestedErrorBanner: document.getElementById('ingested-error-banner'),
-  symbolSummaryBar: document.getElementById('symbol-summary-bar'),
   ingestedTbody: document.getElementById('ingested-tbody'),
   ingestedEmpty: document.getElementById('ingested-empty'),
   ingestedFooterStatus: document.getElementById('ingested-footer-status'),
@@ -57,9 +50,6 @@ const els = {
   formError: document.getElementById('form-error'),
   backendPill: document.getElementById('backend-pill'),
   runName: document.getElementById('run-name'),
-  universeChips: document.getElementById('universe-chips'),
-  btnToggleAllMarket: document.getElementById('btn-toggle-all-market'),
-  runSymbols: document.getElementById('run-symbols'),
   dateRangeFields: document.getElementById('date-range-fields'),
   dateListFields: document.getElementById('date-list-fields'),
   runStart: document.getElementById('run-start'),
@@ -201,8 +191,6 @@ function filteredRuns() {
       r.run_id,
       r.name,
       r.status,
-      ...(r.spec?.universes || []),
-      ...(r.spec?.symbols || []),
       ...(r.spec?.datasets || []),
       r.spec?.start_date,
       r.spec?.end_date,
@@ -249,22 +237,6 @@ function filteredRuns() {
     return 0;
   });
   return filtered;
-}
-
-function renderScopeTags(spec) {
-  const tags = [];
-  for (const u of spec?.universes || []) {
-    tags.push(`<span class="scope-tag">${esc(u)}</span>`);
-  }
-  const syms = spec?.symbols || [];
-  if (syms.length > 0) {
-    const label = syms.length <= 4 ? syms.join(', ') : `${syms.slice(0, 3).join(', ')} +${syms.length - 3}`;
-    tags.push(`<span class="scope-tag">${esc(label)}</span>`);
-  }
-  if (tags.length === 0) {
-    tags.push('<span class="scope-tag">ALL</span>');
-  }
-  return tags.join('');
 }
 
 function renderDatesCell(spec) {
@@ -317,7 +289,7 @@ function renderRunsTable() {
     els.runsTbody.innerHTML = '';
     els.tableEmpty.textContent =
       state.runs.length === 0
-        ? 'No ingestion runs yet. Click "+ New Run" to kick off raw trades, quotes, or bar ingestion.'
+        ? 'No ingestion runs yet. Click "+ New Run" to kick off full-market raw trades, quotes, or bar ingestion.'
         : 'No runs match the active filter.';
     els.tableEmpty.classList.remove('hidden');
     return;
@@ -345,7 +317,6 @@ function renderRunsTable() {
             <span class="cell-run-id">${esc(r.run_id)}</span>
           </td>
           <td>${statusPillHtml(r.status)}</td>
-          <td>${renderScopeTags(r.spec)}</td>
           <td>${renderDatesCell(r.spec)}</td>
           <td>${dsTags}</td>
           <td class="progress-wrap">
@@ -411,47 +382,12 @@ function renderBreadcrumb() {
   els.ingestedBreadcrumb.innerHTML = crumbs.join('');
 }
 
-function renderSymbolSummary() {
-  const data = state.ingested;
-  if (!data || !(data.symbol_filter || []).length) {
-    els.symbolSummaryBar.classList.add('hidden');
-    els.symbolSummaryBar.innerHTML = '';
-    return;
-  }
-
-  const rows = (data.symbol_summary || []).map((item) => {
-    const entries = Object.entries(item.datasets || {});
-    if (entries.length === 0) {
-      return `
-        <div class="symbol-summary-row">
-          <span class="symbol-summary-sym">${esc(item.symbol)}</span>
-          <span class="symbol-ds-group empty">No ingested files cover this symbol</span>
-        </div>
-      `;
-    }
-    const groups = entries.map(([ds, dates]) => {
-      const shown = dates.slice(0, 8).join(', ');
-      const extra = dates.length > 8 ? ` (+${dates.length - 8} more)` : '';
-      return `<span class="symbol-ds-group"><strong>${esc(shortDataset(ds))} (${dates.length}d):</strong> ${esc(shown)}${esc(extra)}</span>`;
-    });
-    return `
-      <div class="symbol-summary-row">
-        <span class="symbol-summary-sym">${esc(item.symbol)}</span>
-        ${groups.join('')}
-      </div>
-    `;
-  });
-  els.symbolSummaryBar.innerHTML = rows.join('');
-  els.symbolSummaryBar.classList.remove('hidden');
-}
-
 function renderIngestedTable() {
   const data = state.ingested;
   if (!data) return;
 
   els.ingestedStorageUri.textContent = data.storage_uri || '';
   renderBreadcrumb();
-  renderSymbolSummary();
 
   if (data.tree) {
     els.storageTree.innerHTML = renderStorageTreeNode(data.tree, 0);
@@ -466,8 +402,7 @@ function renderIngestedTable() {
         f.dataset,
         f.trading_date,
         f.ingested_at_utc,
-        ...(f.universes || []),
-        ...(f.explicit_symbols || []),
+        f.full_market ? 'full market' : 'legacy filtered',
       ]
         .join(' ')
         .toLowerCase();
@@ -499,34 +434,22 @@ function renderIngestedTable() {
 
   if (files.length === 0) {
     els.ingestedTbody.innerHTML = '';
-    els.ingestedEmpty.textContent = state.ingestedSymbol
-      ? `No ingested files found covering ${state.ingestedSymbol}.`
-      : 'No ingested Parquet files match this path.';
+    els.ingestedEmpty.textContent = 'No ingested Parquet files match this path.';
     els.ingestedEmpty.classList.remove('hidden');
   } else {
     els.ingestedEmpty.classList.add('hidden');
     els.ingestedTbody.innerHTML = files
       .map((f) => {
-        const scopeTags = [];
-        if (f.is_full_market) {
-          scopeTags.push('<span class="scope-tag">ALL</span>');
-        } else {
-          for (const u of f.universes || []) {
-            scopeTags.push(`<span class="scope-tag">${esc(u)}</span>`);
-          }
-          if ((f.symbol_preview || []).length > 0 && !(f.universes || []).length) {
-            const label = f.symbol_count <= 4
-              ? f.symbol_preview.join(', ')
-              : `${f.symbol_preview.slice(0, 3).join(', ')} +${f.symbol_count - 3}`;
-            scopeTags.push(`<span class="scope-tag">${esc(label)}</span>`);
-          }
-          if (f.symbol_count !== null && f.symbol_count !== undefined) {
-            scopeTags.push(`<span class="muted-mono">${f.symbol_count} sym</span>`);
-          }
+        const badges = [];
+        if (f.full_market === false) {
+          badges.push('<span class="scope-tag warn" title="Legacy symbol/universe-filtered file; will upgrade automatically on next run">LEGACY</span>');
         }
         if (!f.verified) {
-          scopeTags.push('<span class="scope-tag warn">UNVERIFIED</span>');
+          badges.push('<span class="scope-tag warn">UNVERIFIED</span>');
         }
+        const tickersLabel = f.distinct_tickers !== null && f.distinct_tickers !== undefined
+          ? fmtInt(f.distinct_tickers)
+          : '—';
         const ratio = f.source_size_bytes > 0 && f.silver_size_bytes > 0
           ? `${(f.source_size_bytes / f.silver_size_bytes).toFixed(1)}× smaller`
           : '';
@@ -536,7 +459,7 @@ function renderIngestedTable() {
             <td><span class="scope-tag ds">${esc(shortDataset(f.dataset))}</span></td>
             <td class="cell-mono">${esc(f.trading_date)}</td>
             <td class="cell-mono">${esc(fmtUtcTimestamp(f.ingested_at_utc))}</td>
-            <td>${scopeTags.join('')}</td>
+            <td class="cell-mono">${esc(tickersLabel)} ${badges.join('')}</td>
             <td class="cell-mono">${fmtInt(f.row_count)}</td>
             <td>
               <span class="cell-mono">${fmtBytes(f.silver_size_bytes)}</span>
@@ -558,9 +481,6 @@ async function refreshIngested(force = false) {
   if (state.ingestedPrefix && state.ingestedPrefix !== 'silver/') {
     params.set('prefix', state.ingestedPrefix);
   }
-  if (state.ingestedSymbol.trim()) {
-    params.set('symbol', state.ingestedSymbol.trim());
-  }
   try {
     showBanner('', els.ingestedErrorBanner);
     state.ingested = await apiJson(`/api/ingested?${params.toString()}`);
@@ -570,70 +490,64 @@ async function refreshIngested(force = false) {
   }
 }
 
-async function openFileInspector(dataset, tradingDate) {
-  els.fileModalTitle.textContent = `${shortDataset(dataset)} · ${tradingDate}`;
-  els.fileModalBadge.textContent = 'Loading…';
-  els.fileModalBody.innerHTML = '<div class="muted-mono">Loading receipt and symbols…</div>';
-  els.fileModal.classList.remove('hidden');
+function openFileInspector(dataset, tradingDate) {
+  const f = (state.ingested?.files || []).find(
+    (rec) => rec.dataset === dataset && rec.trading_date === tradingDate
+  );
+  if (!f) return;
 
-  try {
-    const data = await apiJson(
-      `/api/ingested/symbols?dataset=${encodeURIComponent(dataset)}&date=${encodeURIComponent(tradingDate)}`
-    );
-    const f = data.file;
-    const syms = data.symbols || [];
-    els.fileModalBadge.textContent = data.is_full_market ? 'FULL MARKET' : `${syms.length} symbols`;
-    const missingHtml = (f.missing_tickers || []).length > 0
-      ? `<div class="alert-banner inline-alert">Missing tickers: ${esc(f.missing_tickers.join(', '))}</div>`
-      : '';
-    const symGrid = data.is_full_market
-      ? '<div class="muted-mono">Unfiltered full-market file (contains all published symbols).</div>'
-      : `<div id="inspector-symbol-grid" class="symbol-grid">${syms.map((s) => `<span class="symbol-chip">${esc(s)}</span>`).join('')}</div>`;
-    els.fileModalBody.innerHTML = `
-      <div class="detail-grid">
-        <div class="stat-card">
-          <span class="stat-label">Ingested (UTC)</span>
-          <span class="stat-value" style="font-size:11.5px">${esc(fmtUtcTimestamp(f.ingested_at_utc))}</span>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">Rows</span>
-          <span class="stat-value">${fmtInt(f.row_count)}</span>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">Silver Size</span>
-          <span class="stat-value">${fmtBytes(f.silver_size_bytes)}</span>
-        </div>
-        <div class="stat-card">
-          <span class="stat-label">Source .csv.gz</span>
-          <span class="stat-value">${fmtBytes(f.source_size_bytes)}</span>
-        </div>
+  els.fileModalTitle.textContent = `${shortDataset(dataset)} · ${tradingDate}`;
+  els.fileModalBadge.textContent = f.full_market === false ? 'LEGACY FILTERED' : 'FULL US MARKET';
+  const ratio = f.source_size_bytes > 0 && f.silver_size_bytes > 0
+    ? `${(f.source_size_bytes / f.silver_size_bytes).toFixed(2)}× smaller`
+    : '—';
+  const legacyNote = f.full_market === false
+    ? '<div class="alert-banner inline-alert">This file was ingested under an older filtered configuration. Re-running this date upgrades it to the full US equities market automatically.</div>'
+    : '';
+  els.fileModalBody.innerHTML = `
+    <div class="detail-grid">
+      <div class="stat-card">
+        <span class="stat-label">Ingested (UTC)</span>
+        <span class="stat-value" style="font-size:11.5px">${esc(fmtUtcTimestamp(f.ingested_at_utc))}</span>
       </div>
-      <div class="cli-preview-box">
-        <div class="cli-preview-head"><span>GCS URI &amp; ETAG</span></div>
-        <code class="cli-preview-code">${esc(f.silver_uri)}\nETag: ${esc(f.source_etag || '—')}</code>
+      <div class="stat-card">
+        <span class="stat-label">Distinct Tickers</span>
+        <span class="stat-value">${f.distinct_tickers !== null && f.distinct_tickers !== undefined ? fmtInt(f.distinct_tickers) : '—'}</span>
       </div>
-      ${missingHtml}
-      <div class="form-section">
-        <div class="form-label-row">
-          <span class="section-heading">Covered Symbols (${data.is_full_market ? 'ALL' : syms.length})</span>
-          ${data.is_full_market ? '' : '<input id="inspector-sym-filter" type="text" class="form-input mono" style="max-width:180px;padding:4px 7px" placeholder="Filter symbol…" />'}
-        </div>
-        ${symGrid}
+      <div class="stat-card">
+        <span class="stat-label">Rows</span>
+        <span class="stat-value">${fmtInt(f.row_count)}</span>
       </div>
-    `;
-    const filterInp = document.getElementById('inspector-sym-filter');
-    const gridEl = document.getElementById('inspector-symbol-grid');
-    if (filterInp && gridEl) {
-      filterInp.addEventListener('input', () => {
-        const q = filterInp.value.trim().toUpperCase();
-        const filtered = q ? syms.filter((s) => s.includes(q)) : syms;
-        gridEl.innerHTML = filtered.map((s) => `<span class="symbol-chip">${esc(s)}</span>`).join('');
-      });
-    }
-  } catch (err) {
-    els.fileModalBadge.textContent = 'Error';
-    els.fileModalBody.innerHTML = `<div class="alert-banner inline-alert">${esc(err.message)}</div>`;
-  }
+      <div class="stat-card">
+        <span class="stat-label">Silver / Source</span>
+        <span class="stat-value" style="font-size:12px">${fmtBytes(f.silver_size_bytes)} / ${fmtBytes(f.source_size_bytes)}</span>
+      </div>
+    </div>
+    <div class="detail-grid">
+      <div class="stat-card">
+        <span class="stat-label">Coverage</span>
+        <span class="stat-value" style="font-size:12px">${f.full_market === false ? 'Legacy Filtered' : 'Full US Market'}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Compression</span>
+        <span class="stat-value" style="font-size:12px">${esc(ratio)}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Integrity</span>
+        <span class="stat-value" style="font-size:12px">${f.verified ? 'Verified' : 'Unverified'}</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Dataset</span>
+        <span class="stat-value" style="font-size:11.5px">${esc(shortDataset(f.dataset))}</span>
+      </div>
+    </div>
+    ${legacyNote}
+    <div class="cli-preview-box">
+      <div class="cli-preview-head"><span>GCS URI &amp; ETAG</span></div>
+      <code class="cli-preview-code">${esc(f.silver_uri)}\nETag: ${esc(f.source_etag || '—')}</code>
+    </div>
+  `;
+  els.fileModal.classList.remove('hidden');
 }
 
 /* -------------------------------------------------------------------------- */
@@ -643,25 +557,6 @@ async function openFileInspector(dataset, tradingDate) {
 function renderNewRunOptions() {
   if (!state.meta) return;
   els.backendPill.textContent = state.meta.backend;
-
-  const universes = state.meta.universes || [];
-  els.universeChips.innerHTML = universes
-    .map((u) => {
-      const selected = !state.allMarket && state.selectedUniverses.has(u.universe_id);
-      return `
-        <button type="button" class="uni-chip ${selected ? 'selected' : ''}" data-universe="${esc(u.universe_id)}">
-          <span>${esc(u.universe_id)}</span>
-          <span class="chip-meta">${u.active_count || '?'} active</span>
-        </button>
-      `;
-    })
-    .join('');
-  if (universes.length === 0) {
-    els.universeChips.innerHTML = `<span class="muted-mono">${esc(state.meta.universe_error || 'No universes loaded')}</span>`;
-  }
-
-  els.btnToggleAllMarket.textContent = state.allMarket ? 'ALL Market Selected ✓' : 'Use Full Market (ALL)';
-  els.btnToggleAllMarket.classList.toggle('btn-primary', state.allMarket);
 
   if (els.datasetChecks.children.length === 0) {
     els.datasetChecks.innerHTML = (state.meta.datasets || [])
@@ -694,9 +589,11 @@ function renderNewRunOptions() {
 }
 
 function applyDatePreset(preset) {
-  const sp500 = (state.meta?.universes || []).find((u) => u.universe_id === 'SP500');
-  const endStr = sp500?.coverage_end || new Date().toISOString().slice(0, 10);
-  const endDate = new Date(`${endStr}T00:00:00Z`);
+  const endDate = new Date();
+  endDate.setUTCHours(0, 0, 0, 0);
+  // Default end date to yesterday UTC since Massive publishes T+1 morning ET.
+  endDate.setUTCDate(endDate.getUTCDate() - 1);
+  const endStr = endDate.toISOString().slice(0, 10);
   let startStr = endStr;
   if (preset === '5d') {
     const s = new Date(endDate);
@@ -708,8 +605,14 @@ function applyDatePreset(preset) {
     startStr = s.toISOString().slice(0, 10);
   } else if (preset === 'ytd') {
     startStr = `${endStr.slice(0, 4)}-01-01`;
-  } else if (preset === 'sp500') {
-    startStr = sp500?.coverage_start || '2015-12-29';
+  } else if (preset === '1y') {
+    const s = new Date(endDate);
+    s.setUTCFullYear(s.getUTCFullYear() - 1);
+    startStr = s.toISOString().slice(0, 10);
+  } else if (preset === '10y') {
+    const s = new Date(endDate);
+    s.setUTCFullYear(s.getUTCFullYear() - 10);
+    startStr = s.toISOString().slice(0, 10);
   }
   els.runStart.value = startStr;
   els.runEnd.value = endStr;
@@ -719,7 +622,6 @@ function applyDatePreset(preset) {
 
 function collectNewRunPayload() {
   const datasets = Array.from(els.datasetChecks.querySelectorAll('input:checked')).map((el) => el.value);
-  const symbols = els.runSymbols.value.trim();
   const payload = {
     name: els.runName.value.trim(),
     datasets,
@@ -728,14 +630,6 @@ function collectNewRunPayload() {
     force: els.runForce.checked,
     dry_run: els.runDryRun.checked,
   };
-  if (state.allMarket) {
-    payload.universes = ['all'];
-  } else if (state.selectedUniverses.size > 0) {
-    payload.universes = Array.from(state.selectedUniverses);
-  }
-  if (symbols) {
-    payload.symbols = symbols;
-  }
   if (state.dateMode === 'list') {
     payload.dates = els.runDates.value.trim();
   } else {
@@ -749,8 +643,6 @@ function updateCliPreview() {
   const p = collectNewRunPayload();
   const parts = ['massive-ingest runs start'];
   if (p.name) parts.push(`--name "${p.name}"`);
-  if (p.universes?.length) parts.push(`--universes ${p.universes.join(' ')}`);
-  if (p.symbols) parts.push(`--symbols ${p.symbols.replace(/,/g, ' ').replace(/\s+/g, ' ')}`);
   if (p.dates) {
     parts.push(`--dates ${p.dates.replace(/,/g, ' ').replace(/\s+/g, ' ')}`);
   } else if (p.start_date && p.end_date) {
@@ -802,8 +694,8 @@ async function fetchEstimate() {
     }
     const total = Number(data.total_files || 0);
     const skipped = Number(data.skipped_files || 0);
-    const expanding = Number(data.expanding_files || 0);
-    const fresh = Math.max(0, Number(data.to_ingest_files || 0) - expanding);
+    const legacy = Number(data.legacy_upgrade_files || 0);
+    const fresh = Math.max(0, Number(data.to_ingest_files || 0) - legacy);
 
     if (total === 0) {
       els.estimateHeadline.textContent = 'No published trading dates in selection (0 files).';
@@ -816,10 +708,10 @@ async function fetchEstimate() {
     }
 
     const pctSkip = (skipped / total) * 100;
-    const pctExpand = (expanding / total) * 100;
+    const pctLegacy = (legacy / total) * 100;
     const pctFresh = (fresh / total) * 100;
     els.estimateBarSkip.style.width = `${pctSkip}%`;
-    els.estimateBarExpand.style.width = `${pctExpand}%`;
+    els.estimateBarExpand.style.width = `${pctLegacy}%`;
     els.estimateBarIngest.style.width = `${pctFresh}%`;
 
     if (data.force) {
@@ -827,12 +719,12 @@ async function fetchEstimate() {
       els.estimateHeadline.textContent = `0.0% skipped (force re-ingest) — ${total} file(s) will download`;
     } else if (skipped === total) {
       els.estimateHeadline.className = 'estimate-headline all-skip';
-      els.estimateHeadline.textContent = `100% skipped — all ${total} file(s) already ingested`;
+      els.estimateHeadline.textContent = `100% skipped — all ${total} full-market file(s) already ingested`;
     } else {
-      const expandNote = expanding > 0 ? ` (${expanding} union-expand)` : '';
+      const legacyNote = legacy > 0 ? ` (${legacy} legacy upgrade)` : '';
       els.estimateHeadline.className = 'estimate-headline';
       els.estimateHeadline.textContent =
-        `${data.skip_percent.toFixed(1)}% skipped — ${skipped} / ${total} already ingested · ${data.to_ingest_files} to run${expandNote}`;
+        `${data.skip_percent.toFixed(1)}% skipped — ${skipped} / ${total} already ingested · ${data.to_ingest_files} to run${legacyNote}`;
     }
 
     els.estimateSource.textContent = data.calendar_source === 'massive_s3'
@@ -841,7 +733,7 @@ async function fetchEstimate() {
 
     els.estimateBreakdown.innerHTML = (data.by_dataset || [])
       .map((ds) => {
-        const cls = ds.expanding > 0 ? 'warn' : (ds.skipped === ds.total && ds.total > 0 ? '' : 'ds');
+        const cls = ds.legacy_upgrade > 0 ? 'warn' : (ds.skipped === ds.total && ds.total > 0 ? '' : 'ds');
         return `<span class="scope-tag ${cls}">${esc(shortDataset(ds.dataset))}: ${ds.skipped}/${ds.total} skip</span>`;
       })
       .join('');
@@ -1229,23 +1121,6 @@ function wireEvents() {
     refreshIngested(false);
   });
 
-  els.ingestedSymbolInput.addEventListener('input', () => {
-    const val = els.ingestedSymbolInput.value.trim();
-    els.btnClearSymbolFilter.classList.toggle('hidden', !val);
-    if (state.symbolFilterTimer) clearTimeout(state.symbolFilterTimer);
-    state.symbolFilterTimer = setTimeout(() => {
-      state.ingestedSymbol = val;
-      refreshIngested(false);
-    }, 220);
-  });
-
-  els.btnClearSymbolFilter.addEventListener('click', () => {
-    els.ingestedSymbolInput.value = '';
-    state.ingestedSymbol = '';
-    els.btnClearSymbolFilter.classList.add('hidden');
-    refreshIngested(false);
-  });
-
   els.ingestedTbody.addEventListener('click', (ev) => {
     const row = ev.target.closest('tr[data-file-dataset]');
     if (!row) return;
@@ -1253,25 +1128,6 @@ function wireEvents() {
   });
 
   // New run modal interactions
-  els.universeChips.addEventListener('click', (ev) => {
-    const chip = ev.target.closest('button[data-universe]');
-    if (!chip) return;
-    state.allMarket = false;
-    const uid = chip.dataset.universe;
-    if (state.selectedUniverses.has(uid)) {
-      state.selectedUniverses.delete(uid);
-    } else {
-      state.selectedUniverses.add(uid);
-    }
-    renderNewRunOptions();
-  });
-
-  els.btnToggleAllMarket.addEventListener('click', () => {
-    state.allMarket = !state.allMarket;
-    if (state.allMarket) state.selectedUniverses.clear();
-    renderNewRunOptions();
-  });
-
   document.querySelectorAll('.seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active'));
@@ -1288,7 +1144,7 @@ function wireEvents() {
     btn.addEventListener('click', () => applyDatePreset(btn.dataset.preset));
   });
 
-  [els.runName, els.runSymbols, els.runStart, els.runEnd, els.runDates, els.runTasks, els.runWorkers, els.runForce, els.runDryRun].forEach((el) => {
+  [els.runName, els.runStart, els.runEnd, els.runDates, els.runTasks, els.runWorkers, els.runForce, els.runDryRun].forEach((el) => {
     el.addEventListener('input', () => {
       updateCliPreview();
       scheduleEstimate();

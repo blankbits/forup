@@ -40,8 +40,6 @@ def test_convert_trades_preserves_types_sorting_and_nulls(tmp_path: Path) -> Non
 
     assert stats.row_count == 3
     assert stats.distinct_tickers == 2
-    assert stats.expected_tickers is None
-    assert stats.missing_tickers == ()
     assert stats.parquet_size_bytes > 0
 
     con = duckdb.connect(":memory:")
@@ -88,69 +86,45 @@ def test_convert_trades_preserves_types_sorting_and_nulls(tmp_path: Path) -> Non
         con.close()
 
 
-def test_convert_filters_allowed_tickers_before_sort_and_tracks_missing(tmp_path: Path) -> None:
+def test_convert_skip_sort_preserves_input_order(tmp_path: Path) -> None:
     csv_text = (
         "ticker,conditions,correction,exchange,id,participant_timestamp,price,"
         "sequence_number,sip_timestamp,size,tape,trf_id,trf_timestamp\n"
-        'PENNY,37,,4,t-p,1766154600000000050,1.25,1,1766154600000000060,500,3,,\n'
-        'MSFT,"12,37",,4,t-m,1766154600000000200,450.25,20,1766154600000000300,100,3,,\n'
-        'AAPL,37,,12,t-a2,1766154600000000500,255.10,2,1766154600000000600,50,3,,\n'
-        'AAPL,"12,14",0,4,t-a1,1766154600000000100,255.05,1,1766154600000000150,200,3,202,1766154600000000140\n'
+        'ZZZ,37,,4,t-1,1766154600000000100,10.0,1,1766154600000000200,100,3,,\n'
+        'AAA,37,,12,t-2,1766154600000000300,20.0,2,1766154600000000400,50,3,,\n'
+        'MMM,37,,12,t-3,1766154600000000500,30.0,3,1766154600000000600,25,3,,\n'
     )
     csv_gz = tmp_path / "2026-12-19.csv.gz"
-    parquet_out = tmp_path / "filtered.parquet"
+    parquet_out = tmp_path / "stream_order.parquet"
     _write_gz(csv_gz, csv_text)
 
     stats = convert_csv_gz_to_parquet(
         csv_gz_path=csv_gz,
         parquet_path=parquet_out,
         spec=get_dataset_spec("us_stocks_sip/trades_v1"),
-        parquet_config=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=2),
+        parquet_config=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=1),
         temp_dir=tmp_path / "tmp",
-        allowed_tickers=["AAPL", "BRK.B", "MSFT", "AAPL"],
+        skip_sort=True,
     )
 
     assert stats.row_count == 3
-    assert stats.distinct_tickers == 2
-    assert stats.expected_tickers == 3
-    assert stats.missing_tickers == ("BRK.B",)
-
+    assert stats.distinct_tickers == 3
     con = duckdb.connect(":memory:")
     try:
-        rows = con.execute(
-            f"SELECT ticker, sip_timestamp, conditions, trf_id "
-            f"FROM read_parquet('{parquet_out}')"
-        ).fetchall()
-        assert [r[0] for r in rows] == ["AAPL", "AAPL", "MSFT"]
-        assert rows[0][2] == "12,14"
-        assert rows[0][3] == 202
+        tickers = [
+            r[0]
+            for r in con.execute(f"SELECT ticker FROM read_parquet('{parquet_out}')").fetchall()
+        ]
+        assert tickers == ["ZZZ", "AAA", "MMM"]
+        compressions = {
+            row[0]
+            for row in con.execute(
+                f"SELECT DISTINCT compression FROM parquet_metadata('{parquet_out}')"
+            ).fetchall()
+        }
+        assert compressions == {"ZSTD"}
     finally:
         con.close()
-
-
-def test_convert_handles_zero_matching_tickers(tmp_path: Path) -> None:
-    csv_text = (
-        "ticker,volume,open,close,high,low,window_start,transactions\n"
-        "XYZ,100,10.0,11.0,12.0,9.0,1766154600000000000,5\n"
-    )
-    csv_gz = tmp_path / "2026-12-19.csv.gz"
-    parquet_out = tmp_path / "empty.parquet"
-    _write_gz(csv_gz, csv_text)
-
-    stats = convert_csv_gz_to_parquet(
-        csv_gz_path=csv_gz,
-        parquet_path=parquet_out,
-        spec=get_dataset_spec("us_stocks_sip/day_aggs_v1"),
-        parquet_config=ParquetConfig(duckdb_memory_limit="512MB", duckdb_threads=1),
-        temp_dir=tmp_path / "tmp",
-        allowed_tickers=["AAPL", "MSFT"],
-    )
-
-    assert stats.row_count == 0
-    assert stats.distinct_tickers == 0
-    assert stats.expected_tickers == 2
-    assert stats.missing_tickers == ("AAPL", "MSFT")
-    assert parquet_out.is_file()
 
 
 def test_convert_handles_extra_or_missing_columns_gracefully(tmp_path: Path) -> None:

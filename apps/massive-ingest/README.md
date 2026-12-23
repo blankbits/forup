@@ -1,14 +1,14 @@
 # Massive Flat-File Ingest (`apps/massive-ingest`)
 
-A standalone Python/DuckDB ingestion CLI, run control plane, and monitoring Web UX (`https://forup-mi.cloud.run`) that pulls unaltered raw vendor data from **Massive** (`files.massive.com` S3 Flat Files) for any arbitrary set of **ticker symbols**, **universes** from [`apps/market-metadata`](../market-metadata), and **dates**, storing lossless sorted **ZSTD Parquet** on local disk or **Google Cloud Storage (GCS)**.
+A standalone Python/DuckDB ingestion CLI, run control plane, and monitoring Web UX (`https://forup-mi.cloud.run`) that pulls unaltered raw vendor data from **Massive** (`files.massive.com` S3 Flat Files) for the **entire US equities market** across any dates/ranges, storing lossless **ZSTD Parquet** on local disk or **Google Cloud Storage (GCS)**.
 
-Default datasets include **both raw `us_stocks_sip/trades_v1` and raw `us_stocks_sip/quotes_v1`**, alongside `us_stocks_sip/minute_aggs_v1` and `us_stocks_sip/day_aggs_v1`.
+Default datasets include **both raw `us_stocks_sip/trades_v1` and raw `us_stocks_sip/quotes_v1`**, alongside `us_stocks_sip/minute_aggs_v1` and `us_stocks_sip/day_aggs_v1`. Point-in-time index membership filtering (e.g. `SP500`) from [`apps/market-metadata`](../market-metadata) is applied at **query time** via `query_universe_ticks(...)`, so each `(dataset, trading_date)` file is ingested **once** and never re-downloaded when universes change.
 
 ## Storage Architecture
 
 ```text
 <FORUP_STORAGE_URI>/
-├── silver/                                        # Lossless ZSTD Parquet, Hive-partitioned by date
+├── silver/                                        # Full US market lossless ZSTD Parquet
 │   ├── us_stocks_sip/trades_v1/year=2026/month=12/date=2026-12-22/data.parquet
 │   ├── us_stocks_sip/quotes_v1/year=2026/month=12/date=2026-12-22/data.parquet
 │   ├── us_stocks_sip/minute_aggs_v1/year=2026/month=12/date=2026-12-22/data.parquet
@@ -19,12 +19,12 @@ Default datasets include **both raw `us_stocks_sip/trades_v1` and raw `us_stocks
 └── bronze/                                        # Opt-in full-market .csv.gz (disabled by default)
 ```
 
-### Key Features (Including Patterns Adapted from `reup`)
-- **Raw trades + raw quotes by default:** Preserves unaltered vendor columns, condition codes, and nanosecond UTC timestamps as `BIGINT` (`int64`, never `float64`) in sorted ZSTD Parquet.
-- **Arbitrary symbols, universes, and dates:** Pass `--symbols`, `--symbols-file`, `--universes`, `--dates` (including `YYYY-MM-DD..YYYY-MM-DD` spans), `--dates-file`, or `--start`/`--end`. Combining `--universes` and `--symbols` takes their sorted union.
-- **Storage-level verification before skipping:** Checks actual Silver Parquet existence, non-zero byte size, receipt size match, local `PAR1` footer bytes, schema version, and Massive S3 ETag. Valid supersets (e.g., asking for `AAPL MSFT` when `SP500` exists) are skipped safely; expanding with new symbols union-merges existing + new symbols so previously ingested tickers are never lost.
-- **Resilient, fast throughput:** Multipart `boto3` downloads, automatic DuckDB `httpfs` streaming for `> 4 GiB` files (e.g. `quotes_v1`) with fallback to download, overlapped async Silver upload (from `reup`), immediate `.csv.gz` unlink to protect `/tmp` tmpfs, deterministic Cloud Run task-array sharding, and an end-of-shard retry pass (from `reup`).
-- **CLI-driven Web UX (`https://forup-mi.cloud.run`):** Dark institutional UI matching `price-ladder-viewer` and `market-metadata` for monitoring runs, viewing per-shard progress & recent file events, pausing/resuming/deleting active runs, and launching new runs — every mutation delegates directly to the `massive-ingest runs` CLI.
+### Key Features
+- **Full US market, raw trades + raw quotes by default:** Preserves unaltered vendor columns, condition codes, and nanosecond UTC timestamps as `BIGINT` (`int64`, never `float64`) in ZSTD Parquet.
+- **Query-time universe filtering:** Join full-market Silver Parquet against `market-metadata`'s `universe_memberships.parquet` using `massive_ingest.query.query_universe_ticks(...)` (or `examples/query_ticks.py --universe SP500`).
+- **Storage-level verification & legacy upgrade:** Verifies Silver Parquet existence, non-zero size, receipt match, CRC32C upload checksums, `PAR1` header/footer magic bytes, schema version, and Massive S3 ETag. Legacy filtered v1/v2 receipts are flagged (`full_market=False`) and upgraded automatically.
+- **Safe streaming & cancellation:** Files `> 4 GiB` stream directly from Massive S3 via DuckDB `httpfs`; files `> 3 GiB` (`sort_max_source_bytes`) stream with `preserve_insertion_order=true` to avoid OOM on Cloud Run `/tmp` tmpfs while preserving Massive's native order. Downloads stage to `.part` with byte-size and gzip header validation, and cancellation interrupts DuckDB cleanly with zero partial files stored.
+- **CLI-driven Web UX (`https://forup-mi.cloud.run`):** Monitor runs, browse the storage tree with ingestion timestamps, estimate skip fractions dynamically, pause/resume/delete/clear run history — every mutation delegates directly to the `massive-ingest runs` CLI.
 
 ## CLI Quickstart
 
@@ -33,31 +33,37 @@ cd apps/massive-ingest
 uv venv .venv && source .venv/bin/activate
 uv pip install -e ".[gcs,research,dev]"
 
-# Ingest raw trades + quotes + bars for arbitrary symbols and explicit dates
-massive-ingest ingest --symbols AAPL MSFT NVDA --dates 2026-12-18 2026-12-22
+# Ingest full-market trades + quotes + bars for explicit dates
+massive-ingest ingest --dates 2026-12-18 2026-12-22
 
-# Combine market-metadata universe + extra symbols over a range
-massive-ingest ingest --universes SP500 --symbols SPY QQQ --start 2026-01-01 --end 2026-12-22
+# Backfill a date range for selected datasets
+massive-ingest ingest --start 2026-01-01 --end 2026-12-22 \
+  --datasets us_stocks_sip/trades_v1 us_stocks_sip/quotes_v1
 
 # Manage tracked runs (local subprocess or Cloud Run Jobs backend)
 massive-ingest runs list
-massive-ingest runs start --name "SP500 Q4" --universes SP500 --start 2026-10-01 --end 2026-12-22 --tasks 10
+massive-ingest runs start --name "2026 Q4" --start 2026-10-01 --end 2026-12-22 --tasks 10
 massive-ingest runs show <run_id>
 massive-ingest runs pause <run_id>
 massive-ingest runs resume <run_id>
 massive-ingest runs delete <run_id>
+massive-ingest runs clear [--all]
 
 # Run the Web UX locally
 massive-ingest serve --host 127.0.0.1 --port 8080 --backend local
 
 # Check lake summary from receipts
 massive-ingest status
+
+# Query ticks filtered to point-in-time SP500 at query time
+python examples/query_ticks.py --storage gs://blankbits-forup-market-data/massive \
+  --universe SP500 --start 2026-12-22 --end 2026-12-22
 ```
 
 ## Cloud Deployment (`blankbits`, `us-east1`)
 
 - **Web UX:** `https://forup-mi.cloud.run` (Cloud Run Service `massive-ingest`, 1 vCPU / 1Gi, public, invokes Cloud Run Job via job-scoped `roles/run.developer`).
-- **Worker Job:** `forup-massive-ingest` (Cloud Run Job, 8 vCPU / 32Gi, `--parallelism=20`, sized for raw `trades_v1` + `quotes_v1`).
+- **Worker Job:** `forup-massive-ingest` (Cloud Run Job, 8 vCPU / 32Gi, `--parallelism=20`, sized for full-market raw `trades_v1` + `quotes_v1`).
 - **Storage:** `gs://blankbits-forup-market-data` (Autoclass enabled, `ARCHIVE` terminal storage class).
 - **Daily cron (disabled by default):** Enable later when ready via:
   ```bash

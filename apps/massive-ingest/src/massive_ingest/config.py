@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 
 DEFAULT_STREAM_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+DEFAULT_SORT_MAX_SOURCE_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB
 VALID_S3_READ_MODES = frozenset({"auto", "download", "stream"})
 VALID_RUN_BACKENDS = frozenset({"auto", "cloud_run", "local"})
 
@@ -36,13 +37,6 @@ class StorageConfig:
 
 
 @dataclass(frozen=True)
-class UniverseConfig:
-    refdata_uri: str | None = None
-    names: list[str] = field(default_factory=lambda: ["SP500"])
-    carry_forward_latest: bool = True
-
-
-@dataclass(frozen=True)
 class SyncConfig:
     lookback_days: int = 7
     datasets: list[str] = field(default_factory=lambda: list(DEFAULT_DATASETS))
@@ -61,6 +55,7 @@ class ParquetConfig:
     row_group_size: int = 500_000
     duckdb_memory_limit: str = "4GB"
     duckdb_threads: int = 4
+    sort_max_source_bytes: int = DEFAULT_SORT_MAX_SOURCE_BYTES
 
 
 @dataclass(frozen=True)
@@ -75,7 +70,6 @@ class RunControlConfig:
 class PipelineConfig:
     massive: MassiveConfig = field(default_factory=MassiveConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
-    universe: UniverseConfig = field(default_factory=UniverseConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     parquet: ParquetConfig = field(default_factory=ParquetConfig)
     run_control: RunControlConfig = field(default_factory=RunControlConfig)
@@ -85,17 +79,8 @@ def _parse_bool(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def _parse_universes_env(raw_value: str) -> list[str]:
-    items = [item.strip() for item in raw_value.split(",") if item.strip()]
-    if not items:
-        return []
-    if len(items) == 1 and items[0].lower() in {"all", "none"}:
-        return []
-    return items
-
-
-def resolve_refdata_uri(storage_root_uri: str, configured_refdata_uri: str | None) -> str:
-    """Resolve market-metadata refdata root URI from config/env or storage root convention."""
+def resolve_refdata_uri(storage_root_uri: str, configured_refdata_uri: str | None = None) -> str:
+    """Resolve market-metadata refdata root URI for query-time universe joins."""
     if configured_refdata_uri and configured_refdata_uri.strip():
         return configured_refdata_uri.strip().rstrip("/")
     env_uri = os.getenv("FORUP_REFDATA_URI", "").strip()
@@ -120,7 +105,6 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
 
     massive_raw = raw.get("massive", {}) or {}
     storage_raw = raw.get("storage", {}) or {}
-    universe_raw = raw.get("universe", {}) or {}
     sync_raw = raw.get("sync", {}) or {}
     parquet_raw = raw.get("parquet", {}) or {}
     rc_raw = raw.get("run_control", {}) or {}
@@ -151,38 +135,6 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         if keep_bronze_env is not None
         else keep_bronze_default,
         scratch_dir=os.getenv("FORUP_SCRATCH_DIR", storage_raw.get("scratch_dir")),
-    )
-
-    refdata_env = os.getenv("FORUP_REFDATA_URI")
-    refdata_uri = (
-        refdata_env.strip() or None
-        if refdata_env is not None
-        else universe_raw.get("refdata_uri", UniverseConfig.refdata_uri)
-    )
-    universes_env = os.getenv("FORUP_UNIVERSES")
-    if universes_env is not None:
-        universe_names = _parse_universes_env(universes_env)
-    else:
-        raw_names = universe_raw.get("names", UniverseConfig().names)
-        if isinstance(raw_names, str):
-            universe_names = _parse_universes_env(raw_names)
-        elif raw_names is None:
-            universe_names = []
-        else:
-            universe_names = [str(item).strip() for item in raw_names if str(item).strip()]
-            if len(universe_names) == 1 and universe_names[0].lower() in {"all", "none"}:
-                universe_names = []
-
-    carry_forward_default = bool(
-        universe_raw.get("carry_forward_latest", UniverseConfig.carry_forward_latest)
-    )
-    carry_forward_env = os.getenv("FORUP_CARRY_FORWARD_LATEST")
-    universe = UniverseConfig(
-        refdata_uri=refdata_uri,
-        names=universe_names,
-        carry_forward_latest=_parse_bool(carry_forward_env)
-        if carry_forward_env is not None
-        else carry_forward_default,
     )
 
     datasets_env = os.getenv("FORUP_DATASETS")
@@ -253,6 +205,12 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
                 parquet_raw.get("duckdb_threads", ParquetConfig.duckdb_threads),
             )
         ),
+        sort_max_source_bytes=int(
+            os.getenv(
+                "FORUP_SORT_MAX_SOURCE_BYTES",
+                parquet_raw.get("sort_max_source_bytes", ParquetConfig.sort_max_source_bytes),
+            )
+        ),
     )
 
     backend = (
@@ -284,7 +242,6 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
     return PipelineConfig(
         massive=massive,
         storage=storage,
-        universe=universe,
         sync=sync,
         parquet=parquet,
         run_control=run_control,

@@ -1,4 +1,4 @@
-"""Tests for per-day receipts, Parquet integrity verification, and superset/union checks."""
+"""Tests for per-day receipts, Parquet integrity verification, and legacy filtered upgrades."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 
 from massive_ingest.manifest import DatasetManifest, ManifestEntry, receipt_relative_path
 from massive_ingest.storage import LocalStorage
-from massive_ingest.universe import ResolvedUniverse, compute_universe_hash
 
 
 def _write_fake_parquet(
@@ -28,10 +27,10 @@ def _sample_entry(
     trading_date: str = "2026-12-19",
     *,
     etag: str = "etag-v1",
-    universe_hash: str = "hash-sp500-v1",
     silver_size_bytes: int = 12,
-    covered_symbols: tuple[str, ...] = ("AAPL", "MSFT", "NVDA"),
-    universes: tuple[str, ...] = ("SP500",),
+    distinct_tickers: int = 10500,
+    row_count: int = 42,
+    full_market: bool = True,
 ) -> ManifestEntry:
     return ManifestEntry(
         trading_date=trading_date,
@@ -43,16 +42,11 @@ def _sample_entry(
         bronze_uri=None,
         silver_uri="/tmp/silver.parquet",
         silver_size_bytes=silver_size_bytes,
-        row_count=42,
-        distinct_tickers=len(covered_symbols),
+        row_count=row_count,
+        distinct_tickers=distinct_tickers,
         schema_version=1,
         ingested_at_utc="2026-12-20T17:30:00+00:00",
-        universes=universes,
-        universe_hash=universe_hash,
-        expected_tickers=len(covered_symbols),
-        missing_tickers=(),
-        universe_carried_forward=False,
-        covered_symbols=covered_symbols,
+        full_market=full_market,
     )
 
 
@@ -67,7 +61,6 @@ def test_per_day_receipt_roundtrip_and_invalidation(tmp_path: Path) -> None:
         d1,
         source_etag="etag-v1",
         schema_version=1,
-        universe_hash="hash-sp500-v1",
     ) == (True, "new")
 
     entry = _sample_entry(dataset)
@@ -79,52 +72,38 @@ def test_per_day_receipt_roundtrip_and_invalidation(tmp_path: Path) -> None:
         d1,
         source_etag="etag-v1",
         schema_version=1,
-        universe_hash="hash-sp500-v1",
     ) == (False, "up_to_date")
     assert reloaded.needs_ingest(
         d1,
         source_etag="etag-v2",
         schema_version=1,
-        universe_hash="hash-sp500-v1",
     ) == (True, "restated_etag")
     assert reloaded.needs_ingest(
         d1,
         source_etag="etag-v1",
-        schema_version=1,
-        universe_hash="hash-sp500-v2",
-    ) == (True, "universe_changed")
-    assert reloaded.needs_ingest(
-        d1,
-        source_etag="etag-v1",
         schema_version=2,
-        universe_hash="hash-sp500-v1",
     ) == (True, "schema_upgraded(1->2)")
     assert reloaded.needs_ingest(
         d1,
         source_etag="etag-v1",
         schema_version=1,
-        universe_hash="hash-sp500-v1",
         force=True,
     ) == (True, "forced")
 
 
-def test_check_existing_verifies_parquet_and_handles_superset_and_union(tmp_path: Path) -> None:
+def test_check_existing_verifies_parquet_integrity(tmp_path: Path) -> None:
     storage = LocalStorage(tmp_path)
     dataset = "us_stocks_sip/quotes_v1"
     d1 = dt.date(2026, 12, 22)
     rel = f"silver/{dataset}/year=2026/month=12/date=2026-12-22/data.parquet"
 
-    covered = ("AAPL", "MSFT", "NVDA")
-    u_hash = compute_universe_hash(("SP500",), covered)
     m = DatasetManifest.load(dataset, storage)
     m.save_entry(
         _sample_entry(
             dataset,
             "2026-12-22",
             etag="q-v1",
-            universe_hash=u_hash,
             silver_size_bytes=12,
-            covered_symbols=covered,
         )
     )
 
@@ -135,7 +114,7 @@ def test_check_existing_verifies_parquet_and_handles_superset_and_union(tmp_path
         schema_version=1,
         silver_rel_path=rel,
         silver_sizes={},
-    ) == (True, "missing_silver", None)
+    ) == (True, "missing_silver")
 
     # Corrupt Parquet file triggers re-ingest.
     corrupt_size = _write_fake_parquet(storage, rel, b"NOT_PARQUET!")
@@ -145,7 +124,7 @@ def test_check_existing_verifies_parquet_and_handles_superset_and_union(tmp_path
         schema_version=1,
         silver_rel_path=rel,
         silver_sizes={rel: corrupt_size},
-    ) == (True, "corrupt_parquet", None)
+    ) == (True, "corrupt_parquet")
 
     # Size mismatch triggers re-ingest.
     actual_size = _write_fake_parquet(storage, rel, b"PAR1validdataPAR1")
@@ -155,7 +134,7 @@ def test_check_existing_verifies_parquet_and_handles_superset_and_union(tmp_path
         schema_version=1,
         silver_rel_path=rel,
         silver_sizes={rel: actual_size},
-    ) == (True, "size_mismatch", None)
+    ) == (True, "size_mismatch")
 
     # Update receipt to match valid Parquet size.
     m.save_entry(
@@ -163,53 +142,64 @@ def test_check_existing_verifies_parquet_and_handles_superset_and_union(tmp_path
             dataset,
             "2026-12-22",
             etag="q-v1",
-            universe_hash=u_hash,
             silver_size_bytes=actual_size,
-            covered_symbols=covered,
         )
     )
     sizes = {rel: actual_size}
 
-    # Subset request (AAPL, MSFT) is skipped cleanly without overwriting!
-    subset_u = ResolvedUniverse(
-        universes=(),
-        symbols=("AAPL", "MSFT"),
-        universe_hash=compute_universe_hash((), ("AAPL", "MSFT")),
-        explicit_symbols=("AAPL", "MSFT"),
-    )
     assert m.check_existing(
         d1,
         source_etag="q-v1",
         schema_version=1,
         silver_rel_path=rel,
         silver_sizes=sizes,
-        target_universe=subset_u,
-    ) == (False, "already_covered", None)
+    ) == (False, "up_to_date")
 
-    # Expanding request (AAPL, TSLA) returns union of existing + new symbols!
-    expand_u = ResolvedUniverse(
-        universes=(),
-        symbols=("AAPL", "TSLA"),
-        universe_hash=compute_universe_hash((), ("AAPL", "TSLA")),
-        explicit_symbols=("AAPL", "TSLA"),
-    )
-    should, reason, merged = m.check_existing(
+
+def test_legacy_filtered_receipt_triggers_upgrade_to_full_market(tmp_path: Path) -> None:
+    storage = LocalStorage(tmp_path)
+    dataset = "us_stocks_sip/trades_v1"
+    d1 = dt.date(2026, 12, 22)
+    rel = f"silver/{dataset}/year=2026/month=12/date=2026-12-22/data.parquet"
+    actual_size = _write_fake_parquet(storage, rel, b"PAR1validdataPAR1")
+
+    legacy_v2_receipt = {
+        "format_version": 2,
+        "trading_date": "2026-12-22",
+        "dataset": dataset,
+        "source_key": f"{dataset}/2026/12/2026-12-22.csv.gz",
+        "source_etag": "t-v1",
+        "source_size_bytes": 1234,
+        "source_last_modified": "2026-12-23T01:00:00+00:00",
+        "bronze_uri": None,
+        "silver_uri": storage.uri_for(rel),
+        "silver_size_bytes": actual_size,
+        "row_count": 5000,
+        "distinct_tickers": 503,
+        "schema_version": 1,
+        "ingested_at_utc": "2026-12-23T02:00:00+00:00",
+        "universes": ["SP500"],
+        "universe_hash": "hash-sp500-v1",
+        "covered_symbols": ["AAPL", "MSFT"],
+    }
+    storage.write_text(receipt_relative_path(dataset, d1), json.dumps(legacy_v2_receipt))
+
+    m = DatasetManifest.load(dataset, storage)
+    assert m.fingerprints["2026-12-22"].full_market is False
+    assert m.check_existing(
         d1,
-        source_etag="q-v1",
+        source_etag="t-v1",
         schema_version=1,
         silver_rel_path=rel,
-        silver_sizes=sizes,
-        target_universe=expand_u,
-    )
-    assert (should, reason) == (True, "expanding_symbols")
-    assert merged == ("AAPL", "MSFT", "NVDA", "TSLA")
+        silver_sizes={rel: actual_size},
+    ) == (True, "legacy_filtered")
 
 
 def test_legacy_manifest_compatibility_and_fast_blob_metadata(tmp_path: Path) -> None:
     storage = LocalStorage(tmp_path)
     dataset = "us_stocks_sip/day_aggs_v1"
 
-    legacy_entry = asdict(_sample_entry(dataset, "2026-12-18", etag="legacy-v1", universe_hash=""))
+    legacy_entry = asdict(_sample_entry(dataset, "2026-12-18", etag="legacy-v1"))
     legacy_payload = {
         "format_version": 1,
         "dataset": dataset,
@@ -223,7 +213,7 @@ def test_legacy_manifest_compatibility_and_fast_blob_metadata(tmp_path: Path) ->
         False,
         "up_to_date",
     )
-    m.save_entry(_sample_entry(dataset, "2026-12-19", etag="day-v1", universe_hash="u1"))
+    m.save_entry(_sample_entry(dataset, "2026-12-19", etag="day-v1"))
 
     reloaded = DatasetManifest.load(dataset, storage)
     assert sorted(reloaded.fingerprints) == ["2026-12-18", "2026-12-19"]
@@ -247,7 +237,7 @@ class _MetadataOnlyStorage(LocalStorage):
 
 def test_load_uses_blob_metadata_fast_path(tmp_path: Path) -> None:
     dataset = "us_stocks_sip/trades_v1"
-    entry = _sample_entry(dataset, "2026-12-21", etag="fast-etag", universe_hash="fast-hash")
+    entry = _sample_entry(dataset, "2026-12-21", etag="fast-etag")
     rel = receipt_relative_path(dataset, "2026-12-21")
     storage = _MetadataOnlyStorage(tmp_path, {rel: entry.to_blob_metadata()})
 
@@ -256,6 +246,5 @@ def test_load_uses_blob_metadata_fast_path(tmp_path: Path) -> None:
         dt.date(2026, 12, 21),
         source_etag="fast-etag",
         schema_version=1,
-        universe_hash="fast-hash",
     ) == (False, "up_to_date")
-    assert rel not in storage.read_calls
+    assert storage.read_calls == [f"_meta/{dataset}/manifest.json"]
