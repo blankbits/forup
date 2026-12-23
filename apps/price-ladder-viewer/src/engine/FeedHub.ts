@@ -122,6 +122,10 @@ class FeedHub {
     this.post({ type: 'set-config', config, origin });
   }
 
+  setPaused(paused: boolean, reason?: string): void {
+    this.post({ type: 'set-paused', paused, reason });
+  }
+
   subscribeStatus(listener: StatusListener): () => void {
     this.statusListeners.add(listener);
     for (const [ac, st] of this.statusByClass.entries()) {

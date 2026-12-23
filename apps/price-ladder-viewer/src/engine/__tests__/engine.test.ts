@@ -16,6 +16,11 @@ import {
   tickToPrice,
 } from '../priceUtils';
 import {
+  IDLE_SLEEP_AFTER_MS,
+  isIdleExpired,
+  pauseMessageForReason,
+} from '../idlePolicy';
+import {
   ROW_FLAG_BEST_ASK,
   ROW_FLAG_BEST_BID,
   ROW_FLAG_GHOST_BID,
@@ -381,5 +386,19 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(frame.recentPrints[0]).toMatchObject({ price: 601.19, size: 250, cumAtPrice: 350 });
     expect(frame.recentPrints[1]).toMatchObject({ price: 601.18, size: 50, cumAtPrice: 50 });
     expect(frame.recentPrints[2]).toMatchObject({ price: 601.19, size: 100, cumAtPrice: 100 });
+  });
+});
+
+describe('idlePolicy', () => {
+  it('expires idle timers at or after the 10-minute threshold', () => {
+    const t0 = 1_000_000;
+    expect(isIdleExpired(t0, t0 + IDLE_SLEEP_AFTER_MS - 1)).toBe(false);
+    expect(isIdleExpired(t0, t0 + IDLE_SLEEP_AFTER_MS)).toBe(true);
+    expect(isIdleExpired(t0, t0 + IDLE_SLEEP_AFTER_MS + 5_000)).toBe(true);
+  });
+
+  it('formats distinct pause messages for idle and hidden reasons', () => {
+    expect(pauseMessageForReason('idle')).toBe('Paused (idle) — interact to resume');
+    expect(pauseMessageForReason('hidden')).toBe('Paused while tab is hidden');
   });
 });

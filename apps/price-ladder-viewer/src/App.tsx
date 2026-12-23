@@ -5,6 +5,14 @@ import { PriceLadderPanel } from './components/PriceLadderPanel';
 import { TopBarClock } from './components/TopBarClock';
 import { feedHub } from './engine/FeedHub';
 import {
+  ACTIVITY_THROTTLE_MS,
+  type FeedPauseReason,
+  HIDDEN_PAUSE_MS,
+  IDLE_CHECK_INTERVAL_MS,
+  isIdleExpired,
+  pauseMessageForReason,
+} from './engine/idlePolicy';
+import {
   ASSET_CLASS_OPTIONS,
   DEFAULT_TIME_ZONE,
   inferInstrumentSpec,
@@ -91,9 +99,16 @@ export const App: React.FC = () => {
   const [showConnModal, setShowConnModal] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [serverHasKey, setServerHasKey] = useState(false);
+  const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
+  const [resumeEpoch, setResumeEpoch] = useState(0);
   const [statusMap, setStatusMap] = useState<
     Partial<Record<AssetClass, { state: ConnectionState; message: string }>>
   >({});
+
+  const lastInteractionRef = useRef(Date.now());
+  const pauseReasonRef = useRef<FeedPauseReason | null>(null);
+  const hiddenTimerRef = useRef<number | null>(null);
+  pauseReasonRef.current = pauseReason;
 
   // Top-bar quick add symbol form
   const [newSymbol, setNewSymbol] = useState('');
@@ -116,6 +131,99 @@ export const App: React.FC = () => {
   const nextIdRef = useRef(
     (savedInitialRef.current?.length ?? DEFAULT_LADDERS.length) + 1
   );
+
+  const pauseFeed = useCallback((reason: FeedPauseReason) => {
+    if (pauseReasonRef.current === reason) return;
+    pauseReasonRef.current = reason;
+    setPauseReason(reason);
+    feedHub.setPaused(true, pauseMessageForReason(reason));
+  }, []);
+
+  const resumeFeed = useCallback(() => {
+    if (hiddenTimerRef.current !== null) {
+      window.clearTimeout(hiddenTimerRef.current);
+      hiddenTimerRef.current = null;
+    }
+    lastInteractionRef.current = Date.now();
+    if (pauseReasonRef.current !== null) {
+      pauseReasonRef.current = null;
+      setPauseReason(null);
+      feedHub.setPaused(false);
+      setResumeEpoch((n) => n + 1);
+    }
+  }, []);
+
+  // Scale-to-zero lifecycle: pause feeds on sustained inactivity or hidden tab
+  useEffect(() => {
+    let lastActivityTrackMs = 0;
+
+    const onUserActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityTrackMs < ACTIVITY_THROTTLE_MS && pauseReasonRef.current === null) {
+        return;
+      }
+      lastActivityTrackMs = now;
+      lastInteractionRef.current = now;
+      if (!document.hidden && pauseReasonRef.current === 'idle') {
+        resumeFeed();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (hiddenTimerRef.current === null) {
+          hiddenTimerRef.current = window.setTimeout(() => {
+            hiddenTimerRef.current = null;
+            if (document.hidden) {
+              pauseFeed('hidden');
+            }
+          }, HIDDEN_PAUSE_MS);
+        }
+        return;
+      }
+      if (hiddenTimerRef.current !== null) {
+        window.clearTimeout(hiddenTimerRef.current);
+        hiddenTimerRef.current = null;
+      }
+      lastInteractionRef.current = Date.now();
+      if (pauseReasonRef.current !== null) {
+        resumeFeed();
+      }
+    };
+
+    const activityEvents: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'wheel',
+      'focus',
+    ];
+    for (const evName of activityEvents) {
+      window.addEventListener(evName, onUserActivity, { passive: true });
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const idleCheckId = window.setInterval(() => {
+      if (
+        !document.hidden &&
+        pauseReasonRef.current === null &&
+        isIdleExpired(lastInteractionRef.current, Date.now())
+      ) {
+        pauseFeed('idle');
+      }
+    }, IDLE_CHECK_INTERVAL_MS);
+
+    return () => {
+      for (const evName of activityEvents) {
+        window.removeEventListener(evName, onUserActivity);
+      }
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearInterval(idleCheckId);
+      if (hiddenTimerRef.current !== null) {
+        window.clearTimeout(hiddenTimerRef.current);
+        hiddenTimerRef.current = null;
+      }
+    };
+  }, [pauseFeed, resumeFeed]);
 
   // Persist user's ladder layout (symbol + assetClass) across reloads
   useEffect(() => {
@@ -169,11 +277,17 @@ export const App: React.FC = () => {
     return unsub;
   }, []);
 
-  const applyConfig = useCallback((next: FeedConnectionConfig) => {
-    const normalized: FeedConnectionConfig = { ...next, route: 'relay', apiKey: '' };
-    setConfig(normalized);
-    feedHub.setConfig(normalized);
-  }, []);
+  const applyConfig = useCallback(
+    (next: FeedConnectionConfig) => {
+      const normalized: FeedConnectionConfig = { ...next, route: 'relay', apiKey: '' };
+      if (pauseReasonRef.current !== null) {
+        resumeFeed();
+      }
+      setConfig(normalized);
+      feedHub.setConfig(normalized);
+    },
+    [resumeFeed]
+  );
 
   const addLadderForSymbol = useCallback(
     (rawSymbol: string, explicitClass?: AssetClass | 'auto') => {
@@ -338,6 +452,17 @@ export const App: React.FC = () => {
             </div>
           </div>
 
+          {pauseReason !== null && (
+            <button
+              type="button"
+              className="btn btn-xs btn-paused-pill"
+              onClick={resumeFeed}
+              title="Feed paused to allow Cloud Run scale-to-zero; click or interact to resume"
+            >
+              PAUSED · Resume
+            </button>
+          )}
+
           <button
             type="button"
             className="btn btn-data-sources"
@@ -411,6 +536,7 @@ export const App: React.FC = () => {
               dropEdge={dropTarget?.id === slot.id ? dropTarget.edge : null}
               feedMode={config.mode}
               timeZone={timeZone}
+              resumeEpoch={resumeEpoch}
               connectionStatus={
                 statusMap[slot.spec.assetClass] ?? {
                   state: 'connecting',

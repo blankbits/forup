@@ -30,6 +30,8 @@ const MIME_TYPES = {
 };
 
 const IDLE_CLOSE_MS = 15_000;
+const WS_HEARTBEAT_MS = 30_000;
+const AUTH_TIMEOUT_MS = 15_000;
 
 function resolveUpstreamUrl(reqUrl) {
   const parsed = new URL(reqUrl, 'http://localhost');
@@ -690,6 +692,22 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ noServer: true });
 
+const heartbeatInterval = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    try {
+      ws.ping();
+    } catch {
+      ws.terminate();
+    }
+  }
+}, WS_HEARTBEAT_MS);
+heartbeatInterval.unref();
+
 server.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url || '/', 'http://localhost');
   if (url.pathname !== '/ws/feed') {
@@ -712,6 +730,16 @@ server.on('upgrade', (request, socket, head) => {
   wss.handleUpgrade(request, socket, head, (clientWs) => {
     /** @type {UpstreamHub | null} */
     let attachedHub = null;
+    clientWs.isAlive = true;
+    clientWs.on('pong', () => {
+      clientWs.isAlive = true;
+    });
+
+    const authTimer = setTimeout(() => {
+      if (!attachedHub && clientWs.readyState === WebSocket.OPEN) {
+        clientWs.close(1008, 'Authentication timeout');
+      }
+    }, AUTH_TIMEOUT_MS);
 
     // Immediately inform browser that the relay socket is open
     clientWs.send(
@@ -743,6 +771,7 @@ server.on('upgrade', (request, socket, head) => {
           return;
         }
 
+        clearTimeout(authTimer);
         const hubKey = `${upstreamUrl}::${hashKey(effectiveKey)}`;
         if (attachedHub && attachedHub.hubKey !== hubKey) {
           const oldHub = attachedHub;
@@ -772,6 +801,7 @@ server.on('upgrade', (request, socket, head) => {
     });
 
     clientWs.on('close', () => {
+      clearTimeout(authTimer);
       if (attachedHub) {
         const hub = attachedHub;
         attachedHub = null;
@@ -780,6 +810,37 @@ server.on('upgrade', (request, socket, head) => {
     });
   });
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}; shutting down gracefully`);
+  clearInterval(heartbeatInterval);
+
+  for (const hub of upstreamHubs.values()) {
+    hub.destroy();
+  }
+  upstreamHubs.clear();
+
+  for (const ws of wss.clients) {
+    try {
+      ws.close(1001, 'Server shutting down');
+    } catch {
+      ws.terminate();
+    }
+  }
+
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => {
+    process.exit(0);
+  }, 5000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 server.listen(PORT, HOST, () => {
   console.log(`Price Ladder Viewer listening at http://localhost:${PORT}`);

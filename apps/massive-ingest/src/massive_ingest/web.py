@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -962,6 +963,14 @@ def serve(
     )
     bound_host, bound_port = server.server_address[:2]
     print(f"Massive Ingest Monitor listening at http://{bound_host}:{bound_port}", flush=True)
+
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(signum: int, _frame: object) -> None:
+            print(f"Received signal {signum}; shutting down gracefully", flush=True)
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:

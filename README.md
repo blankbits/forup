@@ -69,6 +69,9 @@ MASSIVE_API_KEY=your_key npm start
   - Market-data lake on GCS: `gs://<bucket>/massive/{bronze,silver,_meta}/`
   - GCP Secret Manager names: `massive-api-key`, `massive-s3-access-key-id`, `massive-s3-secret-access-key`
   - Environment overrides: `FORUP_*` (e.g. `FORUP_STORAGE_URI`, `FORUP_LOG_LEVEL`)
+- **Cloud Run scale-to-zero standard:** All web services share consistent infrastructure defaults (`min-instances=0`, request-based CPU billing, `startup-cpu-boost`) and offload batch work to Cloud Run Jobs. Apps follow a unified lifecycle:
+  - **Client idle & visibility discipline:** Pause background polling immediately when a tab is hidden (HTTP dashboards like `massive-ingest`), pause live WebSockets after a `30s` hidden-tab grace period (`price-ladder-viewer`), sleep after `10m` of inactivity when no jobs are active, and auto-resume on user interaction or tab focus.
+  - **Graceful server hygiene:** All Python/Node servers handle `SIGTERM` for clean shutdown; WebSocket relays enforce `30s` ping/pong dead-client reaping, a `15s` unauthenticated-socket timeout, and a `15s` upstream idle close.
 - **Path-filtered CI (Google Cloud Build):** Add a dedicated `apps/<app-name>/cloudbuild.yaml` and wire a Cloud Build trigger filtered to `apps/<app-name>/**`. You can also run any app's CI manually from the repo root:
   ```bash
   gcloud builds submit . \

@@ -68,6 +68,11 @@ export type WorkerInboundMessage =
       type: 'set-config';
       config: FeedConnectionConfig;
       origin: string;
+    }
+  | {
+      type: 'set-paused';
+      paused: boolean;
+      reason?: string;
     };
 
 export type WorkerOutboundMessage =
@@ -122,6 +127,8 @@ let currentConfig: FeedConnectionConfig = {
   simSpeed: 'active',
 };
 let appOrigin = '';
+let isPaused = false;
+let pauseReason = '';
 
 // Telemetry ring
 let msgCountWindow = 0;
@@ -432,6 +439,7 @@ function getActiveSymbolsForClass(assetClass: AssetClass): string[] {
 }
 
 function syncClusterSubscriptions(assetClass: AssetClass): void {
+  if (isPaused) return;
   const isLive =
     currentConfig.mode === 'massive-realtime' ||
     currentConfig.mode === 'massive-delayed' ||
@@ -473,6 +481,7 @@ function syncClusterSubscriptions(assetClass: AssetClass): void {
 }
 
 function openClusterSocket(assetClass: AssetClass): void {
+  if (isPaused) return;
   const sock: ClusterSocket = {
     assetClass,
     ws: null,
@@ -591,7 +600,7 @@ function openClusterSocket(assetClass: AssetClass): void {
     sock.ws = null;
     sock.authenticated = false;
     sock.subscribedSymbols.clear();
-    if (sockets.get(assetClass) !== sock) return; // intentionally closed
+    if (sockets.get(assetClass) !== sock || isPaused) return; // intentionally closed or paused
     sock.state = 'disconnected';
     postStatus(
       assetClass,
@@ -601,11 +610,38 @@ function openClusterSocket(assetClass: AssetClass): void {
     const delay = sock.backoffMs;
     sock.backoffMs = Math.min(15_000, sock.backoffMs * 1.8);
     sock.reconnectTimer = self.setTimeout(() => {
-      if (sockets.get(assetClass) === sock && getActiveSymbolsForClass(assetClass).length > 0) {
+      if (
+        !isPaused &&
+        sockets.get(assetClass) === sock &&
+        getActiveSymbolsForClass(assetClass).length > 0
+      ) {
         openClusterSocket(assetClass);
       }
     }, delay);
   };
+}
+
+function getActiveAssetClasses(): Set<AssetClass> {
+  return new Set(Array.from(ladders.values()).map((v) => v.spec.assetClass));
+}
+
+function startSimulatorLoop(): void {
+  if (simTimer !== null) {
+    self.clearInterval(simTimer);
+    simTimer = null;
+  }
+  const intervalMs =
+    currentConfig.simSpeed === 'stress' ? 16 : currentConfig.simSpeed === 'active' ? 40 : 110;
+  simTimer = self.setInterval(stepSimulator, intervalMs);
+  for (const ac of getActiveAssetClasses()) {
+    postStatus(
+      ac,
+      'connected',
+      currentConfig.mode === 'sim-l2'
+        ? `Simulated L2 Order Book (${currentConfig.simSpeed})`
+        : `Simulated L1 NBBO + Tape (${currentConfig.simSpeed})`
+    );
+  }
 }
 
 function restartFeeds(): void {
@@ -619,19 +655,13 @@ function restartFeeds(): void {
     for (const vp of ladders.values()) {
       seedSimulatorBook(vp);
     }
-    const intervalMs =
-      currentConfig.simSpeed === 'stress' ? 16 : currentConfig.simSpeed === 'active' ? 40 : 110;
-    simTimer = self.setInterval(stepSimulator, intervalMs);
-    const activeClasses = new Set(Array.from(ladders.values()).map((v) => v.spec.assetClass));
-    for (const ac of activeClasses) {
-      postStatus(
-        ac,
-        'connected',
-        currentConfig.mode === 'sim-l2'
-          ? `Simulated L2 Order Book (${currentConfig.simSpeed})`
-          : `Simulated L1 NBBO + Tape (${currentConfig.simSpeed})`
-      );
+    if (isPaused) {
+      for (const ac of getActiveAssetClasses()) {
+        postStatus(ac, 'disconnected', pauseReason || 'Paused (idle) — interact to resume');
+      }
+      return;
     }
+    startSimulatorLoop();
   } else {
     // Live / Delayed provider WebSocket or Custom WS
     for (const vp of ladders.values()) {
@@ -640,8 +670,41 @@ function restartFeeds(): void {
       vp.initializedCenter = false;
       vp.dirty = true;
     }
-    const activeClasses = new Set(Array.from(ladders.values()).map((v) => v.spec.assetClass));
-    for (const ac of activeClasses) {
+    if (isPaused) {
+      for (const ac of getActiveAssetClasses()) {
+        postStatus(ac, 'disconnected', pauseReason || 'Paused (idle) — interact to resume');
+      }
+      return;
+    }
+    for (const ac of getActiveAssetClasses()) {
+      syncClusterSubscriptions(ac);
+    }
+  }
+}
+
+function setPaused(paused: boolean, reason?: string): void {
+  if (paused) {
+    isPaused = true;
+    pauseReason = reason || 'Paused (idle) — interact to resume';
+    closeAllSockets();
+    if (simTimer !== null) {
+      self.clearInterval(simTimer);
+      simTimer = null;
+    }
+    for (const ac of getActiveAssetClasses()) {
+      postStatus(ac, 'disconnected', pauseReason);
+    }
+    return;
+  }
+
+  if (!isPaused) return;
+  isPaused = false;
+  pauseReason = '';
+
+  if (currentConfig.mode === 'sim-l2' || currentConfig.mode === 'sim-l1') {
+    startSimulatorLoop();
+  } else {
+    for (const ac of getActiveAssetClasses()) {
       syncClusterSubscriptions(ac);
     }
   }
@@ -711,7 +774,13 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
 
       if (currentConfig.mode === 'sim-l2' || currentConfig.mode === 'sim-l1') {
         seedSimulatorBook(vp);
-        if (simTimer === null) {
+        if (isPaused) {
+          postStatus(
+            msg.spec.assetClass,
+            'disconnected',
+            pauseReason || 'Paused (idle) — interact to resume'
+          );
+        } else if (simTimer === null) {
           restartFeeds();
         } else {
           postStatus(
@@ -723,7 +792,15 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
           );
         }
       } else {
-        syncClusterSubscriptions(msg.spec.assetClass);
+        if (isPaused) {
+          postStatus(
+            msg.spec.assetClass,
+            'disconnected',
+            pauseReason || 'Paused (idle) — interact to resume'
+          );
+        } else {
+          syncClusterSubscriptions(msg.spec.assetClass);
+        }
       }
       break;
     }
@@ -779,6 +856,11 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       appOrigin = msg.origin;
       currentConfig = msg.config;
       restartFeeds();
+      break;
+    }
+
+    case 'set-paused': {
+      setPaused(msg.paused, msg.reason);
       break;
     }
   }

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import signal
 import tempfile
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -368,6 +370,14 @@ def serve(
     server = create_server(storage_uri=storage_uri, host=host, port=port, auto_build=auto_build)
     bound_host, bound_port = server.server_address[:2]
     print(f"Market Metadata Viewer listening at http://{bound_host}:{bound_port}", flush=True)
+
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(signum: int, _frame: object) -> None:
+            print(f"Received signal {signum}; shutting down gracefully", flush=True)
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:

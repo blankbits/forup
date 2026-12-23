@@ -33,6 +33,7 @@ interface PriceLadderPanelProps {
   dropEdge: 'before' | 'after' | null;
   feedMode: FeedSourceMode;
   timeZone: string;
+  resumeEpoch?: number;
   connectionStatus: { state: ConnectionState; message: string };
   onFocus: () => void;
   onChangeSpec: (nextSpec: InstrumentSpec) => void;
@@ -76,6 +77,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   dropEdge,
   feedMode,
   timeZone,
+  resumeEpoch = 0,
   connectionStatus,
   onFocus,
   onChangeSpec,
@@ -282,7 +284,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [ladderId, spec.symbol, spec.assetClass, feedMode]);
+  }, [ladderId, spec.symbol, spec.assetClass, feedMode, resumeEpoch]);
 
   // Sync display config changes to renderer + worker
   useEffect(() => {
