@@ -1,0 +1,29 @@
+# Cloud Build CI config for apps/price-ladder-viewer.
+# Triggered on changes to `apps/price-ladder-viewer/**`, or run manually from repo root:
+#   gcloud builds submit . \
+#     --config=apps/price-ladder-viewer/cloudbuild.yaml \
+#     --region=us-east1 \
+#     --default-buckets-behavior=regional-user-owned-bucket \
+#     --project=blankbits
+
+steps:
+  - id: install
+    name: oven/bun:1
+    dir: apps/price-ladder-viewer
+    entrypoint: bun
+    args: ["install", "--frozen-lockfile"]
+
+  - id: test
+    name: oven/bun:1
+    dir: apps/price-ladder-viewer
+    entrypoint: bun
+    args: ["run", "test"]
+
+  - id: build
+    name: oven/bun:1
+    dir: apps/price-ladder-viewer
+    entrypoint: bun
+    args: ["run", "build"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

@@ -11,7 +11,7 @@ forup/
 ├── apps/
 │   ├── massive-ingest/             # Daily Massive S3 flat-files -> Bronze/Silver Parquet pipeline
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
-│   └── price-ladder/               # Low-latency browser MD Trader-style price ladder viewer
+│   └── price-ladder-viewer/        # Low-latency browser MD Trader-style price ladder viewer
 │       └── cloudbuild.yaml         # Path-filtered Cloud Build CI (bun test + build)
 ├── .gcloudignore
 ├── .gitignore
@@ -23,7 +23,7 @@ forup/
 | App | Runtime / Stack | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |
-| [`apps/price-ladder`](apps/price-ladder) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder/README.md) |
+| [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
 
 ## Quickstart
 
@@ -37,10 +37,10 @@ cp .env.example .env
 massive-ingest sync --dry-run
 ```
 
-### Live Price Ladder (`apps/price-ladder`)
+### Price Ladder Viewer (`apps/price-ladder-viewer`)
 
 ```bash
-cd apps/price-ladder
+cd apps/price-ladder-viewer
 bun install && bun run test && bun run build
 MASSIVE_API_KEY=your_key npm start
 ```

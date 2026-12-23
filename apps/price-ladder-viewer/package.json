@@ -1,5 +1,5 @@
 {
-  "name": "price-ladder",
+  "name": "price-ladder-viewer",
   "version": "1.0.0",
   "private": true,
   "type": "module",
