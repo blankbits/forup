@@ -19,8 +19,8 @@ from pathlib import Path
 
 import duckdb
 
-from forup.config import ParquetConfig
-from forup.datasets import DatasetSpec
+from flatfile_ingest.config import ParquetConfig
+from flatfile_ingest.datasets import DatasetSpec
 
 
 @dataclass(frozen=True)

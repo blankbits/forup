@@ -1,17 +1,17 @@
-"""Command-line interface for forup market-data ingestion.
+"""Command-line interface for Massive flat-files market-data ingestion.
 
 Examples:
     # Daily incremental sync (run by Cloud Scheduler or local cron)
-    forup sync
+    flatfile-ingest sync
 
     # Preview what would be synced without downloading
-    forup sync --dry-run
+    flatfile-ingest sync --dry-run
 
     # Historical range backfill
-    forup backfill --start 2026-12-01 --end 2026-12-21 --datasets us_stocks_sip/trades_v1
+    flatfile-ingest backfill --start 2026-12-01 --end 2026-12-21 --datasets us_stocks_sip/trades_v1
 
     # Inspect manifest status
-    forup status
+    flatfile-ingest status
 """
 
 from __future__ import annotations
@@ -23,11 +23,11 @@ import os
 import sys
 from pathlib import Path
 
-from forup.config import PipelineConfig, load_config
-from forup.ingest.manifest import DatasetManifest
-from forup.ingest.massive_s3 import MassiveS3Client
-from forup.ingest.pipeline import IngestionPipeline, SyncSummary
-from forup.ingest.storage import create_storage_backend
+from flatfile_ingest.config import PipelineConfig, load_config
+from flatfile_ingest.manifest import DatasetManifest
+from flatfile_ingest.massive_s3 import MassiveS3Client
+from flatfile_ingest.pipeline import IngestionPipeline, SyncSummary
+from flatfile_ingest.storage import create_storage_backend
 
 
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
@@ -56,7 +56,10 @@ def _configure_logging(level_name: str) -> None:
 
 def _default_config_path() -> Path | None:
     candidate = Path("config/pipeline.yaml")
-    return candidate if candidate.is_file() else None
+    if candidate.is_file():
+        return candidate
+    app_candidate = Path(__file__).resolve().parents[2] / "config" / "pipeline.yaml"
+    return app_candidate if app_candidate.is_file() else None
 
 
 def _parse_date(value: str) -> dt.date:
@@ -137,7 +140,7 @@ def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="forup",
+        prog="flatfile-ingest",
         description="Massive flat-files ingestion and quant data pipeline.",
     )
     parser.add_argument(

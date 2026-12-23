@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Template script to deploy `forup sync` as a daily GCP Cloud Run Job triggered by Cloud Scheduler.
+# Template script to deploy `flatfile-ingest sync` as a daily GCP Cloud Run Job triggered by Cloud Scheduler.
 #
 # Review variables below before running. Prerequisites:
 #   1. `gcloud auth` active and target project selected.
@@ -14,15 +14,18 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
 PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID (e.g. export PROJECT_ID=blankbits)}"
 REGION="${REGION:-us-east1}"
 BUCKET_NAME="${BUCKET_NAME:-${PROJECT_ID}-forup-market-data}"
 AR_REPO="${AR_REPO:-forup}"
-JOB_NAME="${JOB_NAME:-forup-daily-sync}"
-SCHEDULER_NAME="${SCHEDULER_NAME:-forup-daily-sync-trigger}"
+JOB_NAME="${JOB_NAME:-forup-flatfile-ingest}"
+SCHEDULER_NAME="${SCHEDULER_NAME:-forup-flatfile-ingest-trigger}"
 SA_NAME="${SA_NAME:-forup-ingest}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
-IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/forup:latest"
+IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/flatfile-ingest:latest"
 
 # Sizing note:
 # - day_aggs + minute_aggs + trades_v1 (~3 GB .csv.gz/day): 16Gi memory, 4 CPU is comfortable.
@@ -69,7 +72,7 @@ echo "==> 4. Build and push container image via Cloud Build: ${IMAGE}"
 gcloud builds submit \
   --project="${PROJECT_ID}" \
   --tag="${IMAGE}" \
-  .
+  "${APP_DIR}"
 
 echo "==> 5. Ensure dedicated service account exists: ${SA_EMAIL}"
 if ! gcloud iam service-accounts describe "${SA_EMAIL}" --project="${PROJECT_ID}" >/dev/null 2>&1; then

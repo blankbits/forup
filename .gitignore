@@ -1,20 +1,29 @@
+# OS & editor artifacts
+.DS_Store
+.vscode/
+.idea/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.secrets.yaml
+
 # Python
 __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
 venv/
-dist/
-build/
 .pytest_cache/
 .ruff_cache/
 
-# Environment & secrets
-.env
-.env.local
-*.secrets.yaml
+# Node / JS
+node_modules/
+dist/
+build/
 
-# Local data & scratch artifacts
+# Local market data & scratch artifacts
 data/
 .scratch/
 *.parquet

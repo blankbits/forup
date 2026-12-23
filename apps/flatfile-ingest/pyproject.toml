@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "forup"
+name = "forup-flatfile-ingest"
 version = "0.1.0"
-description = "AI-powered quantitative finance exploration and daily Massive tick-data ingestion pipeline."
+description = "Daily Massive S3 flat-files to Bronze/Silver Parquet ingestion pipeline."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -28,10 +28,10 @@ dev = [
 ]
 
 [project.scripts]
-forup = "forup.cli:main"
+flatfile-ingest = "flatfile_ingest.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/forup"]
+packages = ["src/flatfile_ingest"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
