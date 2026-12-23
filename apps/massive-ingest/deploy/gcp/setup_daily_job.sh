@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Template script to deploy `flatfile-ingest sync` as a daily GCP Cloud Run Job triggered by Cloud Scheduler.
+# Template script to deploy `massive-ingest sync` as a daily GCP Cloud Run Job triggered by Cloud Scheduler.
 #
 # Review variables below before running. Prerequisites:
 #   1. `gcloud auth` active and target project selected.
@@ -21,11 +21,11 @@ PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID (e.g. export PROJECT_ID=blankbits)}"
 REGION="${REGION:-us-east1}"
 BUCKET_NAME="${BUCKET_NAME:-${PROJECT_ID}-forup-market-data}"
 AR_REPO="${AR_REPO:-forup}"
-JOB_NAME="${JOB_NAME:-forup-flatfile-ingest}"
-SCHEDULER_NAME="${SCHEDULER_NAME:-forup-flatfile-ingest-trigger}"
-SA_NAME="${SA_NAME:-forup-ingest}"
+JOB_NAME="${JOB_NAME:-forup-massive-ingest}"
+SCHEDULER_NAME="${SCHEDULER_NAME:-forup-massive-ingest-trigger}"
+SA_NAME="${SA_NAME:-forup-massive-ingest}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
-IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/flatfile-ingest:latest"
+IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/massive-ingest:latest"
 
 # Sizing note:
 # - day_aggs + minute_aggs + trades_v1 (~3 GB .csv.gz/day): 16Gi memory, 4 CPU is comfortable.
@@ -71,6 +71,8 @@ fi
 echo "==> 4. Build and push container image via Cloud Build: ${IMAGE}"
 gcloud builds submit \
   --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --default-buckets-behavior="regional-user-owned-bucket" \
   --tag="${IMAGE}" \
   "${APP_DIR}"
 

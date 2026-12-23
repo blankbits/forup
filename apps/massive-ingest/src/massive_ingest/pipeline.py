@@ -21,12 +21,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from flatfile_ingest.config import PipelineConfig
-from flatfile_ingest.convert import convert_csv_gz_to_parquet
-from flatfile_ingest.datasets import DatasetSpec, get_dataset_spec
-from flatfile_ingest.manifest import DatasetManifest, ManifestEntry
-from flatfile_ingest.massive_s3 import MassiveSource, RemoteFlatFile
-from flatfile_ingest.storage import StorageBackend
+from massive_ingest.config import PipelineConfig
+from massive_ingest.convert import convert_csv_gz_to_parquet
+from massive_ingest.datasets import DatasetSpec, get_dataset_spec
+from massive_ingest.manifest import DatasetManifest, ManifestEntry
+from massive_ingest.massive_s3 import MassiveSource, RemoteFlatFile
+from massive_ingest.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
 MARKET_TZ = ZoneInfo("America/New_York")

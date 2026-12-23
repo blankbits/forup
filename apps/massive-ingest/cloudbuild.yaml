@@ -1,11 +1,15 @@
-# Cloud Build CI config for apps/flatfile-ingest.
-# Triggered on changes to `apps/flatfile-ingest/**`, or run manually from repo root:
-#   gcloud builds submit --project=blankbits --config=apps/flatfile-ingest/cloudbuild.yaml .
+# Cloud Build CI config for apps/massive-ingest.
+# Triggered on changes to `apps/massive-ingest/**`, or run manually from repo root:
+#   gcloud builds submit . \
+#     --config=apps/massive-ingest/cloudbuild.yaml \
+#     --region=us-east1 \
+#     --default-buckets-behavior=regional-user-owned-bucket \
+#     --project=blankbits
 
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/flatfile-ingest
+    dir: apps/massive-ingest
     entrypoint: bash
     args:
       - -ceu
@@ -15,13 +19,13 @@ steps:
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/flatfile-ingest
+    dir: apps/massive-ingest
     entrypoint: .venv/bin/ruff
     args: ["check", "src", "tests", "examples"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/flatfile-ingest
+    dir: apps/massive-ingest
     entrypoint: .venv/bin/pytest
     args: ["-v"]
 

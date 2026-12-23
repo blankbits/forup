@@ -5,8 +5,8 @@ from __future__ import annotations
 import datetime as dt
 from pathlib import Path
 
-from flatfile_ingest.manifest import DatasetManifest, ManifestEntry
-from flatfile_ingest.storage import LocalStorage
+from massive_ingest.manifest import DatasetManifest, ManifestEntry
+from massive_ingest.storage import LocalStorage
 
 
 def test_manifest_roundtrip_and_restatement_detection(tmp_path: Path) -> None:

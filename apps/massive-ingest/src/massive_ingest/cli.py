@@ -2,16 +2,16 @@
 
 Examples:
     # Daily incremental sync (run by Cloud Scheduler or local cron)
-    flatfile-ingest sync
+    massive-ingest sync
 
     # Preview what would be synced without downloading
-    flatfile-ingest sync --dry-run
+    massive-ingest sync --dry-run
 
     # Historical range backfill
-    flatfile-ingest backfill --start 2026-12-01 --end 2026-12-21 --datasets us_stocks_sip/trades_v1
+    massive-ingest backfill --start 2026-12-01 --end 2026-12-21 --datasets us_stocks_sip/trades_v1
 
     # Inspect manifest status
-    flatfile-ingest status
+    massive-ingest status
 """
 
 from __future__ import annotations
@@ -23,11 +23,11 @@ import os
 import sys
 from pathlib import Path
 
-from flatfile_ingest.config import PipelineConfig, load_config
-from flatfile_ingest.manifest import DatasetManifest
-from flatfile_ingest.massive_s3 import MassiveS3Client
-from flatfile_ingest.pipeline import IngestionPipeline, SyncSummary
-from flatfile_ingest.storage import create_storage_backend
+from massive_ingest.config import PipelineConfig, load_config
+from massive_ingest.manifest import DatasetManifest
+from massive_ingest.massive_s3 import MassiveS3Client
+from massive_ingest.pipeline import IngestionPipeline, SyncSummary
+from massive_ingest.storage import create_storage_backend
 
 
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
@@ -140,7 +140,7 @@ def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="flatfile-ingest",
+        prog="massive-ingest",
         description="Massive flat-files ingestion and quant data pipeline.",
     )
     parser.add_argument(

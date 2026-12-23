@@ -7,9 +7,9 @@ from pathlib import Path
 
 import duckdb
 
-from flatfile_ingest.config import ParquetConfig
-from flatfile_ingest.convert import convert_csv_gz_to_parquet
-from flatfile_ingest.datasets import get_dataset_spec
+from massive_ingest.config import ParquetConfig
+from massive_ingest.convert import convert_csv_gz_to_parquet
+from massive_ingest.datasets import get_dataset_spec
 
 
 def _write_gz(path: Path, text: str) -> None:

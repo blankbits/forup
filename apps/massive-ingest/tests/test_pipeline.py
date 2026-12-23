@@ -6,11 +6,11 @@ import datetime as dt
 import gzip
 from pathlib import Path
 
-from flatfile_ingest.config import ParquetConfig, PipelineConfig, StorageConfig, SyncConfig
-from flatfile_ingest.massive_s3 import RemoteFlatFile, iter_year_months, parse_date_from_key
-from flatfile_ingest.pipeline import IngestionPipeline, bronze_relative_path, silver_relative_path
-from flatfile_ingest.query import asof_join_trades_to_quotes, connect_research, query_ticker_ticks
-from flatfile_ingest.storage import LocalStorage
+from massive_ingest.config import ParquetConfig, PipelineConfig, StorageConfig, SyncConfig
+from massive_ingest.massive_s3 import RemoteFlatFile, iter_year_months, parse_date_from_key
+from massive_ingest.pipeline import IngestionPipeline, bronze_relative_path, silver_relative_path
+from massive_ingest.query import asof_join_trades_to_quotes, connect_research, query_ticker_ticks
+from massive_ingest.storage import LocalStorage
 
 
 class FakeMassiveSource:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 
-from flatfile_ingest.query import connect_research, query_ticker_ticks
+from massive_ingest.query import connect_research, query_ticker_ticks
 
 
 def main() -> None:

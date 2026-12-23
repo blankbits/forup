@@ -15,5 +15,5 @@ RUN pip install --upgrade pip && pip install ".[gcs]"
 
 # Default command runs the daily incremental sync.
 # Override args in Cloud Run Jobs (e.g. `backfill --start ... --end ...`) when needed.
-ENTRYPOINT ["flatfile-ingest"]
+ENTRYPOINT ["massive-ingest"]
 CMD ["sync", "--config", "/app/config/pipeline.yaml"]

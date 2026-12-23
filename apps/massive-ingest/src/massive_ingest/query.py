@@ -59,10 +59,13 @@ def asof_join_trades_to_quotes(
     storage_root: str | Path,
     ticker: str,
     trading_date: dt.date,
+    *,
+    trades_dataset: str = "us_stocks_sip/trades_v1",
+    quotes_dataset: str = "us_stocks_sip/quotes_v1",
 ) -> duckdb.DuckDBPyRelation:
     """Align each trade with the prevailing NBBO quote at or before `sip_timestamp`."""
-    trades_glob = silver_glob(storage_root, "us_stocks_sip/trades_v1")
-    quotes_glob = silver_glob(storage_root, "us_stocks_sip/quotes_v1")
+    trades_glob = silver_glob(storage_root, trades_dataset)
+    quotes_glob = silver_glob(storage_root, quotes_dataset)
     return con.sql(
         """
         WITH t AS (

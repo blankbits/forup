@@ -13,7 +13,7 @@ import datetime as dt
 import json
 from dataclasses import asdict, dataclass
 
-from flatfile_ingest.storage import StorageBackend
+from massive_ingest.storage import StorageBackend
 
 MANIFEST_FORMAT_VERSION = 1
 
