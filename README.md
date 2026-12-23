@@ -8,13 +8,12 @@ AI-powered quantitative finance exploration.
 
 ```text
 forup/
-├── .github/
-│   └── workflows/
-│       ├── flatfile-ingest.yml     # Path-filtered CI for apps/flatfile-ingest
-│       └── price-ladder.yml        # Path-filtered CI for apps/price-ladder
 ├── apps/
 │   ├── flatfile-ingest/            # Daily Massive S3 flat-files -> Bronze/Silver Parquet pipeline
+│   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   └── price-ladder/               # Low-latency browser MD Trader-style price ladder viewer
+│       └── cloudbuild.yaml         # Path-filtered Cloud Build CI (bun test + build)
+├── .gcloudignore
 ├── .gitignore
 └── README.md
 ```
@@ -55,4 +54,7 @@ MASSIVE_API_KEY=your_key npm start
   - Market-data lake on GCS: `gs://<bucket>/massive/{bronze,silver,_meta}/`
   - GCP Secret Manager names: `massive-api-key`, `massive-s3-access-key-id`, `massive-s3-secret-access-key`
   - Environment overrides: `FORUP_*` (e.g. `FORUP_STORAGE_URI`, `FORUP_LOG_LEVEL`)
-- **Path-filtered CI:** Add a dedicated `.github/workflows/<app-name>.yml` workflow filtered to `apps/<app-name>/**` so changes only test and build affected apps.
+- **Path-filtered CI (Google Cloud Build):** Add a dedicated `apps/<app-name>/cloudbuild.yaml` and wire a Cloud Build trigger filtered to `apps/<app-name>/**`. You can also run any app's CI manually from the repo root:
+  ```bash
+  gcloud builds submit --project=<PROJECT_ID> --config=apps/<app-name>/cloudbuild.yaml .
+  ```

@@ -1,0 +1,29 @@
+# Cloud Build CI config for apps/flatfile-ingest.
+# Triggered on changes to `apps/flatfile-ingest/**`, or run manually from repo root:
+#   gcloud builds submit --project=blankbits --config=apps/flatfile-ingest/cloudbuild.yaml .
+
+steps:
+  - id: install
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/flatfile-ingest
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv venv .venv
+        uv pip install --python .venv/bin/python -e ".[dev]"
+
+  - id: lint
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/flatfile-ingest
+    entrypoint: .venv/bin/ruff
+    args: ["check", "src", "tests", "examples"]
+
+  - id: test
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/flatfile-ingest
+    entrypoint: .venv/bin/pytest
+    args: ["-v"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

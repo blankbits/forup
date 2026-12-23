@@ -1,0 +1,25 @@
+# Cloud Build CI config for apps/price-ladder.
+# Triggered on changes to `apps/price-ladder/**`, or run manually from repo root:
+#   gcloud builds submit --project=blankbits --config=apps/price-ladder/cloudbuild.yaml .
+
+steps:
+  - id: install
+    name: oven/bun:1
+    dir: apps/price-ladder
+    entrypoint: bun
+    args: ["install", "--frozen-lockfile"]
+
+  - id: test
+    name: oven/bun:1
+    dir: apps/price-ladder
+    entrypoint: bun
+    args: ["run", "test"]
+
+  - id: build
+    name: oven/bun:1
+    dir: apps/price-ladder
+    entrypoint: bun
+    args: ["run", "build"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY
