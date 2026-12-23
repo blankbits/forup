@@ -390,12 +390,12 @@ export class LadderCanvasRenderer {
       const tick = rows[base];
       const bidSize = rows[base + 2];
       const askSize = rows[base + 3];
-      const vapBuy = rows[base + 8];
-      const vapSell = rows[base + 9];
-      const rBidTrd = rows[base + 10];
-      const rAskTrd = rows[base + 11];
-      const flags = rows[base + 12];
-      const flash = rows[base + 13];
+      const vapBuy = rows[base + 6];
+      const vapSell = rows[base + 7];
+      const rBidTrd = rows[base + 8];
+      const rAskTrd = rows[base + 9];
+      const flags = rows[base + 10];
+      const flash = rows[base + 11];
 
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;

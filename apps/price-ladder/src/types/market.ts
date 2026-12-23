@@ -118,23 +118,21 @@ export interface TimeSalesPrint {
 
 /**
  * Stride (number of float64 slots) per price row in the packed frame buffer.
- * Row layout (14 float64 values = 112 bytes per row):
+ * Row layout (12 float64 values = 96 bytes per row):
  *  0: tick (integer tick index of grouped row)
  *  1: price (float64 price)
  *  2: bidSize (active resting bid size)
  *  3: askSize (active resting ask size)
- *  4: bidDelta (pulling/stacking delta)
- *  5: askDelta (pulling/stacking delta)
- *  6: bidOrders (order count / venue count)
- *  7: askOrders (order count / venue count)
- *  8: vapBuy (session buy-aggressor volume at price)
- *  9: vapSell (session sell-aggressor volume at price)
- * 10: recentBidTrade (recent prints hitting bid at this level)
- * 11: recentAskTrade (recent prints lifting ask at this level)
- * 12: flags bitmask (1=bestBid, 2=bestAsk, 4=lastTrade, 8=poc, 16=high, 32=low, 64=vwap, 128=open, 256=ghostBid, 512=ghostAsk)
- * 13: flashIntensity (-1..+1: >0 bid/buy flash, <0 ask/sell flash, magnitude decays)
+ *  4: bidOrders (order count / venue count)
+ *  5: askOrders (order count / venue count)
+ *  6: vapBuy (session buy-aggressor volume at price)
+ *  7: vapSell (session sell-aggressor volume at price)
+ *  8: recentBidTrade (recent prints hitting bid at this level)
+ *  9: recentAskTrade (recent prints lifting ask at this level)
+ * 10: flags bitmask (1=bestBid, 2=bestAsk, 4=lastTrade, 8=poc, 16=high, 32=low, 64=vwap, 128=open, 256=ghostBid, 512=ghostAsk)
+ * 11: flashIntensity (-1..+1: >0 bid/buy flash, <0 ask/sell flash, magnitude decays)
  */
-export const ROW_STRIDE = 14;
+export const ROW_STRIDE = 12;
 
 export const ROW_FLAG_BEST_BID = 1;
 export const ROW_FLAG_BEST_ASK = 2;
@@ -173,8 +171,6 @@ export interface LadderFrameHeader {
   pocTick: number;
   pocVolume: number;
   totalVolume: number;
-  totalBidDepth: number;
-  totalAskDepth: number;
   maxRowDepth: number;
   maxRowVap: number;
   isL1Only: boolean;

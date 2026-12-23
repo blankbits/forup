@@ -120,7 +120,7 @@ export const App: React.FC = () => {
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (data && data.serverKeyConfigured) {
+        if (Boolean(data?.providers?.massive)) {
           setServerHasKey(true);
           const liveConfig: FeedConnectionConfig = {
             ...INITIAL_CONFIG,

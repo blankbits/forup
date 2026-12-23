@@ -27,7 +27,6 @@ import {
 
 interface DepthEntry {
   size: number;
-  delta: number;
   orderCount: number;
   exchange: number;
   updatedMs: number;
@@ -117,11 +116,6 @@ export class OrderBookEngine {
     this.prints = [];
   }
 
-  resetDeltas(): void {
-    for (const entry of this.bids.values()) entry.delta = 0;
-    for (const entry of this.asks.values()) entry.delta = 0;
-  }
-
   /**
    * Seed the order book, session stats, VAP, and Time & Sales from a REST bootstrap snapshot
    * so live ladders display immediate prices, volume, and recent prints before the next WS tick.
@@ -173,7 +167,7 @@ export class OrderBookEngine {
     }
   }
 
-  /** Apply an L1 NBBO / BBO quote (Massive Q / XQ / C stream). */
+  /** Apply an L1 NBBO / BBO quote. */
   applyQuote(q: NormalizedQuote): void {
     this.seq++;
     this.isL1Only = true;
@@ -210,7 +204,6 @@ export class OrderBookEngine {
       const diff = q.bidSize - prevSize;
       this.bids.set(bTick, {
         size: q.bidSize,
-        delta: existing && !existing.isGhost ? existing.delta + diff : 0,
         orderCount: 1,
         exchange: q.bidExchange,
         updatedMs: now,
@@ -234,7 +227,6 @@ export class OrderBookEngine {
       const diff = q.askSize - prevSize;
       this.asks.set(aTick, {
         size: q.askSize,
-        delta: existing && !existing.isGhost ? existing.delta + diff : 0,
         orderCount: 1,
         exchange: q.askExchange,
         updatedMs: now,
@@ -282,7 +274,6 @@ export class OrderBookEngine {
         const diff = prev ? lvl.size - prev.size : 0;
         nextBids.set(tick, {
           size: lvl.size,
-          delta: prev ? prev.delta + diff : 0,
           orderCount: lvl.orderCount ?? 1,
           exchange: 0,
           updatedMs: now,
@@ -303,7 +294,6 @@ export class OrderBookEngine {
         const diff = prev ? lvl.size - prev.size : 0;
         nextAsks.set(tick, {
           size: lvl.size,
-          delta: prev ? prev.delta + diff : 0,
           orderCount: lvl.orderCount ?? 1,
           exchange: 0,
           updatedMs: now,
@@ -325,7 +315,6 @@ export class OrderBookEngine {
           const diff = prev ? lvl.size - prev.size : lvl.size;
           this.bids.set(tick, {
             size: lvl.size,
-            delta: prev ? prev.delta + diff : 0,
             orderCount: lvl.orderCount ?? prev?.orderCount ?? 1,
             exchange: 0,
             updatedMs: now,
@@ -346,7 +335,6 @@ export class OrderBookEngine {
           const diff = prev ? lvl.size - prev.size : lvl.size;
           this.asks.set(tick, {
             size: lvl.size,
-            delta: prev ? prev.delta + diff : 0,
             orderCount: lvl.orderCount ?? prev?.orderCount ?? 1,
             exchange: 0,
             updatedMs: now,
@@ -524,8 +512,6 @@ export class OrderBookEngine {
 
     let maxRowDepth = 1;
     let maxRowVap = 1;
-    let totalBidDepth = 0;
-    let totalAskDepth = 0;
 
     for (let i = 0; i < rowCount; i++) {
       const rowTick = topTick - i * mult;
@@ -533,8 +519,6 @@ export class OrderBookEngine {
 
       let bidSize = 0;
       let askSize = 0;
-      let bidDelta = 0;
-      let askDelta = 0;
       let bidOrders = 0;
       let askOrders = 0;
       let vapBuy = 0;
@@ -554,7 +538,6 @@ export class OrderBookEngine {
         if (b && b.size > 0) {
           if (!b.isGhost) {
             bidSize += b.size;
-            bidDelta += b.delta;
             bidOrders += b.orderCount;
             hasLiveBid = true;
           } else if (showGhostTrail && nowMs - b.updatedMs <= GHOST_TTL_MS) {
@@ -567,7 +550,6 @@ export class OrderBookEngine {
         if (a && a.size > 0) {
           if (!a.isGhost) {
             askSize += a.size;
-            askDelta += a.delta;
             askOrders += a.orderCount;
             hasLiveAsk = true;
           } else if (showGhostTrail && nowMs - a.updatedMs <= GHOST_TTL_MS) {
@@ -611,8 +593,6 @@ export class OrderBookEngine {
       if (!hasLiveBid && hasGhostBid) flags |= ROW_FLAG_GHOST_BID;
       if (!hasLiveAsk && hasGhostAsk) flags |= ROW_FLAG_GHOST_ASK;
 
-      if (hasLiveBid) totalBidDepth += bidSize;
-      if (hasLiveAsk) totalAskDepth += askSize;
       if (bidSize > maxRowDepth) maxRowDepth = bidSize;
       if (askSize > maxRowDepth) maxRowDepth = askSize;
       const rowVap = vapBuy + vapSell;
@@ -622,16 +602,14 @@ export class OrderBookEngine {
       rows[base + 1] = tickToPrice(rowTick, this.spec.tickSize);
       rows[base + 2] = bidSize;
       rows[base + 3] = askSize;
-      rows[base + 4] = bidDelta;
-      rows[base + 5] = askDelta;
-      rows[base + 6] = bidOrders;
-      rows[base + 7] = askOrders;
-      rows[base + 8] = vapBuy;
-      rows[base + 9] = vapSell;
-      rows[base + 10] = rBidTrd;
-      rows[base + 11] = rAskTrd;
-      rows[base + 12] = flags;
-      rows[base + 13] = flashVal;
+      rows[base + 4] = bidOrders;
+      rows[base + 5] = askOrders;
+      rows[base + 6] = vapBuy;
+      rows[base + 7] = vapSell;
+      rows[base + 8] = rBidTrd;
+      rows[base + 9] = rAskTrd;
+      rows[base + 10] = flags;
+      rows[base + 11] = flashVal;
     }
 
     const bestBidEntry = this.bestBidTick >= 0 ? this.bids.get(this.bestBidTick) : undefined;
@@ -663,8 +641,6 @@ export class OrderBookEngine {
       pocTick: this.pocTick,
       pocVolume: this.pocVolume,
       totalVolume: this.totalVolume,
-      totalBidDepth,
-      totalAskDepth,
       maxRowDepth,
       maxRowVap,
       isL1Only: this.isL1Only,

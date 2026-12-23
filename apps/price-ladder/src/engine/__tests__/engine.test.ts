@@ -211,21 +211,21 @@ describe('OrderBookEngine binary frame packing', () => {
     const centerIdx = 5 * ROW_STRIDE;
     expect(frame.rows[centerIdx + 1]).toBe(6042.5);
     expect(frame.rows[centerIdx + 2]).toBe(22);
-    expect(frame.rows[centerIdx + 8]).toBe(15); // vapBuy
-    expect(frame.rows[centerIdx + 12] & ROW_FLAG_BEST_BID).not.toBe(0);
-    expect(frame.rows[centerIdx + 12] & ROW_FLAG_LAST_TRADE).not.toBe(0);
+    expect(frame.rows[centerIdx + 6]).toBe(15); // vapBuy
+    expect(frame.rows[centerIdx + 10] & ROW_FLAG_BEST_BID).not.toBe(0);
+    expect(frame.rows[centerIdx + 10] & ROW_FLAG_LAST_TRADE).not.toBe(0);
 
     // Row above center (6042.75 = bestAsk)
     const askIdx = 4 * ROW_STRIDE;
     expect(frame.rows[askIdx + 1]).toBe(6042.75);
     expect(frame.rows[askIdx + 3]).toBe(30);
-    expect(frame.rows[askIdx + 12] & ROW_FLAG_BEST_ASK).not.toBe(0);
+    expect(frame.rows[askIdx + 10] & ROW_FLAG_BEST_ASK).not.toBe(0);
 
     // Row below center (6042.25 = ghost bid trail)
     const ghostIdx = 6 * ROW_STRIDE;
     expect(frame.rows[ghostIdx + 1]).toBe(6042.25);
     expect(frame.rows[ghostIdx + 2]).toBe(40);
-    expect(frame.rows[ghostIdx + 12] & ROW_FLAG_GHOST_BID).not.toBe(0);
+    expect(frame.rows[ghostIdx + 10] & ROW_FLAG_GHOST_BID).not.toBe(0);
   });
 
   it('aggregates multiple price ticks cleanly when groupMult > 1', () => {
