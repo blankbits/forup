@@ -22,6 +22,8 @@ const state = {
   estimateTimer: null,
   estimateAbort: null,
   symbolFilterTimer: null,
+  lakeDirty: false,
+  lastIngestedTotal: null,
 };
 
 const els = {
@@ -34,7 +36,7 @@ const els = {
   searchInput: document.getElementById('search-input'),
   searchCount: document.getElementById('search-count'),
   footerStatus: document.getElementById('footer-status'),
-  btnRefresh: document.getElementById('btn-refresh'),
+  btnClearHistory: document.getElementById('btn-clear-history'),
   btnNewRun: document.getElementById('btn-new-run'),
   btnHelp: document.getElementById('btn-help'),
   // Ingested browser
@@ -300,6 +302,7 @@ function renderRunsTable() {
   }
   const activeCount = state.runs.filter((r) => isActiveStatus(r.status)).length;
   els.runsSubbarMeta.textContent = `${activeCount} active · ${state.runs.length} total`;
+  els.btnClearHistory.disabled = state.runs.length === 0;
 
   document.querySelectorAll('th.sortable .sort-indicator').forEach((el) => {
     const th = el.closest('th');
@@ -1000,6 +1003,37 @@ async function handleRunAction(action, runId) {
   }
 }
 
+async function handleClearHistory() {
+  if (state.runs.length === 0) return;
+  const activeRuns = state.runs.filter((r) => isActiveStatus(r.status));
+  const finishedRuns = state.runs.filter((r) => !isActiveStatus(r.status));
+
+  let message;
+  let url = '/api/runs';
+  if (activeRuns.length === 0) {
+    message = `Clear all ${finishedRuns.length} run(s) from run history?\n\nOnly run metadata under _meta/_runs/ is removed. Ingested Silver Parquet data is NOT deleted.`;
+  } else if (finishedRuns.length > 0) {
+    message = `Clear ${finishedRuns.length} finished run(s) from history?\n\n${activeRuns.length} active run(s) will keep running. Ingested Silver Parquet data is NOT deleted.`;
+  } else {
+    message = `All ${activeRuns.length} run(s) are currently active.\n\nCancel active executions and clear ALL ${activeRuns.length} run(s) from history? Ingested Silver Parquet data is NOT deleted.`;
+    url = '/api/runs?include_active=1';
+  }
+
+  if (!window.confirm(message)) return;
+  try {
+    showBanner('');
+    const res = await apiJson(url, { method: 'DELETE' });
+    const deletedIds = res.deleted_run_ids || [];
+    if (state.selectedRunId && deletedIds.includes(state.selectedRunId)) {
+      state.selectedRunId = null;
+      els.detailModal.classList.add('hidden');
+    }
+    await refreshRuns();
+  } catch (err) {
+    showBanner(`CLEAR HISTORY failed: ${err.message}`);
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Data Loading & Polling                                                     */
 /* -------------------------------------------------------------------------- */
@@ -1017,6 +1051,11 @@ async function refreshRuns() {
   try {
     const data = await apiJson('/api/runs');
     state.runs = data.runs || [];
+    const totalIngested = state.runs.reduce((acc, r) => acc + (r.summary?.ingested || 0), 0);
+    if (state.lastIngestedTotal !== null && totalIngested !== state.lastIngestedTotal) {
+      state.lakeDirty = true;
+    }
+    state.lastIngestedTotal = totalIngested;
     showBanner('');
     renderRunsTable();
     els.footerStatus.textContent = `Updated ${new Date().toLocaleTimeString()} · ${state.runs.length} run(s) · backend=${data.backend}`;
@@ -1052,7 +1091,8 @@ function switchView(view) {
   els.ingestedView.classList.toggle('hidden', view !== 'ingested');
   els.searchInput.placeholder = view === 'runs' ? 'Search runs…' : 'Filter table rows…';
   if (view === 'ingested') {
-    refreshIngested(false);
+    state.lakeDirty = false;
+    refreshIngested(true);
   } else {
     renderRunsTable();
   }
@@ -1111,17 +1151,15 @@ function wireEvents() {
     });
   });
 
-  els.btnRefresh.addEventListener('click', () => {
-    refreshMeta(true);
-    refreshRuns();
-    if (state.view === 'ingested') {
-      refreshIngested(true);
-    }
-  });
+  els.btnClearHistory.addEventListener('click', handleClearHistory);
 
   els.btnNewRun.addEventListener('click', () => {
     showFormError('');
     els.newRunModal.classList.remove('hidden');
+    if (state.lakeDirty) {
+      state.lakeDirty = false;
+      refreshMeta(true);
+    }
     renderNewRunOptions();
   });
 
@@ -1297,5 +1335,5 @@ function wireEvents() {
 
 (async function init() {
   wireEvents();
-  await Promise.all([refreshMeta(), refreshRuns()]);
+  await Promise.all([refreshMeta(true), refreshRuns()]);
 })();

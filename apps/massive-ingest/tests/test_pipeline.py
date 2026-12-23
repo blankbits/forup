@@ -456,3 +456,163 @@ def test_explicit_symbols_dates_superset_skip_union_pause_and_retry(tmp_path: Pa
     assert s4.ingested == 0
     assert tracker.progress.status == "paused"
 
+
+def test_truncated_download_rejected_and_cleaned_up(tmp_path: Path) -> None:
+    trades_ds = "us_stocks_sip/trades_v1"
+    d1 = dt.date(2026, 12, 18)
+    trades_csv = (
+        "ticker,conditions,correction,exchange,id,participant_timestamp,price,"
+        "sequence_number,sip_timestamp,size,tape,trf_id,trf_timestamp\n"
+        "AAPL,37,,12,t1,1766068200000000100,250.5,1,1766068200000000200,100,3,,\n"
+    )
+
+    class _TruncatingSource(FakeMassiveSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts = 0
+            self.fail_first = True
+
+        def download_file(self, key: str, destination: Path) -> None:
+            self.attempts += 1
+            _, gz_bytes = self._objects[key]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if self.fail_first and self.attempts == 1:
+                destination.write_bytes(gz_bytes[: max(1, len(gz_bytes) // 2)])
+                return
+            destination.write_bytes(gz_bytes)
+
+    source = _TruncatingSource()
+    source.put_csv(trades_ds, d1, trades_csv, etag="etag-trunc")
+
+    # 1. With max_retries=1 and keep_bronze=True, truncated file is rejected & never stored.
+    storage = LocalStorage(tmp_path / "lake1")
+    cfg_fail = PipelineConfig(
+        storage=StorageConfig(root_uri=storage.root_uri, keep_bronze=True),
+        universe=UniverseConfig(names=[]),
+        sync=SyncConfig(datasets=[trades_ds], max_retries=1, end_of_run_retries=0, workers=1),
+        parquet=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+    )
+    res_fail = IngestionPipeline(cfg_fail, source, storage).sync_range(d1, d1)
+    assert res_fail.failed == 1
+    assert res_fail.ingested == 0
+    assert not storage.exists(silver_relative_path(trades_ds, d1))
+    assert not storage.exists(bronze_relative_path(trades_ds, d1))
+    assert storage.list_files_with_sizes("_meta/") == {}
+    assert list((tmp_path / "lake1").rglob("*.part")) == []
+
+    # 2. With retry enabled, truncated first attempt is discarded and retry succeeds cleanly.
+    source2 = _TruncatingSource()
+    source2.put_csv(trades_ds, d1, trades_csv, etag="etag-trunc-ok")
+    storage2 = LocalStorage(tmp_path / "lake2")
+    cfg_retry = PipelineConfig(
+        storage=StorageConfig(root_uri=storage2.root_uri, keep_bronze=True),
+        universe=UniverseConfig(names=[]),
+        sync=SyncConfig(
+            datasets=[trades_ds],
+            max_retries=2,
+            retry_backoff_seconds=0.0,
+            end_of_run_retries=0,
+            workers=1,
+        ),
+        parquet=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+    )
+    res_ok = IngestionPipeline(cfg_retry, source2, storage2).sync_range(d1, d1)
+    assert source2.attempts == 2
+    assert res_ok.failed == 0
+    assert res_ok.ingested == 1
+    assert storage2.exists(silver_relative_path(trades_ds, d1))
+    assert storage2.exists(bronze_relative_path(trades_ds, d1))
+
+
+def test_cancel_deleted_run_rollback_and_corrupt_silver_cleanup(tmp_path: Path) -> None:
+    import threading
+
+    from massive_ingest.runs import RunShardTracker
+
+    trades_ds = "us_stocks_sip/trades_v1"
+    d1 = dt.date(2026, 12, 18)
+    trades_csv = (
+        "ticker,conditions,correction,exchange,id,participant_timestamp,price,"
+        "sequence_number,sip_timestamp,size,tape,trf_id,trf_timestamp\n"
+        "AAPL,37,,12,t1,1766068200000000100,250.5,1,1766068200000000200,100,3,,\n"
+    )
+    source = FakeMassiveSource()
+    source.put_csv(trades_ds, d1, trades_csv, etag="etag-c1")
+
+    # 1. Deleted run.json: tracker returns "cancel" and never creates an orphan shard file.
+    storage = LocalStorage(tmp_path / "lake")
+    orphan_tracker = RunShardTracker(storage, "run-already-deleted", shard_index=0, shard_count=1)
+    assert orphan_tracker.check_control() == "cancel"
+    assert not storage.exists("_meta/_runs/run-already-deleted/shards/shard-0000.json")
+
+    # 2. cancel_event triggered during download aborts cleanly without storing anything.
+    cancel_ev = threading.Event()
+
+    class _CancelMidDownloadSource(FakeMassiveSource):
+        def download_file(self, key: str, destination: Path) -> None:
+            super().download_file(key, destination)
+            cancel_ev.set()
+
+    c_source = _CancelMidDownloadSource()
+    c_source.put_csv(trades_ds, d1, trades_csv, etag="etag-c1")
+    cfg = PipelineConfig(
+        storage=StorageConfig(root_uri=storage.root_uri, keep_bronze=True),
+        universe=UniverseConfig(names=[]),
+        sync=SyncConfig(datasets=[trades_ds], max_retries=2, end_of_run_retries=1, workers=1),
+        parquet=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+    )
+    res_cancel = IngestionPipeline(cfg, c_source, storage).sync_range(
+        d1,
+        d1,
+        cancel_event=cancel_ev,
+    )
+    assert res_cancel.cancelled is True
+    assert res_cancel.failed == 0
+    assert res_cancel.ingested == 0
+    assert not storage.exists(silver_relative_path(trades_ds, d1))
+    assert not storage.exists(bronze_relative_path(trades_ds, d1))
+
+    # 3. Receipt write failure rolls back uncommitted Silver object.
+    class _FailReceiptStorage(LocalStorage):
+        def write_text(
+            self,
+            relative_path: str,
+            content: str,
+            metadata: dict[str, str] | None = None,
+        ) -> str:
+            if "/days/" in relative_path:
+                raise OSError("simulated receipt write failure")
+            return super().write_text(relative_path, content, metadata=metadata)
+
+    rb_storage = _FailReceiptStorage(tmp_path / "lake_rb")
+    cfg_rb = PipelineConfig(
+        storage=StorageConfig(root_uri=rb_storage.root_uri, keep_bronze=False),
+        universe=UniverseConfig(names=[]),
+        sync=SyncConfig(datasets=[trades_ds], max_retries=1, end_of_run_retries=0, workers=1),
+        parquet=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+    )
+    res_rb = IngestionPipeline(cfg_rb, source, rb_storage).sync_range(d1, d1)
+    assert res_rb.failed == 1
+    assert not rb_storage.exists(silver_relative_path(trades_ds, d1))
+
+    # 4. Corrupt unreceipted Silver file is removed during planning and replaced cleanly.
+    silver_rel = silver_relative_path(trades_ds, d1)
+    corrupt_path = Path(storage.uri_for(silver_rel))
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_bytes(b"NOT_PARQUET")
+    assert corrupt_path.is_file()
+
+    # Cancel immediately after planning -> corrupt file should already be deleted.
+    pre_cancel = threading.Event()
+    pre_cancel.set()
+    res_pre = IngestionPipeline(cfg, source, storage).sync_range(d1, d1, cancel_event=pre_cancel)
+    assert res_pre.cancelled is True
+    assert not corrupt_path.exists()
+
+    # Full run afterwards writes valid Parquet.
+    res_final = IngestionPipeline(cfg, source, storage).sync_range(d1, d1)
+    assert res_final.ingested == 1
+    ok, _reason = storage.verify_parquet_file(silver_rel)
+    assert ok is True
+
+

@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +33,7 @@ from zoneinfo import ZoneInfo
 
 from massive_ingest.config import PipelineConfig, StorageConfig, resolve_refdata_uri
 from massive_ingest.convert import (
+    ConversionCancelledError,
     ConversionStats,
     convert_csv_gz_to_parquet,
     convert_s3_csv_gz_to_parquet,
@@ -39,7 +41,7 @@ from massive_ingest.convert import (
 from massive_ingest.datasets import DatasetSpec, get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.massive_s3 import MassiveS3Client, MassiveSource, RemoteFlatFile
-from massive_ingest.storage import StorageBackend
+from massive_ingest.storage import StorageBackend, verify_local_parquet
 from massive_ingest.universe import (
     ResolvedUniverse,
     UniverseCatalog,
@@ -54,6 +56,42 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 MARKET_TZ = ZoneInfo("America/New_York")
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+class RunCancelledError(RuntimeError):
+    """Raised when an in-flight download, conversion, or upload is cancelled."""
+
+
+def _make_cancel_checker(
+    cancel_event: threading.Event | None,
+    run_tracker: RunShardTracker | None,
+    *,
+    poll_interval_s: float = 2.0,
+) -> Callable[[], bool]:
+    """Build a thread-safe cancellation check that throttles remote control-flag reads."""
+    lock = threading.Lock()
+    state: dict[str, object] = {"cancelled": False, "last_poll": 0.0}
+
+    def _should_cancel() -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if run_tracker is None:
+            return False
+        with lock:
+            if state["cancelled"]:
+                return True
+            now = time.monotonic()
+            if (now - float(state["last_poll"])) < poll_interval_s:
+                return False
+            state["last_poll"] = now
+        if run_tracker.check_control() == "cancel":
+            with lock:
+                state["cancelled"] = True
+            return True
+        return False
+
+    return _should_cancel
 
 
 @dataclass
@@ -144,6 +182,7 @@ class IngestionPipeline:
         dry_run: bool = False,
         keep_bronze: bool | None = None,
         run_tracker: RunShardTracker | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> SyncSummary:
         """Daily target: sync all newly published or restated files in the trailing lookback."""
         end_date = as_of_date or dt.datetime.now(MARKET_TZ).date()
@@ -163,6 +202,7 @@ class IngestionPipeline:
             dry_run=dry_run,
             keep_bronze=keep_bronze,
             run_tracker=run_tracker,
+            cancel_event=cancel_event,
         )
 
     def sync_range(
@@ -182,6 +222,7 @@ class IngestionPipeline:
         dry_run: bool = False,
         keep_bronze: bool | None = None,
         run_tracker: RunShardTracker | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> SyncSummary:
         """Ingest published files across `[start_date, end_date]` (or `explicit_dates`)."""
         if shard_count < 1:
@@ -208,6 +249,7 @@ class IngestionPipeline:
         effective_keep_bronze = (
             self._config.storage.keep_bronze if keep_bronze is None else keep_bronze
         )
+        should_cancel = _make_cancel_checker(cancel_event, run_tracker)
 
         catalog: UniverseCatalog | None = None
         if target_universes:
@@ -276,6 +318,25 @@ class IngestionPipeline:
                     )
                     summary.skipped += 1
                     continue
+
+                if not dry_run:
+                    if reason in {"empty_silver", "corrupt_parquet", "size_mismatch"}:
+                        if self._storage.delete_file(silver_rel):
+                            logger.warning(
+                                "Removed corrupt/partial Silver file before re-ingest | "
+                                "path=%s reason=%s",
+                                silver_rel,
+                                reason,
+                            )
+                    elif reason == "new" and silver_rel in silver_sizes:
+                        ok, v_reason = self._storage.verify_parquet_file(silver_rel)
+                        if not ok and self._storage.delete_file(silver_rel):
+                            logger.warning(
+                                "Removed corrupt unreceipted Silver file before re-ingest | "
+                                "path=%s reason=%s",
+                                silver_rel,
+                                v_reason,
+                            )
 
                 if merged_symbols is not None and resolved is not None:
                     resolved = ResolvedUniverse(
@@ -360,7 +421,22 @@ class IngestionPipeline:
             convert_s: float,
         ) -> ManifestEntry:
             try:
+                if should_cancel() or (
+                    run_tracker is not None and run_tracker.check_control() == "cancel"
+                ):
+                    raise RunCancelledError("Upload aborted: run cancelled")
+
+                ok, v_reason = verify_local_parquet(
+                    local_parquet,
+                    expected_size=entry_partial.silver_size_bytes,
+                )
+                if not ok:
+                    raise OSError(f"Refusing to upload invalid Parquet ({v_reason})")
+
                 silver_rel = silver_relative_path(item.spec.prefix, item.remote.trading_date)
+                had_committed_receipt = (
+                    item.remote.trading_date.isoformat() in item.manifest.fingerprints
+                )
                 t_up = time.monotonic()
                 silver_uri = self._storage.upload_file(
                     local_parquet,
@@ -390,8 +466,25 @@ class IngestionPipeline:
                     explicit_symbols=entry_partial.explicit_symbols,
                     covered_symbols=entry_partial.covered_symbols,
                 )
-                with manifest_lock:
-                    item.manifest.save_entry(entry)
+                try:
+                    with manifest_lock:
+                        item.manifest.save_entry(entry)
+                except Exception:
+                    if not had_committed_receipt:
+                        try:
+                            self._storage.delete_file(silver_rel)
+                            logger.warning(
+                                "Rolled back uncommitted Silver object after receipt failure | "
+                                "path=%s",
+                                silver_rel,
+                            )
+                        except Exception as del_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed rolling back uncommitted Silver object %s: %s",
+                                silver_rel,
+                                del_exc,
+                            )
+                    raise
 
                 ticker_info = (
                     f"{entry.distinct_tickers}/{entry.expected_tickers}"
@@ -436,6 +529,14 @@ class IngestionPipeline:
                     prev_item, fut = pair
                     try:
                         entry = fut.result()
+                    except RunCancelledError:
+                        summary.cancelled = True
+                        logger.info(
+                            "Upload cancelled cleanly | dataset=%s date=%s",
+                            prev_item.spec.prefix,
+                            prev_item.remote.trading_date,
+                        )
+                        return
                     except Exception as exc:  # noqa: BLE001
                         msg = f"{prev_item.spec.prefix} {prev_item.remote.trading_date}: {exc}"
                         logger.exception("Failed uploading %s", msg)
@@ -465,6 +566,9 @@ class IngestionPipeline:
 
                 with ThreadPoolExecutor(max_workers=1) as upload_pool:
                     for item in remaining:
+                        if cancel_event is not None and cancel_event.is_set():
+                            summary.cancelled = True
+                            break
                         if run_tracker is not None:
                             ctrl = run_tracker.check_control()
                             if ctrl == "pause":
@@ -488,7 +592,16 @@ class IngestionPipeline:
                                 duckdb_threads=duckdb_threads_per_worker,
                                 keep_bronze=effective_keep_bronze,
                                 run_tracker=run_tracker,
+                                should_cancel=should_cancel,
                             )
+                        except RunCancelledError:
+                            summary.cancelled = True
+                            logger.info(
+                                "Cancelled file cleanly | dataset=%s date=%s",
+                                item.spec.prefix,
+                                item.remote.trading_date,
+                            )
+                            break
                         except Exception as exc:  # noqa: BLE001
                             msg = f"{item.spec.prefix} {item.remote.trading_date}: {exc}"
                             logger.exception("Failed ingesting %s", msg)
@@ -507,6 +620,10 @@ class IngestionPipeline:
 
                         # Drain previous upload first (at most 1 Parquet in /tmp).
                         _drain_upload(in_flight)
+                        in_flight = None
+                        if summary.cancelled or summary.paused:
+                            shutil.rmtree(prepared[1], ignore_errors=True)
+                            break
                         if run_tracker is not None:
                             run_tracker.set_phase(
                                 item.spec.prefix,
@@ -535,6 +652,9 @@ class IngestionPipeline:
                     *,
                     _pass_idx: int = pass_idx,
                 ) -> ManifestEntry | None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        summary.cancelled = True
+                        return None
                     if run_tracker is not None:
                         ctrl = run_tracker.check_control()
                         if ctrl == "pause":
@@ -557,6 +677,7 @@ class IngestionPipeline:
                         duckdb_threads=duckdb_threads_per_worker,
                         keep_bronze=effective_keep_bronze,
                         run_tracker=run_tracker,
+                        should_cancel=should_cancel,
                     )
                     if run_tracker is not None:
                         run_tracker.set_phase(
@@ -575,6 +696,14 @@ class IngestionPipeline:
                         item = future_to_item[future]
                         try:
                             entry = future.result()
+                        except RunCancelledError:
+                            summary.cancelled = True
+                            logger.info(
+                                "Cancelled file cleanly | dataset=%s date=%s",
+                                item.spec.prefix,
+                                item.remote.trading_date,
+                            )
+                            continue
                         except Exception as exc:  # noqa: BLE001
                             msg = f"{item.spec.prefix} {item.remote.trading_date}: {exc}"
                             logger.exception("Failed ingesting %s", msg)
@@ -644,8 +773,12 @@ class IngestionPipeline:
         duckdb_threads: int,
         keep_bronze: bool,
         run_tracker: RunShardTracker | None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> tuple[Path, Path, ManifestEntry, dict[str, str], str, float, float]:
         """Download (or stream) and convert/filter to local Silver Parquet."""
+        if should_cancel is not None and should_cancel():
+            raise RunCancelledError("Ingestion cancelled before file start")
+
         universes_label = (
             ",".join(resolved_universe.universes) or "SYMBOLS"
             if resolved_universe is not None
@@ -668,6 +801,7 @@ class IngestionPipeline:
         try:
             local_csv_gz = work_dir / f"{remote.trading_date:%Y-%m-%d}.csv.gz"
             local_parquet = work_dir / "data.parquet"
+            local_parquet_tmp = local_parquet.with_name(f"{local_parquet.name}.tmp")
             duckdb_tmp = work_dir / "duckdb_tmp"
 
             bronze_uri: str | None = None
@@ -701,12 +835,20 @@ class IngestionPipeline:
                         temp_dir=duckdb_tmp,
                         allowed_tickers=allowed_tickers,
                         duckdb_threads=duckdb_threads,
+                        should_cancel=should_cancel,
                     )
                     convert_s = time.monotonic() - t_conv
                     read_mode = "stream"
+                except ConversionCancelledError as exc:
+                    raise RunCancelledError(str(exc)) from exc
+                except RunCancelledError:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     if self._config.sync.s3_read_mode == "stream":
                         raise
+                    local_parquet.unlink(missing_ok=True)
+                    local_parquet_tmp.unlink(missing_ok=True)
+                    shutil.rmtree(duckdb_tmp, ignore_errors=True)
                     logger.warning(
                         "DuckDB httpfs stream failed for %s (%s); falling back to download",
                         remote.key,
@@ -715,34 +857,49 @@ class IngestionPipeline:
                     stats = None
 
             if stats is None:
+                if should_cancel is not None and should_cancel():
+                    raise RunCancelledError("Ingestion cancelled before download")
                 if run_tracker is not None:
                     run_tracker.set_phase(
                         spec.prefix, remote.trading_date.isoformat(), "downloading"
                     )
                 t_dl = time.monotonic()
-                self._download_with_retries(remote.key, local_csv_gz)
+                self._download_with_retries(
+                    remote,
+                    local_csv_gz,
+                    should_cancel=should_cancel,
+                )
                 download_s = time.monotonic() - t_dl
 
-                if keep_bronze:
-                    bronze_rel = bronze_relative_path(spec.prefix, remote.trading_date)
-                    bronze_uri = self._storage.upload_file(local_csv_gz, bronze_rel)
-                    logger.info("Uploaded Bronze raw archive | uri=%s", bronze_uri)
-
+                if should_cancel is not None and should_cancel():
+                    raise RunCancelledError("Ingestion cancelled before conversion")
                 if run_tracker is not None:
                     run_tracker.set_phase(
                         spec.prefix, remote.trading_date.isoformat(), "converting"
                     )
                 t_conv = time.monotonic()
-                stats = convert_csv_gz_to_parquet(
-                    csv_gz_path=local_csv_gz,
-                    parquet_path=local_parquet,
-                    spec=spec,
-                    parquet_config=self._config.parquet,
-                    temp_dir=duckdb_tmp,
-                    allowed_tickers=allowed_tickers,
-                    duckdb_threads=duckdb_threads,
-                )
+                try:
+                    stats = convert_csv_gz_to_parquet(
+                        csv_gz_path=local_csv_gz,
+                        parquet_path=local_parquet,
+                        spec=spec,
+                        parquet_config=self._config.parquet,
+                        temp_dir=duckdb_tmp,
+                        allowed_tickers=allowed_tickers,
+                        duckdb_threads=duckdb_threads,
+                        should_cancel=should_cancel,
+                    )
+                except ConversionCancelledError as exc:
+                    raise RunCancelledError(str(exc)) from exc
                 convert_s = time.monotonic() - t_conv
+
+                if keep_bronze:
+                    if should_cancel is not None and should_cancel():
+                        raise RunCancelledError("Ingestion cancelled before Bronze upload")
+                    bronze_rel = bronze_relative_path(spec.prefix, remote.trading_date)
+                    bronze_uri = self._storage.upload_file(local_csv_gz, bronze_rel)
+                    logger.info("Uploaded Bronze raw archive | uri=%s", bronze_uri)
+
                 # Free `/tmp` tmpfs immediately before uploading Parquet.
                 local_csv_gz.unlink(missing_ok=True)
                 read_mode = "download"
@@ -821,16 +978,61 @@ class IngestionPipeline:
             if cleanup_on_error:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
-    def _download_with_retries(self, key: str, destination: Path) -> None:
+    def _download_with_retries(
+        self,
+        remote: RemoteFlatFile,
+        destination: Path,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> None:
         max_retries = max(self._config.sync.max_retries, 1)
         backoff = self._config.sync.retry_backoff_seconds
+        part_path = destination.with_name(f"{destination.name}.part")
         last_exc: Exception | None = None
 
+        def _check_cancel_cb(_bytes_transferred: int) -> None:
+            if should_cancel is not None and should_cancel():
+                raise RunCancelledError("Download cancelled")
+
         for attempt in range(1, max_retries + 1):
+            part_path.unlink(missing_ok=True)
+            destination.unlink(missing_ok=True)
+            if should_cancel is not None and should_cancel():
+                raise RunCancelledError("Download cancelled")
             try:
-                self._source.download_file(key, destination)
+                if isinstance(self._source, MassiveS3Client) and should_cancel is not None:
+                    self._source.download_file(
+                        remote.key,
+                        part_path,
+                        callback=_check_cancel_cb,
+                    )
+                else:
+                    self._source.download_file(remote.key, part_path)
+
+                if not part_path.is_file():
+                    raise OSError(f"Download produced no file for {remote.key}")
+                actual_size = part_path.stat().st_size
+                if actual_size <= 0:
+                    raise OSError(f"Downloaded empty file for {remote.key}")
+                if remote.size_bytes > 0 and actual_size != remote.size_bytes:
+                    raise OSError(
+                        f"Incomplete download for {remote.key}: "
+                        f"got {actual_size} bytes, expected {remote.size_bytes}"
+                    )
+                with part_path.open("rb") as fh:
+                    magic = fh.read(2)
+                if magic != _GZIP_MAGIC:
+                    raise OSError(f"Invalid gzip header for {remote.key}")
+
+                os.replace(part_path, destination)
                 return
+            except RunCancelledError:
+                part_path.unlink(missing_ok=True)
+                destination.unlink(missing_ok=True)
+                raise
             except Exception as exc:  # noqa: BLE001
+                part_path.unlink(missing_ok=True)
+                destination.unlink(missing_ok=True)
                 last_exc = exc
                 if attempt == max_retries:
                     break
@@ -839,7 +1041,7 @@ class IngestionPipeline:
                     "Download failed (attempt %d/%d) for %s: %s; retrying in %.1fs",
                     attempt,
                     max_retries,
-                    key,
+                    remote.key,
                     exc,
                     sleep_s,
                 )

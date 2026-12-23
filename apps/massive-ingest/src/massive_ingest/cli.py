@@ -25,7 +25,9 @@ import datetime as dt
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 from massive_ingest.config import (
@@ -216,24 +218,54 @@ def _build_pipeline(
     return pipeline, target_universes, target_symbols, run_tracker
 
 
+def _run_with_signal_cancel(fn):
+    """Run `fn(cancel_event)` with SIGTERM/SIGINT wired to cooperative cancellation."""
+    cancel_event = threading.Event()
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_term = None
+    prev_int = None
+
+    def _handle_signal(signum: int, _frame: object) -> None:
+        logging.getLogger(__name__).warning(
+            "Received signal %s; cancelling active ingestion cleanly",
+            signum,
+        )
+        cancel_event.set()
+
+    if is_main:
+        prev_term = signal.getsignal(signal.SIGTERM)
+        prev_int = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+    try:
+        return fn(cancel_event)
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+
+
 def _cmd_sync(args: argparse.Namespace, config: PipelineConfig) -> int:
     pipeline, target_universes, target_symbols, run_tracker = _build_pipeline(config, args)
     carry_forward = False if args.no_carry_forward else None
     keep_bronze = True if getattr(args, "keep_bronze", False) else None
-    summary = pipeline.sync_recent(
-        datasets=args.datasets,
-        universes=list(target_universes),
-        symbols=list(target_symbols),
-        lookback_days=args.lookback_days,
-        as_of_date=args.as_of,
-        shard_index=args.shard_index,
-        shard_count=args.shard_count,
-        workers=args.workers,
-        carry_forward_latest=carry_forward,
-        force=args.force,
-        dry_run=args.dry_run,
-        keep_bronze=keep_bronze,
-        run_tracker=run_tracker,
+    summary = _run_with_signal_cancel(
+        lambda cancel_event: pipeline.sync_recent(
+            datasets=args.datasets,
+            universes=list(target_universes),
+            symbols=list(target_symbols),
+            lookback_days=args.lookback_days,
+            as_of_date=args.as_of,
+            shard_index=args.shard_index,
+            shard_count=args.shard_count,
+            workers=args.workers,
+            carry_forward_latest=carry_forward,
+            force=args.force,
+            dry_run=args.dry_run,
+            keep_bronze=keep_bronze,
+            run_tracker=run_tracker,
+            cancel_event=cancel_event,
+        )
     )
     _print_summary(summary)
     return 1 if summary.failed > 0 else 0
@@ -250,21 +282,24 @@ def _cmd_ingest(args: argparse.Namespace, config: PipelineConfig) -> int:
     pipeline, target_universes, target_symbols, run_tracker = _build_pipeline(config, args)
     carry_forward = False if args.no_carry_forward else None
     keep_bronze = True if getattr(args, "keep_bronze", False) else None
-    summary = pipeline.sync_range(
-        start_date=start_date,
-        end_date=end_date,
-        datasets=args.datasets,
-        universes=list(target_universes),
-        symbols=list(target_symbols),
-        explicit_dates=explicit_dates,
-        shard_index=args.shard_index,
-        shard_count=args.shard_count,
-        workers=args.workers,
-        carry_forward_latest=carry_forward,
-        force=args.force,
-        dry_run=args.dry_run,
-        keep_bronze=keep_bronze,
-        run_tracker=run_tracker,
+    summary = _run_with_signal_cancel(
+        lambda cancel_event: pipeline.sync_range(
+            start_date=start_date,
+            end_date=end_date,
+            datasets=args.datasets,
+            universes=list(target_universes),
+            symbols=list(target_symbols),
+            explicit_dates=explicit_dates,
+            shard_index=args.shard_index,
+            shard_count=args.shard_count,
+            workers=args.workers,
+            carry_forward_latest=carry_forward,
+            force=args.force,
+            dry_run=args.dry_run,
+            keep_bronze=keep_bronze,
+            run_tracker=run_tracker,
+            cancel_event=cancel_event,
+        )
     )
     _print_summary(summary)
     return 1 if summary.failed > 0 else 0
@@ -397,6 +432,18 @@ def _cmd_runs(
             _emit_json(data)
         else:
             print(f"Deleted run {data['run_id']} (deleted={data['deleted']})")
+        return 0
+
+    if action == "clear":
+        data = manager.clear_runs(include_active=bool(args.all))
+        if as_json:
+            _emit_json(data)
+        else:
+            print(
+                f"Cleared {data['cleared']} run(s) "
+                f"(deleted {data['deleted_objects']} objects, "
+                f"skipped {len(data['skipped_active'])} active)"
+            )
         return 0
 
     raise ValueError(f"Unknown runs command: {action}")
@@ -588,6 +635,19 @@ def build_parser() -> argparse.ArgumentParser:
         rp.add_argument("--json", action="store_true")
         if r_action != "list":
             rp.add_argument("run_id")
+
+    clear_rp = runs_sub.add_parser(
+        "clear",
+        help="Clear run history metadata under _meta/_runs/ (keeps ingested Parquet data).",
+    )
+    _add_global_flags(clear_rp, is_subparser=True)
+    clear_rp.add_argument("--backend", choices=("auto", "cloud_run", "local"), default=None)
+    clear_rp.add_argument("--json", action="store_true")
+    clear_rp.add_argument(
+        "--all",
+        action="store_true",
+        help="Also cancel and clear active runs (by default active runs are kept).",
+    )
 
     start_rp = runs_sub.add_parser("start", help="Launch a new ingestion run.")
     _add_global_flags(start_rp, is_subparser=True)

@@ -110,6 +110,62 @@ def test_run_manager_lifecycle_start_pause_resume_delete(tmp_path: Path) -> None
     assert mgr.list_runs() == []
 
 
+def test_run_manager_clear_runs_preserves_data_and_active_runs(tmp_path: Path) -> None:
+    storage = LocalStorage(tmp_path / "lake")
+    _seed_ingested_file(
+        storage,
+        "us_stocks_sip/trades_v1",
+        "2026-12-18",
+        universes=("SP500",),
+        explicit_symbols=(),
+        covered_symbols=("AAPL",),
+        row_count=10,
+        ingested_at_utc="2026-12-23T15:00:00+00:00",
+    )
+    backend = _FakeBackend()
+    mgr = RunManager(storage=storage, backend=backend)
+
+    active = mgr.start_run(
+        RunSpec(
+            name="Active run",
+            datasets=("us_stocks_sip/trades_v1",),
+            symbols=("AAPL",),
+            dates=("2026-12-18",),
+        )
+    )
+    finished = mgr.start_run(
+        RunSpec(
+            name="Finished run",
+            datasets=("us_stocks_sip/trades_v1",),
+            symbols=("AAPL",),
+            dates=("2026-12-18",),
+        )
+    )
+    # Mark second run completed.
+    rec_path = f"_meta/_runs/{finished['run_id']}/run.json"
+    rec = json.loads(storage.read_text(rec_path) or "{}")
+    rec["status"] = "completed"
+    storage.write_text(rec_path, json.dumps(rec))
+
+    # Default clear removes finished runs and leaves active runs intact.
+    res_partial = mgr.clear_runs(include_active=False)
+    assert res_partial["cleared"] == 1
+    assert res_partial["deleted_run_ids"] == [finished["run_id"]]
+    assert res_partial["skipped_active"] == [active["run_id"]]
+    assert len(mgr.list_runs(reconcile=False)) == 1
+    assert len(backend.cancelled) == 0
+
+    # include_active=True cancels and clears active run too, never touching Silver Parquet.
+    res_all = mgr.clear_runs(include_active=True)
+    assert res_all["cleared"] == 1
+    assert res_all["deleted_run_ids"] == [active["run_id"]]
+    assert len(backend.cancelled) == 1
+    assert mgr.list_runs(reconcile=False) == []
+    assert storage.exists(
+        "silver/us_stocks_sip/trades_v1/year=2026/month=12/date=2026-12-18/data.parquet"
+    )
+
+
 def _http_req(
     url: str,
     *,
@@ -250,11 +306,15 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
     status, headers, body = _http_req(f"{base_url}/")
     assert status == 200
     assert "text/html" in headers["content-type"]
+    assert headers["cache-control"] == "no-store"
     assert b"MASSIVE INGEST" in body
     assert b"live-dot" not in body
     assert b"btn-auto-refresh" not in body
     assert b"LIVE 2s" not in body
     assert b"telemetry-strip" not in body
+    assert b"btn-refresh" not in body
+    assert b">Refresh<" not in body
+    assert b"btn-clear-history" in body
     assert b'data-view="ingested"' in body
     assert b"ingested-view" in body
     assert b"skip-estimate-box" in body
@@ -262,11 +322,13 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
     status, headers, body = _http_req(f"{base_url}/assets/app.css")
     assert status == 200
     assert "text/css" in headers["content-type"]
+    assert headers["cache-control"] == "no-store"
     assert b"--bg-root" in body
 
     status, headers, body = _http_req(f"{base_url}/assets/app.js")
     assert status == 200
     assert "javascript" in headers["content-type"]
+    assert headers["cache-control"] == "no-store"
 
     # Path traversal blocked.
     status, _headers, _body = _http_req(f"{base_url}/assets/../web.py")
@@ -338,24 +400,33 @@ def test_web_ux_cleanup_ingested_browser_and_estimator(web_env: str) -> None:
     assert status == 200
     assert json.loads(body)["skipped_files"] == 0
 
-    # 4. Health & CLI-backed run start/delete still work cleanly.
+    # 4. Health & CLI-backed run start/clear lifecycle (Parquet files stay intact).
     status, _headers, body = _http_req(f"{base_url}/api/health")
     assert status == 200
     assert json.loads(body)["ok"] is True
 
-    status, _headers, body = _http_req(
-        f"{base_url}/api/runs",
-        method="POST",
-        payload={
-            "name": "Web dry run",
-            "symbols": ["AAPL", "MSFT"],
-            "dates": ["2026-12-22"],
-            "datasets": ["us_stocks_sip/trades_v1", "us_stocks_sip/quotes_v1"],
-            "dry_run": True,
-        },
-    )
-    assert status == 201
-    run_id = json.loads(body)["run_id"]
-    status, _headers, body = _http_req(f"{base_url}/api/runs/{run_id}", method="DELETE")
+    for idx in range(2):
+        status, _headers, body = _http_req(
+            f"{base_url}/api/runs",
+            method="POST",
+            payload={
+                "name": f"Web dry run {idx}",
+                "symbols": ["AAPL", "MSFT"],
+                "dates": ["2026-12-22"],
+                "datasets": ["us_stocks_sip/trades_v1", "us_stocks_sip/quotes_v1"],
+                "dry_run": True,
+            },
+        )
+        assert status == 201
+
+    status, _headers, body = _http_req(f"{base_url}/api/runs?include_active=1", method="DELETE")
     assert status == 200
-    assert json.loads(body)["deleted"] is True
+    assert json.loads(body)["cleared"] == 2
+
+    status, _headers, body = _http_req(f"{base_url}/api/runs")
+    assert status == 200
+    assert json.loads(body)["runs"] == []
+
+    status, _headers, body = _http_req(f"{base_url}/api/ingested?refresh=1")
+    assert status == 200
+    assert json.loads(body)["total_files"] == 3

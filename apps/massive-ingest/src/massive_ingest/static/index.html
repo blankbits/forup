@@ -34,15 +34,6 @@
             <span id="search-count" class="filter-count">0 / 0</span>
           </div>
 
-          <button
-            type="button"
-            id="btn-refresh"
-            class="btn"
-            title="Reload runs and rescan storage receipts from GCS (bypasses 30s server cache)"
-          >
-            Refresh
-          </button>
-
           <button type="button" id="btn-new-run" class="btn btn-primary">
             + New Run
           </button>
@@ -70,7 +61,17 @@
               <button type="button" class="tab-btn" data-filter="completed">DONE</button>
               <button type="button" class="tab-btn" data-filter="failed">FAILED</button>
             </div>
-            <span id="runs-subbar-meta" class="muted-mono"></span>
+            <div class="subbar-right">
+              <span id="runs-subbar-meta" class="muted-mono"></span>
+              <button
+                type="button"
+                id="btn-clear-history"
+                class="btn btn-danger btn-xs"
+                title="Clear run history metadata under _meta/_runs/ (keeps all ingested Parquet data)"
+              >
+                Clear History
+              </button>
+            </div>
           </div>
 
           <div id="error-banner" class="alert-banner hidden" role="alert"></div>
@@ -428,13 +429,16 @@
         <div class="modal-body">
           <div class="help-list">
             <div class="help-row">
-              <span class="help-badge">REF</span>
+              <span class="help-badge">CLR</span>
               <div class="help-content">
-                <span class="help-item-title">Refresh Button</span>
+                <span class="help-item-title">Clear History Button</span>
                 <span class="help-item-desc">
-                  Forces an immediate reload of run statuses and bypasses the 30-second server cache
-                  to rescan GCS Silver Parquet files, per-day receipts, and
-                  <code>market-metadata</code> universes.
+                  Runs <code>massive-ingest runs clear</code> to delete run history records under
+                  <code>_meta/_runs/</code>. Active runs keep running unless only active runs exist
+                  and you confirm cancelling them. Ingested Silver Parquet data in GCS is
+                  <strong>never</strong> deleted. The <code>RUNS</code> view polls automatically
+                  (every 3s while active, 12s when idle), and reloading the browser tab or switching
+                  to <code>INGESTED</code> refreshes the GCS lake index.
                 </span>
               </div>
             </div>

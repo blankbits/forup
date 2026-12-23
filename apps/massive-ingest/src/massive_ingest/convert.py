@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import csv
 import gzip
-from collections.abc import Sequence
+import os
+import threading
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +29,13 @@ import duckdb
 from massive_ingest.config import ParquetConfig
 from massive_ingest.datasets import DatasetSpec
 from massive_ingest.massive_s3 import DuckDBS3Credentials
+from massive_ingest.storage import verify_local_parquet
+
+_CANCEL_POLL_INTERVAL_SECONDS = 0.25
+
+
+class ConversionCancelledError(RuntimeError):
+    """Raised when DuckDB conversion is interrupted because a run was cancelled."""
 
 
 @dataclass(frozen=True)
@@ -66,7 +75,10 @@ def _run_duckdb_conversion(
     temp_dir: Path,
     allowed_tickers: Sequence[str] | None,
     duckdb_threads: int | None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> ConversionStats:
+    if should_cancel is not None and should_cancel():
+        raise ConversionCancelledError("Conversion cancelled")
     if not header:
         raise ValueError(f"Empty CSV header in {source_uri}")
 
@@ -89,6 +101,8 @@ def _run_duckdb_conversion(
 
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
     temp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_parquet = parquet_path.with_name(f"{parquet_path.name}.tmp")
+    tmp_parquet.unlink(missing_ok=True)
 
     threads = int(duckdb_threads if duckdb_threads is not None else parquet_config.duckdb_threads)
     con.execute(f"SET memory_limit = {_quote_sql_str(parquet_config.duckdb_memory_limit)}")
@@ -138,35 +152,83 @@ def _run_duckdb_conversion(
         f"{join_clause}{order_clause}"
     )
     copy_sql = (
-        f"COPY ({select_sql}) TO {_quote_sql_str(str(parquet_path))} "
+        f"COPY ({select_sql}) TO {_quote_sql_str(str(tmp_parquet))} "
         f"({', '.join(copy_options)})"
     )
-    con.execute(copy_sql)
 
-    parquet_ref = f"read_parquet({_quote_sql_str(str(parquet_path))})"
-    (row_count,) = con.execute(f"SELECT COUNT(*) FROM {parquet_ref}").fetchone()
+    interrupted = threading.Event()
+    done_event = threading.Event()
+    watcher: threading.Thread | None = None
 
-    distinct_tickers: int | None = None
-    missing_tickers: tuple[str, ...] = ()
-    expected_tickers: int | None = len(allowed_list) if filter_active else None
+    def _watch_cancel() -> None:
+        assert should_cancel is not None
+        while not done_event.wait(_CANCEL_POLL_INTERVAL_SECONDS):
+            try:
+                if should_cancel():
+                    interrupted.set()
+                    con.interrupt()
+                    return
+            except Exception:  # noqa: BLE001
+                return
 
-    if ticker_col and ticker_col in header_set:
-        present_rows = con.execute(
-            f"SELECT DISTINCT {_quote_ident(ticker_col)} FROM {parquet_ref}"
-        ).fetchall()
-        present_tickers = {str(row[0]) for row in present_rows if row[0] is not None}
-        distinct_tickers = len(present_tickers)
-        if filter_active:
-            missing_tickers = tuple(sorted(set(allowed_list) - present_tickers))
+    try:
+        if should_cancel is not None:
+            watcher = threading.Thread(target=_watch_cancel, daemon=True)
+            watcher.start()
+        try:
+            con.execute(copy_sql)
+        except Exception as exc:
+            if interrupted.is_set() or (should_cancel is not None and should_cancel()):
+                raise ConversionCancelledError("Conversion cancelled") from exc
+            raise
+        finally:
+            done_event.set()
+            if watcher is not None:
+                watcher.join(timeout=2.0)
 
-    return ConversionStats(
-        row_count=int(row_count),
-        distinct_tickers=distinct_tickers,
-        parquet_size_bytes=parquet_path.stat().st_size,
-        columns=tuple(header),
-        expected_tickers=expected_tickers,
-        missing_tickers=missing_tickers,
-    )
+        if interrupted.is_set() or (should_cancel is not None and should_cancel()):
+            raise ConversionCancelledError("Conversion cancelled")
+
+        ok, reason = verify_local_parquet(tmp_parquet)
+        if not ok:
+            raise OSError(f"Converted Parquet failed integrity check ({reason}): {tmp_parquet}")
+
+        parquet_ref = f"read_parquet({_quote_sql_str(str(tmp_parquet))})"
+        (row_count,) = con.execute(f"SELECT COUNT(*) FROM {parquet_ref}").fetchone()
+
+        distinct_tickers: int | None = None
+        missing_tickers: tuple[str, ...] = ()
+        expected_tickers: int | None = len(allowed_list) if filter_active else None
+
+        if ticker_col and ticker_col in header_set:
+            present_rows = con.execute(
+                f"SELECT DISTINCT {_quote_ident(ticker_col)} FROM {parquet_ref}"
+            ).fetchall()
+            present_tickers = {str(row[0]) for row in present_rows if row[0] is not None}
+            distinct_tickers = len(present_tickers)
+            if filter_active:
+                missing_tickers = tuple(sorted(set(allowed_list) - present_tickers))
+
+        parquet_size = tmp_parquet.stat().st_size
+        os.replace(tmp_parquet, parquet_path)
+
+        return ConversionStats(
+            row_count=int(row_count),
+            distinct_tickers=distinct_tickers,
+            parquet_size_bytes=parquet_size,
+            columns=tuple(header),
+            expected_tickers=expected_tickers,
+            missing_tickers=missing_tickers,
+        )
+    except Exception:
+        tmp_parquet.unlink(missing_ok=True)
+        parquet_path.unlink(missing_ok=True)
+        raise
+    finally:
+        done_event.set()
+        if watcher is not None:
+            watcher.join(timeout=2.0)
+        tmp_parquet.unlink(missing_ok=True)
 
 
 def convert_csv_gz_to_parquet(
@@ -178,6 +240,7 @@ def convert_csv_gz_to_parquet(
     *,
     allowed_tickers: Sequence[str] | None = None,
     duckdb_threads: int | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> ConversionStats:
     """Convert a local Massive `.csv.gz` file into a sorted, ZSTD-compressed Parquet file."""
     header = _read_csv_gz_header(csv_gz_path)
@@ -193,6 +256,7 @@ def convert_csv_gz_to_parquet(
             temp_dir=temp_dir,
             allowed_tickers=allowed_tickers,
             duckdb_threads=duckdb_threads,
+            should_cancel=should_cancel,
         )
     finally:
         con.close()
@@ -209,6 +273,7 @@ def convert_s3_csv_gz_to_parquet(
     *,
     allowed_tickers: Sequence[str] | None = None,
     duckdb_threads: int | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> ConversionStats:
     """Stream a Massive S3 `.csv.gz` object via DuckDB `httpfs` directly to Silver Parquet."""
     s3_uri = f"s3://{s3_creds.bucket}/{s3_key.lstrip('/')}"
@@ -239,6 +304,7 @@ def convert_s3_csv_gz_to_parquet(
             temp_dir=temp_dir,
             allowed_tickers=allowed_tickers,
             duckdb_threads=duckdb_threads,
+            should_cancel=should_cancel,
         )
     finally:
         con.close()

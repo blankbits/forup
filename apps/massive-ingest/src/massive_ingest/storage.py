@@ -11,12 +11,44 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Protocol
 
 GCS_UPLOAD_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
 GCS_UPLOAD_TIMEOUT_SECONDS = 600
 _PARQUET_MAGIC = b"PAR1"
+
+
+def _is_temp_object(name: str) -> bool:
+    basename = name.rsplit("/", 1)[-1]
+    return basename.startswith(".") or basename.endswith((".tmp", ".part"))
+
+
+def verify_local_parquet(
+    path: Path,
+    expected_size: int | None = None,
+) -> tuple[bool, str]:
+    """Verify a local Parquet file exists, matches expected size, and has PAR1 magic bytes."""
+    if not path.is_file():
+        return False, "missing_silver"
+    size = path.stat().st_size
+    if size <= 0:
+        return False, "empty_silver"
+    if expected_size is not None and size != expected_size:
+        return False, "size_mismatch"
+    if size < 8:
+        return False, "corrupt_parquet"
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4)
+            fh.seek(-4, os.SEEK_END)
+            tail = fh.read(4)
+    except OSError:
+        return False, "corrupt_parquet"
+    if head != _PARQUET_MAGIC or tail != _PARQUET_MAGIC:
+        return False, "corrupt_parquet"
+    return True, "ok"
 
 
 class StorageBackend(Protocol):
@@ -50,6 +82,8 @@ class StorageBackend(Protocol):
     def list_metadata(self, relative_prefix: str) -> dict[str, dict[str, str]]: ...
 
     def list_files_with_sizes(self, relative_prefix: str) -> dict[str, int]: ...
+
+    def delete_file(self, relative_path: str) -> bool: ...
 
     def delete_prefix(self, relative_prefix: str) -> int: ...
 
@@ -98,7 +132,7 @@ class LocalStorage:
         del metadata  # Local filesystem has no portable blob metadata store.
         dest = self._resolve(relative_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         try:
             shutil.copy2(local_path, tmp)
             os.replace(tmp, dest)
@@ -122,7 +156,7 @@ class LocalStorage:
         del metadata
         dest = self._resolve(relative_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         try:
             tmp.write_text(content, encoding="utf-8")
             os.replace(tmp, dest)
@@ -137,10 +171,13 @@ class LocalStorage:
             return {}
         results: dict[str, dict[str, str]] = {}
         if target.is_file():
-            rel = target.relative_to(self._root).as_posix()
-            results[rel] = {}
+            if not _is_temp_object(target.name):
+                rel = target.relative_to(self._root).as_posix()
+                results[rel] = {}
             return results
         for path in sorted(p for p in target.rglob("*") if p.is_file()):
+            if _is_temp_object(path.name):
+                continue
             rel = path.relative_to(self._root).as_posix()
             results[rel] = {}
         return results
@@ -151,13 +188,23 @@ class LocalStorage:
             return {}
         results: dict[str, int] = {}
         if target.is_file():
-            rel = target.relative_to(self._root).as_posix()
-            results[rel] = target.stat().st_size
+            if not _is_temp_object(target.name):
+                rel = target.relative_to(self._root).as_posix()
+                results[rel] = target.stat().st_size
             return results
         for path in sorted(p for p in target.rglob("*") if p.is_file()):
+            if _is_temp_object(path.name):
+                continue
             rel = path.relative_to(self._root).as_posix()
             results[rel] = path.stat().st_size
         return results
+
+    def delete_file(self, relative_path: str) -> bool:
+        target = self._resolve(relative_path)
+        if target.is_file():
+            target.unlink()
+            return True
+        return False
 
     def delete_prefix(self, relative_prefix: str) -> int:
         target = self._resolve(relative_prefix)
@@ -178,23 +225,7 @@ class LocalStorage:
         relative_path: str,
         expected_size: int | None = None,
     ) -> tuple[bool, str]:
-        target = self._resolve(relative_path)
-        if not target.is_file():
-            return False, "missing_silver"
-        size = target.stat().st_size
-        if size <= 0:
-            return False, "empty_silver"
-        if expected_size is not None and size != expected_size:
-            return False, "size_mismatch"
-        if size < 8:
-            return False, "corrupt_parquet"
-        with target.open("rb") as fh:
-            head = fh.read(4)
-            fh.seek(-4, os.SEEK_END)
-            tail = fh.read(4)
-        if head != _PARQUET_MAGIC or tail != _PARQUET_MAGIC:
-            return False, "corrupt_parquet"
-        return True, "ok"
+        return verify_local_parquet(self._resolve(relative_path), expected_size=expected_size)
 
 
 class GCSStorage:
@@ -263,7 +294,11 @@ class GCSStorage:
         blob.chunk_size = GCS_UPLOAD_CHUNK_SIZE
         if metadata is not None:
             blob.metadata = metadata
-        blob.upload_from_filename(str(local_path), timeout=GCS_UPLOAD_TIMEOUT_SECONDS)
+        blob.upload_from_filename(
+            str(local_path),
+            timeout=GCS_UPLOAD_TIMEOUT_SECONDS,
+            checksum="auto",
+        )
         return self.uri_for(relative_path)
 
     def read_text(self, relative_path: str) -> str | None:
@@ -288,7 +323,7 @@ class GCSStorage:
         prefix = self._blob_name(relative_prefix)
         results: dict[str, dict[str, str]] = {}
         for blob in self._client.list_blobs(self._bucket_name, prefix=prefix):
-            if blob.name.endswith("/"):
+            if blob.name.endswith("/") or _is_temp_object(blob.name):
                 continue
             rel = self._strip_prefix(blob.name)
             results[rel] = {str(k): str(v) for k, v in (blob.metadata or {}).items()}
@@ -298,11 +333,23 @@ class GCSStorage:
         prefix = self._blob_name(relative_prefix)
         results: dict[str, int] = {}
         for blob in self._client.list_blobs(self._bucket_name, prefix=prefix):
-            if blob.name.endswith("/"):
+            if blob.name.endswith("/") or _is_temp_object(blob.name):
                 continue
             rel = self._strip_prefix(blob.name)
             results[rel] = int(blob.size or 0)
         return dict(sorted(results.items()))
+
+    def delete_file(self, relative_path: str) -> bool:
+        blob = self._bucket.blob(self._blob_name(relative_path))
+        try:
+            if not blob.exists():
+                return False
+            blob.delete()
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if "404" in str(exc) or exc.__class__.__name__ == "NotFound":
+                return False
+            raise
 
     def delete_prefix(self, relative_prefix: str) -> int:
         prefix = self._blob_name(relative_prefix)
@@ -326,6 +373,15 @@ class GCSStorage:
             return False, "empty_silver"
         if expected_size is not None and size != expected_size:
             return False, "size_mismatch"
+        if size < 8:
+            return False, "corrupt_parquet"
+        try:
+            head = blob.download_as_bytes(start=0, end=3)
+            tail = blob.download_as_bytes(start=size - 4, end=size - 1)
+        except Exception:  # noqa: BLE001
+            return False, "corrupt_parquet"
+        if head != _PARQUET_MAGIC or tail != _PARQUET_MAGIC:
+            return False, "corrupt_parquet"
         return True, "ok"
 
 

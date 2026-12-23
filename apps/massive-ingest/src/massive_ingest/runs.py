@@ -24,6 +24,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -331,15 +332,21 @@ class RunShardTracker:
         self._storage = storage
         self.run_id = validate_run_id(run_id)
         self._lock = threading.Lock()
+        self._deleted = False
         self.progress = ShardProgress(
             shard_index=shard_index,
             shard_count=shard_count,
             generation=generation,
             status="planning",
         )
+        if not self._storage.exists(run_record_path(self.run_id)):
+            self._deleted = True
+            return
         self._flush_locked()
 
     def _flush_locked(self) -> None:
+        if self._deleted:
+            return
         self.progress.updated_at_utc = _utc_now()
         try:
             self._storage.write_text(
@@ -377,13 +384,22 @@ class RunShardTracker:
 
     def check_control(self) -> str:
         """Read cooperative control flag (`run`, `pause`, or `cancel`) from `run.json`."""
+        if self._deleted:
+            return "cancel"
         try:
             raw = self._storage.read_text(run_record_path(self.run_id))
             if not raw:
-                return "run"
+                self._deleted = True
+                return "cancel"
             payload = json.loads(raw)
+            remote_gen = int(payload.get("generation") or 1)
+            if remote_gen > self.progress.generation:
+                self._deleted = True
+                return "cancel"
             control = str(payload.get("control") or "run").strip().lower()
-            return control if control in {"run", "pause", "cancel"} else "run"
+            if control == "cancel":
+                return "cancel"
+            return control if control in {"run", "pause"} else "run"
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed reading run control for %s: %s", self.run_id, exc)
             return "run"
@@ -952,4 +968,37 @@ class RunManager:
             "deleted": True,
             "run_id": rid,
             "deleted_objects": deleted_blobs,
+        }
+
+    def clear_runs(self, *, include_active: bool = False) -> dict[str, Any]:
+        """Delete run history records under `_meta/_runs/` (never touches ingested data)."""
+        runs = self.list_runs(reconcile=True)
+        targets: list[str] = []
+        skipped_active: list[str] = []
+        for rec in runs:
+            rid = str(rec["run_id"])
+            if rec.get("status") in ACTIVE_STATUSES and not include_active:
+                skipped_active.append(rid)
+            else:
+                targets.append(rid)
+
+        deleted_ids: list[str] = []
+        total_deleted_objects = 0
+
+        if len(targets) > 1:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(self.delete_run, targets))
+        else:
+            results = [self.delete_run(rid) for rid in targets]
+
+        for res in results:
+            if res.get("deleted"):
+                deleted_ids.append(str(res["run_id"]))
+                total_deleted_objects += int(res.get("deleted_objects") or 0)
+
+        return {
+            "cleared": len(deleted_ids),
+            "deleted_run_ids": deleted_ids,
+            "deleted_objects": total_deleted_objects,
+            "skipped_active": skipped_active,
         }

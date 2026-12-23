@@ -636,8 +636,9 @@ def _make_handler(
 
         force = bool(body.get("force", False))
         carry_forward = body.get("carry_forward_latest") is not False
+        force_refresh = bool(body.get("refresh", False))
 
-        idx = _load_lake_index(force_refresh=False)
+        idx = _load_lake_index(force_refresh=force_refresh)
         catalog: UniverseCatalog | None = idx["catalog"]
         manifests: dict[str, DatasetManifest] = idx["manifests"]
         silver_sizes_by_ds: dict[str, dict[str, int]] = idx["silver_sizes"]
@@ -822,7 +823,11 @@ def _make_handler(
                 return
             mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
             body = candidate.read_bytes()
-            cache = "no-store" if candidate.suffix.lower() == ".html" else "public, max-age=300"
+            cache = (
+                "no-store"
+                if candidate.suffix.lower() in {".html", ".js", ".css"}
+                else "public, max-age=300"
+            )
             self._send_bytes(
                 HTTPStatus.OK,
                 body,
@@ -1066,6 +1071,21 @@ def _make_handler(
         def do_DELETE(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
+            query = parse_qs(parsed.query)
+
+            if path == "/api/runs":
+                cli_args = ["clear"]
+                if query.get("include_active", [""])[0] == "1":
+                    cli_args.append("--all")
+                status, payload = _invoke_cli_runs(
+                    cli_args,
+                    config_path=config_path,
+                    backend_override=backend_override,
+                )
+                if status == HTTPStatus.OK:
+                    _invalidate_index()
+                self._send_json(status, payload)
+                return
 
             if path.startswith("/api/runs/"):
                 parts = path[len("/api/runs/") :].strip("/").split("/")

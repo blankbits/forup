@@ -15,6 +15,7 @@ import datetime as dt
 import os
 import re
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -207,12 +208,21 @@ class MassiveS3Client:
         discovered.sort(key=lambda f: f.trading_date)
         return discovered
 
-    def download_file(self, key: str, destination: Path) -> None:
+    def download_file(
+        self,
+        key: str,
+        destination: Path,
+        *,
+        callback: Callable[[int], None] | None = None,
+    ) -> None:
         """Stream-download an object from Massive S3 using multipart transfers."""
         destination.parent.mkdir(parents=True, exist_ok=True)
+        kwargs: dict[str, object] = {"Config": _TRANSFER_CONFIG}
+        if callback is not None:
+            kwargs["Callback"] = callback
         self._client.download_file(
             self._bucket,
             key,
             str(destination),
-            Config=_TRANSFER_CONFIG,
+            **kwargs,
         )

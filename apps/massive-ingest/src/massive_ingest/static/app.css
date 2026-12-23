@@ -353,6 +353,13 @@ code {
   flex-wrap: wrap;
 }
 
+.subbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 /* Ingested Split Layout & Storage Tree */
 .ingested-split {
   flex: 1;
