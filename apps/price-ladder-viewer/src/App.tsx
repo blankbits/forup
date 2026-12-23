@@ -23,8 +23,8 @@ interface LadderSlot {
   spec: InstrumentSpec;
 }
 
-const LAYOUT_STORAGE_KEY = 'price-ladder-layout-v1';
-const TIME_ZONE_STORAGE_KEY = 'price-ladder-tz-v1';
+const LAYOUT_STORAGE_KEY = 'price-ladder-viewer-layout-v1';
+const TIME_ZONE_STORAGE_KEY = 'price-ladder-viewer-tz-v1';
 const QUICK_LAUNCH_SYMBOLS = ['SPY', 'NVDA', 'AAPL', 'TSLA', 'QQQ', 'MSFT', 'ESH7', 'NQH7'];
 
 function loadSavedTimeZone(): string {
