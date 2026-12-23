@@ -33,6 +33,7 @@ interface PriceLadderPanelProps {
   dropEdge: 'before' | 'after' | null;
   feedMode: FeedSourceMode;
   customApiKey: string;
+  timeZone: string;
   connectionStatus: { state: ConnectionState; message: string };
   onFocus: () => void;
   onChangeSpec: (nextSpec: InstrumentSpec) => void;
@@ -76,6 +77,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   dropEdge,
   feedMode,
   customApiKey,
+  timeZone,
   connectionStatus,
   onFocus,
   onChangeSpec,
@@ -878,7 +880,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         {showTape && (
           <aside className="tape-panel" aria-label="Time and Sales">
             <div className="tape-header">
-              <span>TIME</span>
+              <span title={`Execution time (${timeZone})`}>TIME</span>
               <span>PRICE</span>
               <span className="tape-col-right">QTY</span>
               <span className="tape-col-right" title="Running total volume traded at this price">
@@ -888,7 +890,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             </div>
             <div className="tape-list">
               {prints.map((p) => {
-                const timeLabel = formatTimestampMs(p.timestampMs);
+                const timeLabel = formatTimestampMs(p.timestampMs, timeZone);
                 const priceLabel = formatPrice(p.price, spec.decimals, spec.priceFormat);
                 const venueLabel = getExchangeLabel(p.exchange, spec.assetClass);
                 return (

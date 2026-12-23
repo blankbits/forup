@@ -46,12 +46,13 @@ describe('priceUtils cross-asset tick math & formatting', () => {
     expect(formatTickSize(0.00001)).toBe('0.00001');
   });
 
-  it('formats millisecond print timestamps as HH:MM:SS.mmm', () => {
-    expect(formatTimestampMs(Date.UTC(2026, 11, 22, 14, 30, 5, 42))).toMatch(
-      /^\d{2}:\d{2}:\d{2}\.\d{3}$/
-    );
-    expect(formatTimestampMs(0)).toBe('—');
-    expect(formatTimestampMs(Number.NaN)).toBe('—');
+  it('formats millisecond print timestamps as HH:MM:SS.mmm in the chosen time zone', () => {
+    const sample = Date.UTC(2026, 11, 23, 5, 0, 5, 42);
+    expect(formatTimestampMs(sample, 'UTC')).toBe('05:00:05.042');
+    expect(formatTimestampMs(sample, 'America/New_York')).toBe('00:00:05.042');
+    expect(formatTimestampMs(sample, 'Asia/Tokyo')).toBe('14:00:05.042');
+    expect(formatTimestampMs(0, 'UTC')).toBe('—');
+    expect(formatTimestampMs(Number.NaN, 'UTC')).toBe('—');
   });
 
   it('infers asset classes across futures, equities, options, crypto, forex, indices, and bonds', () => {

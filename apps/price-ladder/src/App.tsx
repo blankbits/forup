@@ -6,8 +6,10 @@ import { TopBarClock } from './components/TopBarClock';
 import { feedHub } from './engine/FeedHub';
 import {
   ASSET_CLASS_OPTIONS,
+  DEFAULT_TIME_ZONE,
   inferInstrumentSpec,
   INSTRUMENT_CATALOG,
+  isValidTimeZone,
 } from './engine/priceUtils';
 import type {
   AssetClass,
@@ -22,7 +24,18 @@ interface LadderSlot {
 }
 
 const LAYOUT_STORAGE_KEY = 'price-ladder-layout-v1';
+const TIME_ZONE_STORAGE_KEY = 'price-ladder-tz-v1';
 const QUICK_LAUNCH_SYMBOLS = ['SPY', 'NVDA', 'AAPL', 'TSLA', 'QQQ', 'MSFT', 'ESH7', 'NQH7'];
+
+function loadSavedTimeZone(): string {
+  try {
+    const raw = window.localStorage.getItem(TIME_ZONE_STORAGE_KEY);
+    if (raw && isValidTimeZone(raw)) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_TIME_ZONE;
+}
 
 function loadSavedLayout(): LadderSlot[] | null {
   try {
@@ -73,6 +86,7 @@ export const App: React.FC = () => {
   const [focusedId, setFocusedId] = useState<string>(
     (savedInitialRef.current ?? DEFAULT_LADDERS)[0]?.id ?? ''
   );
+  const [timeZone, setTimeZone] = useState<string>(loadSavedTimeZone);
   const [config, setConfig] = useState<FeedConnectionConfig>(INITIAL_CONFIG);
   const [showConnModal, setShowConnModal] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
@@ -115,6 +129,15 @@ export const App: React.FC = () => {
       // ignore storage quota errors
     }
   }, [ladders]);
+
+  // Persist selected display time zone across reloads
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TIME_ZONE_STORAGE_KEY, timeZone);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [timeZone]);
 
   // Check if server has a live provider key configured; if so, default straight to live relay
   useEffect(() => {
@@ -245,7 +268,7 @@ export const App: React.FC = () => {
           <div className="brand-mark">
             <span>PRICE LADDER VIEWER</span>
           </div>
-          <TopBarClock />
+          <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
         </div>
 
         <div className="toolbar-right">
@@ -387,6 +410,7 @@ export const App: React.FC = () => {
               dropEdge={dropTarget?.id === slot.id ? dropTarget.edge : null}
               feedMode={config.mode}
               customApiKey={config.apiKey}
+              timeZone={timeZone}
               connectionStatus={
                 statusMap[slot.spec.assetClass] ?? {
                   state: 'connecting',

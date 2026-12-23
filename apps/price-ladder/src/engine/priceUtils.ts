@@ -227,15 +227,58 @@ export function formatTickSize(tickSize: number): string {
   return fixed.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
 }
 
-/** Format an epoch millisecond timestamp as local HH:MM:SS.mmm. */
-export function formatTimestampMs(timestampMs: number): string {
+export const DEFAULT_TIME_ZONE = 'America/New_York';
+
+export const TIME_ZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'America/New_York', label: 'New York' },
+  { value: 'America/Chicago', label: 'Chicago' },
+  { value: 'America/Los_Angeles', label: 'Los Angeles' },
+  { value: 'UTC', label: 'UTC' },
+  { value: 'Europe/London', label: 'London' },
+  { value: 'Europe/Frankfurt', label: 'Frankfurt' },
+  { value: 'Asia/Tokyo', label: 'Tokyo' },
+  { value: 'Asia/Hong_Kong', label: 'Hong Kong' },
+  { value: 'Asia/Singapore', label: 'Singapore' },
+  { value: 'Australia/Sydney', label: 'Sydney' },
+];
+
+export function isValidTimeZone(tz: string): boolean {
+  if (!tz || typeof tz !== 'string') return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const timestampFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getTimestampFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = timestampFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      fractionalSecondDigits: 3,
+    });
+    timestampFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+/** Format an epoch millisecond timestamp as HH:MM:SS.mmm in the selected IANA time zone. */
+export function formatTimestampMs(
+  timestampMs: number,
+  timeZone: string = DEFAULT_TIME_ZONE
+): string {
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '—';
-  const d = new Date(timestampMs);
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  const ms = String(d.getMilliseconds()).padStart(3, '0');
-  return `${hh}:${mm}:${ss}.${ms}`;
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  const formatted = getTimestampFormatter(safeTz).format(new Date(timestampMs));
+  return formatted.startsWith('24:') ? `00:${formatted.slice(3)}` : formatted;
 }
 
 /** Convert floating-point price to exact integer tick index. */
