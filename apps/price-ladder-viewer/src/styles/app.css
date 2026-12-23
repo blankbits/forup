@@ -1021,13 +1021,13 @@ select {
     display: contents;
   }
 
-  .btn-help {
+  .btn-data-sources {
     order: 2;
+    padding: 0 8px;
   }
 
-  .btn-data-sources {
+  .btn-help {
     order: 3;
-    padding: 0 8px;
   }
 
   .add-symbol-form {

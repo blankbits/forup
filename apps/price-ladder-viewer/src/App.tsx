@@ -340,20 +340,20 @@ export const App: React.FC = () => {
 
           <button
             type="button"
+            className="btn btn-data-sources"
+            onClick={() => setShowConnModal(true)}
+          >
+            Data Sources
+          </button>
+
+          <button
+            type="button"
             className="btn btn-help"
             onClick={() => setShowHelpModal(true)}
             title="Price ladder column definitions & shortcuts"
             aria-label="Help: column definitions"
           >
             ?
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-data-sources"
-            onClick={() => setShowConnModal(true)}
-          >
-            Data Sources
           </button>
         </div>
       </header>
