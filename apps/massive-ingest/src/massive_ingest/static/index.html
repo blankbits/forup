@@ -11,16 +11,12 @@
       <header class="top-bar">
         <div class="brand-group">
           <div class="brand-mark">
-            <span id="live-dot" class="brand-dot" aria-hidden="true"></span>
             <span>MASSIVE INGEST</span>
           </div>
 
-          <div class="tab-group" role="tablist" aria-label="Filter runs by status">
-            <button type="button" class="tab-btn active" data-filter="all">ALL</button>
-            <button type="button" class="tab-btn" data-filter="active">ACTIVE</button>
-            <button type="button" class="tab-btn" data-filter="paused">PAUSED</button>
-            <button type="button" class="tab-btn" data-filter="completed">DONE</button>
-            <button type="button" class="tab-btn" data-filter="failed">FAILED</button>
+          <div class="tab-group" role="tablist" aria-label="Workspace view">
+            <button type="button" class="view-tab-btn active" data-view="runs">RUNS</button>
+            <button type="button" class="view-tab-btn" data-view="ingested">INGESTED</button>
           </div>
         </div>
 
@@ -30,25 +26,20 @@
               type="text"
               id="search-input"
               class="filter-input"
-              placeholder="Search run, symbol, universe, dataset…"
+              placeholder="Search runs…"
               autocomplete="off"
               spellcheck="false"
-              aria-label="Search runs"
+              aria-label="Search"
             />
             <span id="search-count" class="filter-count">0 / 0</span>
           </div>
 
           <button
             type="button"
-            id="btn-auto-refresh"
-            class="btn btn-toggle active"
-            title="Toggle automatic 2s refresh"
+            id="btn-refresh"
+            class="btn"
+            title="Reload runs and rescan storage receipts from GCS (bypasses 30s server cache)"
           >
-            <span class="dot-mini"></span>
-            <span>LIVE 2s</span>
-          </button>
-
-          <button type="button" id="btn-refresh" class="btn" title="Refresh now">
             Refresh
           </button>
 
@@ -60,7 +51,7 @@
             type="button"
             id="btn-help"
             class="btn btn-help"
-            title="CLI reference and architecture"
+            title="CLI reference and button descriptions"
             aria-label="Help"
           >
             ?
@@ -68,12 +59,20 @@
         </div>
       </header>
 
-      <div id="telemetry-strip" class="telemetry-strip" aria-label="Data lake summary">
-        <span class="telemetry-pill muted-mono">Loading lake telemetry…</span>
-      </div>
-
       <main class="workspace-main">
-        <section class="table-panel" aria-label="Ingestion runs">
+        <!-- RUNS VIEW -->
+        <section id="runs-view" class="table-panel" aria-label="Ingestion runs">
+          <div class="panel-subbar">
+            <div class="tab-group compact" role="tablist" aria-label="Filter runs by status">
+              <button type="button" class="tab-btn active" data-filter="all">ALL</button>
+              <button type="button" class="tab-btn" data-filter="active">ACTIVE</button>
+              <button type="button" class="tab-btn" data-filter="paused">PAUSED</button>
+              <button type="button" class="tab-btn" data-filter="completed">DONE</button>
+              <button type="button" class="tab-btn" data-filter="failed">FAILED</button>
+            </div>
+            <span id="runs-subbar-meta" class="muted-mono"></span>
+          </div>
+
           <div id="error-banner" class="alert-banner hidden" role="alert"></div>
 
           <div id="table-scroll" class="table-scroll">
@@ -110,10 +109,86 @@
 
           <footer class="table-footer">
             <span id="footer-status">Connecting…</span>
-            <span id="footer-right" class="footer-right">
+            <span class="footer-right">
               All mutations execute via massive-ingest CLI &middot; Raw ZSTD Parquet
             </span>
           </footer>
+        </section>
+
+        <!-- INGESTED DATA BROWSER VIEW -->
+        <section id="ingested-view" class="ingested-split hidden" aria-label="Ingested data browser">
+          <aside class="tree-sidebar" aria-label="Storage folder hierarchy">
+            <div class="sidebar-header">
+              <span class="section-heading">STORAGE TREE</span>
+              <button type="button" id="btn-tree-root" class="btn btn-ghost btn-xs">
+                Reset
+              </button>
+            </div>
+            <div id="storage-tree" class="storage-tree"></div>
+          </aside>
+
+          <div class="table-panel">
+            <div class="panel-subbar ingested-subbar">
+              <div id="ingested-breadcrumb" class="breadcrumb"></div>
+              <div class="symbol-filter-group">
+                <input
+                  type="text"
+                  id="ingested-symbol-input"
+                  class="filter-input symbol-filter-input"
+                  placeholder="Filter symbol(s), e.g. AAPL, MSFT…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  aria-label="Filter ingested files by symbol"
+                />
+                <button
+                  type="button"
+                  id="btn-clear-symbol-filter"
+                  class="btn btn-ghost btn-xs hidden"
+                  title="Clear symbol filter"
+                >
+                  &times;
+                </button>
+              </div>
+            </div>
+
+            <div id="ingested-error-banner" class="alert-banner hidden" role="alert"></div>
+            <div id="symbol-summary-bar" class="symbol-summary-bar hidden"></div>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th class="ing-sortable" data-ing-sort="storage_path">
+                      STORAGE PATH <span class="sort-indicator"></span>
+                    </th>
+                    <th class="ing-sortable" data-ing-sort="dataset">
+                      DATASET <span class="sort-indicator"></span>
+                    </th>
+                    <th class="ing-sortable" data-ing-sort="trading_date">
+                      TRADING DATE <span class="sort-indicator"></span>
+                    </th>
+                    <th class="ing-sortable" data-ing-sort="ingested_at_utc">
+                      INGESTED (UTC) <span class="sort-indicator"></span>
+                    </th>
+                    <th>SCOPE / SYMBOLS</th>
+                    <th class="ing-sortable" data-ing-sort="row_count">
+                      ROWS <span class="sort-indicator"></span>
+                    </th>
+                    <th class="ing-sortable" data-ing-sort="silver_size_bytes">
+                      SIZE <span class="sort-indicator"></span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody id="ingested-tbody"></tbody>
+              </table>
+              <div id="ingested-empty" class="empty-state hidden"></div>
+            </div>
+
+            <footer class="table-footer">
+              <span id="ingested-footer-status">Open the tab to browse ingested Parquet files</span>
+              <span id="ingested-storage-uri" class="footer-right"></span>
+            </footer>
+          </div>
         </section>
       </main>
     </div>
@@ -217,11 +292,25 @@
           <div class="grid-3">
             <div class="form-row compact">
               <label class="form-sublabel" for="run-tasks">Parallel Tasks</label>
-              <input type="number" id="run-tasks" class="form-input mono" min="1" max="100" value="1" />
+              <input
+                type="number"
+                id="run-tasks"
+                class="form-input mono"
+                min="1"
+                max="100"
+                value="1"
+              />
             </div>
             <div class="form-row compact">
               <label class="form-sublabel" for="run-workers">Workers / Task</label>
-              <input type="number" id="run-workers" class="form-input mono" min="1" max="16" value="1" />
+              <input
+                type="number"
+                id="run-workers"
+                class="form-input mono"
+                min="1"
+                max="16"
+                value="1"
+              />
             </div>
             <div class="options-col">
               <label class="check-inline">
@@ -233,6 +322,22 @@
                 <span>Dry run only</span>
               </label>
             </div>
+          </div>
+
+          <!-- Dynamic Skip-Fraction Estimator -->
+          <div id="skip-estimate-box" class="estimate-box">
+            <div class="estimate-head">
+              <span id="estimate-headline" class="estimate-headline">
+                Calculating already-ingested fraction…
+              </span>
+              <span id="estimate-source" class="muted-mono"></span>
+            </div>
+            <div class="progress-track estimate-track">
+              <div id="estimate-bar-skip" class="progress-fill-skip" style="width: 0%"></div>
+              <div id="estimate-bar-expand" class="progress-fill-expand" style="width: 0%"></div>
+              <div id="estimate-bar-ingest" class="progress-fill-ok" style="width: 0%"></div>
+            </div>
+            <div id="estimate-breakdown" class="estimate-breakdown"></div>
           </div>
 
           <div class="cli-preview-box">
@@ -282,6 +387,30 @@
       </div>
     </div>
 
+    <!-- Ingested File Inspector Modal -->
+    <div id="file-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card detail-modal-card">
+        <div class="modal-header">
+          <div class="modal-title-group">
+            <span id="file-modal-title" class="modal-title">Ingested File</span>
+            <span id="file-modal-badge" class="coverage-pill"></span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            data-close="file-modal"
+            aria-label="Close"
+          >
+            &times;
+          </button>
+        </div>
+        <div id="file-modal-body" class="modal-body"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close="file-modal">Close</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Help Modal -->
     <div id="help-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
       <div class="modal-card help-modal-card">
@@ -299,49 +428,47 @@
         <div class="modal-body">
           <div class="help-list">
             <div class="help-row">
-              <span class="help-badge">CLI</span>
+              <span class="help-badge">REF</span>
               <div class="help-content">
-                <span class="help-item-title">Single Control Path</span>
+                <span class="help-item-title">Refresh Button</span>
                 <span class="help-item-desc">
-                  Every Start, Pause, Resume, and Delete action executes the
-                  <code>massive-ingest runs</code> CLI under the hood. Run directly from a terminal:
-                  <code>massive-ingest ingest --symbols AAPL MSFT --dates 2026-12-22</code>
+                  Forces an immediate reload of run statuses and bypasses the 30-second server cache
+                  to rescan GCS Silver Parquet files, per-day receipts, and
+                  <code>market-metadata</code> universes.
                 </span>
               </div>
             </div>
             <div class="help-row">
-              <span class="help-badge">RAW</span>
+              <span class="help-badge">DEL</span>
               <div class="help-content">
-                <span class="help-item-title">Unaltered Trades &amp; Quotes</span>
+                <span class="help-item-title">Delete Button</span>
                 <span class="help-item-desc">
-                  Defaults include raw <code>us_stocks_sip/trades_v1</code> and
-                  <code>us_stocks_sip/quotes_v1</code> alongside minute and daily bars. All vendor
-                  columns, condition codes, and nanosecond UTC timestamps are stored losslessly as
-                  sorted ZSTD Parquet.
+                  Cancels any active Cloud Run execution for that run and deletes its run record
+                  under <code>_meta/_runs/</code>. Already-ingested Silver Parquet data files in GCS
+                  are <strong>never</strong> deleted.
+                </span>
+              </div>
+            </div>
+            <div class="help-row">
+              <span class="help-badge">TREE</span>
+              <div class="help-content">
+                <span class="help-item-title">Ingested Browser Tab</span>
+                <span class="help-item-desc">
+                  Mirrors the <code>silver/&lt;dataset&gt;/year=/month=/date=/</code> storage tree
+                  with ingestion timestamps. Filter by one or more symbols (e.g.,
+                  <code>AAPL, MSFT</code>) to see every ingested trading date per dataset covering
+                  those symbols.
                 </span>
               </div>
             </div>
             <div class="help-row">
               <span class="help-badge">SKIP</span>
               <div class="help-content">
-                <span class="help-item-title">Verified Skip &amp; Union Expansion</span>
+                <span class="help-item-title">Dynamic Skip Estimator &amp; Safe Skips</span>
                 <span class="help-item-desc">
-                  Before downloading, existing Parquet objects are verified against receipts,
-                  sizes, and Massive ETags. Valid supersets (e.g., asking for <code>AAPL</code> when
-                  <code>SP500</code> exists) are skipped safely; new symbols are union-merged so
-                  previously ingested tickers are never dropped.
-                </span>
-              </div>
-            </div>
-            <div class="help-row">
-              <span class="help-badge">CTRL</span>
-              <div class="help-content">
-                <span class="help-item-title">Pause, Resume &amp; Delete</span>
-                <span class="help-item-desc">
-                  <strong>Pause</strong> signals running shards to checkpoint after their current
-                  file and exit cleanly. <strong>Resume</strong> launches a new generation that
-                  skips all already-verified files. <strong>Delete</strong> cancels active
-                  executions and removes run metadata (keeping ingested Parquet data safe).
+                  While configuring a new run, the modal estimates what fraction of files are
+                  already validly ingested and will be skipped. Supersets are preserved safely; new
+                  symbols are union-merged rather than overwriting existing tickers.
                 </span>
               </div>
             </div>

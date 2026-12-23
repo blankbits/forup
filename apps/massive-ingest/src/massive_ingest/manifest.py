@@ -59,6 +59,7 @@ class ManifestFingerprint:
     silver_size_bytes: int = 0
     distinct_tickers: int | None = None
     expected_tickers: int | None = None
+    ingested_at_utc: str = ""
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,7 @@ class ManifestEntry:
             "universes": ",".join(self.universes),
             "row_count": str(self.row_count),
             "silver_size_bytes": str(self.silver_size_bytes),
+            "ingested_at_utc": self.ingested_at_utc,
         }
         if self.distinct_tickers is not None:
             meta["distinct_tickers"] = str(self.distinct_tickers)
@@ -136,6 +138,7 @@ class ManifestEntry:
             silver_size_bytes=self.silver_size_bytes,
             distinct_tickers=self.distinct_tickers,
             expected_tickers=self.expected_tickers,
+            ingested_at_utc=self.ingested_at_utc,
         )
 
     @classmethod
@@ -178,6 +181,7 @@ def _fingerprint_from_blob_metadata(meta: dict[str, str]) -> ManifestFingerprint
         silver_size_bytes=int(meta.get("silver_size_bytes", 0) or 0),
         distinct_tickers=_parse_int_or_none(meta.get("distinct_tickers")),
         expected_tickers=_parse_int_or_none(meta.get("expected_tickers")),
+        ingested_at_utc=str(meta.get("ingested_at_utc", "")),
     )
 
 

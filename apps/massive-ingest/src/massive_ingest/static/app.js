@@ -1,31 +1,54 @@
 const state = {
+  view: 'runs', // 'runs' | 'ingested'
   meta: null,
   runs: [],
   filterTab: 'all',
   search: '',
   sortKey: 'updated_at_utc',
   sortDir: 'desc',
-  autoRefresh: true,
-  refreshTimer: null,
   selectedRunId: null,
   dateMode: 'range',
   selectedUniverses: new Set(['SP500']),
   allMarket: false,
+  pollTimer: null,
+  // Ingested browser state
+  ingested: null,
+  ingestedPrefix: '',
+  ingestedSymbol: '',
+  ingestedSortKey: 'trading_date',
+  ingestedSortDir: 'desc',
+  expandedFolders: new Set(['silver/', 'silver/us_stocks_sip/']),
+  // Estimator state
+  estimateTimer: null,
+  estimateAbort: null,
+  symbolFilterTimer: null,
 };
 
 const els = {
-  liveDot: document.getElementById('live-dot'),
-  telemetryStrip: document.getElementById('telemetry-strip'),
+  runsView: document.getElementById('runs-view'),
+  ingestedView: document.getElementById('ingested-view'),
+  runsSubbarMeta: document.getElementById('runs-subbar-meta'),
   errorBanner: document.getElementById('error-banner'),
   runsTbody: document.getElementById('runs-tbody'),
   tableEmpty: document.getElementById('table-empty'),
   searchInput: document.getElementById('search-input'),
   searchCount: document.getElementById('search-count'),
   footerStatus: document.getElementById('footer-status'),
-  btnAutoRefresh: document.getElementById('btn-auto-refresh'),
   btnRefresh: document.getElementById('btn-refresh'),
   btnNewRun: document.getElementById('btn-new-run'),
   btnHelp: document.getElementById('btn-help'),
+  // Ingested browser
+  storageTree: document.getElementById('storage-tree'),
+  btnTreeRoot: document.getElementById('btn-tree-root'),
+  ingestedBreadcrumb: document.getElementById('ingested-breadcrumb'),
+  ingestedSymbolInput: document.getElementById('ingested-symbol-input'),
+  btnClearSymbolFilter: document.getElementById('btn-clear-symbol-filter'),
+  ingestedErrorBanner: document.getElementById('ingested-error-banner'),
+  symbolSummaryBar: document.getElementById('symbol-summary-bar'),
+  ingestedTbody: document.getElementById('ingested-tbody'),
+  ingestedEmpty: document.getElementById('ingested-empty'),
+  ingestedFooterStatus: document.getElementById('ingested-footer-status'),
+  ingestedStorageUri: document.getElementById('ingested-storage-uri'),
   // New run modal
   newRunModal: document.getElementById('new-run-modal'),
   newRunForm: document.getElementById('new-run-form'),
@@ -48,12 +71,24 @@ const els = {
   cliPreview: document.getElementById('cli-preview'),
   btnCopyPreview: document.getElementById('btn-copy-preview'),
   btnSubmitRun: document.getElementById('btn-submit-run'),
+  // Estimate box
+  estimateHeadline: document.getElementById('estimate-headline'),
+  estimateSource: document.getElementById('estimate-source'),
+  estimateBarSkip: document.getElementById('estimate-bar-skip'),
+  estimateBarExpand: document.getElementById('estimate-bar-expand'),
+  estimateBarIngest: document.getElementById('estimate-bar-ingest'),
+  estimateBreakdown: document.getElementById('estimate-breakdown'),
   // Detail modal
   detailModal: document.getElementById('detail-modal'),
   detailTitle: document.getElementById('detail-title'),
   detailStatusBadge: document.getElementById('detail-status-badge'),
   detailBody: document.getElementById('detail-body'),
   detailActionsLeft: document.getElementById('detail-actions-left'),
+  // File modal
+  fileModal: document.getElementById('file-modal'),
+  fileModalTitle: document.getElementById('file-modal-title'),
+  fileModalBadge: document.getElementById('file-modal-badge'),
+  fileModalBody: document.getElementById('file-modal-body'),
   // Help modal
   helpModal: document.getElementById('help-modal'),
 };
@@ -91,6 +126,11 @@ function fmtRelativeTime(iso) {
   return d.toISOString().slice(0, 10);
 }
 
+function fmtUtcTimestamp(iso) {
+  if (!iso) return '—';
+  return `${String(iso).slice(0, 16).replace('T', ' ')} UTC`;
+}
+
 function shortDataset(ds) {
   const parts = String(ds || '').split('/');
   return parts[parts.length - 1] || ds;
@@ -106,14 +146,14 @@ function statusPillHtml(status) {
   return `<span class="status-pill status-${esc(st)}">${pulse}${esc(st)}</span>`;
 }
 
-function showBanner(msg) {
+function showBanner(msg, target = els.errorBanner) {
   if (!msg) {
-    els.errorBanner.classList.add('hidden');
-    els.errorBanner.textContent = '';
+    target.classList.add('hidden');
+    target.textContent = '';
     return;
   }
-  els.errorBanner.textContent = msg;
-  els.errorBanner.classList.remove('hidden');
+  target.textContent = msg;
+  target.classList.remove('hidden');
 }
 
 function showFormError(msg) {
@@ -143,27 +183,9 @@ async function apiJson(url, options = {}) {
   return data;
 }
 
-function renderTelemetry() {
-  const activeCount = state.runs.filter((r) => isActiveStatus(r.status)).length;
-  const pills = [
-    `<span class="telemetry-pill ${activeCount > 0 ? 'green' : ''}">ACTIVE <strong>${activeCount}</strong></span>`,
-    `<span class="telemetry-pill">RUNS <strong>${state.runs.length}</strong></span>`,
-  ];
-  if (state.meta) {
-    pills.push(
-      `<span class="telemetry-pill accent">BACKEND <strong>${esc(state.meta.backend)}</strong></span>`
-    );
-    for (const item of state.meta.lake_summary || []) {
-      pills.push(
-        `<span class="telemetry-pill">${esc(shortDataset(item.dataset))} <strong>${item.days}d</strong> (${fmtBytes(item.silver_bytes)})</span>`
-      );
-    }
-    pills.push(
-      `<span class="telemetry-pill green">TOTAL <strong>${fmtInt(state.meta.totals?.rows || 0)}</strong> rows &middot; <strong>${fmtBytes(state.meta.totals?.silver_bytes || 0)}</strong></span>`
-    );
-  }
-  els.telemetryStrip.innerHTML = pills.join('');
-}
+/* -------------------------------------------------------------------------- */
+/* Runs View                                                                  */
+/* -------------------------------------------------------------------------- */
 
 function filteredRuns() {
   const q = state.search.trim().toLowerCase();
@@ -257,23 +279,27 @@ function renderActionButtons(run) {
   const buttons = [];
   if (run.status === 'running' || run.status === 'queued') {
     buttons.push(
-      `<button type="button" class="btn btn-amber btn-xs" data-action="pause" data-run-id="${esc(run.run_id)}">Pause</button>`
+      `<button type="button" class="btn btn-amber btn-xs" data-action="pause" data-run-id="${esc(run.run_id)}" title="Signal shards to pause cleanly after current file">Pause</button>`
     );
   }
   if (run.status === 'paused' || run.status === 'failed' || run.status === 'cancelled') {
     buttons.push(
-      `<button type="button" class="btn btn-green btn-xs" data-action="resume" data-run-id="${esc(run.run_id)}">Resume</button>`
+      `<button type="button" class="btn btn-green btn-xs" data-action="resume" data-run-id="${esc(run.run_id)}" title="Launch a new generation skipping verified files">Resume</button>`
     );
   }
   buttons.push(
-    `<button type="button" class="btn btn-danger btn-xs" data-action="delete" data-run-id="${esc(run.run_id)}">Delete</button>`
+    `<button type="button" class="btn btn-danger btn-xs" data-action="delete" data-run-id="${esc(run.run_id)}" title="Cancel active execution and delete run metadata (keeps ingested Parquet files)">Delete</button>`
   );
   return `<div class="btn-row">${buttons.join('')}</div>`;
 }
 
 function renderRunsTable() {
   const rows = filteredRuns();
-  els.searchCount.textContent = `${rows.length} / ${state.runs.length}`;
+  if (state.view === 'runs') {
+    els.searchCount.textContent = `${rows.length} / ${state.runs.length}`;
+  }
+  const activeCount = state.runs.filter((r) => isActiveStatus(r.status)).length;
+  els.runsSubbarMeta.textContent = `${activeCount} active · ${state.runs.length} total`;
 
   document.querySelectorAll('th.sortable .sort-indicator').forEach((el) => {
     const th = el.closest('th');
@@ -342,6 +368,275 @@ function renderRunsTable() {
     .join('');
 }
 
+/* -------------------------------------------------------------------------- */
+/* Ingested Data Browser View                                                 */
+/* -------------------------------------------------------------------------- */
+
+function renderStorageTreeNode(node, depth = 0) {
+  const hasChildren = (node.children || []).length > 0;
+  const isExpanded = state.expandedFolders.has(node.path) || depth < 2;
+  const isActive = state.ingestedPrefix === node.path || (node.path === 'silver/' && !state.ingestedPrefix);
+  const padLeft = 6 + depth * 12;
+  const chevron = hasChildren ? (isExpanded ? '▾' : '▸') : '·';
+  let html = `
+    <button type="button" class="tree-node-row ${isActive ? 'active' : ''}" data-tree-path="${esc(node.path)}" style="padding-left:${padLeft}px">
+      <span class="tree-label">
+        <span class="tree-chevron" data-tree-toggle="${esc(node.path)}">${chevron}</span>
+        <span>${esc(node.name)}/</span>
+      </span>
+      <span class="tree-meta">${node.file_count} · ${fmtBytes(node.total_bytes)}</span>
+    </button>
+  `;
+  if (hasChildren && isExpanded) {
+    for (const child of node.children) {
+      html += renderStorageTreeNode(child, depth + 1);
+    }
+  }
+  return html;
+}
+
+function renderBreadcrumb() {
+  const prefix = state.ingestedPrefix || 'silver/';
+  const parts = prefix.replace(/\/$/, '').split('/').filter(Boolean);
+  const crumbs = [];
+  let acc = '';
+  parts.forEach((part, idx) => {
+    acc += `${part}/`;
+    if (idx > 0) crumbs.push('<span class="crumb-sep">/</span>');
+    crumbs.push(`<button type="button" class="crumb-btn" data-crumb-path="${esc(acc)}">${esc(part)}</button>`);
+  });
+  els.ingestedBreadcrumb.innerHTML = crumbs.join('');
+}
+
+function renderSymbolSummary() {
+  const data = state.ingested;
+  if (!data || !(data.symbol_filter || []).length) {
+    els.symbolSummaryBar.classList.add('hidden');
+    els.symbolSummaryBar.innerHTML = '';
+    return;
+  }
+
+  const rows = (data.symbol_summary || []).map((item) => {
+    const entries = Object.entries(item.datasets || {});
+    if (entries.length === 0) {
+      return `
+        <div class="symbol-summary-row">
+          <span class="symbol-summary-sym">${esc(item.symbol)}</span>
+          <span class="symbol-ds-group empty">No ingested files cover this symbol</span>
+        </div>
+      `;
+    }
+    const groups = entries.map(([ds, dates]) => {
+      const shown = dates.slice(0, 8).join(', ');
+      const extra = dates.length > 8 ? ` (+${dates.length - 8} more)` : '';
+      return `<span class="symbol-ds-group"><strong>${esc(shortDataset(ds))} (${dates.length}d):</strong> ${esc(shown)}${esc(extra)}</span>`;
+    });
+    return `
+      <div class="symbol-summary-row">
+        <span class="symbol-summary-sym">${esc(item.symbol)}</span>
+        ${groups.join('')}
+      </div>
+    `;
+  });
+  els.symbolSummaryBar.innerHTML = rows.join('');
+  els.symbolSummaryBar.classList.remove('hidden');
+}
+
+function renderIngestedTable() {
+  const data = state.ingested;
+  if (!data) return;
+
+  els.ingestedStorageUri.textContent = data.storage_uri || '';
+  renderBreadcrumb();
+  renderSymbolSummary();
+
+  if (data.tree) {
+    els.storageTree.innerHTML = renderStorageTreeNode(data.tree, 0);
+  }
+
+  const q = state.search.trim().toLowerCase();
+  let files = [...(data.files || [])];
+  if (state.view === 'ingested' && q) {
+    files = files.filter((f) => {
+      const hay = [
+        f.storage_path,
+        f.dataset,
+        f.trading_date,
+        f.ingested_at_utc,
+        ...(f.universes || []),
+        ...(f.explicit_symbols || []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  const dir = state.ingestedSortDir === 'asc' ? 1 : -1;
+  files.sort((a, b) => {
+    const va = a[state.ingestedSortKey] ?? '';
+    const vb = b[state.ingestedSortKey] ?? '';
+    if (va < vb) return -1 * dir;
+    if (va > vb) return 1 * dir;
+    return 0;
+  });
+
+  if (state.view === 'ingested') {
+    els.searchCount.textContent = `${files.length} / ${data.total_files}`;
+  }
+
+  document.querySelectorAll('th.ing-sortable .sort-indicator').forEach((el) => {
+    const th = el.closest('th');
+    if (th && th.dataset.ingSort === state.ingestedSortKey) {
+      el.textContent = state.ingestedSortDir === 'asc' ? '▲' : '▼';
+    } else {
+      el.textContent = '';
+    }
+  });
+
+  if (files.length === 0) {
+    els.ingestedTbody.innerHTML = '';
+    els.ingestedEmpty.textContent = state.ingestedSymbol
+      ? `No ingested files found covering ${state.ingestedSymbol}.`
+      : 'No ingested Parquet files match this path.';
+    els.ingestedEmpty.classList.remove('hidden');
+  } else {
+    els.ingestedEmpty.classList.add('hidden');
+    els.ingestedTbody.innerHTML = files
+      .map((f) => {
+        const scopeTags = [];
+        if (f.is_full_market) {
+          scopeTags.push('<span class="scope-tag">ALL</span>');
+        } else {
+          for (const u of f.universes || []) {
+            scopeTags.push(`<span class="scope-tag">${esc(u)}</span>`);
+          }
+          if ((f.symbol_preview || []).length > 0 && !(f.universes || []).length) {
+            const label = f.symbol_count <= 4
+              ? f.symbol_preview.join(', ')
+              : `${f.symbol_preview.slice(0, 3).join(', ')} +${f.symbol_count - 3}`;
+            scopeTags.push(`<span class="scope-tag">${esc(label)}</span>`);
+          }
+          if (f.symbol_count !== null && f.symbol_count !== undefined) {
+            scopeTags.push(`<span class="muted-mono">${f.symbol_count} sym</span>`);
+          }
+        }
+        if (!f.verified) {
+          scopeTags.push('<span class="scope-tag warn">UNVERIFIED</span>');
+        }
+        const ratio = f.source_size_bytes > 0 && f.silver_size_bytes > 0
+          ? `${(f.source_size_bytes / f.silver_size_bytes).toFixed(1)}× smaller`
+          : '';
+        return `
+          <tr data-file-dataset="${esc(f.dataset)}" data-file-date="${esc(f.trading_date)}">
+            <td class="cell-path" title="${esc(f.silver_uri)}">${esc(f.storage_path)}</td>
+            <td><span class="scope-tag ds">${esc(shortDataset(f.dataset))}</span></td>
+            <td class="cell-mono">${esc(f.trading_date)}</td>
+            <td class="cell-mono">${esc(fmtUtcTimestamp(f.ingested_at_utc))}</td>
+            <td>${scopeTags.join('')}</td>
+            <td class="cell-mono">${fmtInt(f.row_count)}</td>
+            <td>
+              <span class="cell-mono">${fmtBytes(f.silver_size_bytes)}</span>
+              ${ratio ? `<span class="cell-sub">${esc(ratio)}</span>` : ''}
+            </td>
+          </tr>
+        `;
+      })
+      .join('');
+  }
+
+  els.ingestedFooterStatus.textContent =
+    `${data.total_files} file(s) · ${fmtInt(data.total_rows)} rows · ${fmtBytes(data.total_silver_bytes)} Silver Parquet`;
+}
+
+async function refreshIngested(force = false) {
+  const params = new URLSearchParams();
+  if (force) params.set('refresh', '1');
+  if (state.ingestedPrefix && state.ingestedPrefix !== 'silver/') {
+    params.set('prefix', state.ingestedPrefix);
+  }
+  if (state.ingestedSymbol.trim()) {
+    params.set('symbol', state.ingestedSymbol.trim());
+  }
+  try {
+    showBanner('', els.ingestedErrorBanner);
+    state.ingested = await apiJson(`/api/ingested?${params.toString()}`);
+    renderIngestedTable();
+  } catch (err) {
+    showBanner(`Failed loading ingested files: ${err.message}`, els.ingestedErrorBanner);
+  }
+}
+
+async function openFileInspector(dataset, tradingDate) {
+  els.fileModalTitle.textContent = `${shortDataset(dataset)} · ${tradingDate}`;
+  els.fileModalBadge.textContent = 'Loading…';
+  els.fileModalBody.innerHTML = '<div class="muted-mono">Loading receipt and symbols…</div>';
+  els.fileModal.classList.remove('hidden');
+
+  try {
+    const data = await apiJson(
+      `/api/ingested/symbols?dataset=${encodeURIComponent(dataset)}&date=${encodeURIComponent(tradingDate)}`
+    );
+    const f = data.file;
+    const syms = data.symbols || [];
+    els.fileModalBadge.textContent = data.is_full_market ? 'FULL MARKET' : `${syms.length} symbols`;
+    const missingHtml = (f.missing_tickers || []).length > 0
+      ? `<div class="alert-banner inline-alert">Missing tickers: ${esc(f.missing_tickers.join(', '))}</div>`
+      : '';
+    const symGrid = data.is_full_market
+      ? '<div class="muted-mono">Unfiltered full-market file (contains all published symbols).</div>'
+      : `<div id="inspector-symbol-grid" class="symbol-grid">${syms.map((s) => `<span class="symbol-chip">${esc(s)}</span>`).join('')}</div>`;
+    els.fileModalBody.innerHTML = `
+      <div class="detail-grid">
+        <div class="stat-card">
+          <span class="stat-label">Ingested (UTC)</span>
+          <span class="stat-value" style="font-size:11.5px">${esc(fmtUtcTimestamp(f.ingested_at_utc))}</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Rows</span>
+          <span class="stat-value">${fmtInt(f.row_count)}</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Silver Size</span>
+          <span class="stat-value">${fmtBytes(f.silver_size_bytes)}</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Source .csv.gz</span>
+          <span class="stat-value">${fmtBytes(f.source_size_bytes)}</span>
+        </div>
+      </div>
+      <div class="cli-preview-box">
+        <div class="cli-preview-head"><span>GCS URI &amp; ETAG</span></div>
+        <code class="cli-preview-code">${esc(f.silver_uri)}\nETag: ${esc(f.source_etag || '—')}</code>
+      </div>
+      ${missingHtml}
+      <div class="form-section">
+        <div class="form-label-row">
+          <span class="section-heading">Covered Symbols (${data.is_full_market ? 'ALL' : syms.length})</span>
+          ${data.is_full_market ? '' : '<input id="inspector-sym-filter" type="text" class="form-input mono" style="max-width:180px;padding:4px 7px" placeholder="Filter symbol…" />'}
+        </div>
+        ${symGrid}
+      </div>
+    `;
+    const filterInp = document.getElementById('inspector-sym-filter');
+    const gridEl = document.getElementById('inspector-symbol-grid');
+    if (filterInp && gridEl) {
+      filterInp.addEventListener('input', () => {
+        const q = filterInp.value.trim().toUpperCase();
+        const filtered = q ? syms.filter((s) => s.includes(q)) : syms;
+        gridEl.innerHTML = filtered.map((s) => `<span class="symbol-chip">${esc(s)}</span>`).join('');
+      });
+    }
+  } catch (err) {
+    els.fileModalBadge.textContent = 'Error';
+    els.fileModalBody.innerHTML = `<div class="alert-banner inline-alert">${esc(err.message)}</div>`;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* New Run Modal & Dynamic Skip-Fraction Estimator                            */
+/* -------------------------------------------------------------------------- */
+
 function renderNewRunOptions() {
   if (!state.meta) return;
   els.backendPill.textContent = state.meta.backend;
@@ -380,14 +675,19 @@ function renderNewRunOptions() {
       )
       .join('');
     els.datasetChecks.querySelectorAll('input').forEach((inp) => {
-      inp.addEventListener('change', updateCliPreview);
+      inp.addEventListener('change', () => {
+        updateCliPreview();
+        scheduleEstimate();
+      });
     });
   }
 
   if (!els.runStart.value || !els.runEnd.value) {
     applyDatePreset('5d');
+  } else {
+    updateCliPreview();
+    scheduleEstimate();
   }
-  updateCliPreview();
 }
 
 function applyDatePreset(preset) {
@@ -411,6 +711,7 @@ function applyDatePreset(preset) {
   els.runStart.value = startStr;
   els.runEnd.value = endStr;
   updateCliPreview();
+  scheduleEstimate();
 }
 
 function collectNewRunPayload() {
@@ -459,6 +760,100 @@ function updateCliPreview() {
   if (p.dry_run) parts.push('--dry-run');
   els.cliPreview.textContent = parts.join(' ');
 }
+
+function scheduleEstimate() {
+  if (els.newRunModal.classList.contains('hidden')) return;
+  if (state.estimateTimer) clearTimeout(state.estimateTimer);
+  state.estimateTimer = setTimeout(fetchEstimate, 250);
+}
+
+async function fetchEstimate() {
+  if (state.estimateAbort) state.estimateAbort.abort();
+  const payload = collectNewRunPayload();
+  if (!payload.datasets.length) {
+    els.estimateHeadline.className = 'estimate-headline error';
+    els.estimateHeadline.textContent = 'Select at least one dataset to estimate skips.';
+    els.estimateSource.textContent = '';
+    els.estimateBarSkip.style.width = '0%';
+    els.estimateBarExpand.style.width = '0%';
+    els.estimateBarIngest.style.width = '0%';
+    els.estimateBreakdown.innerHTML = '';
+    return;
+  }
+
+  const controller = new AbortController();
+  state.estimateAbort = controller;
+  els.estimateHeadline.className = 'estimate-headline';
+  els.estimateHeadline.textContent = 'Calculating already-ingested fraction…';
+
+  try {
+    const resp = await fetch('/api/runs/estimate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    const total = Number(data.total_files || 0);
+    const skipped = Number(data.skipped_files || 0);
+    const expanding = Number(data.expanding_files || 0);
+    const fresh = Math.max(0, Number(data.to_ingest_files || 0) - expanding);
+
+    if (total === 0) {
+      els.estimateHeadline.textContent = 'No published trading dates in selection (0 files).';
+      els.estimateBarSkip.style.width = '0%';
+      els.estimateBarExpand.style.width = '0%';
+      els.estimateBarIngest.style.width = '0%';
+      els.estimateBreakdown.innerHTML = '';
+      els.estimateSource.textContent = data.calendar_source === 'massive_s3' ? 'Massive S3 exact' : 'NYSE estimate';
+      return;
+    }
+
+    const pctSkip = (skipped / total) * 100;
+    const pctExpand = (expanding / total) * 100;
+    const pctFresh = (fresh / total) * 100;
+    els.estimateBarSkip.style.width = `${pctSkip}%`;
+    els.estimateBarExpand.style.width = `${pctExpand}%`;
+    els.estimateBarIngest.style.width = `${pctFresh}%`;
+
+    if (data.force) {
+      els.estimateHeadline.className = 'estimate-headline';
+      els.estimateHeadline.textContent = `0.0% skipped (force re-ingest) — ${total} file(s) will download`;
+    } else if (skipped === total) {
+      els.estimateHeadline.className = 'estimate-headline all-skip';
+      els.estimateHeadline.textContent = `100% skipped — all ${total} file(s) already ingested`;
+    } else {
+      const expandNote = expanding > 0 ? ` (${expanding} union-expand)` : '';
+      els.estimateHeadline.className = 'estimate-headline';
+      els.estimateHeadline.textContent =
+        `${data.skip_percent.toFixed(1)}% skipped — ${skipped} / ${total} already ingested · ${data.to_ingest_files} to run${expandNote}`;
+    }
+
+    els.estimateSource.textContent = data.calendar_source === 'massive_s3'
+      ? `Massive S3 exact · ${data.date_count}d`
+      : `NYSE calendar est. · ${data.date_count}d`;
+
+    els.estimateBreakdown.innerHTML = (data.by_dataset || [])
+      .map((ds) => {
+        const cls = ds.expanding > 0 ? 'warn' : (ds.skipped === ds.total && ds.total > 0 ? '' : 'ds');
+        return `<span class="scope-tag ${cls}">${esc(shortDataset(ds.dataset))}: ${ds.skipped}/${ds.total} skip</span>`;
+      })
+      .join('');
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    els.estimateHeadline.className = 'estimate-headline error';
+    els.estimateHeadline.textContent = `Estimate unavailable: ${err.message}`;
+    els.estimateSource.textContent = '';
+    els.estimateBreakdown.innerHTML = '';
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Run Detail Modal                                                           */
+/* -------------------------------------------------------------------------- */
 
 function renderRunDetail(run) {
   els.detailTitle.textContent = run.name || run.run_id;
@@ -582,7 +977,7 @@ async function openRunDetail(runId) {
 
 async function handleRunAction(action, runId) {
   if (action === 'delete') {
-    const ok = window.confirm(`Delete run "${runId}"?\nActive executions will be cancelled. Ingested Parquet data is NOT deleted.`);
+    const ok = window.confirm(`Delete run "${runId}"?\nActive executions will be cancelled and run metadata removed. Ingested Parquet data is NOT deleted.`);
     if (!ok) return;
   }
   try {
@@ -605,10 +1000,13 @@ async function handleRunAction(action, runId) {
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Data Loading & Polling                                                     */
+/* -------------------------------------------------------------------------- */
+
 async function refreshMeta(force = false) {
   try {
     state.meta = await apiJson(`/api/meta${force ? '?refresh=1' : ''}`);
-    renderTelemetry();
     renderNewRunOptions();
   } catch (err) {
     showBanner(`Failed loading metadata: ${err.message}`);
@@ -619,9 +1017,7 @@ async function refreshRuns() {
   try {
     const data = await apiJson('/api/runs');
     state.runs = data.runs || [];
-    els.liveDot.className = 'brand-dot live';
     showBanner('');
-    renderTelemetry();
     renderRunsTable();
     els.footerStatus.textContent = `Updated ${new Date().toLocaleTimeString()} · ${state.runs.length} run(s) · backend=${data.backend}`;
     if (state.selectedRunId && !els.detailModal.classList.contains('hidden')) {
@@ -629,19 +1025,48 @@ async function refreshRuns() {
       if (match) renderRunDetail(match);
     }
   } catch (err) {
-    els.liveDot.className = 'brand-dot error';
     showBanner(`Failed fetching runs: ${err.message}`);
   }
+  scheduleQuietPoll();
 }
 
-function scheduleAutoRefresh() {
-  if (state.refreshTimer) clearInterval(state.refreshTimer);
-  if (state.autoRefresh) {
-    state.refreshTimer = setInterval(refreshRuns, 2000);
+function scheduleQuietPoll() {
+  if (state.pollTimer) clearTimeout(state.pollTimer);
+  const hasActive = state.runs.some((r) => isActiveStatus(r.status));
+  const delayMs = hasActive ? 3000 : 12000;
+  state.pollTimer = setTimeout(() => {
+    if (state.view === 'runs') {
+      refreshRuns();
+    } else {
+      scheduleQuietPoll();
+    }
+  }, delayMs);
+}
+
+function switchView(view) {
+  state.view = view;
+  document.querySelectorAll('.view-tab-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === view);
+  });
+  els.runsView.classList.toggle('hidden', view !== 'runs');
+  els.ingestedView.classList.toggle('hidden', view !== 'ingested');
+  els.searchInput.placeholder = view === 'runs' ? 'Search runs…' : 'Filter table rows…';
+  if (view === 'ingested') {
+    refreshIngested(false);
+  } else {
+    renderRunsTable();
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Event Wiring                                                               */
+/* -------------------------------------------------------------------------- */
+
 function wireEvents() {
+  document.querySelectorAll('.view-tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
@@ -653,7 +1078,11 @@ function wireEvents() {
 
   els.searchInput.addEventListener('input', () => {
     state.search = els.searchInput.value;
-    renderRunsTable();
+    if (state.view === 'runs') {
+      renderRunsTable();
+    } else {
+      renderIngestedTable();
+    }
   });
 
   document.querySelectorAll('th.sortable').forEach((th) => {
@@ -669,21 +1098,31 @@ function wireEvents() {
     });
   });
 
-  els.btnAutoRefresh.addEventListener('click', () => {
-    state.autoRefresh = !state.autoRefresh;
-    els.btnAutoRefresh.classList.toggle('active', state.autoRefresh);
-    scheduleAutoRefresh();
+  document.querySelectorAll('th.ing-sortable').forEach((th) => {
+    th.addEventListener('click', () => {
+      const key = th.dataset.ingSort;
+      if (state.ingestedSortKey === key) {
+        state.ingestedSortDir = state.ingestedSortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        state.ingestedSortKey = key;
+        state.ingestedSortDir = key === 'trading_date' || key === 'ingested_at_utc' ? 'desc' : 'asc';
+      }
+      renderIngestedTable();
+    });
   });
 
   els.btnRefresh.addEventListener('click', () => {
     refreshMeta(true);
     refreshRuns();
+    if (state.view === 'ingested') {
+      refreshIngested(true);
+    }
   });
 
   els.btnNewRun.addEventListener('click', () => {
     showFormError('');
-    renderNewRunOptions();
     els.newRunModal.classList.remove('hidden');
+    renderNewRunOptions();
   });
 
   els.btnHelp.addEventListener('click', () => {
@@ -707,7 +1146,7 @@ function wireEvents() {
     });
   });
 
-  // Table row click + action buttons
+  // Runs table actions
   els.runsTbody.addEventListener('click', (ev) => {
     const actionBtn = ev.target.closest('button[data-action]');
     if (actionBtn) {
@@ -716,19 +1155,66 @@ function wireEvents() {
       return;
     }
     const row = ev.target.closest('tr[data-run-id]');
-    if (row) {
-      openRunDetail(row.dataset.runId);
-    }
+    if (row) openRunDetail(row.dataset.runId);
   });
 
   els.detailActionsLeft.addEventListener('click', (ev) => {
     const actionBtn = ev.target.closest('button[data-action]');
-    if (actionBtn) {
-      handleRunAction(actionBtn.dataset.action, actionBtn.dataset.runId);
-    }
+    if (actionBtn) handleRunAction(actionBtn.dataset.action, actionBtn.dataset.runId);
   });
 
-  // Universe chip toggles
+  // Storage tree interactions
+  els.storageTree.addEventListener('click', (ev) => {
+    const toggle = ev.target.closest('[data-tree-toggle]');
+    const nodeBtn = ev.target.closest('[data-tree-path]');
+    if (!nodeBtn) return;
+    const p = nodeBtn.dataset.treePath;
+    if (toggle && state.expandedFolders.has(p)) {
+      state.expandedFolders.delete(p);
+    } else {
+      state.expandedFolders.add(p);
+    }
+    state.ingestedPrefix = p === 'silver/' ? '' : p;
+    refreshIngested(false);
+  });
+
+  els.btnTreeRoot.addEventListener('click', () => {
+    state.ingestedPrefix = '';
+    refreshIngested(false);
+  });
+
+  els.ingestedBreadcrumb.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-crumb-path]');
+    if (!btn) return;
+    const p = btn.dataset.crumbPath;
+    state.ingestedPrefix = p === 'silver/' ? '' : p;
+    refreshIngested(false);
+  });
+
+  els.ingestedSymbolInput.addEventListener('input', () => {
+    const val = els.ingestedSymbolInput.value.trim();
+    els.btnClearSymbolFilter.classList.toggle('hidden', !val);
+    if (state.symbolFilterTimer) clearTimeout(state.symbolFilterTimer);
+    state.symbolFilterTimer = setTimeout(() => {
+      state.ingestedSymbol = val;
+      refreshIngested(false);
+    }, 220);
+  });
+
+  els.btnClearSymbolFilter.addEventListener('click', () => {
+    els.ingestedSymbolInput.value = '';
+    state.ingestedSymbol = '';
+    els.btnClearSymbolFilter.classList.add('hidden');
+    refreshIngested(false);
+  });
+
+  els.ingestedTbody.addEventListener('click', (ev) => {
+    const row = ev.target.closest('tr[data-file-dataset]');
+    if (!row) return;
+    openFileInspector(row.dataset.fileDataset, row.dataset.fileDate);
+  });
+
+  // New run modal interactions
   els.universeChips.addEventListener('click', (ev) => {
     const chip = ev.target.closest('button[data-universe]');
     if (!chip) return;
@@ -756,6 +1242,7 @@ function wireEvents() {
       els.dateRangeFields.classList.toggle('hidden', state.dateMode !== 'range');
       els.dateListFields.classList.toggle('hidden', state.dateMode !== 'list');
       updateCliPreview();
+      scheduleEstimate();
     });
   });
 
@@ -764,8 +1251,14 @@ function wireEvents() {
   });
 
   [els.runName, els.runSymbols, els.runStart, els.runEnd, els.runDates, els.runTasks, els.runWorkers, els.runForce, els.runDryRun].forEach((el) => {
-    el.addEventListener('input', updateCliPreview);
-    el.addEventListener('change', updateCliPreview);
+    el.addEventListener('input', () => {
+      updateCliPreview();
+      scheduleEstimate();
+    });
+    el.addEventListener('change', () => {
+      updateCliPreview();
+      scheduleEstimate();
+    });
   });
 
   els.btnCopyPreview.addEventListener('click', () => {
@@ -790,6 +1283,7 @@ function wireEvents() {
         body: JSON.stringify(payload),
       });
       els.newRunModal.classList.add('hidden');
+      switchView('runs');
       await refreshRuns();
       openRunDetail(created.run_id);
     } catch (err) {
@@ -804,5 +1298,4 @@ function wireEvents() {
 (async function init() {
   wireEvents();
   await Promise.all([refreshMeta(), refreshRuns()]);
-  scheduleAutoRefresh();
 })();
