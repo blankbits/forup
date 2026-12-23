@@ -243,18 +243,10 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      <datalist id="massive-symbol-presets">
-        {INSTRUMENT_CATALOG.map((item) => (
-          <option key={item.symbol} value={item.symbol}>
-            {item.displayName} ({item.assetClass})
-          </option>
-        ))}
-      </datalist>
-
       <header className="top-bar">
         <div className="brand-group">
           <div className="brand-mark">
-            <span>PRICE LADDER</span>
+            <span>PRICE LADDER VIEWER</span>
           </div>
         </div>
 
@@ -263,7 +255,6 @@ export const App: React.FC = () => {
             <input
               type="text"
               className="add-symbol-input"
-              list="massive-symbol-presets"
               placeholder="Add symbol…"
               value={newSymbol}
               onChange={(e) => setNewSymbol(e.target.value)}

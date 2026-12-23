@@ -49,6 +49,8 @@ interface PriceLadderPanelProps {
   }) => void;
 }
 
+const DEFAULT_SHOW_TAPE = true;
+
 const DEFAULT_DISPLAY: LadderDisplayConfig = {
   showDeltaCols: false,
   showTradeCols: true,
@@ -88,7 +90,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const rendererRef = useRef<LadderCanvasRenderer | null>(null);
 
   const [display, setDisplay] = useState<LadderDisplayConfig>(DEFAULT_DISPLAY);
-  const [showTape, setShowTape] = useState(false);
+  const [showTape, setShowTape] = useState(DEFAULT_SHOW_TAPE);
   const [symbolInput, setSymbolInput] = useState(spec.symbol);
   const [assetClassInput, setAssetClassInput] = useState<AssetClass>(spec.assetClass);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
@@ -475,7 +477,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               <input
                 type="text"
                 className="add-symbol-input ladder-symbol-input"
-                list="massive-symbol-presets"
                 placeholder="Symbol…"
                 value={symbolInput}
                 onChange={(e) => setSymbolInput(e.target.value)}
@@ -715,8 +716,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             className="btn btn-ghost btn-xs"
             onClick={() => {
               feedHub.resetSession(ladderId);
+              feedHub.resetDeltas(ladderId);
+              setDisplay({ ...DEFAULT_DISPLAY });
+              setShowTape(DEFAULT_SHOW_TAPE);
             }}
-            title="Reset VAP profile & session stats"
+            title="Reset columns to defaults & clear session stats"
           >
             Reset
           </button>

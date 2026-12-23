@@ -33,7 +33,7 @@ const COLUMN_DEFS = [
     badge: 'Tape',
     title: 'Time & Sales',
     description:
-      'Collapsible sidebar streaming chronological prints with execution price, size, aggressor color (green buy / red sell), and exchange or venue code (e.g. XNAS, ARCA, NYSE, TRF).',
+      'Collapsible sidebar streaming chronological prints with execution price, size, aggressor color (green buy / red sell), and exchange or venue code (e.g. XNAS, ARCA, NYSE, TRF). Shown by default; click Reset to restore default columns.',
   },
   {
     badge: 'M',
