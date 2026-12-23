@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "forup-market-metadata"
+version = "0.1.0"
+description = "Streamlined point-in-time market metadata utility backed by DuckDB and ZSTD Parquet."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1.0",
+]
+
+[project.optional-dependencies]
+gcs = [
+    "google-cloud-storage>=2.18.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+market-metadata = "market_metadata.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/market_metadata"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]

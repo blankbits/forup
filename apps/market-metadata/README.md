@@ -1,0 +1,106 @@
+# Market Metadata (`apps/market-metadata`)
+
+Streamlined, point-in-time market metadata utility for `forup`, backed by **DuckDB** and **ZSTD Parquet**.
+
+Provides canonical **S&P 500 historical index constituents (`2015-12-29` .. `2026-12-22`)** aligned strictly to **Massive trading availability**, with **OpenFIGI / Massive `composite_figi` and `cik`** identifiers (`503/503` active constituents have `composite_figi`; `782/782` total intervals have `composite_figi` or `cik`), in a strictly additive schema ready for additional indexes, futures, and options later.
+
+## Storage Layout
+
+Built artifacts default to `./data/refdata` (overridable via `FORUP_REFDATA_URI` or `<FORUP_STORAGE_URI>/refdata`), matching `apps/massive-ingest`'s `silver / _meta` layout:
+
+```text
+<storage_uri>/
+├── silver/
+│   └── universe_memberships.parquet   # Half-open [valid_from, valid_to) ZSTD Parquet
+└── _meta/
+    └── manifest.json                  # Coverage bounds, row/FIGI counts, source SHA-256 hashes
+```
+
+Git-versioned canonical seed files live under `seeds/<universe>/` (auto-discovered on `build`):
+
+```text
+seeds/sp500/
+├── coverage.json      # universe_id, coverage_start, coverage_end, count_bounds, reference_sources
+└── memberships.csv    # symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name
+```
+
+### Invariants Enforced on `build`
+- Every `valid_from` lies within `[coverage_start, coverage_end]`; `valid_from < valid_to` when closed.
+- Zero overlapping `[valid_from, valid_to)` intervals per `(universe_id, symbol)`.
+- Active constituent count stays within `count_bounds` (`[498, 508]` for `SP500`) across every boundary date.
+
+### Strict Availability Rules Enforced on `validate`
+- Compares every interval against Massive's `SPY` NYSE trading calendar (`max_delist_lag_days=0`).
+- Zero missing leading, trailing, or all-missing intervals allowed.
+- Short interior halts (`<= 2` trading days) are checked live against Massive 1-minute bars (`BIIB` on `2020-11-06` and `2023-06-09` are both present in Massive minute bars).
+
+## Quickstart
+
+```bash
+cd apps/market-metadata
+uv venv .venv && source .venv/bin/activate
+uv pip install -e ".[dev]"
+
+# Compile canonical seed CSVs -> Silver ZSTD Parquet + manifest (100% offline)
+market-metadata build
+
+# Query constituents on any covered date (tickers, FIGIs, or TSV)
+market-metadata members SP500 --date 2026-12-22
+market-metadata members SP500 --date 2026-12-22 --id-type figi
+market-metadata members SP500 --date 2026-12-22 --format tsv
+
+# Export a structured TSV for external validation (stdout or --out file)
+market-metadata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
+market-metadata export SP500 --date 2026-12-22 --columns symbol,instrument_id,cik,name
+
+# Inspect coverage bounds and FIGI coverage
+market-metadata status
+
+# Validate every interval strictly against Massive daily + minute bars
+MASSIVE_API_KEY=... market-metadata validate SP500
+
+# Resolve missing FIGIs / CIKs directly into memberships.csv (optional; requires network)
+market-metadata resolve-figi --source openfigi
+MASSIVE_API_KEY=... market-metadata resolve-figi --source massive
+```
+
+## Python API
+
+```python
+import datetime as dt
+from market_metadata import MarketMetadata
+
+meta = MarketMetadata("./data/refdata")  # or "gs://<bucket>/refdata"
+
+# Point-in-time tickers or canonical FIGIs
+tickers = meta.universe_members("SP500", as_of=dt.date(2026, 12, 22))
+figis = meta.universe_members("SP500", as_of=dt.date(2026, 12, 22), id_type="figi")
+
+# Export a clean TSV string or atomic file for external validation
+tsv_text = meta.export_universe_tsv("SP500", as_of=dt.date(2026, 12, 22))
+meta.export_universe_tsv("SP500", as_of=dt.date(2026, 12, 22), output_path="sp500.tsv")
+
+# Coverage guard
+start, end = meta.universe_coverage("SP500")
+
+# Join directly with apps/massive-ingest Silver Parquet in DuckDB
+con = meta.connect()
+rel = con.sql("""
+    SELECT d.*
+    FROM read_parquet('data/massive/silver/us_stocks_sip/day_aggs_v1/year=2026/month=*/date=*/*.parquet',
+                      hive_partitioning=true) d
+    JOIN universe_memberships m
+      ON m.universe_id = 'SP500'
+     AND m.symbol = d.ticker
+     AND d.date >= m.valid_from
+     AND (m.valid_to IS NULL OR d.date < m.valid_to)
+""")
+```
+
+## Running Tests & Lint
+
+```bash
+cd apps/market-metadata
+.venv/bin/ruff check src tests
+.venv/bin/pytest -v
+```

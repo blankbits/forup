@@ -9,6 +9,8 @@ AI-powered quantitative finance exploration.
 ```text
 forup/
 ├── apps/
+│   ├── market-metadata/            # Point-in-time market metadata (DuckDB + ZSTD Parquet + FIGIs)
+│   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── massive-ingest/             # Daily Massive S3 flat-files -> Bronze/Silver Parquet pipeline
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   └── price-ladder-viewer/        # Low-latency browser MD Trader-style price ladder viewer
@@ -22,10 +24,22 @@ forup/
 
 | App | Runtime / Stack | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
+| [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time index constituents (`SP500` 2015–2026) stored as SCD Type 2 ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validator, and TSV export | [README](apps/market-metadata/README.md) |
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |
 | [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
 
 ## Quickstart
+
+### Market Metadata (`apps/market-metadata`)
+
+```bash
+cd apps/market-metadata
+uv venv .venv && source .venv/bin/activate
+uv pip install -e ".[dev]"
+market-metadata build
+market-metadata members SP500 --date 2026-12-22
+market-metadata export SP500 --date 2026-12-22
+```
 
 ### Massive Flat-File Ingestion (`apps/massive-ingest`)
 

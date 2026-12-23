@@ -1,0 +1,314 @@
+"""DuckDB-backed read API for point-in-time market metadata."""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import io
+import json
+import os
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+import duckdb
+
+from market_metadata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
+from market_metadata.storage import create_storage_backend, default_storage_uri
+
+_TABLE_PATHS: dict[str, str] = {
+    "universe_memberships": MEMBERSHIPS_REL_PATH,
+}
+
+DEFAULT_EXPORT_COLUMNS: tuple[str, ...] = (
+    "as_of_date",
+    "universe_id",
+    "symbol",
+    "instrument_id",
+    "share_class_figi",
+    "cik",
+    "name",
+    "valid_from",
+    "valid_to",
+)
+
+
+class CoverageError(ValueError):
+    """Raised when querying a date outside a universe's verified coverage bounds."""
+
+
+def _coerce_date(value: dt.date | str) -> dt.date:
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, dt.date):
+        return value
+    return dt.date.fromisoformat(value)
+
+
+def _format_cell(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return str(value)
+
+
+class MarketMetadata:
+    """Read-only client for Silver Parquet market metadata tables.
+
+    Works identically against local disk (`./data/refdata`) or GCS
+    (`gs://<bucket>/refdata`).
+    """
+
+    def __init__(self, storage_uri: str | Path | None = None) -> None:
+        resolved = str(storage_uri) if storage_uri is not None else default_storage_uri()
+        self._storage = create_storage_backend(resolved)
+        self._manifest_cache: dict | None = None
+
+    @property
+    def storage_uri(self) -> str:
+        return self._storage.root_uri
+
+    def table_uri(self, table: str = "universe_memberships") -> str:
+        """Return the URI for a Silver Parquet table."""
+        if table not in _TABLE_PATHS:
+            known = ", ".join(sorted(_TABLE_PATHS))
+            raise KeyError(f"Unknown metadata table {table!r}; known tables: {known}")
+        return self._storage.uri_for(_TABLE_PATHS[table])
+
+    def manifest(self) -> dict:
+        """Load and cache `_meta/manifest.json`."""
+        if self._manifest_cache is None:
+            raw = self._storage.read_text(MANIFEST_REL_PATH)
+            if raw is None:
+                raise FileNotFoundError(
+                    f"Manifest not found at {self._storage.uri_for(MANIFEST_REL_PATH)}. "
+                    "Run `market-metadata build` first."
+                )
+            self._manifest_cache = json.loads(raw)
+        return self._manifest_cache
+
+    def universe_coverage(self, universe_id: str) -> tuple[dt.date, dt.date]:
+        """Return `(coverage_start, coverage_end)` for `universe_id`."""
+        uid = universe_id.upper()
+        universes = self.manifest().get("universes", {})
+        if uid not in universes:
+            known = ", ".join(sorted(universes)) or "<none>"
+            raise KeyError(f"Unknown universe {uid!r}; available universes: {known}")
+        info = universes[uid]
+        return (
+            dt.date.fromisoformat(info["coverage_start"]),
+            dt.date.fromisoformat(info["coverage_end"]),
+        )
+
+    def _check_coverage(
+        self,
+        universe_id: str,
+        as_of: dt.date,
+        allow_out_of_coverage: bool,
+    ) -> None:
+        start, end = self.universe_coverage(universe_id)
+        if allow_out_of_coverage:
+            return
+        if as_of < start or as_of > end:
+            raise CoverageError(
+                f"Date {as_of.isoformat()} is outside {universe_id.upper()} coverage "
+                f"[{start.isoformat()} .. {end.isoformat()}]. "
+                "Pass allow_out_of_coverage=True to bypass."
+            )
+
+    def register_views(self, con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
+        """Register Silver metadata Parquet tables as DuckDB views on `con`."""
+        parquet_sql = self.table_uri("universe_memberships").replace("'", "''")
+        con.execute(
+            f"CREATE OR REPLACE VIEW universe_memberships AS "
+            f"SELECT * FROM read_parquet('{parquet_sql}')"
+        )
+        return con
+
+    def connect(self, threads: int | None = None) -> duckdb.DuckDBPyConnection:
+        """Create an in-memory DuckDB connection with metadata views registered."""
+        con = duckdb.connect(database=":memory:")
+        if threads is not None:
+            con.execute(f"SET threads = {int(threads)}")
+        return self.register_views(con)
+
+    def universe_members_relation(
+        self,
+        universe_id: str,
+        as_of: dt.date | str,
+        *,
+        allow_out_of_coverage: bool = False,
+        con: duckdb.DuckDBPyConnection | None = None,
+    ) -> duckdb.DuckDBPyRelation:
+        """Return a DuckDB relation of active rows for `universe_id` on `as_of`."""
+        uid = universe_id.upper()
+        as_of_date = _coerce_date(as_of)
+        self._check_coverage(uid, as_of_date, allow_out_of_coverage)
+
+        conn = con if con is not None else self.connect()
+        return conn.sql(
+            """
+            SELECT *
+            FROM read_parquet($parquet_path)
+            WHERE universe_id = $universe_id
+              AND valid_from <= $as_of
+              AND (valid_to IS NULL OR $as_of < valid_to)
+            ORDER BY symbol
+            """,
+            params={
+                "parquet_path": self.table_uri("universe_memberships"),
+                "universe_id": uid,
+                "as_of": as_of_date,
+            },
+        )
+
+    def universe_members(
+        self,
+        universe_id: str,
+        as_of: dt.date | str,
+        *,
+        id_type: Literal["symbol", "figi"] = "symbol",
+        allow_out_of_coverage: bool = False,
+        strict_figi: bool = True,
+    ) -> list[str]:
+        """Return sorted constituents for `universe_id` on `as_of` as tickers or FIGIs."""
+        if id_type not in {"symbol", "figi"}:
+            raise ValueError(f"Unsupported id_type {id_type!r}; expected 'symbol' or 'figi'")
+
+        con = self.connect()
+        try:
+            rel = self.universe_members_relation(
+                universe_id,
+                as_of,
+                allow_out_of_coverage=allow_out_of_coverage,
+                con=con,
+            )
+            if id_type == "symbol":
+                rows = rel.project("symbol").fetchall()
+                return [str(row[0]) for row in rows]
+
+            rows = rel.project("symbol, instrument_id").fetchall()
+            missing = [str(sym) for sym, figi in rows if not figi]
+            if missing and strict_figi:
+                sample = ", ".join(missing[:10])
+                suffix = f" (+{len(missing) - 10} more)" if len(missing) > 10 else ""
+                raise ValueError(
+                    f"Missing FIGI for {len(missing)} constituent(s) of {universe_id.upper()} "
+                    f"on {_coerce_date(as_of).isoformat()}: {sample}{suffix}. "
+                    "Pass strict_figi=False to omit unmapped rows."
+                )
+            return sorted(str(figi) for _sym, figi in rows if figi)
+        finally:
+            con.close()
+
+    def export_universe_tsv(
+        self,
+        universe_id: str,
+        as_of: dt.date | str,
+        output_path: str | Path | None = None,
+        *,
+        columns: Sequence[str] | None = None,
+        allow_out_of_coverage: bool = False,
+    ) -> str | Path:
+        """Export active constituents for `universe_id` on `as_of` as a clean TSV.
+
+        Returns the TSV text when `output_path` is `None`, or writes atomically to
+        `output_path` and returns the resolved `Path`.
+        """
+        selected = tuple(columns) if columns is not None else DEFAULT_EXPORT_COLUMNS
+        if not selected:
+            raise ValueError("columns must contain at least one column name")
+        unknown = [col for col in selected if col not in DEFAULT_EXPORT_COLUMNS]
+        if unknown:
+            known = ", ".join(DEFAULT_EXPORT_COLUMNS)
+            raise ValueError(
+                f"Unknown export column(s): {', '.join(unknown)}; valid columns: {known}"
+            )
+
+        uid = universe_id.upper()
+        as_of_date = _coerce_date(as_of)
+        db_cols = [col for col in selected if col != "as_of_date"]
+
+        con = self.connect()
+        try:
+            rel = self.universe_members_relation(
+                uid,
+                as_of_date,
+                allow_out_of_coverage=allow_out_of_coverage,
+                con=con,
+            )
+            fetched = rel.project(", ".join(db_cols)).fetchall() if db_cols else [()] * 0
+            if not db_cols:
+                # Special case: caller requested only `as_of_date`.
+                row_count = len(rel.project("symbol").fetchall())
+                fetched = [() for _ in range(row_count)]
+        finally:
+            con.close()
+
+        db_index = {col: idx for idx, col in enumerate(db_cols)}
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
+        writer.writerow(selected)
+        for row in fetched:
+            writer.writerow(
+                [
+                    as_of_date.isoformat()
+                    if col == "as_of_date"
+                    else _format_cell(row[db_index[col]])
+                    for col in selected
+                ]
+            )
+        tsv_text = buf.getvalue()
+
+        if output_path is None:
+            return tsv_text
+
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        try:
+            tmp.write_text(tsv_text, encoding="utf-8")
+            os.replace(tmp, dest)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        return dest
+
+    def universe_history(
+        self,
+        universe_id: str,
+        *,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        con: duckdb.DuckDBPyConnection | None = None,
+    ) -> duckdb.DuckDBPyRelation:
+        """Return interval history for `universe_id`, optionally overlapping `[start, end]`."""
+        uid = universe_id.upper()
+        self.universe_coverage(uid)
+        start_date = _coerce_date(start) if start is not None else None
+        end_date = _coerce_date(end) if end is not None else None
+
+        clauses = ["universe_id = $universe_id"]
+        params: dict[str, object] = {
+            "parquet_path": self.table_uri("universe_memberships"),
+            "universe_id": uid,
+        }
+        if start_date is not None:
+            clauses.append("(valid_to IS NULL OR valid_to > $start_date)")
+            params["start_date"] = start_date
+        if end_date is not None:
+            clauses.append("valid_from <= $end_date")
+            params["end_date"] = end_date
+
+        where_sql = " AND ".join(clauses)
+        conn = con if con is not None else self.connect()
+        return conn.sql(
+            f"""
+            SELECT *
+            FROM read_parquet($parquet_path)
+            WHERE {where_sql}
+            ORDER BY valid_from, symbol
+            """,
+            params=params,
+        )

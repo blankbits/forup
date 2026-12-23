@@ -1,0 +1,29 @@
+# Cloud Build CI config for apps/market-metadata.
+# Triggered on changes to `apps/market-metadata/**`, or run manually from repo root:
+#   gcloud builds submit --project=blankbits --config=apps/market-metadata/cloudbuild.yaml .
+
+steps:
+  - id: install
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/market-metadata
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv venv .venv
+        uv pip install --python .venv/bin/python -e ".[dev]"
+
+  - id: lint
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/market-metadata
+    entrypoint: .venv/bin/ruff
+    args: ["check", "src", "tests"]
+
+  - id: test
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/market-metadata
+    entrypoint: .venv/bin/pytest
+    args: ["-v"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY
