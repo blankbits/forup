@@ -58,7 +58,7 @@ const DEFAULT_DISPLAY: LadderDisplayConfig = {
   showDepthBars: true,
   showGhostTrail: true,
   autoCenter: false,
-  rowHeight: 21,
+  rowHeight: 18,
   groupMult: 1,
 };
 
@@ -800,20 +800,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             <option value={5}>5×</option>
             <option value={10}>10×</option>
             <option value={25}>25×</option>
-          </select>
-
-          <select
-            className="control-select"
-            aria-label="Row height density"
-            value={display.rowHeight}
-            onChange={(e) =>
-              setDisplay((d) => ({ ...d, rowHeight: Number(e.target.value) || 21 }))
-            }
-            title="Row height density"
-          >
-            <option value={18}>Compact</option>
-            <option value={21}>Standard</option>
-            <option value={25}>Large</option>
           </select>
         </div>
 
