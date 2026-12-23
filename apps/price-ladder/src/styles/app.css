@@ -91,7 +91,17 @@ select {
   white-space: nowrap;
 }
 
+.top-clocks {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .top-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   padding: 3px 8px;
   background: #070b11;
   border: 1px solid var(--border-subtle);
@@ -103,6 +113,13 @@ select {
   color: var(--text-secondary);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.top-clock-tag {
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .toolbar-right {
@@ -935,9 +952,18 @@ select {
   }
 
   .brand-group {
+    display: contents;
+  }
+
+  .brand-mark {
     order: 1;
     margin-right: auto;
-    min-width: 0;
+  }
+
+  .top-clocks {
+    order: 4;
+    width: 100%;
+    justify-content: flex-start;
   }
 
   .top-clock {
@@ -959,7 +985,7 @@ select {
   }
 
   .add-symbol-form {
-    order: 4;
+    order: 5;
     width: 100%;
   }
 
