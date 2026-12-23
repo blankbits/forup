@@ -328,13 +328,31 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            className="btn"
+            className="btn btn-api-feed"
             onClick={() => setShowConnModal(true)}
           >
             API &amp; Feed
           </button>
         </div>
       </header>
+
+      {ladders.length > 0 && (
+        <nav className="mobile-ladder-tabs" aria-label="Open price ladders">
+          {ladders.map((slot) => {
+            const activeId = ladders.some((l) => l.id === focusedId) ? focusedId : ladders[0].id;
+            return (
+              <button
+                key={slot.id}
+                type="button"
+                className={`mobile-tab-pill ${slot.id === activeId ? 'active' : ''}`}
+                onClick={() => setFocusedId(slot.id)}
+              >
+                {slot.spec.symbol}
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       <main className="workspace-grid">
         {ladders.length === 0 ? (
@@ -355,14 +373,17 @@ export const App: React.FC = () => {
             </div>
           </div>
         ) : (
-          ladders.map((slot, index) => (
+          ladders.map((slot, index) => {
+            const activeId = ladders.some((l) => l.id === focusedId) ? focusedId : ladders[0].id;
+            return (
             <PriceLadderPanel
               key={slot.id}
               ladderId={slot.id}
               spec={slot.spec}
               index={index}
               totalCount={ladders.length}
-              focused={slot.id === focusedId}
+              focused={slot.id === activeId}
+              mobileHidden={slot.id !== activeId}
               isDragging={draggedId === slot.id}
               dropEdge={dropTarget?.id === slot.id ? dropTarget.edge : null}
               feedMode={config.mode}
@@ -412,7 +433,8 @@ export const App: React.FC = () => {
               }}
               onTelemetrySample={handleTelemetrySample}
             />
-          ))
+            );
+          })
         )}
       </main>
 

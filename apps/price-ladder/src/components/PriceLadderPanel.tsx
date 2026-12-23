@@ -25,6 +25,7 @@ interface PriceLadderPanelProps {
   index: number;
   totalCount: number;
   focused: boolean;
+  mobileHidden?: boolean;
   isDragging: boolean;
   dropEdge: 'before' | 'after' | null;
   feedMode: FeedSourceMode;
@@ -68,6 +69,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   index,
   totalCount,
   focused,
+  mobileHidden = false,
   isDragging,
   dropEdge,
   feedMode,
@@ -110,9 +112,31 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const dragStartYRef = useRef(0);
   const dragStartTickRef = useRef(0);
 
+  // Unified touch / pointer gesture & inertia refs
+  const activePointersRef = useRef<
+    Map<number, { startX: number; startY: number; x: number; y: number; type: string }>
+  >(new Map());
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const lastTouchRecenterMsRef = useRef(0);
+  const twoFingerStartRef = useRef<{ time: number; maxMoved: number } | null>(null);
+  const lastMoveRef = useRef<{ time: number; y: number } | null>(null);
+  const velocityRef = useRef(0);
+  const momentumRafRef = useRef<number | null>(null);
+
+  const stopMomentum = useCallback(() => {
+    if (momentumRafRef.current !== null) {
+      cancelAnimationFrame(momentumRafRef.current);
+      momentumRafRef.current = null;
+    }
+    velocityRef.current = 0;
+  }, []);
+
   const recenterNow = useCallback(() => {
+    stopMomentum();
     feedHub.centerLadder(ladderId);
-  }, [ladderId]);
+  }, [ladderId, stopMomentum]);
+
+  useEffect(() => stopMomentum, [stopMomentum]);
 
   // Keep consolidated symbol input + asset selector synced with active spec
   useEffect(() => {
@@ -340,12 +364,45 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     [ladderId]
   );
 
+  const startTouchMomentum = useCallback(
+    (initialVelocityPxPerMs: number) => {
+      stopMomentum();
+      let v = Math.max(-2.5, Math.min(2.5, initialVelocityPxPerMs));
+      let residualPx = 0;
+      let lastTime = performance.now();
+
+      const step = (now: number) => {
+        const dt = Math.min(48, Math.max(1, now - lastTime));
+        lastTime = now;
+        residualPx += v * dt;
+        const rowH = displayRef.current.rowHeight;
+        const rowStep = Math.trunc(residualPx / rowH);
+        if (rowStep !== 0) {
+          residualPx -= rowStep * rowH;
+          // Dragging down (positive dy) moves centerTick up -> scrollByTicks(-rowStep)
+          scrollByTicks(-rowStep);
+        }
+        v *= Math.pow(0.91, dt / 16.67);
+        if (Math.abs(v) > 0.05) {
+          momentumRafRef.current = requestAnimationFrame(step);
+        } else {
+          momentumRafRef.current = null;
+          velocityRef.current = 0;
+        }
+      };
+
+      momentumRafRef.current = requestAnimationFrame(step);
+    },
+    [scrollByTicks, stopMomentum]
+  );
+
   // Attach native non-passive wheel listener so preventDefault never triggers console errors
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      stopMomentum();
       const step = e.deltaY > 0 ? 2 : -2;
       scrollByTicks(step);
     };
@@ -353,23 +410,166 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => {
       host.removeEventListener('wheel', onWheel);
     };
-  }, [scrollByTicks]);
+  }, [scrollByTicks, stopMomentum]);
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     onFocus();
+    stopMomentum();
+
     // Middle-click anywhere on canvas instantly recenters (classic TT MD Trader shortcut)
-    if (e.button === 1) {
+    if (e.pointerType === 'mouse' && e.button === 1) {
       e.preventDefault();
       recenterNow();
       return;
     }
-    if (e.button !== 0) return;
-    isDraggingPanRef.current = true;
-    dragStartYRef.current = e.clientY;
-    dragStartTickRef.current = centerTickRef.current;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const now = performance.now();
+    activePointersRef.current.set(e.pointerId, {
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      type: e.pointerType,
+    });
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture failures on synthetic events
+    }
+
+    if (activePointersRef.current.size === 2 && e.pointerType === 'touch') {
+      // Cancel single-finger pan when a second finger touches down (2-finger tap gesture)
+      isDraggingPanRef.current = false;
+      twoFingerStartRef.current = { time: now, maxMoved: 0 };
+      return;
+    }
+
+    if (activePointersRef.current.size === 1) {
+      isDraggingPanRef.current = true;
+      dragStartYRef.current = e.clientY;
+      dragStartTickRef.current = centerTickRef.current;
+      lastMoveRef.current = { time: now, y: e.clientY };
+      velocityRef.current = 0;
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = hostRef.current?.getBoundingClientRect();
+    if (rect && e.pointerType === 'mouse') {
+      rendererRef.current?.setHoverY(e.clientY - rect.top);
+    }
+
+    const pt = activePointersRef.current.get(e.pointerId);
+    if (pt) {
+      pt.x = e.clientX;
+      pt.y = e.clientY;
+      if (twoFingerStartRef.current) {
+        const moved = Math.hypot(pt.x - pt.startX, pt.y - pt.startY);
+        if (moved > twoFingerStartRef.current.maxMoved) {
+          twoFingerStartRef.current.maxMoved = moved;
+        }
+      }
+    }
+
+    if (!isDraggingPanRef.current || activePointersRef.current.size !== 1) return;
+
+    const now = performance.now();
+    if (e.pointerType === 'touch' && lastMoveRef.current) {
+      const dt = now - lastMoveRef.current.time;
+      if (dt > 0) {
+        const instV = (e.clientY - lastMoveRef.current.y) / dt;
+        velocityRef.current = velocityRef.current * 0.6 + instV * 0.4;
+      }
+    }
+    lastMoveRef.current = { time: now, y: e.clientY };
+
+    const dy = e.clientY - dragStartYRef.current;
+    const rowDelta = Math.round(dy / displayRef.current.rowHeight);
+    const nextCenter = dragStartTickRef.current + rowDelta * displayRef.current.groupMult;
+    if (nextCenter !== centerTickRef.current) {
+      centerTickRef.current = nextCenter;
+      if (displayRef.current.autoCenter) {
+        setDisplay((prev) => ({ ...prev, autoCenter: false }));
+      }
+      feedHub.updateViewport(
+        ladderId,
+        nextCenter,
+        rowCountRef.current,
+        displayRef.current.groupMult,
+        displayRef.current.showGhostTrail,
+        false
+      );
+    }
+  };
+
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    const pt = activePointersRef.current.get(e.pointerId);
+    activePointersRef.current.delete(e.pointerId);
+
+    if (e.pointerType !== 'mouse') {
+      rendererRef.current?.setHoverY(null);
+    }
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore release failures
+    }
+
+    const now = performance.now();
+
+    // 2-finger tap recenter gesture
+    if (!cancelled && twoFingerStartRef.current && activePointersRef.current.size === 0) {
+      const dt = now - twoFingerStartRef.current.time;
+      const moved = twoFingerStartRef.current.maxMoved;
+      twoFingerStartRef.current = null;
+      isDraggingPanRef.current = false;
+      if (dt <= 350 && moved < 20) {
+        lastTouchRecenterMsRef.current = now;
+        recenterNow();
+      }
+      return;
+    }
+
+    if (activePointersRef.current.size > 0) return;
+    isDraggingPanRef.current = false;
+
+    if (cancelled || !pt) return;
+
+    const totalMoved = Math.hypot(e.clientX - pt.startX, e.clientY - pt.startY);
+
+    if (e.pointerType !== 'mouse') {
+      // Double-tap recenter (touch / pen)
+      if (totalMoved < 12) {
+        const prev = lastTapRef.current;
+        if (
+          prev &&
+          now - prev.time <= 300 &&
+          Math.hypot(e.clientX - prev.x, e.clientY - prev.y) < 28
+        ) {
+          lastTapRef.current = null;
+          lastTouchRecenterMsRef.current = now;
+          recenterNow();
+          return;
+        }
+        lastTapRef.current = { time: now, x: e.clientX, y: e.clientY };
+        return;
+      }
+
+      // Light flick inertia on touch drags
+      if (e.pointerType === 'touch' && Math.abs(velocityRef.current) > 0.25) {
+        startTouchMomentum(velocityRef.current);
+      }
+    }
   };
 
   const handleDoubleClick = () => {
+    // Ignore synthesized dblclick right after a custom touch double-tap / 2-finger tap
+    if (performance.now() - lastTouchRecenterMsRef.current < 450) return;
     recenterNow();
   };
 
@@ -379,39 +579,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     }
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = hostRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const localY = e.clientY - rect.top;
-    rendererRef.current?.setHoverY(localY);
-
-    if (isDraggingPanRef.current) {
-      const dy = e.clientY - dragStartYRef.current;
-      const rowDelta = Math.round(dy / displayRef.current.rowHeight);
-      const nextCenter = dragStartTickRef.current + rowDelta * displayRef.current.groupMult;
-      if (nextCenter !== centerTickRef.current) {
-        centerTickRef.current = nextCenter;
-        if (displayRef.current.autoCenter) {
-          setDisplay((prev) => ({ ...prev, autoCenter: false }));
-        }
-        feedHub.updateViewport(
-          ladderId,
-          nextCenter,
-          rowCountRef.current,
-          displayRef.current.groupMult,
-          displayRef.current.showGhostTrail,
-          false
-        );
-      }
-    }
-  };
-
-  const handleMouseUp = () => {
-    isDraggingPanRef.current = false;
-  };
-
   const handleMouseLeave = () => {
-    isDraggingPanRef.current = false;
     rendererRef.current?.setHoverY(null);
   };
 
@@ -446,7 +614,9 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   return (
     <section
-      className={`ladder-panel ${focused ? 'focused' : ''} ${isDragging ? 'dragging' : ''} ${
+      className={`ladder-panel ${focused ? 'focused' : ''} ${
+        mobileHidden ? 'mobile-hidden' : ''
+      } ${isDragging ? 'dragging' : ''} ${
         dropEdge === 'before' ? 'drop-before' : dropEdge === 'after' ? 'drop-after' : ''
       }`}
       onMouseDown={onFocus}
@@ -732,11 +902,12 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         <div
           ref={hostRef}
           className="canvas-host"
-          onMouseDown={handleMouseDown}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={(e) => handlePointerUpOrCancel(e, false)}
+          onPointerCancel={(e) => handlePointerUpOrCancel(e, true)}
           onAuxClick={handleAuxClick}
           onDoubleClick={handleDoubleClick}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseLeave}
         >
           <canvas ref={canvasRef} />
@@ -768,8 +939,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
       {/* Footer Hints */}
       <div className="ladder-footer">
-        <span>Double-click / Mid-click / Space to center</span>
-        <span>Wheel / Drag to scroll</span>
+        <span>Double-click / Double-tap / Space to center</span>
+        <span>Drag / Wheel to scroll</span>
       </div>
     </section>
   );
