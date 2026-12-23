@@ -224,3 +224,31 @@ def test_export_universe_tsv_string_and_file(built_refdata: Path, tmp_path: Path
 
     with pytest.raises(CoverageError, match="outside SP500 coverage"):
         meta.export_universe_tsv("SP500", as_of="2027-01-01")
+
+
+def test_list_universes_rows_and_symbol_history(built_refdata: Path) -> None:
+    meta = MarketMetadata(built_refdata)
+
+    universes = meta.list_universes()
+    assert len(universes) == 1
+    sp500 = universes[0]
+    assert sp500["universe_id"] == "SP500"
+    assert sp500["active_count"] == 503
+    assert "S&P 500" in str(sp500["description"])
+    assert isinstance(sp500["reference_sources"], list)
+
+    rows = meta.universe_members_rows("SP500", as_of="2026-12-22")
+    assert len(rows) == 503
+    aapl = next(row for row in rows if row["symbol"] == "AAPL")
+    assert aapl["as_of_date"] == "2026-12-22"
+    assert aapl["instrument_id"] == "BBG000B9XRY4"
+    assert aapl["valid_to"] is None
+
+    history = meta.symbol_history_rows("sp500", "fisv")
+    assert len(history) == 2
+    assert (history[0]["valid_from"], history[0]["valid_to"]) == ("2015-12-29", "2023-06-07")
+    assert (history[1]["valid_from"], history[1]["valid_to"]) == ("2025-11-11", None)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        meta.symbol_history_rows("SP500", "   ")
+

@@ -312,3 +312,122 @@ class MarketMetadata:
             """,
             params=params,
         )
+
+    def list_universes(self) -> list[dict[str, object]]:
+        """Return sorted metadata summaries for all universes in `_meta/manifest.json`."""
+        universes = self.manifest().get("universes", {})
+        result: list[dict[str, object]] = []
+        for uid in sorted(universes):
+            info = universes[uid]
+            result.append(
+                {
+                    "universe_id": uid,
+                    "coverage_start": info["coverage_start"],
+                    "coverage_end": info["coverage_end"],
+                    "row_count": int(info.get("row_count", 0)),
+                    "active_count": int(info.get("active_count", 0)),
+                    "distinct_symbols": int(info.get("distinct_symbols", 0)),
+                    "figi_resolved_rows": int(info.get("figi_resolved_rows", 0)),
+                    "figi_total_rows": int(info.get("figi_total_rows", 0)),
+                    "description": str(info.get("description") or ""),
+                    "reference_sources": list(info.get("reference_sources") or []),
+                }
+            )
+        return result
+
+    def universe_members_rows(
+        self,
+        universe_id: str,
+        as_of: dt.date | str,
+        *,
+        allow_out_of_coverage: bool = False,
+    ) -> list[dict[str, str | None]]:
+        """Return active constituent dicts matching `DEFAULT_EXPORT_COLUMNS`."""
+        uid = universe_id.upper()
+        as_of_date = _coerce_date(as_of)
+        as_of_iso = as_of_date.isoformat()
+
+        con = self.connect()
+        try:
+            rel = self.universe_members_relation(
+                uid,
+                as_of_date,
+                allow_out_of_coverage=allow_out_of_coverage,
+                con=con,
+            )
+            fetched = rel.project(
+                "universe_id, symbol, instrument_id, share_class_figi, cik, name, "
+                "valid_from, valid_to"
+            ).fetchall()
+        finally:
+            con.close()
+
+        return [
+            {
+                "as_of_date": as_of_iso,
+                "universe_id": str(row[0]),
+                "symbol": str(row[1]),
+                "instrument_id": str(row[2]) if row[2] is not None else None,
+                "share_class_figi": str(row[3]) if row[3] is not None else None,
+                "cik": str(row[4]) if row[4] is not None else None,
+                "name": str(row[5]),
+                "valid_from": row[6].isoformat() if isinstance(row[6], dt.date) else str(row[6]),
+                "valid_to": (
+                    row[7].isoformat()
+                    if isinstance(row[7], dt.date)
+                    else (str(row[7]) if row[7] is not None else None)
+                ),
+            }
+            for row in fetched
+        ]
+
+    def symbol_history_rows(
+        self,
+        universe_id: str,
+        symbol: str,
+    ) -> list[dict[str, str | None]]:
+        """Return all `[valid_from, valid_to)` intervals for `symbol` in `universe_id`."""
+        uid = universe_id.upper()
+        sym = symbol.strip().upper()
+        self.universe_coverage(uid)
+        if not sym:
+            raise ValueError("symbol must be non-empty")
+
+        con = self.connect()
+        try:
+            fetched = con.sql(
+                """
+                SELECT universe_id, symbol, instrument_id, share_class_figi, cik, name,
+                       valid_from, valid_to
+                FROM read_parquet($parquet_path)
+                WHERE universe_id = $universe_id
+                  AND upper(symbol) = $symbol
+                ORDER BY valid_from
+                """,
+                params={
+                    "parquet_path": self.table_uri("universe_memberships"),
+                    "universe_id": uid,
+                    "symbol": sym,
+                },
+            ).fetchall()
+        finally:
+            con.close()
+
+        return [
+            {
+                "universe_id": str(row[0]),
+                "symbol": str(row[1]),
+                "instrument_id": str(row[2]) if row[2] is not None else None,
+                "share_class_figi": str(row[3]) if row[3] is not None else None,
+                "cik": str(row[4]) if row[4] is not None else None,
+                "name": str(row[5]),
+                "valid_from": row[6].isoformat() if isinstance(row[6], dt.date) else str(row[6]),
+                "valid_to": (
+                    row[7].isoformat()
+                    if isinstance(row[7], dt.date)
+                    else (str(row[7]) if row[7] is not None else None)
+                ),
+            }
+            for row in fetched
+        ]
+

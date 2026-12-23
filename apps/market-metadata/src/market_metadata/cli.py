@@ -6,6 +6,7 @@ Examples:
     market-metadata members SP500 --date 2026-12-22 --format tsv
     market-metadata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
     market-metadata status
+    market-metadata serve --host 127.0.0.1 --port 8080
     market-metadata resolve-figi --source openfigi
     market-metadata validate SP500
 """
@@ -23,6 +24,7 @@ from market_metadata.build import build_refdata, default_seeds_root
 from market_metadata.client import DEFAULT_EXPORT_COLUMNS, CoverageError, MarketMetadata
 from market_metadata.figi import resolve_universe_figis
 from market_metadata.validate import validate_universe
+from market_metadata.web import serve
 
 
 def _parse_date(value: str) -> dt.date:
@@ -138,6 +140,19 @@ def _cmd_status(args: argparse.Namespace) -> int:
             f"distinct_symbols={info['distinct_symbols']} "
             f"figi={resolved}/{total} ({pct:.1f}%)"
         )
+    return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    try:
+        serve(
+            storage_uri=args.storage_uri,
+            host=args.host,
+            port=args.port,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -273,6 +288,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
     )
     p_status.set_defaults(func=_cmd_status)
+
+    p_serve = sub.add_parser("serve", help="Run the HTTP web viewer for browsing universes.")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1).")
+    p_serve.add_argument("--port", type=int, default=8080, help="Bind port (default 8080).")
+    p_serve.add_argument(
+        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
+    )
+    p_serve.set_defaults(func=_cmd_serve)
 
     p_figi = sub.add_parser("resolve-figi", help="Resolve missing FIGIs into memberships.csv.")
     p_figi.add_argument("--seeds-dir", default=None, help="Universe seed directory.")

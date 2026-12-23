@@ -342,6 +342,7 @@ def build_refdata(
             figi_total_rows=len(intervals),
         )
         universe_stats[universe_id] = stats
+        cov_payload = json.loads((seed_dir / "coverage.json").read_text(encoding="utf-8"))
         universe_manifests[universe_id] = {
             "coverage_start": stats.coverage_start,
             "coverage_end": stats.coverage_end,
@@ -350,6 +351,8 @@ def build_refdata(
             "distinct_symbols": stats.distinct_symbols,
             "figi_resolved_rows": stats.figi_resolved_rows,
             "figi_total_rows": stats.figi_total_rows,
+            "description": str(cov_payload.get("description") or ""),
+            "reference_sources": list(cov_payload.get("reference_sources") or []),
             "sources": {
                 p.name: _sha256_file(p) for p in sorted(source_files, key=lambda x: x.name)
             },

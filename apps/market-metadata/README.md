@@ -2,7 +2,7 @@
 
 Streamlined, point-in-time market metadata utility for `forup`, backed by **DuckDB** and **ZSTD Parquet**.
 
-Provides canonical **S&P 500 historical index constituents (`2015-12-29` .. `2026-12-22`)** aligned strictly to **Massive trading availability**, with **OpenFIGI / Massive `composite_figi` and `cik`** identifiers (`503/503` active constituents have `composite_figi`; `782/782` total intervals have `composite_figi` or `cik`), in a strictly additive schema ready for additional indexes, futures, and options later.
+Provides canonical **S&P 500 historical universe constituents (`2015-12-29` .. `2026-12-22`)** aligned strictly to **Massive trading availability**, with **OpenFIGI / Massive `composite_figi` and `cik`** identifiers (`503/503` active constituents have `composite_figi`; `782/782` total intervals have `composite_figi` or `cik`), in a strictly additive schema ready for additional universes, futures, and options later.
 
 ## Storage Layout
 
@@ -13,14 +13,14 @@ Built artifacts default to `./data/refdata` (overridable via `FORUP_REFDATA_URI`
 ├── silver/
 │   └── universe_memberships.parquet   # Half-open [valid_from, valid_to) ZSTD Parquet
 └── _meta/
-    └── manifest.json                  # Coverage bounds, row/FIGI counts, source SHA-256 hashes
+    └── manifest.json                  # Coverage bounds, descriptions, row/FIGI counts, source SHA-256 hashes
 ```
 
 Git-versioned canonical seed files live under `seeds/<universe>/` (auto-discovered on `build`):
 
 ```text
 seeds/sp500/
-├── coverage.json      # universe_id, coverage_start, coverage_end, count_bounds, reference_sources
+├── coverage.json      # universe_id, coverage_start, coverage_end, count_bounds, description, reference_sources
 └── memberships.csv    # symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name
 ```
 
@@ -53,6 +53,9 @@ market-metadata members SP500 --date 2026-12-22 --format tsv
 market-metadata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
 market-metadata export SP500 --date 2026-12-22 --columns symbol,instrument_id,cik,name
 
+# Launch the web viewer locally (defaults to http://127.0.0.1:8080)
+market-metadata serve
+
 # Inspect coverage bounds and FIGI coverage
 market-metadata status
 
@@ -64,6 +67,22 @@ market-metadata resolve-figi --source openfigi
 MASSIVE_API_KEY=... market-metadata resolve-figi --source massive
 ```
 
+## Web Viewer & HTTP API
+
+The built-in stdlib HTTP server (`market-metadata serve` / `python3 main.py`) serves a responsive dark trading-desk UI (matching `apps/price-ladder-viewer`) to browse all defined universes, filter and sort constituents for any covered date, inspect per-symbol membership history, and copy or download the canonical TSV.
+
+Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-mm.cloud.run**.
+
+| Endpoint | Description |
+| :--- | :--- |
+| `GET /` | Web viewer UI (`index.html`) |
+| `GET /assets/<file>` | Static CSS/JS assets (`app.css`, `app.js`) |
+| `GET /api/health` | Service health check and built universe count |
+| `GET /api/universes` | List all defined universes with coverage bounds, descriptions, and FIGI stats |
+| `GET /api/universes/<universe_id>/members[?date=YYYY-MM-DD]` | Point-in-time constituent rows (defaults to `coverage_end`) |
+| `GET /api/universes/<universe_id>/export.tsv[?date=YYYY-MM-DD&columns=...]` | Downloadable canonical TSV matching `export_universe_tsv` |
+| `GET /api/universes/<universe_id>/history?symbol=<SYMBOL>` | All historical `[valid_from, valid_to)` intervals for a symbol |
+
 ## Python API
 
 ```python
@@ -72,9 +91,16 @@ from market_metadata import MarketMetadata
 
 meta = MarketMetadata("./data/refdata")  # or "gs://<bucket>/refdata"
 
+# List all defined universes
+universes = meta.list_universes()
+
 # Point-in-time tickers or canonical FIGIs
 tickers = meta.universe_members("SP500", as_of=dt.date(2026, 12, 22))
 figis = meta.universe_members("SP500", as_of=dt.date(2026, 12, 22), id_type="figi")
+
+# Full row dicts for a date or symbol history
+rows = meta.universe_members_rows("SP500", as_of=dt.date(2026, 12, 22))
+history = meta.symbol_history_rows("SP500", "FISV")
 
 # Export a clean TSV string or atomic file for external validation
 tsv_text = meta.export_universe_tsv("SP500", as_of=dt.date(2026, 12, 22))
@@ -101,6 +127,6 @@ rel = con.sql("""
 
 ```bash
 cd apps/market-metadata
-.venv/bin/ruff check src tests
+.venv/bin/ruff check src tests main.py
 .venv/bin/pytest -v
 ```
