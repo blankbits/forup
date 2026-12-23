@@ -6,12 +6,6 @@ interface HelpModalProps {
 
 const COLUMN_DEFS = [
   {
-    badge: 'Δ',
-    title: 'Δ BID / Δ ASK — Pulling & Stacking Deltas',
-    description:
-      'Cumulative net change in displayed resting size at each price level. Green (+N) indicates size added (stacking); red (-N) indicates size removed or filled (pulling). Off by default; click Clr Δ to reset.',
-  },
-  {
     badge: 'Trd',
     title: 'TRD B / TRD A — Inside Trade Prints',
     description:

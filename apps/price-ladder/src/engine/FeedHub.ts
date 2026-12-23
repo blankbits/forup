@@ -113,10 +113,6 @@ class FeedHub {
     this.post({ type: 'reset-session', ladderId });
   }
 
-  resetDeltas(ladderId: string): void {
-    this.post({ type: 'reset-deltas', ladderId });
-  }
-
   applyBootstrap(ladderId: string, payload: BootstrapPayload): void {
     this.post({ type: 'apply-bootstrap', ladderId, payload });
   }

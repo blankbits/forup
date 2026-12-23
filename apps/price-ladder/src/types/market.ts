@@ -184,7 +184,6 @@ export interface PackedLadderFrame {
 }
 
 export interface LadderDisplayConfig {
-  showDeltaCols: boolean;
   showTradeCols: boolean;
   showVapCol: boolean;
   showDepthBars: boolean;

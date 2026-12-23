@@ -19,8 +19,6 @@ import { formatSize, PriceLabelCache } from './priceUtils';
 export interface ColumnLayout {
   markerX: number;
   markerW: number;
-  bidDeltaX: number;
-  bidDeltaW: number;
   bidSizeX: number;
   bidSizeW: number;
   bidTradeX: number;
@@ -31,8 +29,6 @@ export interface ColumnLayout {
   askTradeW: number;
   askSizeX: number;
   askSizeW: number;
-  askDeltaX: number;
-  askDeltaW: number;
   vapX: number;
   vapW: number;
   headerHeight: number;
@@ -74,9 +70,6 @@ const COLORS = {
   askText: '#fca5a5',
   askBestText: '#ffffff',
   askGhostText: '#8f525a',
-
-  deltaPos: '#34d399',
-  deltaNeg: '#fb7185',
 
   tradeBidText: '#fca5a5',
   tradeAskText: '#6ee7b7',
@@ -212,20 +205,17 @@ export class LadderCanvasRenderer {
   private computeLayout(totalW: number): ColumnLayout {
     const headerHeight = 24;
     const markerW = 24;
-    const deltaW = this.display.showDeltaCols ? Math.max(42, Math.round(totalW * 0.085)) : 0;
-    const tradeW = this.display.showTradeCols ? Math.max(40, Math.round(totalW * 0.085)) : 0;
-    const priceW = Math.max(76, Math.min(104, Math.round(totalW * 0.19)));
-    const vapW = this.display.showVapCol ? Math.max(66, Math.round(totalW * 0.18)) : 0;
+    const tradeW = this.display.showTradeCols ? Math.max(40, Math.round(totalW * 0.095)) : 0;
+    const priceW = Math.max(76, Math.min(104, Math.round(totalW * 0.2)));
+    const vapW = this.display.showVapCol ? Math.max(66, Math.round(totalW * 0.19)) : 0;
 
-    const remaining = Math.max(90, totalW - markerW - deltaW * 2 - tradeW * 2 - priceW - vapW);
+    const remaining = Math.max(90, totalW - markerW - tradeW * 2 - priceW - vapW);
     const bidSizeW = Math.floor(remaining / 2);
     const askSizeW = remaining - bidSizeW;
 
     let x = 0;
     const markerX = x;
     x += markerW;
-    const bidDeltaX = x;
-    x += deltaW;
     const bidSizeX = x;
     x += bidSizeW;
     const bidTradeX = x;
@@ -236,15 +226,11 @@ export class LadderCanvasRenderer {
     x += tradeW;
     const askSizeX = x;
     x += askSizeW;
-    const askDeltaX = x;
-    x += deltaW;
     const vapX = x;
 
     return {
       markerX,
       markerW,
-      bidDeltaX,
-      bidDeltaW: deltaW,
       bidSizeX,
       bidSizeW,
       bidTradeX,
@@ -255,8 +241,6 @@ export class LadderCanvasRenderer {
       askTradeW: tradeW,
       askSizeX,
       askSizeW,
-      askDeltaX,
-      askDeltaW: deltaW,
       vapX,
       vapW,
       headerHeight,
@@ -309,13 +293,11 @@ export class LadderCanvasRenderer {
     const hdrY = l.headerHeight * 0.5 + 0.5;
     ctx.textAlign = 'center';
     ctx.fillText('M', l.markerX + l.markerW / 2, hdrY);
-    if (l.bidDeltaW > 0) ctx.fillText('Δ BID', l.bidDeltaX + l.bidDeltaW / 2, hdrY);
     ctx.fillText('BIDS', l.bidSizeX + l.bidSizeW / 2, hdrY);
     if (l.bidTradeW > 0) ctx.fillText('TRD B', l.bidTradeX + l.bidTradeW / 2, hdrY);
     ctx.fillText('PRICE', l.priceX + l.priceW / 2, hdrY);
     if (l.askTradeW > 0) ctx.fillText('TRD A', l.askTradeX + l.askTradeW / 2, hdrY);
     ctx.fillText('ASKS', l.askSizeX + l.askSizeW / 2, hdrY);
-    if (l.askDeltaW > 0) ctx.fillText('Δ ASK', l.askDeltaX + l.askDeltaW / 2, hdrY);
     if (l.vapW > 0) ctx.fillText('VAP / LTQ', l.vapX + l.vapW / 2, hdrY);
 
     // Header bottom rule
@@ -361,8 +343,6 @@ export class LadderCanvasRenderer {
       const tick = rows[base];
       const bidSize = rows[base + 2];
       const askSize = rows[base + 3];
-      const bidDelta = rows[base + 4];
-      const askDelta = rows[base + 5];
       const vapBuy = rows[base + 8];
       const vapSell = rows[base + 9];
       const rBidTrd = rows[base + 10];
@@ -471,19 +451,6 @@ export class LadderCanvasRenderer {
         ctx.fillText('O', l.markerX + l.markerW / 2, textY);
       }
 
-      // Bid Delta (Pulling / Stacking)
-      if (l.bidDeltaW > 0 && bidDelta !== 0) {
-        ctx.font = smallMono;
-        ctx.textAlign = 'right';
-        ctx.fillStyle = bidDelta > 0 ? COLORS.deltaPos : COLORS.deltaNeg;
-        const absD = Math.abs(bidDelta);
-        const dStr =
-          absD >= 1000 && assetClass !== 'crypto'
-            ? `${(absD / 1000).toFixed(1)}K`
-            : formatSize(absD, assetClass);
-        ctx.fillText(`${bidDelta > 0 ? '+' : '-'}${dStr}`, l.bidDeltaX + l.bidDeltaW - 4, textY);
-      }
-
       // Bid Size
       if (bidSize > 0) {
         ctx.font = isBestBid ? monoBold : monoFont;
@@ -532,19 +499,6 @@ export class LadderCanvasRenderer {
             ? COLORS.askGhostText
             : COLORS.askText;
         ctx.fillText(formatSize(askSize, assetClass), l.askSizeX + 6, textY);
-      }
-
-      // Ask Delta (Pulling / Stacking)
-      if (l.askDeltaW > 0 && askDelta !== 0) {
-        ctx.font = smallMono;
-        ctx.textAlign = 'left';
-        ctx.fillStyle = askDelta > 0 ? COLORS.deltaPos : COLORS.deltaNeg;
-        const absD = Math.abs(askDelta);
-        const dStr =
-          absD >= 1000 && assetClass !== 'crypto'
-            ? `${(absD / 1000).toFixed(1)}K`
-            : formatSize(absD, assetClass);
-        ctx.fillText(`${askDelta > 0 ? '+' : '-'}${dStr}`, l.askDeltaX + 4, textY);
       }
 
       // VAP Histogram + LTQ callout
@@ -628,13 +582,11 @@ export class LadderCanvasRenderer {
     ctx.strokeStyle = COLORS.colDivider;
     ctx.lineWidth = 1;
     const dividers = [
-      l.bidDeltaX,
       l.bidSizeX,
       l.bidTradeX,
       l.priceX,
       l.askTradeX,
       l.askSizeX,
-      l.askDeltaX,
       l.vapX,
     ];
     ctx.beginPath();

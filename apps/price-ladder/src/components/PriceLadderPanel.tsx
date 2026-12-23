@@ -53,7 +53,6 @@ interface PriceLadderPanelProps {
 const DEFAULT_SHOW_TAPE = true;
 
 const DEFAULT_DISPLAY: LadderDisplayConfig = {
-  showDeltaCols: false,
   showTradeCols: true,
   showVapCol: true,
   showDepthBars: true,
@@ -835,14 +834,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         <div className="control-group">
           <button
             type="button"
-            className={`btn btn-xs ${display.showDeltaCols ? 'btn-toggle-on' : ''}`}
-            onClick={() => setDisplay((d) => ({ ...d, showDeltaCols: !d.showDeltaCols }))}
-            title="Toggle Pulling/Stacking Delta columns"
-          >
-            Δ
-          </button>
-          <button
-            type="button"
             className={`btn btn-xs ${display.showTradeCols ? 'btn-toggle-on' : ''}`}
             onClick={() => setDisplay((d) => ({ ...d, showTradeCols: !d.showTradeCols }))}
             title="Toggle Inside Trade Print columns"
@@ -876,17 +867,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           <button
             type="button"
             className="btn btn-ghost btn-xs"
-            onClick={() => feedHub.resetDeltas(ladderId)}
-            title="Clear pulling/stacking deltas"
-          >
-            Clr Δ
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs"
             onClick={() => {
               feedHub.resetSession(ladderId);
-              feedHub.resetDeltas(ladderId);
               setDisplay({ ...DEFAULT_DISPLAY });
               setShowTape(DEFAULT_SHOW_TAPE);
             }}

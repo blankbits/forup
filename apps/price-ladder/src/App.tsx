@@ -44,14 +44,11 @@ function loadSavedLayout(): LadderSlot[] | null {
   }
 }
 
-const DEFAULT_SIM_LADDERS: LadderSlot[] = [
-  { id: 'ladder-1', spec: INSTRUMENT_CATALOG[0] }, // ESH7 (Futures)
-  { id: 'ladder-2', spec: INSTRUMENT_CATALOG[5] }, // NVDA (Equities)
-];
-
-const DEFAULT_LIVE_LADDERS: LadderSlot[] = [
-  { id: 'ladder-1', spec: INSTRUMENT_CATALOG.find((c) => c.symbol === 'SPY') ?? INSTRUMENT_CATALOG[6] },
-  { id: 'ladder-2', spec: INSTRUMENT_CATALOG.find((c) => c.symbol === 'NVDA') ?? INSTRUMENT_CATALOG[5] },
+const DEFAULT_LADDERS: LadderSlot[] = [
+  {
+    id: 'ladder-1',
+    spec: INSTRUMENT_CATALOG.find((c) => c.symbol === 'SPY') ?? INSTRUMENT_CATALOG[6],
+  },
 ];
 
 const INITIAL_CONFIG: MassiveConnectionConfig = {
@@ -66,10 +63,10 @@ const INITIAL_CONFIG: MassiveConnectionConfig = {
 export const App: React.FC = () => {
   const savedInitialRef = useRef<LadderSlot[] | null>(loadSavedLayout());
   const [ladders, setLadders] = useState<LadderSlot[]>(
-    savedInitialRef.current ?? DEFAULT_SIM_LADDERS
+    savedInitialRef.current ?? DEFAULT_LADDERS
   );
   const [focusedId, setFocusedId] = useState<string>(
-    (savedInitialRef.current ?? DEFAULT_SIM_LADDERS)[0]?.id ?? ''
+    (savedInitialRef.current ?? DEFAULT_LADDERS)[0]?.id ?? ''
   );
   const [config, setConfig] = useState<MassiveConnectionConfig>(INITIAL_CONFIG);
   const [showConnModal, setShowConnModal] = useState(false);
@@ -98,7 +95,7 @@ export const App: React.FC = () => {
   });
 
   const nextIdRef = useRef(
-    (savedInitialRef.current?.length ?? DEFAULT_SIM_LADDERS.length) + 1
+    (savedInitialRef.current?.length ?? DEFAULT_LADDERS.length) + 1
   );
 
   // Persist user's ladder layout (symbol + assetClass) across reloads
@@ -128,11 +125,6 @@ export const App: React.FC = () => {
           };
           setConfig(liveConfig);
           feedHub.setConfig(liveConfig);
-          if (!savedInitialRef.current) {
-            setLadders(DEFAULT_LIVE_LADDERS);
-            setFocusedId(DEFAULT_LIVE_LADDERS[0].id);
-            nextIdRef.current = DEFAULT_LIVE_LADDERS.length + 1;
-          }
         }
       })
       .catch(() => {

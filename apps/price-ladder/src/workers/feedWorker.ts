@@ -60,10 +60,6 @@ export type WorkerInboundMessage =
       ladderId: string;
     }
   | {
-      type: 'reset-deltas';
-      ladderId: string;
-    }
-  | {
       type: 'apply-bootstrap';
       ladderId: string;
       payload: BootstrapPayload;
@@ -764,14 +760,6 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const vp = ladders.get(msg.ladderId);
       if (!vp) return;
       vp.engine.resetSession();
-      vp.dirty = true;
-      break;
-    }
-
-    case 'reset-deltas': {
-      const vp = ladders.get(msg.ladderId);
-      if (!vp) return;
-      vp.engine.resetDeltas();
       vp.dirty = true;
       break;
     }
