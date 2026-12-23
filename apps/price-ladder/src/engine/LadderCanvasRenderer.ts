@@ -481,7 +481,7 @@ export class LadderCanvasRenderer {
         ctx.strokeRect(l.priceX + 1.5, y + 1.5, l.priceW - 3, rowH - 3);
       }
 
-      // Marker column badges (H / L / V / O)
+      // Marker column badges (H / L / VW / O)
       ctx.textAlign = 'center';
       ctx.font = `700 9px "JetBrains Mono", monospace`;
       if (isHigh) {
@@ -492,7 +492,7 @@ export class LadderCanvasRenderer {
         ctx.fillText('L', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
       } else if (isVwap) {
         ctx.fillStyle = COLORS.markerVwap;
-        ctx.fillText('V', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
+        ctx.fillText('VW', l.markerX + l.markerW / 2, textY, Math.max(10, l.markerW - 2));
       } else if (isOpen) {
         ctx.fillStyle = COLORS.markerOpen;
         ctx.fillText('O', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));

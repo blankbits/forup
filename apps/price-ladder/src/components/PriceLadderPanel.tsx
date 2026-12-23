@@ -745,14 +745,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               </span>
             </div>
             <div className="mini-stat" title="Session VWAP">
-              <span className="mini-stat-label marker-label-vwap">V</span>
+              <span className="mini-stat-label marker-label-vwap">VWAP</span>
               <span className="mini-stat-val">
                 {vwapPrice > 0 ? formatPrice(vwapPrice, spec.decimals, spec.priceFormat) : '—'}
               </span>
             </div>
-          </div>
-
-          <div className="mini-stats">
             <div className="mini-stat">
               <span className="mini-stat-label">VOL</span>
               <span className="mini-stat-val">{formatCompactNumber(hud?.totalVolume ?? 0)}</span>
