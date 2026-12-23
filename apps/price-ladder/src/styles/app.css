@@ -537,60 +537,28 @@ select {
 /* Quote & Stats Ribbon */
 .stats-ribbon {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 3px;
 }
 
-.last-price-block {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px;
-  min-width: 0;
-  max-width: 100%;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  padding: 1px 4px;
-  margin-left: -4px;
-  border-radius: 4px;
-  border: none;
-  background: transparent;
-  transition: background 100ms;
-}
-
-.last-price-block:hover {
-  background: rgba(56, 189, 248, 0.12);
-}
-
-.last-price-val {
-  font-size: 15px;
+.marker-label-open {
+  color: #94a3b8;
   font-weight: 700;
-  letter-spacing: -0.02em;
-  color: #ffffff;
 }
 
-.last-price-val.up {
-  color: #34d399;
+.marker-label-high {
+  color: #38bdf8;
+  font-weight: 700;
 }
 
-.last-price-val.down {
-  color: #f87171;
+.marker-label-low {
+  color: #fb923c;
+  font-weight: 700;
 }
 
-.change-val {
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.change-val.up {
-  color: #34d399;
-}
-
-.change-val.down {
-  color: #f87171;
+.marker-label-vwap {
+  color: #fbbf24;
+  font-weight: 700;
 }
 
 .mini-stats {
@@ -1140,10 +1108,6 @@ select {
   .add-symbol-select,
   .add-symbol-input {
     min-height: 30px;
-  }
-
-  .last-price-block {
-    padding: 4px 6px;
   }
 
   .mobile-tab-pill {

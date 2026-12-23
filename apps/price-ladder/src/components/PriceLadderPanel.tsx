@@ -599,14 +599,10 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     onChangeSpec(nextSpec);
   };
 
-  const lastPrice = hud?.lastPrice ?? 0;
   const openPrice = hud?.openPrice ?? 0;
-  const netChange = lastPrice > 0 && openPrice > 0 ? lastPrice - openPrice : 0;
-  const pctChange = openPrice > 0 ? (netChange / openPrice) * 100 : 0;
-  const spreadTicks =
-    hud && hud.bestBidTick >= 0 && hud.bestAskTick >= 0
-      ? hud.bestAskTick - hud.bestBidTick
-      : 0;
+  const highPrice = hud?.highPrice ?? 0;
+  const lowPrice = hud?.lowPrice ?? 0;
+  const vwapPrice = hud?.vwap ?? 0;
 
   const bidVenue = hud ? getExchangeLabel(hud.bestBidExchange, spec.assetClass) : '';
   const askVenue = hud ? getExchangeLabel(hud.bestAskExchange, spec.assetClass) : '';
@@ -727,46 +723,39 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           </div>
         )}
 
-        {/* Live Market Metrics (click Last Price to recenter) */}
+        {/* Session Markers (consistent with M column) & Summary Stats */}
         <div className="stats-ribbon">
-          <button
-            type="button"
-            className="last-price-block"
-            onClick={recenterNow}
-            title="Click to recenter ladder on midpoint"
-          >
-            <span
-              className={`last-price-val ${
-                hud?.lastSide === 1 ? 'up' : hud?.lastSide === -1 ? 'down' : ''
-              }`}
-            >
-              {lastPrice > 0 ? formatPrice(lastPrice, spec.decimals, spec.priceFormat) : '—'}
-            </span>
-            {openPrice > 0 && (
-              <span className={`change-val ${netChange >= 0 ? 'up' : 'down'}`}>
-                {netChange >= 0 ? '+' : ''}
-                {netChange.toFixed(Math.min(4, spec.decimals))} ({pctChange >= 0 ? '+' : ''}
-                {pctChange.toFixed(2)}%)
+          <div className="mini-stats session-markers-row">
+            <div className="mini-stat" title="Session Open">
+              <span className="mini-stat-label marker-label-open">O</span>
+              <span className="mini-stat-val">
+                {openPrice > 0 ? formatPrice(openPrice, spec.decimals, spec.priceFormat) : '—'}
               </span>
-            )}
-          </button>
+            </div>
+            <div className="mini-stat" title="Session High">
+              <span className="mini-stat-label marker-label-high">H</span>
+              <span className="mini-stat-val">
+                {highPrice > 0 ? formatPrice(highPrice, spec.decimals, spec.priceFormat) : '—'}
+              </span>
+            </div>
+            <div className="mini-stat" title="Session Low">
+              <span className="mini-stat-label marker-label-low">L</span>
+              <span className="mini-stat-val">
+                {lowPrice > 0 ? formatPrice(lowPrice, spec.decimals, spec.priceFormat) : '—'}
+              </span>
+            </div>
+            <div className="mini-stat" title="Session VWAP">
+              <span className="mini-stat-label marker-label-vwap">V</span>
+              <span className="mini-stat-val">
+                {vwapPrice > 0 ? formatPrice(vwapPrice, spec.decimals, spec.priceFormat) : '—'}
+              </span>
+            </div>
+          </div>
 
           <div className="mini-stats">
             <div className="mini-stat">
-              <span className="mini-stat-label">SPRD</span>
-              <span className="mini-stat-val">{spreadTicks}t</span>
-            </div>
-            <div className="mini-stat">
               <span className="mini-stat-label">VOL</span>
               <span className="mini-stat-val">{formatCompactNumber(hud?.totalVolume ?? 0)}</span>
-            </div>
-            <div className="mini-stat">
-              <span className="mini-stat-label">VWAP</span>
-              <span className="mini-stat-val" style={{ color: '#fbbf24' }}>
-                {hud && hud.vwap > 0
-                  ? formatPrice(hud.vwap, spec.decimals, spec.priceFormat)
-                  : '—'}
-              </span>
             </div>
             {(bidVenue || askVenue) && (
               <div className="mini-stat">

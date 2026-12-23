@@ -33,7 +33,7 @@ const COLUMN_DEFS = [
     badge: 'M',
     title: 'Markers Column & Navigation',
     description:
-      'H = Session High, L = Session Low, V = Session VWAP, O = Session Open. Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, tap the Last Price, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
+      'H = Session High, L = Session Low, V = Session VWAP, O = Session Open. Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
   },
 ];
 
