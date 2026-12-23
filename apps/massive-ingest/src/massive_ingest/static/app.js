@@ -37,7 +37,6 @@ const els = {
   btnHelp: document.getElementById('btn-help'),
   // Ingested browser
   storageTree: document.getElementById('storage-tree'),
-  btnTreeRoot: document.getElementById('btn-tree-root'),
   ingestedBreadcrumb: document.getElementById('ingested-breadcrumb'),
   ingestedErrorBanner: document.getElementById('ingested-error-banner'),
   ingestedTbody: document.getElementById('ingested-tbody'),
@@ -1105,11 +1104,6 @@ function wireEvents() {
       state.expandedFolders.add(p);
     }
     state.ingestedPrefix = p === 'silver/' ? '' : p;
-    refreshIngested(false);
-  });
-
-  els.btnTreeRoot.addEventListener('click', () => {
-    state.ingestedPrefix = '';
     refreshIngested(false);
   });
 

@@ -296,6 +296,7 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     assert b"universe-chips" not in body
     assert b"run-symbols" not in body
     assert b"ingested-symbol-input" not in body
+    assert b"btn-tree-root" not in body
     assert b"btn-clear-history" in body
     assert b'data-view="ingested"' in body
     assert b"ingested-view" in body
