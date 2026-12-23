@@ -219,7 +219,9 @@ class IngestionPipeline:
             shard_count=shard_count,
         )
 
-        pending_items: list[_WorkItem] = []
+        discovered_items: list[
+            tuple[DatasetSpec, RemoteFlatFile, DatasetManifest, dict[str, int]]
+        ] = []
 
         for dataset_name in target_datasets:
             spec = get_dataset_spec(dataset_name)
@@ -235,62 +237,67 @@ class IngestionPipeline:
             remote_files = self._source.list_files(spec.prefix, start_date, end_date)
             if explicit_dates is not None:
                 remote_files = [rf for rf in remote_files if rf.trading_date in explicit_dates]
-            summary.discovered += len(remote_files)
-
             for remote in remote_files:
-                silver_rel = silver_relative_path(spec.prefix, remote.trading_date)
-                should_ingest, reason = manifest.check_existing(
-                    trading_date=remote.trading_date,
-                    source_etag=remote.etag,
-                    schema_version=spec.schema_version,
-                    silver_rel_path=silver_rel,
-                    silver_sizes=silver_sizes,
-                    force=force,
+                discovered_items.append((spec, remote, manifest, silver_sizes))
+
+        # Shard on the immutable discovered set so staggered task starts never skip
+        # or duplicate files when an earlier shard commits receipts before a later shard boots.
+        discovered_items.sort(key=lambda entry: (entry[1].trading_date, entry[0].prefix))
+        summary.discovered = len(discovered_items)
+
+        shard_items: list[_WorkItem] = []
+        for idx, (spec, remote, manifest, silver_sizes) in enumerate(discovered_items):
+            silver_rel = silver_relative_path(spec.prefix, remote.trading_date)
+            should_ingest, reason = manifest.check_existing(
+                trading_date=remote.trading_date,
+                source_etag=remote.etag,
+                schema_version=spec.schema_version,
+                silver_rel_path=silver_rel,
+                silver_sizes=silver_sizes,
+                force=force,
+            )
+            if not should_ingest:
+                logger.debug(
+                    "Skipping verified file | dataset=%s date=%s reason=%s",
+                    spec.prefix,
+                    remote.trading_date,
+                    reason,
                 )
-                if not should_ingest:
-                    logger.debug(
-                        "Skipping verified file | dataset=%s date=%s reason=%s",
-                        spec.prefix,
-                        remote.trading_date,
-                        reason,
-                    )
-                    summary.skipped += 1
-                    continue
+                summary.skipped += 1
+                continue
 
-                if not dry_run:
-                    if reason in {"empty_silver", "corrupt_parquet", "size_mismatch"}:
-                        if self._storage.delete_file(silver_rel):
-                            logger.warning(
-                                "Removed corrupt/partial Silver file before re-ingest | "
-                                "path=%s reason=%s",
-                                silver_rel,
-                                reason,
-                            )
-                    elif reason == "new" and silver_rel in silver_sizes:
-                        ok, v_reason = self._storage.verify_parquet_file(silver_rel)
-                        if not ok and self._storage.delete_file(silver_rel):
-                            logger.warning(
-                                "Removed corrupt unreceipted Silver file before re-ingest | "
-                                "path=%s reason=%s",
-                                silver_rel,
-                                v_reason,
-                            )
+            summary.pending_total += 1
+            if idx % shard_count != shard_index:
+                continue
 
-                pending_items.append(
-                    _WorkItem(
-                        spec=spec,
-                        remote=remote,
-                        reason=reason,
-                        manifest=manifest,
-                    )
+            if not dry_run:
+                if reason in {"empty_silver", "corrupt_parquet", "size_mismatch"}:
+                    if self._storage.delete_file(silver_rel):
+                        logger.warning(
+                            "Removed corrupt/partial Silver file before re-ingest | "
+                            "path=%s reason=%s",
+                            silver_rel,
+                            reason,
+                        )
+                elif reason == "new" and silver_rel in silver_sizes:
+                    ok, v_reason = self._storage.verify_parquet_file(silver_rel)
+                    if not ok and self._storage.delete_file(silver_rel):
+                        logger.warning(
+                            "Removed corrupt unreceipted Silver file before re-ingest | "
+                            "path=%s reason=%s",
+                            silver_rel,
+                            v_reason,
+                        )
+
+            shard_items.append(
+                _WorkItem(
+                    spec=spec,
+                    remote=remote,
+                    reason=reason,
+                    manifest=manifest,
                 )
+            )
 
-        # Deterministic ordering ensures every parallel shard agrees on item indices.
-        pending_items.sort(key=lambda item: (item.remote.trading_date, item.spec.prefix))
-        summary.pending_total = len(pending_items)
-        shard_items = [
-            item for idx, item in enumerate(pending_items) if idx % shard_count == shard_index
-        ]
         summary.shard_planned = len(shard_items)
 
         logger.info(

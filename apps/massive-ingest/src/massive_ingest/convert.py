@@ -34,7 +34,7 @@ import duckdb
 from massive_ingest.config import ParquetConfig
 from massive_ingest.datasets import (
     NBBO_1S_OUTPUT_COLUMNS,
-    NBBO_VALID_QUOTE_CONDITIONS,
+    NBBO_EXCLUDED_QUOTE_CONDITIONS,
     DatasetSpec,
 )
 from massive_ingest.massive_s3 import DuckDBS3Credentials
@@ -93,15 +93,17 @@ def _build_nbbo_1s_select_sql(
 
     cond_filter = ""
     if "conditions" in header_set:
-        valid_codes_sql = ", ".join(_quote_sql_str(code) for code in NBBO_VALID_QUOTE_CONDITIONS)
+        excluded_codes_sql = ", ".join(
+            _quote_sql_str(code) for code in NBBO_EXCLUDED_QUOTE_CONDITIONS
+        )
         cond_filter = f"""
               AND (
                   src."conditions" IS NULL
                   OR trim(src."conditions") = ''
-                  OR list_bool_and(
+                  OR NOT list_bool_or(
                       list_transform(
                           string_split(trim(src."conditions"), ','),
-                          lambda c: trim(c, ' []') IN ({valid_codes_sql})
+                          lambda c: trim(c, ' []') IN ({excluded_codes_sql})
                       )
                   )
               )"""

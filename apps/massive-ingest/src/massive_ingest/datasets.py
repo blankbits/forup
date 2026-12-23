@@ -17,21 +17,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-# Massive/Polygon SIP quote condition codes eligible for continuous NBBO snapshots:
-# Regular (0), RegularTwoSidedOpen (1), Resume (16), FastTrading (17),
-# SubPennyTrading (33), SIPGenerated (82), Locked_Market (85),
-# Depth_On_Offer_Side (86), Depth_On_Bid_Side (87), Depth_On_Bid_And_Offer (88).
-NBBO_VALID_QUOTE_CONDITIONS: tuple[str, ...] = (
-    "0",
-    "1",
-    "16",
-    "17",
-    "33",
-    "82",
-    "85",
-    "86",
-    "87",
-    "88",
+# Massive/Polygon SIP quote condition codes excluded from continuous NBBO snapshots.
+# Uses a blacklist (rather than whitelist) because CTA Tape 1/2 regular quotes carry
+# auxiliary tags such as "1,81" (2025) and "1,94" (2026 CQSGenerated).
+NBBO_EXCLUDED_QUOTE_CONDITIONS: tuple[str, ...] = (
+    "-1",  # Invalid
+    "3", "4", "5", "6", "7", "8", "9", "71",  # Slow*
+    "10", "11", "12",  # Manual*
+    "14", "15", "19",  # Closing / Closed / MarketMakerQuotesClosed
+    "18",  # TradingRangeIndication
+    "20",  # NonFirm
+    "21", "22", "23", "25", "26", "27", "28", "29", "30", "31", "32",
+    "35", "36", "37", "38", "39", "43",  # LULD / MWCB / Pause
+    "80",  # Cancel
+    "84",  # Crossed_Market
+    "89", "90", "91", "92",  # Pre_Opening_Indication / Syndicate / Penalty
 )
 
 NBBO_1S_OUTPUT_COLUMNS: tuple[str, ...] = (
@@ -144,7 +144,7 @@ DATASET_REGISTRY: dict[str, DatasetSpec] = {
         name="us_stocks_sip/quotes_v1",
         sort_columns=("ticker", "bucket_end_ts"),
         column_types=STOCK_QUOTES_COLUMNS,
-        schema_version=2,
+        schema_version=3,
         sampling_mode="nbbo_1s",
     ),
     "us_stocks_sip/minute_aggs_v1": DatasetSpec(

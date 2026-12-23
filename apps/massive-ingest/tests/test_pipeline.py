@@ -585,3 +585,40 @@ def test_cancel_deleted_run_rollback_and_corrupt_silver_cleanup(tmp_path: Path) 
     assert res_final.ingested == 1
     ok, _reason = storage.verify_parquet_file(silver_rel)
     assert ok is True
+
+
+def test_staggered_shards_never_skip_or_duplicate_work(tmp_path: Path) -> None:
+    day_ds = "us_stocks_sip/day_aggs_v1"
+    min_ds = "us_stocks_sip/minute_aggs_v1"
+    d1 = dt.date(2025, 1, 2)
+    d2 = dt.date(2025, 1, 3)
+
+    csv_body = (
+        "ticker,volume,open,close,high,low,window_start,transactions\n"
+        "AAPL,1000,250.0,251.0,252.0,249.0,1735828200000000000,50\n"
+    )
+    source = FakeMassiveSource()
+    for ds in (day_ds, min_ds):
+        for d in (d1, d2):
+            source.put_csv(ds, d, csv_body, etag=f"{ds}-{d}-v1")
+
+    storage = LocalStorage(tmp_path / "lake")
+    cfg = PipelineConfig(
+        storage=StorageConfig(root_uri=storage.root_uri, keep_bronze=False),
+        sync=SyncConfig(datasets=[day_ds, min_ds], workers=1),
+        parquet=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+    )
+    pipeline = IngestionPipeline(cfg, source, storage)
+
+    # Simulate worst-case staggered boot: shard 0 finishes completely before shard 1 starts.
+    s0 = pipeline.sync_range(d1, d2, shard_index=0, shard_count=2)
+    s1 = pipeline.sync_range(d1, d2, shard_index=1, shard_count=2)
+
+    assert s0.ingested == 2
+    assert s1.ingested == 2
+    assert s0.failed == 0
+    assert s1.failed == 0
+    for ds in (day_ds, min_ds):
+        for d in (d1, d2):
+            assert storage.exists(silver_relative_path(ds, d))
+

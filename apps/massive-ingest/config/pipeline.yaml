@@ -36,7 +36,7 @@ sync:
   # How to read Massive S3 files: "auto" (stream files > stream_threshold_bytes via DuckDB httpfs
   # with automatic fallback to multipart download), "download", or "stream".
   s3_read_mode: "auto"
-  stream_threshold_bytes: 4294967296
+  stream_threshold_bytes: 12884901888
 
 parquet:
   # Parquet V2 enables DELTA_BINARY_PACKED for ns timestamps/sequences and BYTE_STREAM_SPLIT.

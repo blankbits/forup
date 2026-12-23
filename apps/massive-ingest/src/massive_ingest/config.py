@@ -9,7 +9,7 @@ from typing import Any
 
 import yaml
 
-DEFAULT_STREAM_THRESHOLD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
+DEFAULT_STREAM_THRESHOLD_BYTES = 12 * 1024 * 1024 * 1024  # 12 GiB
 DEFAULT_SORT_MAX_SOURCE_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB
 VALID_S3_READ_MODES = frozenset({"auto", "download", "stream"})
 VALID_PARQUET_VERSIONS = frozenset({"V1", "V2"})
