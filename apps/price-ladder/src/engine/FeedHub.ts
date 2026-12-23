@@ -2,7 +2,7 @@ import type {
   AssetClass,
   ConnectionState,
   InstrumentSpec,
-  MassiveConnectionConfig,
+  FeedConnectionConfig,
   PackedLadderFrame,
 } from '../types/market';
 import type {
@@ -117,7 +117,7 @@ class FeedHub {
     this.post({ type: 'apply-bootstrap', ladderId, payload });
   }
 
-  setConfig(config: MassiveConnectionConfig): void {
+  setConfig(config: FeedConnectionConfig): void {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     this.post({ type: 'set-config', config, origin });
   }

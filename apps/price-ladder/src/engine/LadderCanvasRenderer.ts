@@ -14,7 +14,7 @@ import {
   type LadderDisplayConfig,
   type PackedLadderFrame,
 } from '../types/market';
-import { formatSize, PriceLabelCache } from './priceUtils';
+import { formatPrice, formatSize, PriceLabelCache } from './priceUtils';
 
 export interface ColumnLayout {
   markerX: number;
@@ -106,6 +106,8 @@ export class LadderCanvasRenderer {
   private width = 0;
   private height = 0;
   private dpr = 1;
+  private samplePriceChars = 6;
+  private measuredPriceW = 68;
   private layout: ColumnLayout;
 
   private latestFrame: PackedLadderFrame | null = null;
@@ -132,12 +134,32 @@ export class LadderCanvasRenderer {
     this.ctx = context;
     this.display = { ...display };
     this.priceCache = new PriceLabelCache(spec.tickSize, spec.decimals, spec.priceFormat);
+    this.measurePriceSample(formatPrice(spec.referencePrice, spec.decimals, spec.priceFormat));
     this.layout = this.computeLayout(400);
     this.startLoop();
   }
 
+  private measurePriceSample(label: string): boolean {
+    const len = label.length;
+    const fontSize = Math.max(10, Math.min(13, this.display.rowHeight - 8));
+    this.ctx.font = `700 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+    const measured = Math.max(52, this.ctx.measureText(label).width);
+    if (len !== this.samplePriceChars || Math.abs(measured - this.measuredPriceW) > 2) {
+      this.samplePriceChars = len;
+      this.measuredPriceW = measured;
+      return true;
+    }
+    return false;
+  }
+
   setSpec(spec: InstrumentSpec): void {
     this.priceCache.configure(spec.tickSize, spec.decimals, spec.priceFormat);
+    this.samplePriceChars = 0;
+    this.measuredPriceW = 52;
+    this.measurePriceSample(formatPrice(spec.referencePrice, spec.decimals, spec.priceFormat));
+    if (this.width > 0) {
+      this.layout = this.computeLayout(this.width);
+    }
     this.dirty = true;
   }
 
@@ -204,12 +226,19 @@ export class LadderCanvasRenderer {
 
   private computeLayout(totalW: number): ColumnLayout {
     const headerHeight = 24;
-    const markerW = 24;
-    const tradeW = this.display.showTradeCols ? Math.max(40, Math.round(totalW * 0.095)) : 0;
-    const priceW = Math.max(76, Math.min(104, Math.round(totalW * 0.2)));
-    const vapW = this.display.showVapCol ? Math.max(66, Math.round(totalW * 0.19)) : 0;
+    const markerW = totalW < 380 ? 18 : 22;
+    const priceW = Math.max(
+      66,
+      Math.min(Math.round(totalW * 0.34), Math.ceil(this.measuredPriceW) + 14)
+    );
+    const tradeW = this.display.showTradeCols
+      ? Math.max(34, Math.min(54, Math.round(totalW * 0.105)))
+      : 0;
+    const vapW = this.display.showVapCol
+      ? Math.max(58, Math.min(92, Math.round(totalW * 0.18)))
+      : 0;
 
-    const remaining = Math.max(90, totalW - markerW - tradeW * 2 - priceW - vapW);
+    const remaining = Math.max(84, totalW - markerW - tradeW * 2 - priceW - vapW);
     const bidSizeW = Math.floor(remaining / 2);
     const askSizeW = remaining - bidSizeW;
 
@@ -272,7 +301,6 @@ export class LadderCanvasRenderer {
     const ctx = this.ctx;
     const w = this.width;
     const h = this.height;
-    const l = this.layout;
     const rowH = this.display.rowHeight;
     const fontSize = Math.max(10, Math.min(13, rowH - 8));
 
@@ -283,6 +311,20 @@ export class LadderCanvasRenderer {
     ctx.fillStyle = COLORS.bg;
     ctx.fillRect(0, 0, w, h);
 
+    const frame = this.latestFrame;
+    let l = this.layout;
+    if (frame && frame.header.rowCount > 0) {
+      const sampleTop = this.priceCache.get(frame.rows[0]);
+      const sampleBot = this.priceCache.get(frame.rows[(frame.header.rowCount - 1) * ROW_STRIDE]);
+      const longest = sampleTop.length >= sampleBot.length ? sampleTop : sampleBot;
+      if (longest.length > this.samplePriceChars) {
+        if (this.measurePriceSample(longest)) {
+          this.layout = this.computeLayout(this.width);
+          l = this.layout;
+        }
+      }
+    }
+
     // 2. Column Headers (TT MD Trader style)
     ctx.fillStyle = COLORS.headerBg;
     ctx.fillRect(0, 0, w, l.headerHeight);
@@ -292,13 +334,19 @@ export class LadderCanvasRenderer {
 
     const hdrY = l.headerHeight * 0.5 + 0.5;
     ctx.textAlign = 'center';
-    ctx.fillText('M', l.markerX + l.markerW / 2, hdrY);
-    ctx.fillText('BIDS', l.bidSizeX + l.bidSizeW / 2, hdrY);
-    if (l.bidTradeW > 0) ctx.fillText('TRD B', l.bidTradeX + l.bidTradeW / 2, hdrY);
-    ctx.fillText('PRICE', l.priceX + l.priceW / 2, hdrY);
-    if (l.askTradeW > 0) ctx.fillText('TRD A', l.askTradeX + l.askTradeW / 2, hdrY);
-    ctx.fillText('ASKS', l.askSizeX + l.askSizeW / 2, hdrY);
-    if (l.vapW > 0) ctx.fillText('VAP / LTQ', l.vapX + l.vapW / 2, hdrY);
+    ctx.fillText('M', l.markerX + l.markerW / 2, hdrY, Math.max(8, l.markerW - 2));
+    ctx.fillText('BIDS', l.bidSizeX + l.bidSizeW / 2, hdrY, Math.max(12, l.bidSizeW - 4));
+    if (l.bidTradeW > 0) {
+      ctx.fillText('TRD B', l.bidTradeX + l.bidTradeW / 2, hdrY, Math.max(12, l.bidTradeW - 4));
+    }
+    ctx.fillText('PRICE', l.priceX + l.priceW / 2, hdrY, Math.max(16, l.priceW - 4));
+    if (l.askTradeW > 0) {
+      ctx.fillText('TRD A', l.askTradeX + l.askTradeW / 2, hdrY, Math.max(12, l.askTradeW - 4));
+    }
+    ctx.fillText('ASKS', l.askSizeX + l.askSizeW / 2, hdrY, Math.max(12, l.askSizeW - 4));
+    if (l.vapW > 0) {
+      ctx.fillText('VAP / LTQ', l.vapX + l.vapW / 2, hdrY, Math.max(16, l.vapW - 4));
+    }
 
     // Header bottom rule
     ctx.strokeStyle = COLORS.headerBorder;
@@ -308,12 +356,11 @@ export class LadderCanvasRenderer {
     ctx.lineTo(w, l.headerHeight - 0.5);
     ctx.stroke();
 
-    const frame = this.latestFrame;
     if (!frame) {
       ctx.fillStyle = '#64748b';
       ctx.font = `500 12px "JetBrains Mono", monospace`;
       ctx.textAlign = 'center';
-      ctx.fillText('Waiting for market data stream…', w / 2, h / 2);
+      ctx.fillText('Waiting for market data stream…', w / 2, h / 2, Math.max(80, w - 24));
       ctx.restore();
       return;
     }
@@ -439,16 +486,16 @@ export class LadderCanvasRenderer {
       ctx.font = `700 9px "JetBrains Mono", monospace`;
       if (isHigh) {
         ctx.fillStyle = COLORS.markerHigh;
-        ctx.fillText('H', l.markerX + l.markerW / 2, textY);
+        ctx.fillText('H', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
       } else if (isLow) {
         ctx.fillStyle = COLORS.markerLow;
-        ctx.fillText('L', l.markerX + l.markerW / 2, textY);
+        ctx.fillText('L', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
       } else if (isVwap) {
         ctx.fillStyle = COLORS.markerVwap;
-        ctx.fillText('V', l.markerX + l.markerW / 2, textY);
+        ctx.fillText('V', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
       } else if (isOpen) {
         ctx.fillStyle = COLORS.markerOpen;
-        ctx.fillText('O', l.markerX + l.markerW / 2, textY);
+        ctx.fillText('O', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
       }
 
       // Bid Size
@@ -460,7 +507,12 @@ export class LadderCanvasRenderer {
           : isGhostBid
             ? COLORS.bidGhostText
             : COLORS.bidText;
-        ctx.fillText(formatSize(bidSize, assetClass), l.bidSizeX + l.bidSizeW - 6, textY);
+        ctx.fillText(
+          formatSize(bidSize, assetClass),
+          l.bidSizeX + l.bidSizeW - 5,
+          textY,
+          Math.max(12, l.bidSizeW - 8)
+        );
       }
 
       // Recent Bid Trades (hitting the bid)
@@ -468,7 +520,12 @@ export class LadderCanvasRenderer {
         ctx.font = smallMono;
         ctx.textAlign = 'right';
         ctx.fillStyle = COLORS.tradeBidText;
-        ctx.fillText(formatSize(rBidTrd, assetClass), l.bidTradeX + l.bidTradeW - 4, textY);
+        ctx.fillText(
+          formatSize(rBidTrd, assetClass),
+          l.bidTradeX + l.bidTradeW - 4,
+          textY,
+          Math.max(12, l.bidTradeW - 6)
+        );
       }
 
       // Price Label (cached zero-allocation lookup)
@@ -479,14 +536,24 @@ export class LadderCanvasRenderer {
         : inSpread
           ? COLORS.priceSpreadText
           : COLORS.priceText;
-      ctx.fillText(this.priceCache.get(tick), l.priceX + l.priceW / 2, textY);
+      ctx.fillText(
+        this.priceCache.get(tick),
+        l.priceX + l.priceW / 2,
+        textY,
+        Math.max(16, l.priceW - 8)
+      );
 
       // Recent Ask Trades (lifting the ask)
       if (l.askTradeW > 0 && rAskTrd > 0) {
         ctx.font = smallMono;
         ctx.textAlign = 'left';
         ctx.fillStyle = COLORS.tradeAskText;
-        ctx.fillText(formatSize(rAskTrd, assetClass), l.askTradeX + 4, textY);
+        ctx.fillText(
+          formatSize(rAskTrd, assetClass),
+          l.askTradeX + 4,
+          textY,
+          Math.max(12, l.askTradeW - 6)
+        );
       }
 
       // Ask Size
@@ -498,7 +565,12 @@ export class LadderCanvasRenderer {
           : isGhostAsk
             ? COLORS.askGhostText
             : COLORS.askText;
-        ctx.fillText(formatSize(askSize, assetClass), l.askSizeX + 6, textY);
+        ctx.fillText(
+          formatSize(askSize, assetClass),
+          l.askSizeX + 5,
+          textY,
+          Math.max(12, l.askSizeW - 8)
+        );
       }
 
       // VAP Histogram + LTQ callout
@@ -525,19 +597,24 @@ export class LadderCanvasRenderer {
           ctx.font = smallMono;
           ctx.textAlign = 'right';
           ctx.fillStyle = isPoc ? '#fde68a' : COLORS.vapText;
-          ctx.fillText(formatSize(totalVap, assetClass), l.vapX + l.vapW - 5, textY);
+          ctx.fillText(
+            formatSize(totalVap, assetClass),
+            l.vapX + l.vapW - 4,
+            textY,
+            Math.max(12, l.vapW - 8)
+          );
         }
 
         // LTQ pill overlay on last-trade row
         if (isLast && header.lastSize > 0) {
           const ltqText = formatSize(header.lastSize, assetClass);
           ctx.font = `700 10px "JetBrains Mono", monospace`;
-          const pillW = Math.min(l.vapW - 6, Math.max(24, ctx.measureText(ltqText).width + 8));
+          const pillW = Math.min(l.vapW - 6, Math.max(22, ctx.measureText(ltqText).width + 8));
           ctx.fillStyle = header.lastSide >= 0 ? '#065f46' : '#991b1b';
           ctx.fillRect(l.vapX + 2, y + 2, pillW, rowH - 4);
           ctx.fillStyle = '#ffffff';
           ctx.textAlign = 'center';
-          ctx.fillText(ltqText, l.vapX + 2 + pillW / 2, textY);
+          ctx.fillText(ltqText, l.vapX + 2 + pillW / 2, textY, Math.max(10, pillW - 4));
         }
       }
 
@@ -560,8 +637,8 @@ export class LadderCanvasRenderer {
           const distLabel = `${diffTicks > 0 ? '+' : ''}${diffTicks}t`;
           ctx.font = `600 9px "JetBrains Mono", monospace`;
           ctx.fillStyle = '#e2e8f0';
-          ctx.textAlign = 'left';
-          ctx.fillText(distLabel, l.markerX + 2, textY);
+          ctx.textAlign = 'center';
+          ctx.fillText(distLabel, l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
         }
       }
     }

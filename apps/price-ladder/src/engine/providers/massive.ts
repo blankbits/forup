@@ -3,7 +3,7 @@ import type {
   FeedSourceMode,
   NormalizedDepthLevel,
   NormalizedMarketEvent,
-} from '../types/market';
+} from '../../types/market';
 
 export function getMassiveWsUrl(
   assetClass: AssetClass,
@@ -41,6 +41,9 @@ export function buildMassiveSubscribeParams(assetClass: AssetClass, symbols: str
         topics.push(`C.${fxSym}`);
         break;
       }
+      default:
+        topics.push(`Q.${sym}`, `T.${sym}`);
+        break;
     }
   }
   return topics.join(',');

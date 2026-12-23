@@ -110,7 +110,7 @@ select {
 }
 
 .add-symbol-input {
-  width: 118px;
+  width: clamp(104px, 12vw, 156px);
   height: 24px;
   padding: 0 7px;
   background: transparent;
@@ -308,8 +308,10 @@ select {
 
 /* Individual Ladder Card */
 .ladder-panel {
-  flex: 1 0 540px;
-  min-width: 500px;
+  flex: 0 0 420px;
+  width: 420px;
+  min-width: 340px;
+  max-width: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -389,11 +391,15 @@ select {
 }
 
 .ladder-symbol-form {
+  flex: 1 1 auto;
+  min-width: 0;
   max-width: 100%;
 }
 
 .ladder-symbol-input {
-  width: 78px;
+  flex: 1 1 76px;
+  min-width: 54px;
+  width: auto;
 }
 
 .status-pill {
@@ -446,14 +452,17 @@ select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
 .last-price-block {
   display: flex;
   align-items: baseline;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
@@ -470,7 +479,7 @@ select {
 }
 
 .last-price-val {
-  font-size: 17px;
+  font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: #ffffff;
@@ -500,21 +509,25 @@ select {
 .mini-stats {
   display: flex;
   align-items: center;
-  gap: 9px;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  column-gap: 8px;
+  min-width: 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 10.5px;
 }
 
 .mini-stat {
   display: flex;
   align-items: center;
   gap: 3px;
+  min-width: 0;
 }
 
 .mini-stat-label {
   color: var(--text-muted);
-  font-size: 10px;
+  font-size: 9.5px;
 }
 
 .mini-stat-val {
@@ -522,13 +535,20 @@ select {
   font-weight: 600;
 }
 
+.mini-stat-bbo {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Ladder Controls Strip */
 .ladder-controls {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 5px;
-  padding: 5px 8px;
+  gap: 4px;
+  padding: 4px 7px;
   background: #0a0f17;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
@@ -543,6 +563,7 @@ select {
 
 .control-select {
   height: 22px;
+  max-width: 96px;
   padding: 0 5px;
   background: #070b11;
   border: 1px solid var(--border-strong);
@@ -552,11 +573,12 @@ select {
   color: var(--text-primary);
 }
 
-/* Ladder Body + Optional Time & Sales */
+/* Ladder Body + Bottom Time & Sales */
 .ladder-body {
   flex: 1;
   min-height: 0;
   display: flex;
+  flex-direction: column;
   position: relative;
 }
 
@@ -576,11 +598,13 @@ select {
   touch-action: none;
 }
 
-/* Time & Sales Drawer */
+/* Time & Sales Drawer (bottom-docked on desktop & mobile) */
 .tape-panel {
-  width: 138px;
+  width: 100%;
+  height: 148px;
   flex-shrink: 0;
-  border-left: 1px solid var(--border-subtle);
+  border-left: none;
+  border-top: 1px solid var(--border-subtle);
   background: #080c12;
   display: flex;
   flex-direction: column;
@@ -589,15 +613,17 @@ select {
 
 .tape-header {
   height: 24px;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(52px, auto) minmax(42px, auto);
   align-items: center;
-  justify-content: space-between;
-  padding: 0 7px;
+  gap: 8px;
+  padding: 0 8px;
   background: #101620;
   border-bottom: 1px solid #243042;
   font-size: 10px;
   font-weight: 600;
   color: #8ea1bc;
+  font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
@@ -605,15 +631,29 @@ select {
   flex: 1;
   overflow-y: auto;
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 10.5px;
 }
 
 .tape-row {
   display: grid;
-  grid-template-columns: 1fr auto auto;
-  gap: 5px;
-  padding: 2px 6px;
+  grid-template-columns: minmax(0, 1fr) minmax(52px, auto) minmax(42px, auto);
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px;
   border-bottom: 1px solid #121822;
+}
+
+.tape-header > span,
+.tape-row > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tape-col-right {
+  text-align: right;
 }
 
 .tape-row.buy {
@@ -671,6 +711,12 @@ select {
   gap: 8px;
   white-space: nowrap;
   overflow: hidden;
+}
+
+.ladder-footer span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Connection Modal */
@@ -850,6 +896,13 @@ select {
   }
 }
 
+@media (max-width: 960px) {
+  .ladder-panel {
+    flex: 0 0 380px;
+    width: 380px;
+  }
+}
+
 @media (max-width: 768px) {
   .top-bar {
     flex-wrap: wrap;
@@ -904,6 +957,9 @@ select {
 
   .mobile-tab-pill {
     flex-shrink: 0;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
     height: 28px;
     padding: 0 12px;
     border-radius: 999px;
@@ -960,7 +1016,7 @@ select {
 
   .tape-panel {
     width: 100%;
-    height: 122px;
+    height: 120px;
     border-left: none;
     border-top: 1px solid var(--border-subtle);
   }

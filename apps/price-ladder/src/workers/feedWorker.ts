@@ -3,13 +3,13 @@ import {
   buildMassiveSubscribeParams,
   getMassiveWsUrl,
   parseMassivePayload,
-} from '../engine/massiveProtocol';
+} from '../engine/providers/massive';
 import { priceToTick, tickToPrice } from '../engine/priceUtils';
 import type {
   AssetClass,
   ConnectionState,
+  FeedConnectionConfig,
   InstrumentSpec,
-  MassiveConnectionConfig,
   NormalizedDepthLevel,
   NormalizedQuote,
   NormalizedTrade,
@@ -66,7 +66,7 @@ export type WorkerInboundMessage =
     }
   | {
       type: 'set-config';
-      config: MassiveConnectionConfig;
+      config: FeedConnectionConfig;
       origin: string;
     };
 
@@ -113,7 +113,7 @@ interface ClusterSocket {
 const ladders = new Map<string, LadderViewport>();
 const sockets = new Map<AssetClass, ClusterSocket>();
 
-let currentConfig: MassiveConnectionConfig = {
+let currentConfig: FeedConnectionConfig = {
   mode: 'sim-l2',
   route: 'relay',
   apiKey: '',
@@ -491,11 +491,12 @@ function openClusterSocket(assetClass: AssetClass): void {
     const host = appOrigin.replace(/^https?:\/\//, '');
     const feed = currentConfig.mode === 'massive-delayed' ? 'delayed' : 'realtime';
     const params = new URLSearchParams({
+      provider: 'massive',
       assetClass,
       feed,
       exchange: currentConfig.futuresExchange,
     });
-    targetUrl = `${wsProto}://${host}/ws/massive?${params.toString()}`;
+    targetUrl = `${wsProto}://${host}/ws/feed?${params.toString()}`;
   } else {
     targetUrl = getMassiveWsUrl(
       assetClass,
@@ -522,14 +523,14 @@ function openClusterSocket(assetClass: AssetClass): void {
     sock.backoffMs = 1000;
     sock.state = 'authenticating';
     if (currentConfig.mode === 'custom-ws' && !currentConfig.apiKey.trim()) {
-      // Custom WS may not require Massive auth handshake
+      // Custom WS may not require auth handshake
       sock.authenticated = true;
       sock.state = 'connected';
       postStatus(assetClass, 'connected', 'Connected to custom WebSocket');
       syncClusterSubscriptions(assetClass);
       return;
     }
-    postStatus(assetClass, 'authenticating', 'Socket open, waiting for Massive handshake...');
+    postStatus(assetClass, 'authenticating', 'Socket open, authenticating feed...');
     // If routing via server relay with server-side key, send auth frame with key (or empty string to let server inject env key)
     ws.send(JSON.stringify({ action: 'auth', params: currentConfig.apiKey.trim() }));
   };
@@ -557,7 +558,7 @@ function openClusterSocket(assetClass: AssetClass): void {
           syncClusterSubscriptions(assetClass);
         } else if (ev.status === 'auth_failed' || ev.status === 'error') {
           sock.state = 'error';
-          postStatus(assetClass, 'error', ev.message || 'Massive authentication or plan error');
+          postStatus(assetClass, 'error', ev.message || 'Feed authentication or plan error');
         }
         continue;
       }
@@ -628,11 +629,11 @@ function restartFeeds(): void {
         'connected',
         currentConfig.mode === 'sim-l2'
           ? `Simulated L2 Order Book (${currentConfig.simSpeed})`
-          : `Simulated Massive L1 NBBO + Tape (${currentConfig.simSpeed})`
+          : `Simulated L1 NBBO + Tape (${currentConfig.simSpeed})`
       );
     }
   } else {
-    // Live / Delayed Massive WebSocket or Custom WS
+    // Live / Delayed provider WebSocket or Custom WS
     for (const vp of ladders.values()) {
       vp.engine.resetBook();
       vp.engine.resetSession();
@@ -718,7 +719,7 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
             'connected',
             currentConfig.mode === 'sim-l2'
               ? `Simulated L2 Order Book (${currentConfig.simSpeed})`
-              : `Simulated Massive L1 NBBO + Tape (${currentConfig.simSpeed})`
+              : `Simulated L1 NBBO + Tape (${currentConfig.simSpeed})`
           );
         }
       } else {

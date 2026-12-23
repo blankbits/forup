@@ -3,12 +3,16 @@ import { ConnectionModal } from './components/ConnectionModal';
 import { HelpModal } from './components/HelpModal';
 import { PriceLadderPanel } from './components/PriceLadderPanel';
 import { feedHub } from './engine/FeedHub';
-import { inferInstrumentSpec, INSTRUMENT_CATALOG } from './engine/priceUtils';
+import {
+  ASSET_CLASS_OPTIONS,
+  inferInstrumentSpec,
+  INSTRUMENT_CATALOG,
+} from './engine/priceUtils';
 import type {
   AssetClass,
   ConnectionState,
+  FeedConnectionConfig,
   InstrumentSpec,
-  MassiveConnectionConfig,
 } from './types/market';
 
 interface LadderSlot {
@@ -16,7 +20,7 @@ interface LadderSlot {
   spec: InstrumentSpec;
 }
 
-const LAYOUT_STORAGE_KEY = 'massive-ladder-layout-v1';
+const LAYOUT_STORAGE_KEY = 'price-ladder-layout-v1';
 const QUICK_LAUNCH_SYMBOLS = ['SPY', 'NVDA', 'AAPL', 'TSLA', 'QQQ', 'MSFT', 'ESH7', 'NQH7'];
 
 function loadSavedLayout(): LadderSlot[] | null {
@@ -51,7 +55,7 @@ const DEFAULT_LADDERS: LadderSlot[] = [
   },
 ];
 
-const INITIAL_CONFIG: MassiveConnectionConfig = {
+const INITIAL_CONFIG: FeedConnectionConfig = {
   mode: 'sim-l2',
   route: 'relay',
   apiKey: '',
@@ -68,7 +72,7 @@ export const App: React.FC = () => {
   const [focusedId, setFocusedId] = useState<string>(
     (savedInitialRef.current ?? DEFAULT_LADDERS)[0]?.id ?? ''
   );
-  const [config, setConfig] = useState<MassiveConnectionConfig>(INITIAL_CONFIG);
+  const [config, setConfig] = useState<FeedConnectionConfig>(INITIAL_CONFIG);
   const [showConnModal, setShowConnModal] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [serverHasKey, setServerHasKey] = useState(false);
@@ -111,14 +115,14 @@ export const App: React.FC = () => {
     }
   }, [ladders]);
 
-  // Check if server has MASSIVE_API_KEY configured; if so, default straight to live Massive relay
+  // Check if server has a live provider key configured; if so, default straight to live relay
   useEffect(() => {
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (data && data.serverKeyConfigured) {
           setServerHasKey(true);
-          const liveConfig: MassiveConnectionConfig = {
+          const liveConfig: FeedConnectionConfig = {
             ...INITIAL_CONFIG,
             mode: 'massive-realtime',
             route: 'relay',
@@ -141,7 +145,7 @@ export const App: React.FC = () => {
     return unsub;
   }, []);
 
-  const applyConfig = useCallback((next: MassiveConnectionConfig) => {
+  const applyConfig = useCallback((next: FeedConnectionConfig) => {
     setConfig(next);
     feedHub.setConfig(next);
   }, []);
@@ -259,11 +263,11 @@ export const App: React.FC = () => {
               aria-label="New ladder asset class"
             >
               <option value="auto">Auto</option>
-              <option value="stocks">Eq</option>
-              <option value="futures">Fut</option>
-              <option value="options">Opt</option>
-              <option value="crypto">Cry</option>
-              <option value="forex">FX</option>
+              {ASSET_CLASS_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.shortLabel}
+                </option>
+              ))}
             </select>
             <button type="submit" className="btn btn-xs btn-primary">
               + Add Ladder
@@ -338,6 +342,7 @@ export const App: React.FC = () => {
                 type="button"
                 className={`mobile-tab-pill ${slot.id === activeId ? 'active' : ''}`}
                 onClick={() => setFocusedId(slot.id)}
+                title={slot.spec.symbol}
               >
                 {slot.spec.symbol}
               </button>

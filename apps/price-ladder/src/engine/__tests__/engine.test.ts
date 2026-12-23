@@ -4,9 +4,12 @@ import {
   buildMassiveSubscribeParams,
   getMassiveWsUrl,
   parseMassivePayload,
-} from '../massiveProtocol';
+} from '../providers/massive';
 import {
   formatPrice,
+  formatSize,
+  formatTickSize,
+  getExchangeLabel,
   inferInstrumentSpec,
   priceToTick,
   tickToPrice,
@@ -36,17 +39,36 @@ describe('priceUtils cross-asset tick math & formatting', () => {
     expect(formatPrice(110 + 31.5 / 32, 6, 'treasury32_half')).toBe("110'315");
   });
 
-  it('infers asset classes across futures, equities, options, crypto, forex', () => {
+  it('formats tick sizes cleanly without scientific notation', () => {
+    expect(formatTickSize(0.015625)).toBe('1/64');
+    expect(formatTickSize(0.03125)).toBe('1/32');
+    expect(formatTickSize(0.00001)).toBe('0.00001');
+  });
+
+  it('infers asset classes across futures, equities, options, crypto, forex, indices, and bonds', () => {
     expect(inferInstrumentSpec('ESH7').assetClass).toBe('futures');
     expect(inferInstrumentSpec('NQZ6').tickSize).toBe(0.25);
     expect(inferInstrumentSpec('AAPL').assetClass).toBe('stocks');
     expect(inferInstrumentSpec('O:SPY261218C00600000').assetClass).toBe('options');
     expect(inferInstrumentSpec('BTC-USD').assetClass).toBe('crypto');
+    expect(inferInstrumentSpec('SHIB-USD')).toMatchObject({
+      assetClass: 'crypto',
+      decimals: 6,
+    });
     expect(inferInstrumentSpec('EUR-USD').assetClass).toBe('forex');
+    expect(inferInstrumentSpec('I:SPX').assetClass).toBe('indices');
+    expect(inferInstrumentSpec('US10Y').assetClass).toBe('bonds');
+  });
+
+  it('supports string venue labels and formats fractional sizes and billions', () => {
+    expect(getExchangeLabel('binance', 'crypto')).toBe('BINANCE');
+    expect(formatSize(0.25, 'stocks')).toBe('0.25');
+    expect(formatSize(0.0042, 'crypto')).toBe('0.0042');
+    expect(formatSize(1_500_000_000, 'stocks')).toBe('1.5B');
   });
 });
 
-describe('massiveProtocol normalizer', () => {
+describe('massiveProvider adapter normalizer', () => {
   it('builds exact Massive subscription topics per asset class', () => {
     expect(buildMassiveSubscribeParams('stocks', ['AAPL', 'NVDA'])).toBe(
       'Q.AAPL,T.AAPL,Q.NVDA,T.NVDA'

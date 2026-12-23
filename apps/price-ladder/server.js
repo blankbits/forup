@@ -404,10 +404,8 @@ async function handleBootstrap(req, res, url) {
     return;
   }
 
-  const headerKey =
-    typeof req.headers['x-massive-api-key'] === 'string'
-      ? req.headers['x-massive-api-key'].trim()
-      : '';
+  const rawHeaderKey = req.headers['x-feed-api-key'] || req.headers['x-massive-api-key'];
+  const headerKey = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
   const apiKey = headerKey || SERVER_MASSIVE_API_KEY;
   if (!apiKey) {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -415,7 +413,7 @@ async function handleBootstrap(req, res, url) {
       JSON.stringify({
         ok: false,
         status: 401,
-        message: 'No Massive API key configured on server or provided by client.',
+        message: 'No market data API key configured on server or provided by client.',
       })
     );
     return;
@@ -675,6 +673,9 @@ const server = http.createServer((req, res) => {
       JSON.stringify({
         ok: true,
         serverKeyConfigured: Boolean(SERVER_MASSIVE_API_KEY),
+        providers: {
+          massive: Boolean(SERVER_MASSIVE_API_KEY),
+        },
       })
     );
     return;
@@ -692,12 +693,18 @@ const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url || '/', 'http://localhost');
-  if (url.pathname !== '/ws/massive') {
+  if (url.pathname !== '/ws/feed' && url.pathname !== '/ws/massive') {
     socket.destroy();
     return;
   }
 
-  const upstreamUrl = resolveUpstreamUrl(request.url || '/ws/massive');
+  const provider = (url.searchParams.get('provider') || 'massive').toLowerCase();
+  if (provider !== 'massive') {
+    socket.destroy();
+    return;
+  }
+
+  const upstreamUrl = resolveUpstreamUrl(request.url || '/ws/feed');
   if (!upstreamUrl) {
     socket.destroy();
     return;
@@ -707,7 +714,7 @@ server.on('upgrade', (request, socket, head) => {
     /** @type {UpstreamHub | null} */
     let attachedHub = null;
 
-    // Immediately inform browser that the relay socket is open (matches Massive handshake)
+    // Immediately inform browser that the relay socket is open
     clientWs.send(
       JSON.stringify([{ ev: 'status', status: 'connected', message: 'Connected to relay' }])
     );
@@ -730,7 +737,7 @@ server.on('upgrade', (request, socket, head) => {
               {
                 ev: 'status',
                 status: 'auth_failed',
-                message: 'Missing Massive API key',
+                message: 'Missing market data API key',
               },
             ])
           );
@@ -776,5 +783,5 @@ server.on('upgrade', (request, socket, head) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Massive Price Ladder listening at http://localhost:${PORT}`);
+  console.log(`Price Ladder Viewer listening at http://localhost:${PORT}`);
 });

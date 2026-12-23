@@ -1,4 +1,13 @@
-export type AssetClass = 'futures' | 'stocks' | 'options' | 'crypto' | 'forex';
+export type KnownAssetClass =
+  | 'stocks'
+  | 'futures'
+  | 'options'
+  | 'crypto'
+  | 'forex'
+  | 'bonds'
+  | 'indices';
+
+export type AssetClass = KnownAssetClass | (string & {});
 
 export type PriceFormat = 'decimal' | 'treasury32' | 'treasury32_half' | 'treasury32_quarter';
 
@@ -34,7 +43,7 @@ export interface InstrumentSpec {
   avgLevelSize: number;
 }
 
-export interface MassiveConnectionConfig {
+export interface FeedConnectionConfig {
   mode: FeedSourceMode;
   route: ConnectionRoute;
   apiKey: string;

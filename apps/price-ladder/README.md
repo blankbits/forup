@@ -1,19 +1,22 @@
-# Massive Price Ladder
+# Price Ladder Viewer
 
-A standalone, ultra-low-latency browser-based static price ladder inspired by Trading Technologies' **MD Trader®** UX, built to display live market data from **Massive's WebSocket API** uniformly across asset classes (**Futures, Equities, Options, Crypto, and Forex**).
+A standalone, ultra-low-latency, data-provider-agnostic browser-based static price ladder inspired by Trading Technologies' **MD Trader®** UX. Designed to work uniformly across asset classes (**Equities, Futures, Options, Crypto, Forex, Bonds, Indices**, and future custom asset types) and pluggable market data sources (**live provider adapters, custom WebSocket feeds, local L1/L2 simulators, and future historical replay feeds**).
 
 ## Key Capabilities
 
-- **Cross-Asset Static Price Ladder**: Identical workflow across CME/CBOT/NYMEX/COMEX futures (`ESH7`, `NQH7`, `ZNH7` in 32nds, `CLG7`, `GCG7`), US equities (`NVDA`, `SPY`, `AAPL`, `TSLA`), options, crypto (`BTC-USD`), and forex (`EUR-USD`), with up to 4 side-by-side ladders.
+- **Provider-Agnostic Architecture**:
+  - Core order book state, frame packing, and rendering operate strictly on normalized quote/trade/depth events (`src/types/market.ts`).
+  - Provider-specific wire protocol logic lives behind isolated adapters under `src/engine/providers/` (currently `src/engine/providers/massive.ts` for Massive real-time/delayed streams via `/ws/feed?provider=massive`).
+  - Also supports arbitrary custom L1/L2 JSON WebSocket endpoints and built-in L1/L2 simulators.
+- **Cross-Asset Static Price Ladder**:
+  - Identical workflow across equities (`SPY`, `NVDA`, `AAPL`), futures (`ESH7`, `NQH7`, `ZNH7` in 32nds, `CLG7`, `GCG7`), options, crypto (`BTC-USD`, `DOGE-USD`, `SHIB-USD`), forex (`EUR-USD`), bonds (`US10Y`), and indices (`I:SPX`), with arbitrary side-by-side ladders and drag-and-drop reordering.
+  - Dynamically measures price label widths and applies column text bounds so long symbols, prices, and venue codes fit cleanly across desktop and mobile viewports.
 - **Ultra-Low-Latency Rendering Pipeline**:
-  - Dedicated **Web Worker** (`src/workers/feedWorker.ts`) parses WebSocket frames, normalizes Massive asset-class schemas, maintains integer-tick order book state, and packs visible rows into a flat `Float64Array` transferred zero-copy to the main thread.
-  - Pure **HiDPI HTML5 Canvas 2D renderer** (`src/engine/LadderCanvasRenderer.ts`) paints all depth bars, VAP/LTQ histograms, pulling/stacking deltas, flash decay, and laser lines directly on vsync with zero DOM nodes per row and zero React re-renders on hot ticks.
-- **Trading Technologies MD Trader UX**:
-  - Static price column with wheel/drag scrolling, `Space` instant recentering, and optional auto-center.
-  - Configurable **Pulling & Stacking Deltas (`Δ BID` / `Δ ASK`)**, **Inside Trade Prints (`TRD B` / `TRD A`)**, **Volume-at-Price (VAP) + LTQ + POC**, session **H / L / V (VWAP) / O** markers, interactive **Laser Lines** (click Price or `M`), tick aggregation (`1×`–`25×`), and collapsible **Time & Sales**.
-- **Massive API Integration**:
-  - Connects to `wss://socket.massive.com/<cluster>` (Real-Time) or `wss://delayed.massive.com/<cluster>` (Delayed) directly or through the included Node.js WebSocket relay (`/ws/massive`).
-  - Because Massive publishes Level 1 NBBO/BBO quotes + tick-by-tick trades (rather than full Level 2 resting depth), the ladder supports an optional fading **Touched Trail** alongside active touch BBO, live venue codes, VAP, and inside prints—while also supporting full multi-level L2 depth natively for simulation or custom WebSocket relays.
+  - Dedicated **Web Worker** (`src/workers/feedWorker.ts`) parses incoming frames, maintains integer-tick order book state, and packs visible rows into a flat `Float64Array` transferred zero-copy to the main thread.
+  - Pure **HiDPI HTML5 Canvas 2D renderer** (`src/engine/LadderCanvasRenderer.ts`) paints depth bars, inside trade prints, VAP/LTQ histograms, and session markers directly on vsync with zero DOM nodes per row.
+- **Compact, Responsive Desktop & Mobile UX**:
+  - Permanently compact `18px` rows with configurable **Inside Trade Prints (`Trd`)**, **Volume-at-Price (`VAP`)**, **Touched BBO Trail (`Trail`)**, tick aggregation (`1×`–`25×`), session **H / L / V (VWAP) / O** markers, and bottom-docked **Time & Sales (`Tape`)** on both desktop and mobile.
+  - Touch-friendly pointer gestures (1-finger drag with inertia, double-tap or 2-finger tap recenter) and mobile symbol tab pills (`≤ 768px`).
 
 ## Quickstart
 
@@ -28,6 +31,6 @@ bun run test
 bun run build
 
 # Start standalone server (defaults to PORT=8080)
-# Optionally set MASSIVE_API_KEY in your environment for server-side relay auth
+# Optionally configure a provider key for server-side /ws/feed relay auth
 MASSIVE_API_KEY=your_key npm start
 ```

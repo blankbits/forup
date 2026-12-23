@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
-import type { FeedSourceMode, MassiveConnectionConfig } from '../types/market';
+import type { FeedConnectionConfig, FeedSourceMode } from '../types/market';
 
 interface ConnectionModalProps {
-  config: MassiveConnectionConfig;
+  config: FeedConnectionConfig;
   serverHasKey: boolean;
-  onApply: (next: MassiveConnectionConfig) => void;
+  onApply: (next: FeedConnectionConfig) => void;
   onClose: () => void;
 }
 
@@ -14,7 +14,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   onApply,
   onClose,
 }) => {
-  const [draft, setDraft] = useState<MassiveConnectionConfig>(config);
+  const [draft, setDraft] = useState<FeedConnectionConfig>(config);
 
   const isMassive =
     draft.mode === 'massive-realtime' || draft.mode === 'massive-delayed';
@@ -23,7 +23,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <div className="modal-title">Market Data Connection — Massive API</div>
+          <div className="modal-title">Market Data Feed &amp; Connection</div>
           <button type="button" className="btn btn-ghost btn-xs" onClick={onClose}>
             ✕
           </button>
@@ -43,7 +43,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               }
             >
               <option value="sim-l2">Simulator — Full L2 Depth Book (Multi-Asset)</option>
-              <option value="sim-l1">Simulator — Massive L1 NBBO + Trade Tape</option>
+              <option value="sim-l1">Simulator — Level 1 NBBO + Trade Tape</option>
               <option value="massive-realtime">
                 Massive WebSocket — Real-Time (wss://socket.massive.com)
               </option>
@@ -72,28 +72,28 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   }
                 >
                   <option value="relay">
-                    Local Server Relay (/ws/massive) — Recommended
+                    Local Server Relay (/ws/feed) — Recommended
                   </option>
                   <option value="direct">Direct Browser WebSocket</option>
                 </select>
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="massive-key-input">
-                  Massive API Key{' '}
+                <label className="field-label" htmlFor="feed-api-key-input">
+                  Provider API Key{' '}
                   {serverHasKey && draft.route === 'relay'
                     ? '(Optional — server environment key detected)'
                     : '(Required for live/delayed streams)'}
                 </label>
                 <input
-                  id="massive-key-input"
+                  id="feed-api-key-input"
                   className="field-input"
                   type="password"
                   autoComplete="off"
                   placeholder={
                     serverHasKey && draft.route === 'relay'
-                      ? 'Leave blank to use server MASSIVE_API_KEY'
-                      : 'Enter Massive API key…'
+                      ? 'Leave blank to use server-configured key'
+                      : 'Enter provider API key…'
                   }
                   value={draft.apiKey}
                   onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
@@ -111,7 +111,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                   onChange={(e) =>
                     setDraft({
                       ...draft,
-                      futuresExchange: e.target.value as MassiveConnectionConfig['futuresExchange'],
+                      futuresExchange: e.target.value as FeedConnectionConfig['futuresExchange'],
                     })
                   }
                 >
@@ -124,7 +124,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
               </div>
 
               <div className="info-callout">
-                <strong>Massive Data Coverage Note:</strong> Massive streams real-time{' '}
+                <strong>Massive Provider Note:</strong> Massive streams real-time{' '}
                 <strong>Level 1 NBBO/BBO quotes</strong> (<code>Q</code>, <code>XQ</code>,{' '}
                 <code>C</code>) and <strong>tick-by-tick trades</strong> (<code>T</code>,{' '}
                 <code>XT</code>) across Stocks, Futures, Options, Crypto, and Forex — not full

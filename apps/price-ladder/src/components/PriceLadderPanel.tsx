@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { feedHub } from '../engine/FeedHub';
 import { LadderCanvasRenderer } from '../engine/LadderCanvasRenderer';
 import {
+  ASSET_CLASS_OPTIONS,
   formatCompactNumber,
   formatPrice,
   formatSize,
+  formatTickSize,
   getExchangeLabel,
   inferInstrumentSpec,
   priceToTick,
@@ -217,10 +219,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     let cancelled = false;
     const headers: Record<string, string> = {};
     if (customApiKey.trim()) {
-      headers['x-massive-api-key'] = customApiKey.trim();
+      headers['x-feed-api-key'] = customApiKey.trim();
     }
 
     const qs = new URLSearchParams({
+      provider: 'massive',
       symbol: spec.symbol,
       assetClass: spec.assetClass,
     });
@@ -653,6 +656,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                   }
                 }}
                 aria-label="Symbol"
+                title={spec.symbol}
               />
               <select
                 className="add-symbol-select"
@@ -665,11 +669,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                 }}
                 aria-label="Asset type"
               >
-                <option value="stocks">Eq</option>
-                <option value="futures">Fut</option>
-                <option value="options">Opt</option>
-                <option value="crypto">Cry</option>
-                <option value="forex">FX</option>
+                {ASSET_CLASS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.shortLabel}
+                  </option>
+                ))}
               </select>
               <button type="submit" className="btn btn-xs btn-primary">
                 Go
@@ -764,7 +768,10 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             {(bidVenue || askVenue) && (
               <div className="mini-stat">
                 <span className="mini-stat-label">BBO</span>
-                <span className="mini-stat-val">
+                <span
+                  className="mini-stat-val mini-stat-bbo"
+                  title={`${bidVenue || '—'}/${askVenue || '—'}`}
+                >
                   {bidVenue || '—'}/{askVenue || '—'}
                 </span>
               </div>
@@ -794,7 +801,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             }
             title="Price tick grouping multiplier"
           >
-            <option value={1}>1× ({spec.tickSize})</option>
+            <option value={1}>1× ({formatTickSize(spec.tickSize)})</option>
             <option value={2}>2×</option>
             <option value={4}>4×</option>
             <option value={5}>5×</option>
@@ -851,7 +858,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         </div>
       </div>
 
-      {/* Main High-Frequency Canvas + Optional Time & Sales */}
+      {/* Main High-Frequency Canvas + Optional Bottom Time & Sales */}
       <div className="ladder-body">
         <div
           ref={hostRef}
@@ -871,21 +878,26 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           <aside className="tape-panel" aria-label="Time and Sales">
             <div className="tape-header">
               <span>TIME &amp; SALES</span>
-              <span>SZ</span>
+              <span className="tape-col-right">SZ</span>
+              <span className="tape-col-right">VENUE</span>
             </div>
             <div className="tape-list">
-              {prints.map((p) => (
-                <div
-                  key={p.id}
-                  className={`tape-row ${p.side >= 0 ? 'buy' : 'sell'}`}
-                >
-                  <span>{formatPrice(p.price, spec.decimals, spec.priceFormat)}</span>
-                  <span>{formatSize(p.size, spec.assetClass)}</span>
-                  <span className="tape-venue">
-                    {getExchangeLabel(p.exchange, spec.assetClass)}
-                  </span>
-                </div>
-              ))}
+              {prints.map((p) => {
+                const priceLabel = formatPrice(p.price, spec.decimals, spec.priceFormat);
+                const venueLabel = getExchangeLabel(p.exchange, spec.assetClass);
+                return (
+                  <div
+                    key={p.id}
+                    className={`tape-row ${p.side >= 0 ? 'buy' : 'sell'}`}
+                  >
+                    <span title={priceLabel}>{priceLabel}</span>
+                    <span className="tape-col-right">{formatSize(p.size, spec.assetClass)}</span>
+                    <span className="tape-venue tape-col-right" title={venueLabel}>
+                      {venueLabel}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </aside>
         )}
@@ -893,8 +905,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
       {/* Footer Hints */}
       <div className="ladder-footer">
-        <span>Double-click / Double-tap / Space to center</span>
-        <span>Drag / Wheel to scroll</span>
+        <span>Double-click/tap or Space: center</span>
+        <span>Drag/Wheel: scroll</span>
       </div>
     </section>
   );

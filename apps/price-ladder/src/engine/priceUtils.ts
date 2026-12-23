@@ -1,4 +1,18 @@
-import type { AssetClass, InstrumentSpec, PriceFormat } from '../types/market';
+import type { AssetClass, InstrumentSpec, KnownAssetClass, PriceFormat } from '../types/market';
+
+export const ASSET_CLASS_OPTIONS: ReadonlyArray<{
+  value: KnownAssetClass;
+  shortLabel: string;
+  label: string;
+}> = [
+  { value: 'stocks', shortLabel: 'Eq', label: 'Equities' },
+  { value: 'futures', shortLabel: 'Fut', label: 'Futures' },
+  { value: 'options', shortLabel: 'Opt', label: 'Options' },
+  { value: 'crypto', shortLabel: 'Cry', label: 'Crypto' },
+  { value: 'forex', shortLabel: 'FX', label: 'Forex' },
+  { value: 'bonds', shortLabel: 'Bond', label: 'Bonds' },
+  { value: 'indices', shortLabel: 'Idx', label: 'Indices' },
+];
 
 export const INSTRUMENT_CATALOG: InstrumentSpec[] = [
   // Futures
@@ -184,17 +198,33 @@ export const SIP_EXCHANGE_CODES: Record<number, string> = {
   62: 'OTC',
 };
 
-export function getExchangeLabel(id: number, assetClass: AssetClass): string {
+export function getExchangeLabel(id: number | string, assetClass: AssetClass): string {
+  if (typeof id === 'string') {
+    return id.trim().toUpperCase();
+  }
   if (id <= 0) {
     if (assetClass === 'futures') return 'CME';
     if (assetClass === 'crypto') return 'AGG';
     if (assetClass === 'forex') return 'FX';
+    if (assetClass === 'bonds') return 'UST';
+    if (assetClass === 'indices') return 'IDX';
     return '';
   }
   if (assetClass === 'stocks' || assetClass === 'options') {
     return SIP_EXCHANGE_CODES[id] ?? `X${id}`;
   }
   return `V${id}`;
+}
+
+/** Format a tick increment cleanly without scientific notation (e.g. 0.015625 -> 1/64). */
+export function formatTickSize(tickSize: number): string {
+  if (!Number.isFinite(tickSize) || tickSize <= 0) return String(tickSize);
+  if (Math.abs(tickSize - 0.015625) < 1e-9) return '1/64';
+  if (Math.abs(tickSize - 0.03125) < 1e-9) return '1/32';
+  if (Math.abs(tickSize - 0.0078125) < 1e-9) return '1/128';
+  const decimals = Math.max(0, Math.min(10, Math.ceil(-Math.log10(tickSize))));
+  const fixed = tickSize.toFixed(Math.max(decimals, tickSize < 1 ? 2 : 0));
+  return fixed.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
 }
 
 /** Convert floating-point price to exact integer tick index. */
@@ -300,8 +330,11 @@ export class PriceLabelCache {
 
 export function formatSize(size: number, assetClass: AssetClass): string {
   if (size <= 0) return '';
-  if (assetClass === 'crypto' && size < 10) {
+  if (size < 10 && (!Number.isInteger(size) || assetClass === 'crypto')) {
     return size < 0.01 ? size.toFixed(4) : size.toFixed(2);
+  }
+  if (size >= 1_000_000_000) {
+    return `${(size / 1_000_000_000).toFixed(1)}B`;
   }
   if (size >= 1_000_000) {
     return `${(size / 1_000_000).toFixed(1)}M`;
@@ -335,13 +368,51 @@ export function inferInstrumentSpec(rawSymbol: string, explicitClass?: AssetClas
   if (!explicitClass) {
     if (sym.startsWith('O:')) {
       assetClass = 'options';
+    } else if (sym.startsWith('I:')) {
+      assetClass = 'indices';
+    } else if (/^(US\d{1,2}Y|T\d{1,2}Y|9128\w+)$/.test(sym)) {
+      assetClass = 'bonds';
     } else if (sym.includes('-') || sym.includes('/')) {
-      assetClass = sym.startsWith('BTC') || sym.startsWith('ETH') || sym.startsWith('SOL')
-        ? 'crypto'
-        : 'forex';
+      assetClass =
+        /^(BTC|ETH|SOL|DOGE|SHIB|XRP|ADA|AVAX|LINK)/.test(sym) ||
+        /[-/](USDT|USDC)$/.test(sym)
+          ? 'crypto'
+          : 'forex';
     } else if (/^(ES|NQ|YM|RTY|MES|MNQ|CL|GC|SI|HG|NG|ZN|ZB|ZF|ZT|ZC|ZS|ZW|6E|6J|6B)[FGHJKMNQUVXZ]\d{1,2}$/.test(sym)) {
       assetClass = 'futures';
     }
+  }
+
+  if (assetClass === 'indices') {
+    return {
+      symbol: sym,
+      displayName: `${sym} Index`,
+      assetClass: 'indices',
+      tickSize: 0.01,
+      decimals: 2,
+      priceFormat: 'decimal',
+      multiplier: 1,
+      exchange: 'IDX',
+      lotUnit: 'pt',
+      referencePrice: 5800,
+      avgLevelSize: 100,
+    };
+  }
+
+  if (assetClass === 'bonds') {
+    return {
+      symbol: sym,
+      displayName: `${sym} Bond`,
+      assetClass: 'bonds',
+      tickSize: 0.015625,
+      decimals: 6,
+      priceFormat: 'treasury32_half',
+      multiplier: 1000,
+      exchange: 'UST',
+      lotUnit: 'mm',
+      referencePrice: 100.5,
+      avgLevelSize: 25,
+    };
   }
 
   // Known futures product tick sizes
@@ -422,6 +493,36 @@ export function inferInstrumentSpec(rawSymbol: string, explicitClass?: AssetClas
   }
 
   if (assetClass === 'crypto') {
+    if (sym.startsWith('SHIB')) {
+      return {
+        symbol: sym,
+        displayName: `${sym} Spot`,
+        assetClass: 'crypto',
+        tickSize: 0.000001,
+        decimals: 6,
+        priceFormat: 'decimal',
+        multiplier: 1,
+        exchange: 'CRYPTO',
+        lotUnit: 'u',
+        referencePrice: 0.000025,
+        avgLevelSize: 500_000,
+      };
+    }
+    if (sym.startsWith('DOGE')) {
+      return {
+        symbol: sym,
+        displayName: `${sym} Spot`,
+        assetClass: 'crypto',
+        tickSize: 0.0001,
+        decimals: 4,
+        priceFormat: 'decimal',
+        multiplier: 1,
+        exchange: 'CRYPTO',
+        lotUnit: 'u',
+        referencePrice: 0.35,
+        avgLevelSize: 25_000,
+      };
+    }
     return {
       symbol: sym,
       displayName: `${sym} Spot`,

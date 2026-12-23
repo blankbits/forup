@@ -23,7 +23,7 @@ forup/
 | App | Runtime / Stack | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
 | [`apps/flatfile-ingest`](apps/flatfile-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/flatfile-ingest/README.md) |
-| [`apps/price-ladder`](apps/price-ladder) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Real-time cross-asset static price ladder viewer with Web Worker + multiplexed Massive WebSocket relay (`/ws/massive`) and REST bootstrap (`/api/bootstrap`) | [README](apps/price-ladder/README.md) |
+| [`apps/price-ladder`](apps/price-ladder) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder/README.md) |
 
 ## Quickstart
 
