@@ -94,7 +94,8 @@ export const TopBarClock: React.FC = () => {
         <span>{nycLabel}</span>
       </div>
       <div className="top-clock" aria-label="Local time" title={localTitle}>
-        {localLabel}
+        <span className="top-clock-tag">LOCAL</span>
+        <span>{localLabel}</span>
       </div>
     </div>
   );
