@@ -49,6 +49,10 @@ massive-ingest runs resume <run_id>
 massive-ingest runs delete <run_id>
 massive-ingest runs clear [--all]
 
+# Run a multi-year tactical backfill queue (attaches to active runs, skips completed slices)
+massive-ingest runs batch --start 2021-01-01 --end 2025-12-31 --tasks 20 --dry-run
+massive-ingest runs batch --start 2021-01-01 --end 2025-12-31 --tasks 20
+
 # Run the Web UX locally
 massive-ingest serve --host 127.0.0.1 --port 8080 --backend local
 
@@ -64,6 +68,7 @@ python examples/query_ticks.py --storage gs://blankbits-forup-market-data/massiv
 
 - **Web UX:** `https://forup-mi.cloud.run` (Cloud Run Service `massive-ingest`, 1 vCPU / 1Gi, public, invokes Cloud Run Job via job-scoped `roles/run.developer`).
 - **Worker Job:** `forup-massive-ingest` (Cloud Run Job, 8 vCPU / 32Gi, `--parallelism=20`, sized for full-market raw `trades_v1` + `quotes_v1`).
+- **Queue Job (serverless backfill orchestrator):** `forup-massive-ingest-queue` (Cloud Run Job, 1 vCPU / 512Mi, `--tasks=1 --max-retries=0 --task-timeout=86400s`). Runs `massive-ingest runs batch` directly against GCS and the Cloud Run Jobs API (so the Web UX stays scaled to zero), skips already-complete slices, attaches to any active matching slice, auto-resumes transient failures, stops immediately if paused/cancelled in the Web UX, and exits `0` to scale to zero once the backfill completes.
 - **Storage:** `gs://blankbits-forup-market-data` (Autoclass enabled, `ARCHIVE` terminal storage class).
 - **Daily cron (disabled by default):** Enable later when ready via:
   ```bash

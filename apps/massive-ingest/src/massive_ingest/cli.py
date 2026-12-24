@@ -16,6 +16,7 @@ Examples:
     massive-ingest runs resume <run_id>
     massive-ingest runs delete <run_id>
     massive-ingest runs clear [--all]
+    massive-ingest runs batch --start 2021-01-01 --end 2025-12-31 --tasks 20
 
     # Start the monitoring & control Web UX
     massive-ingest serve --host 0.0.0.0 --port 8080
@@ -35,9 +36,9 @@ from pathlib import Path
 
 from massive_ingest.config import PipelineConfig, RunControlConfig, load_config
 from massive_ingest.manifest import DatasetManifest
-from massive_ingest.massive_s3 import MassiveS3Client
+from massive_ingest.massive_s3 import MassiveS3Client, MassiveSource
 from massive_ingest.pipeline import IngestionPipeline, SyncSummary
-from massive_ingest.runs import RunManager, RunShardTracker, RunSpec
+from massive_ingest.runs import RunManager, RunShardTracker, RunSpec, build_batch_plan
 from massive_ingest.storage import create_storage_backend
 from massive_ingest.universe import parse_dates_spec
 
@@ -378,6 +379,61 @@ def _cmd_runs(
             )
         return 0
 
+    if action == "batch":
+        datasets = tuple(args.datasets or config.sync.datasets)
+        specs = build_batch_plan(
+            args.start,
+            args.end,
+            datasets,
+            tasks=args.tasks,
+            bars_workers=args.bars_workers,
+            workers=args.workers,
+            order=args.order,
+            bars_first=not args.no_bars_first,
+            force=args.force,
+            keep_bronze=args.keep_bronze,
+        )
+        if args.dry_run:
+            if as_json:
+                _emit_json({"total": len(specs), "slices": [sp.to_dict() for sp in specs]})
+            else:
+                print(f"Planned {len(specs)} batch slice(s):")
+                for idx, sp in enumerate(specs, start=1):
+                    ds_label = ",".join(d.rsplit("/", 1)[-1] for d in sp.datasets)
+                    print(
+                        f"  {idx:>2}. {sp.name:<32} {sp.start_date}..{sp.end_date}  "
+                        f"tasks={sp.tasks} workers={sp.workers}  [{ds_label}]"
+                    )
+            return 0
+
+        source: MassiveSource | None = None
+        if config.massive.access_key_id and config.massive.secret_access_key:
+            source = MassiveS3Client(config.massive)
+        else:
+            logging.getLogger(__name__).warning(
+                "Massive S3 credentials not set; skipping slice pre-checks "
+                "(each launched run will still skip verified files internally)."
+            )
+
+        result = manager.run_batch(
+            specs,
+            source=source,
+            poll_seconds=args.poll_seconds,
+            max_resumes=args.max_resumes,
+        )
+        if as_json:
+            _emit_json(result)
+        else:
+            print(
+                f"Batch {result['status']}: "
+                f"completed={len(result['completed'])} "
+                f"skipped={len(result['skipped'])} "
+                f"failed={len(result['failed'])} "
+                f"total={result['total']}"
+            )
+        ok_statuses = {"completed", "stopped_by_user", "stopped_by_signal"}
+        return 0 if result["status"] in ok_statuses else 1
+
     raise ValueError(f"Unknown runs command: {action}")
 
 
@@ -562,6 +618,31 @@ def build_parser() -> argparse.ArgumentParser:
     start_rp.add_argument("--json", action="store_true")
     _add_date_flags(start_rp)
     _add_scope_flags(start_rp)
+
+    batch_rp = runs_sub.add_parser(
+        "batch",
+        help="Run a sequential queue of yearly/half-year/quarterly slices.",
+    )
+    _add_global_flags(batch_rp, is_subparser=True)
+    batch_rp.add_argument("--start", type=_parse_date, required=True, help="Start YYYY-MM-DD.")
+    batch_rp.add_argument("--end", type=_parse_date, required=True, help="End YYYY-MM-DD.")
+    batch_rp.add_argument("--datasets", nargs="+", default=None)
+    batch_rp.add_argument("--tasks", type=int, default=20)
+    batch_rp.add_argument("--workers", type=int, default=1)
+    batch_rp.add_argument("--bars-workers", type=int, default=2)
+    batch_rp.add_argument(
+        "--order",
+        choices=("newest-first", "oldest-first"),
+        default="newest-first",
+    )
+    batch_rp.add_argument("--no-bars-first", action="store_true")
+    batch_rp.add_argument("--poll-seconds", type=float, default=25.0)
+    batch_rp.add_argument("--max-resumes", type=int, default=2)
+    batch_rp.add_argument("--force", action="store_true")
+    batch_rp.add_argument("--keep-bronze", action="store_true")
+    batch_rp.add_argument("--dry-run", action="store_true")
+    batch_rp.add_argument("--backend", choices=("auto", "cloud_run", "local"), default=None)
+    batch_rp.add_argument("--json", action="store_true")
 
     serve_parser = subparsers.add_parser(
         "serve",

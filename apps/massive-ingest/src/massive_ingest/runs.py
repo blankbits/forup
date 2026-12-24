@@ -22,16 +22,20 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig, RunControlConfig
 from massive_ingest.storage import StorageBackend, create_storage_backend
 from massive_ingest.universe import parse_dates_spec
+
+if TYPE_CHECKING:
+    from massive_ingest.massive_s3 import MassiveSource
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,10 @@ _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,63}$")
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "pausing"})
 RESUMABLE_STATUSES = frozenset({"paused", "failed", "cancelled"})
+
+_BAR_DATASETS = ("us_stocks_sip/day_aggs_v1", "us_stocks_sip/minute_aggs_v1")
+_TRADES_DATASET = "us_stocks_sip/trades_v1"
+_QUOTES_DATASET = "us_stocks_sip/quotes_v1"
 
 
 def _utc_now() -> str:
@@ -972,3 +980,390 @@ class RunManager:
             "deleted_objects": total_deleted_objects,
             "skipped_active": skipped_active,
         }
+
+    def run_batch(
+        self,
+        specs: Sequence[RunSpec],
+        *,
+        source: MassiveSource | None = None,
+        poll_seconds: float = 25.0,
+        max_resumes: int = 2,
+        stop_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run a sequential queue of slices, skipping complete ones and attaching to active ones."""
+        event = stop_event if stop_event is not None else threading.Event()
+        restore_signals = (
+            stop_event is None and threading.current_thread() is threading.main_thread()
+        )
+        prev_sigterm: Any = None
+        prev_sigint: Any = None
+
+        if restore_signals:
+
+            def _handle_stop(signum: int, _frame: Any) -> None:
+                logger.warning(
+                    "Received signal %s; stopping queue cleanly without cancelling.",
+                    signum,
+                )
+                event.set()
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
+            prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+
+        completed: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        failed: list[dict[str, Any]] = []
+        total = len(specs)
+
+        try:
+            for idx, raw_spec in enumerate(specs, start=1):
+                if event.is_set():
+                    return {
+                        "status": "stopped_by_signal",
+                        "total": total,
+                        "completed": completed,
+                        "skipped": skipped,
+                        "failed": failed,
+                    }
+
+                spec = validate_and_normalize_spec(raw_spec)
+                target_ds = sorted(spec.datasets)
+                label = spec.name or f"{','.join(target_ds)} {spec.start_date}..{spec.end_date}"
+
+                # 1. Attach to an already-active matching run instead of duplicating.
+                attached_run_id: str | None = None
+                for existing in self.list_runs(reconcile=True):
+                    ex_spec = existing.get("spec") or {}
+                    if (
+                        existing.get("status") in ACTIVE_STATUSES
+                        and ex_spec.get("start_date") == spec.start_date
+                        and ex_spec.get("end_date") == spec.end_date
+                        and sorted(ex_spec.get("datasets") or ()) == target_ds
+                    ):
+                        attached_run_id = str(existing["run_id"])
+                        break
+
+                if attached_run_id is not None:
+                    run_id = attached_run_id
+                    logger.info(
+                        "[%d/%d] ATTACHED to active run %s (%s)",
+                        idx,
+                        total,
+                        run_id,
+                        label,
+                    )
+                else:
+                    # 2. Skip slice entirely if every remote file is verified in storage.
+                    if source is not None and not spec.force:
+                        discovered, pending = _slice_pending_counts(self._storage, source, spec)
+                        if discovered > 0 and pending == 0:
+                            logger.info(
+                                "[%d/%d] SKIPPING already-complete slice %s (%d verified files)",
+                                idx,
+                                total,
+                                label,
+                                discovered,
+                            )
+                            skipped.append(label)
+                            continue
+
+                    started = self.start_run(spec)
+                    run_id = str(started["run_id"])
+                    logger.info(
+                        "[%d/%d] LAUNCHED %s -> %s (exec=%s)",
+                        idx,
+                        total,
+                        label,
+                        run_id,
+                        started.get("execution_name"),
+                    )
+
+                # 3. Poll until terminal state or stop signal.
+                resumes_used = 0
+                last_log_ts = 0.0
+                while True:
+                    if event.wait(timeout=max(0.0, poll_seconds)):
+                        logger.warning(
+                            "Queue stopping on signal while %s (%s) continues on backend.",
+                            label,
+                            run_id,
+                        )
+                        return {
+                            "status": "stopped_by_signal",
+                            "total": total,
+                            "completed": completed,
+                            "skipped": skipped,
+                            "failed": failed,
+                        }
+
+                    try:
+                        state = self.get_run(run_id, reconcile=True)
+                    except FileNotFoundError:
+                        logger.warning(
+                            "STOPPED_BY_USER: run %s (%s) was deleted.",
+                            run_id,
+                            label,
+                        )
+                        return {
+                            "status": "stopped_by_user",
+                            "total": total,
+                            "completed": completed,
+                            "skipped": skipped,
+                            "failed": failed,
+                        }
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Transient poll error for %s: %s", run_id, exc)
+                        continue
+
+                    st = str(state.get("status") or "unknown")
+                    s = state.get("summary") or {}
+                    now_mono = time.monotonic()
+                    is_terminal = st in {"completed", "paused", "cancelled", "failed"}
+                    if is_terminal or (now_mono - last_log_ts) >= 60.0:
+                        logger.info(
+                            "[%d/%d] %s | run=%s status=%s ing=%s/%s skip=%s fail=%s "
+                            "rows=%s shards=%s/%s",
+                            idx,
+                            total,
+                            label,
+                            run_id,
+                            st,
+                            s.get("ingested", 0),
+                            s.get("planned", 0),
+                            s.get("skipped", 0),
+                            s.get("failed", 0),
+                            f"{int(s.get('rows', 0)):,}",
+                            s.get("shards_reported", 0),
+                            s.get("shards_expected", 0),
+                        )
+                        last_log_ts = now_mono
+
+                    if st == "completed":
+                        completed.append(
+                            {
+                                "name": label,
+                                "run_id": run_id,
+                                "status": "completed",
+                                "summary": s,
+                            }
+                        )
+                        break
+
+                    if st in {"paused", "cancelled"}:
+                        logger.warning(
+                            "STOPPED_BY_USER: %s (%s) entered status=%s",
+                            label,
+                            run_id,
+                            st,
+                        )
+                        return {
+                            "status": "stopped_by_user",
+                            "total": total,
+                            "completed": completed,
+                            "skipped": skipped,
+                            "failed": failed,
+                        }
+
+                    if st == "failed":
+                        if resumes_used < max_resumes:
+                            resumes_used += 1
+                            logger.warning(
+                                "Auto-resuming failed run %s (%s) attempt %d/%d",
+                                run_id,
+                                label,
+                                resumes_used,
+                                max_resumes,
+                            )
+                            self.resume_run(run_id)
+                            last_log_ts = 0.0
+                            continue
+
+                        failed.append(
+                            {
+                                "name": label,
+                                "run_id": run_id,
+                                "status": "failed",
+                                "error": state.get("error"),
+                                "summary": s,
+                            }
+                        )
+                        return {
+                            "status": "failed",
+                            "total": total,
+                            "completed": completed,
+                            "skipped": skipped,
+                            "failed": failed,
+                        }
+        finally:
+            if restore_signals:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                signal.signal(signal.SIGINT, prev_sigint)
+
+        return {
+            "status": "completed",
+            "total": total,
+            "completed": completed,
+            "skipped": skipped,
+            "failed": failed,
+        }
+
+
+def build_batch_plan(
+    start_date: dt.date,
+    end_date: dt.date,
+    datasets: Sequence[str],
+    *,
+    tasks: int = 20,
+    bars_workers: int = 2,
+    workers: int = 1,
+    order: str = "newest-first",
+    bars_first: bool = True,
+    force: bool = False,
+    keep_bronze: bool = False,
+) -> list[RunSpec]:
+    """Build tactical yearly/half-year/quarterly RunSpecs clamped to `[start_date, end_date]`."""
+    if start_date > end_date:
+        raise ValueError(f"start_date ({start_date}) must be <= end_date ({end_date}).")
+    if order not in {"newest-first", "oldest-first"}:
+        raise ValueError(f"order must be 'newest-first' or 'oldest-first', got {order!r}.")
+
+    clean_datasets = tuple(dict.fromkeys(d.strip("/") for d in datasets if d.strip()))
+    if not clean_datasets:
+        raise ValueError("Select at least one dataset to plan a batch.")
+
+    years = list(range(start_date.year, end_date.year + 1))
+    if order == "newest-first":
+        years.reverse()
+
+    def _clamp(s: dt.date, e: dt.date) -> tuple[dt.date, dt.date] | None:
+        c0 = max(s, start_date)
+        c1 = min(e, end_date)
+        return (c0, c1) if c0 <= c1 else None
+
+    bar_ds = tuple(d for d in clean_datasets if d in _BAR_DATASETS)
+    other_ds = tuple(d for d in clean_datasets if d not in _BAR_DATASETS)
+
+    def _year_bars_spec(yr: int) -> RunSpec | None:
+        clamped = _clamp(dt.date(yr, 1, 1), dt.date(yr, 12, 31))
+        if clamped is None or not bar_ds:
+            return None
+        name = (
+            f"{yr} Bars (day + minute)"
+            if len(bar_ds) == 2
+            else f"{yr} {bar_ds[0].rsplit('/', 1)[-1]}"
+        )
+        return RunSpec(
+            name=name,
+            datasets=bar_ds,
+            start_date=clamped[0].isoformat(),
+            end_date=clamped[1].isoformat(),
+            tasks=tasks,
+            workers=bars_workers,
+            force=force,
+            keep_bronze=keep_bronze,
+        )
+
+    def _year_tick_specs(yr: int) -> list[RunSpec]:
+        out: list[RunSpec] = []
+        quarters = (
+            (1, dt.date(yr, 1, 1), dt.date(yr, 3, 31)),
+            (2, dt.date(yr, 4, 1), dt.date(yr, 6, 30)),
+            (3, dt.date(yr, 7, 1), dt.date(yr, 9, 30)),
+            (4, dt.date(yr, 10, 1), dt.date(yr, 12, 31)),
+        )
+        halves = (
+            (1, dt.date(yr, 1, 1), dt.date(yr, 6, 30)),
+            (2, dt.date(yr, 7, 1), dt.date(yr, 12, 31)),
+        )
+        for ds in other_ds:
+            if ds == _TRADES_DATASET:
+                for h_idx, h_start, h_end in halves:
+                    clamped = _clamp(h_start, h_end)
+                    if clamped is not None:
+                        out.append(
+                            RunSpec(
+                                name=f"{yr} H{h_idx} Trades (lossless V2)",
+                                datasets=(ds,),
+                                start_date=clamped[0].isoformat(),
+                                end_date=clamped[1].isoformat(),
+                                tasks=tasks,
+                                workers=workers,
+                                force=force,
+                                keep_bronze=keep_bronze,
+                            )
+                        )
+            else:
+                suffix = (
+                    "Quotes (1s NBBO)" if ds == _QUOTES_DATASET else ds.rsplit("/", 1)[-1]
+                )
+                for q_idx, q_start, q_end in quarters:
+                    clamped = _clamp(q_start, q_end)
+                    if clamped is not None:
+                        out.append(
+                            RunSpec(
+                                name=f"{yr} Q{q_idx} {suffix}",
+                                datasets=(ds,),
+                                start_date=clamped[0].isoformat(),
+                                end_date=clamped[1].isoformat(),
+                                tasks=tasks,
+                                workers=workers,
+                                force=force,
+                                keep_bronze=keep_bronze,
+                            )
+                        )
+        return out
+
+    specs: list[RunSpec] = []
+    if bars_first and bar_ds:
+        for yr in years:
+            b_spec = _year_bars_spec(yr)
+            if b_spec is not None:
+                specs.append(b_spec)
+        for yr in years:
+            specs.extend(_year_tick_specs(yr))
+    else:
+        for yr in years:
+            b_spec = _year_bars_spec(yr)
+            if b_spec is not None:
+                specs.append(b_spec)
+            specs.extend(_year_tick_specs(yr))
+    return specs
+
+
+def _slice_pending_counts(
+    storage: StorageBackend,
+    source: MassiveSource,
+    spec: RunSpec,
+) -> tuple[int, int]:
+    """Return `(discovered, pending)` counts using receipt + Silver size verification."""
+    from massive_ingest.datasets import get_dataset_spec
+    from massive_ingest.manifest import DatasetManifest
+    from massive_ingest.pipeline import silver_relative_path
+
+    if not spec.start_date or not spec.end_date:
+        return 0, 0
+
+    start_d = dt.date.fromisoformat(spec.start_date)
+    end_d = dt.date.fromisoformat(spec.end_date)
+    discovered = 0
+    pending = 0
+
+    for ds_name in spec.datasets:
+        ds_spec = get_dataset_spec(ds_name)
+        manifest = DatasetManifest.load(ds_spec.prefix, storage)
+        silver_sizes = storage.list_files_with_sizes(f"silver/{ds_spec.prefix}/")
+        remote_files = source.list_files(ds_spec.prefix, start_d, end_d)
+        for rf in remote_files:
+            discovered += 1
+            should_ingest, _reason = manifest.check_existing(
+                trading_date=rf.trading_date,
+                source_etag=rf.etag,
+                schema_version=ds_spec.schema_version,
+                silver_rel_path=silver_relative_path(ds_spec.prefix, rf.trading_date),
+                silver_sizes=silver_sizes,
+                force=spec.force,
+            )
+            if should_ingest:
+                pending += 1
+
+    return discovered, pending

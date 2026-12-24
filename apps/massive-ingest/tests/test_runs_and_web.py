@@ -399,3 +399,268 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     status, _headers, body = _http_req(f"{base_url}/api/ingested?refresh=1")
     assert status == 200
     assert json.loads(body)["total_files"] == 3
+
+
+class _FakeRemoteFile:
+    def __init__(self, dataset: str, trading_date, etag: str = "etag-1") -> None:
+        self.dataset = dataset
+        self.trading_date = trading_date
+        self.key = f"{dataset}/{trading_date.isoformat()}.csv.gz"
+        self.size_bytes = 100
+        self.etag = etag
+        self.last_modified = "2026-12-23T00:00:00+00:00"
+
+
+class _FakeSource:
+    def __init__(self, files_by_dataset: dict[str, list[_FakeRemoteFile]]) -> None:
+        self._files = files_by_dataset
+
+    def list_files(self, dataset: str, start_date, end_date):
+        return [
+            rf
+            for rf in self._files.get(dataset, [])
+            if start_date <= rf.trading_date <= end_date
+        ]
+
+
+def test_build_batch_plan_orders_bars_then_newest_first_ticks() -> None:
+    import datetime as dt
+
+    from massive_ingest.runs import build_batch_plan
+
+    datasets = (
+        "us_stocks_sip/day_aggs_v1",
+        "us_stocks_sip/minute_aggs_v1",
+        "us_stocks_sip/trades_v1",
+        "us_stocks_sip/quotes_v1",
+    )
+    specs = build_batch_plan(dt.date(2024, 1, 1), dt.date(2025, 12, 31), datasets, tasks=20)
+    # 2 yearly bars + 2 years * (2 trades + 4 quotes) = 14 slices
+    assert len(specs) == 14
+    assert specs[0].name == "2025 Bars (day + minute)"
+    assert specs[0].workers == 2
+    assert specs[1].name == "2024 Bars (day + minute)"
+    assert specs[2].name == "2025 H1 Trades (lossless V2)"
+    assert specs[3].name == "2025 H2 Trades (lossless V2)"
+    assert specs[4].name == "2025 Q1 Quotes (1s NBBO)"
+    assert specs[7].name == "2025 Q4 Quotes (1s NBBO)"
+    assert specs[8].name == "2024 H1 Trades (lossless V2)"
+    assert specs[-1].name == "2024 Q4 Quotes (1s NBBO)"
+
+    clamped = build_batch_plan(
+        dt.date(2025, 2, 15),
+        dt.date(2025, 8, 10),
+        ("us_stocks_sip/trades_v1", "us_stocks_sip/quotes_v1"),
+        tasks=10,
+    )
+    assert clamped[0].start_date == "2025-02-15"
+    assert clamped[0].end_date == "2025-06-30"
+    assert clamped[1].start_date == "2025-07-01"
+    assert clamped[1].end_date == "2025-08-10"
+    assert clamped[2].name == "2025 Q1 Quotes (1s NBBO)"
+    assert clamped[2].start_date == "2025-02-15"
+    assert clamped[4].name == "2025 Q3 Quotes (1s NBBO)"
+    assert clamped[4].end_date == "2025-08-10"
+
+
+def test_run_manager_batch_skips_complete_attaches_active_and_resumes_failed(
+    tmp_path: Path,
+) -> None:
+    import datetime as dt
+
+    class _SequenceBackend:
+        name = "seq"
+
+        def __init__(
+            self,
+            states_by_launch: list[BackendStatus],
+            *,
+            running_polls: dict[int, int] | None = None,
+        ) -> None:
+            self.launches: list[tuple[list[str], int, str]] = []
+            self._states = states_by_launch
+            self._running_polls = dict(running_polls or {})
+            self._status_by_exec: dict[str, tuple[int, BackendStatus]] = {}
+            self.cancelled: list[str] = []
+
+        def launch(self, cli_args: list[str], *, tasks: int, run_id: str) -> LaunchResult:
+            idx = len(self.launches)
+            self.launches.append((cli_args, tasks, run_id))
+            exec_name = f"projects/test/executions/{run_id}-g{idx + 1}"
+            state = (
+                self._states[idx] if idx < len(self._states) else BackendStatus(state="succeeded")
+            )
+            self._status_by_exec[exec_name] = (idx, state)
+            return LaunchResult(execution_name=exec_name)
+
+        def get_status(self, *, execution_name: str | None, pid: int | None) -> BackendStatus:
+            del pid
+            entry = self._status_by_exec.get(execution_name or "")
+            if entry is None:
+                return BackendStatus(state="running")
+            idx, state = entry
+            rem = self._running_polls.get(idx, 0)
+            if rem > 0:
+                self._running_polls[idx] = rem - 1
+                return BackendStatus(state="running")
+            return state
+
+        def cancel(self, *, execution_name: str | None, pid: int | None) -> None:
+            if execution_name:
+                self.cancelled.append(execution_name)
+
+    storage = LocalStorage(tmp_path / "lake")
+    _seed_ingested_file(
+        storage,
+        "us_stocks_sip/day_aggs_v1",
+        "2025-01-02",
+        distinct_tickers=100,
+        row_count=100,
+        ingested_at_utc="2026-12-23T15:00:00+00:00",
+    )
+    source = _FakeSource(
+        {
+            "us_stocks_sip/day_aggs_v1": [
+                _FakeRemoteFile(
+                    "us_stocks_sip/day_aggs_v1",
+                    dt.date(2025, 1, 2),
+                    etag="etag-us_stocks_sip/day_aggs_v1-2025-01-02",
+                ),
+            ],
+            "us_stocks_sip/trades_v1": [
+                _FakeRemoteFile("us_stocks_sip/trades_v1", dt.date(2025, 1, 2)),
+                _FakeRemoteFile("us_stocks_sip/trades_v1", dt.date(2025, 7, 1)),
+            ],
+        }
+    )
+
+    # Launch sequence:
+    # 1. Pre-existing active run for slice 2 (attaches, succeeds)
+    # 2. Slice 3 fails once -> auto-resumes (launch #3) -> succeeds
+    backend = _SequenceBackend(
+        [
+            BackendStatus(state="succeeded"),  # launch 0: pre-started active run
+            BackendStatus(state="failed", error="transient"),  # launch 1: slice 3 g1
+            BackendStatus(state="succeeded"),  # launch 2: slice 3 g2 (resume)
+        ],
+        running_polls={0: 2},
+    )
+    mgr = RunManager(storage=storage, backend=backend)
+
+    # Pre-create an already-active run matching slice 2
+    active = mgr.start_run(
+        RunSpec(
+            name="2025 H1 Trades",
+            datasets=("us_stocks_sip/trades_v1",),
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            tasks=1,
+        )
+    )
+    assert len(backend.launches) == 1
+
+    specs = [
+        RunSpec(
+            name="2025 day_aggs_v1",
+            datasets=("us_stocks_sip/day_aggs_v1",),
+            start_date="2025-01-01",
+            end_date="2025-12-31",
+            tasks=1,
+        ),
+        RunSpec(
+            name="2025 H1 Trades",
+            datasets=("us_stocks_sip/trades_v1",),
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            tasks=1,
+        ),
+        RunSpec(
+            name="2025 H2 Trades",
+            datasets=("us_stocks_sip/trades_v1",),
+            start_date="2025-07-01",
+            end_date="2025-12-31",
+            tasks=1,
+        ),
+    ]
+    res = mgr.run_batch(specs, source=source, poll_seconds=0.0, max_resumes=2)
+    assert res["status"] == "completed"
+    assert res["skipped"] == ["2025 day_aggs_v1"]
+    assert [c["run_id"] for c in res["completed"]][0] == active["run_id"]
+    assert len(res["completed"]) == 2
+    # Only slice 3 launched (+1 auto-resume); slice 1 skipped, slice 2 attached.
+    assert len(backend.launches) == 3
+
+    # Verify user pause stops queue cleanly without launching subsequent slices.
+    pause_backend = _SequenceBackend([BackendStatus(state="running")])
+    pause_mgr = RunManager(storage=LocalStorage(tmp_path / "lake2"), backend=pause_backend)
+    paused_run = pause_mgr.start_run(
+        RunSpec(
+            name="Paused Slice",
+            datasets=("us_stocks_sip/trades_v1",),
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            tasks=1,
+        )
+    )
+    pause_mgr.pause_run(paused_run["run_id"])
+    t0 = RunShardTracker(
+        LocalStorage(tmp_path / "lake2"),
+        paused_run["run_id"],
+        shard_index=0,
+        shard_count=1,
+        generation=1,
+    )
+    t0.finish(status="paused")
+    # Reconcile to paused, then invoke batch with a second slice that must NOT launch.
+    assert pause_mgr.get_run(paused_run["run_id"], reconcile=True)["status"] == "paused"
+    # Mark active & paused right before poll by pausing during a fresh run_batch via thread.
+    pause_backend2 = _SequenceBackend([BackendStatus(state="running")])
+    mgr2 = RunManager(storage=LocalStorage(tmp_path / "lake3"), backend=pause_backend2)
+    r2 = mgr2.start_run(
+        RunSpec(
+            name="Active Then Paused",
+            datasets=("us_stocks_sip/trades_v1",),
+            start_date="2025-01-01",
+            end_date="2025-06-30",
+            tasks=1,
+        )
+    )
+
+    def _pause_soon() -> None:
+        import time
+
+        time.sleep(0.05)
+        mgr2.pause_run(r2["run_id"])
+        tr = RunShardTracker(
+            LocalStorage(tmp_path / "lake3"),
+            r2["run_id"],
+            shard_index=0,
+            shard_count=1,
+            generation=1,
+        )
+        tr.finish(status="paused")
+
+    thread = threading.Thread(target=_pause_soon, daemon=True)
+    thread.start()
+    p_res = mgr2.run_batch(
+        [
+            RunSpec(
+                name="Active Then Paused",
+                datasets=("us_stocks_sip/trades_v1",),
+                start_date="2025-01-01",
+                end_date="2025-06-30",
+                tasks=1,
+            ),
+            RunSpec(
+                name="Should Not Launch",
+                datasets=("us_stocks_sip/trades_v1",),
+                start_date="2025-07-01",
+                end_date="2025-12-31",
+                tasks=1,
+            ),
+        ],
+        poll_seconds=0.02,
+    )
+    thread.join(timeout=2)
+    assert p_res["status"] == "stopped_by_user"
+    assert len(pause_backend2.launches) == 1
