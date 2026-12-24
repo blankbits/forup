@@ -407,7 +407,7 @@ def _cmd_runs(
             return 0
 
         source: MassiveSource | None = None
-        if config.massive.access_key_id and config.massive.secret_access_key:
+        if os.getenv("MASSIVE_S3_ACCESS_KEY_ID") and os.getenv("MASSIVE_S3_SECRET_ACCESS_KEY"):
             source = MassiveS3Client(config.massive)
         else:
             logging.getLogger(__name__).warning(

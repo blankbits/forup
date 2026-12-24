@@ -664,3 +664,52 @@ def test_run_manager_batch_skips_complete_attaches_active_and_resumes_failed(
     thread.join(timeout=2)
     assert p_res["status"] == "stopped_by_user"
     assert len(pause_backend2.launches) == 1
+
+
+def test_cli_runs_batch_checks_env_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from massive_ingest import cli
+
+    cfg_path = tmp_path / "pipeline.yaml"
+    cfg_path.write_text(
+        f'storage:\n  root_uri: "{tmp_path / "lake"}"\nrun_control:\n  backend: "local"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MASSIVE_S3_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("MASSIVE_S3_SECRET_ACCESS_KEY", raising=False)
+
+    captured: dict[str, object] = {}
+
+    def _fake_run_batch(self, specs, *, source=None, poll_seconds=25.0, max_resumes=2):
+        del self, poll_seconds, max_resumes
+        captured["source"] = source
+        captured["count"] = len(specs)
+        return {
+            "status": "completed",
+            "total": len(specs),
+            "completed": [],
+            "skipped": [],
+            "failed": [],
+        }
+
+    monkeypatch.setattr(RunManager, "run_batch", _fake_run_batch)
+    rc = cli.main(
+        [
+            "--config",
+            str(cfg_path),
+            "runs",
+            "batch",
+            "--start",
+            "2025-01-01",
+            "--end",
+            "2025-03-31",
+            "--datasets",
+            "us_stocks_sip/quotes_v1",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    assert captured["source"] is None
+    assert captured["count"] == 1
