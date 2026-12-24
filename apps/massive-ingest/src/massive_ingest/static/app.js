@@ -943,6 +943,21 @@ function stopPollTimer() {
   }
 }
 
+async function refreshSelectedRunDetail() {
+  const rid = state.selectedRunId;
+  if (!rid || els.detailModal.classList.contains('hidden')) return;
+  try {
+    const data = await apiJson(`/api/runs/${encodeURIComponent(rid)}`);
+    if (state.selectedRunId === rid && !els.detailModal.classList.contains('hidden')) {
+      renderRunDetail(data);
+    }
+  } catch (err) {
+    if (state.selectedRunId === rid && !els.detailModal.classList.contains('hidden')) {
+      els.detailBody.innerHTML = `<div class="alert-banner inline-alert">${esc(err.message)}</div>`;
+    }
+  }
+}
+
 async function refreshRuns() {
   if (state.pollInFlight) return;
   state.pollInFlight = true;
@@ -957,8 +972,7 @@ async function refreshRuns() {
     showBanner('');
     renderRunsTable();
     if (state.selectedRunId && !els.detailModal.classList.contains('hidden')) {
-      const match = state.runs.find((r) => r.run_id === state.selectedRunId);
-      if (match) renderRunDetail(match);
+      refreshSelectedRunDetail();
     }
   } catch (err) {
     showBanner(`Failed fetching runs: ${err.message}`);
@@ -1059,10 +1073,7 @@ function wireEvents() {
   els.btnNewRun.addEventListener('click', () => {
     showFormError('');
     els.newRunModal.classList.remove('hidden');
-    if (state.lakeDirty) {
-      state.lakeDirty = false;
-      refreshMeta(true);
-    }
+    state.lakeDirty = false;
     renderNewRunOptions();
   });
 
@@ -1232,5 +1243,5 @@ function wireEvents() {
     }
   });
 
-  await Promise.all([refreshMeta(true), refreshRuns()]);
+  await Promise.all([refreshMeta(false), refreshRuns()]);
 })();

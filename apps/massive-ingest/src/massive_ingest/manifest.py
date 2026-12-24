@@ -75,6 +75,7 @@ class ManifestFingerprint:
     distinct_tickers: int | None = None
     ingested_at_utc: str = ""
     full_market: bool = True
+    source_size_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -120,6 +121,7 @@ class ManifestEntry:
             "schema_version": str(self.schema_version),
             "row_count": str(self.row_count),
             "silver_size_bytes": str(self.silver_size_bytes),
+            "source_size_bytes": str(self.source_size_bytes),
             "ingested_at_utc": self.ingested_at_utc,
             "full_market": "true" if self.full_market else "false",
         }
@@ -137,6 +139,7 @@ class ManifestEntry:
             distinct_tickers=self.distinct_tickers,
             ingested_at_utc=self.ingested_at_utc,
             full_market=self.full_market,
+            source_size_bytes=self.source_size_bytes,
         )
 
     @classmethod
@@ -172,6 +175,7 @@ def _fingerprint_from_blob_metadata(meta: dict[str, str]) -> ManifestFingerprint
         distinct_tickers=_parse_int_or_none(meta.get("distinct_tickers")),
         ingested_at_utc=str(meta.get("ingested_at_utc", "")),
         full_market=_parse_legacy_full_market(meta),
+        source_size_bytes=int(meta.get("source_size_bytes", 0) or 0),
     )
 
 

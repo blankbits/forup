@@ -207,9 +207,10 @@ class RunRecord:
     execution_name: str | None = None
     pid: int | None = None
     error: str | None = None
+    final_summary: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "run_id": self.run_id,
             "name": self.name,
             "status": self.status,
@@ -226,9 +227,13 @@ class RunRecord:
             "pid": self.pid,
             "error": self.error,
         }
+        if self.final_summary is not None:
+            payload["final_summary"] = self.final_summary
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RunRecord:
+        raw_final = data.get("final_summary")
         return cls(
             run_id=str(data["run_id"]),
             name=str(data.get("name") or ""),
@@ -245,6 +250,7 @@ class RunRecord:
             execution_name=data.get("execution_name"),
             pid=int(data["pid"]) if data.get("pid") is not None else None,
             error=data.get("error"),
+            final_summary=dict(raw_final) if isinstance(raw_final, dict) else None,
         )
 
 
@@ -684,6 +690,21 @@ def create_execution_backend(
     raise ValueError(f"Unknown execution backend: {mode!r}")
 
 
+def _compute_run_summary(record: RunRecord, shards: Sequence[ShardProgress]) -> dict[str, Any]:
+    return {
+        "discovered": max((s.discovered for s in shards), default=0),
+        "pending_total": max((s.pending_total for s in shards), default=0),
+        "planned": sum(s.planned for s in shards),
+        "ingested": sum(s.ingested for s in shards),
+        "skipped": max((s.skipped for s in shards), default=0),
+        "failed": sum(s.failed for s in shards),
+        "rows": sum(s.rows for s in shards),
+        "silver_bytes": sum(s.silver_bytes for s in shards),
+        "shards_reported": len(shards),
+        "shards_expected": max(1, record.spec.tasks),
+    }
+
+
 class RunManager:
     """High-level manager for ingestion runs persisted under `_meta/_runs/`."""
 
@@ -729,23 +750,68 @@ class RunManager:
             raise FileNotFoundError(f"Run not found: {rid}")
         return RunRecord.from_dict(json.loads(raw))
 
-    def _load_shards(self, run_id: str, generation: int) -> list[ShardProgress]:
-        listed = self._storage.list_metadata(shard_prefix(run_id))
-        shards: list[ShardProgress] = []
-        for rel_path in sorted(listed):
-            if not rel_path.endswith(".json"):
-                continue
+    def _load_shards(
+        self,
+        run_id: str,
+        generation: int,
+        *,
+        shard_paths: Sequence[str] | None = None,
+    ) -> list[ShardProgress]:
+        if shard_paths is None:
+            listed = self._storage.list_metadata(shard_prefix(run_id))
+            paths = sorted(p for p in listed if p.endswith(".json"))
+        else:
+            paths = sorted(p for p in shard_paths if p.endswith(".json"))
+
+        if not paths:
+            return []
+
+        def _read_one(rel_path: str) -> ShardProgress | None:
             raw = self._storage.read_text(rel_path)
             if not raw:
-                continue
-            sp = ShardProgress.from_dict(json.loads(raw))
-            if sp.generation == generation:
-                shards.append(sp)
+                return None
+            try:
+                sp = ShardProgress.from_dict(json.loads(raw))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping corrupt shard progress %s: %s", rel_path, exc)
+                return None
+            return sp if sp.generation == generation else None
+
+        if len(paths) > 1:
+            with ThreadPoolExecutor(max_workers=min(24, len(paths))) as pool:
+                loaded = list(pool.map(_read_one, paths))
+        else:
+            loaded = [_read_one(paths[0])]
+
+        shards = [sp for sp in loaded if sp is not None]
         shards.sort(key=lambda s: s.shard_index)
         return shards
 
-    def _merge_view(self, record: RunRecord, *, reconcile: bool) -> dict[str, Any]:
-        shards = self._load_shards(record.run_id, record.generation)
+    def _merge_view(
+        self,
+        record: RunRecord,
+        *,
+        reconcile: bool,
+        include_details: bool = True,
+        shard_paths: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        # Fast path: frozen terminal runs require zero shard reads for summary list views.
+        if (
+            not include_details
+            and record.status not in ACTIVE_STATUSES
+            and record.final_summary is not None
+        ):
+            out = record.to_dict()
+            out["summary"] = dict(record.final_summary)
+            out["shards"] = []
+            out["recent_events"] = []
+            return out
+
+        shards = self._load_shards(
+            record.run_id,
+            record.generation,
+            shard_paths=shard_paths,
+        )
 
         if reconcile and record.status in ACTIVE_STATUSES:
             changed = False
@@ -793,57 +859,84 @@ class RunManager:
             if changed:
                 self._save_record(record)
 
-        total_discovered = max((s.discovered for s in shards), default=0)
-        total_pending = max((s.pending_total for s in shards), default=0)
-        total_planned = sum(s.planned for s in shards)
-        total_ingested = sum(s.ingested for s in shards)
-        total_skipped = max((s.skipped for s in shards), default=0)
-        total_failed = sum(s.failed for s in shards)
-        total_rows = sum(s.rows for s in shards)
-        total_silver_bytes = sum(s.silver_bytes for s in shards)
+        summary = _compute_run_summary(record, shards)
 
-        merged_events: list[dict[str, Any]] = []
-        for s in shards:
-            merged_events.extend(s.recent_events)
-        merged_events.sort(key=lambda e: str(e.get("ts") or ""), reverse=True)
-        merged_events = merged_events[:_MAX_MERGED_EVENTS]
+        # Self-heal: persist final_summary onto terminal run.json so future list polls skip shards.
+        if record.status not in ACTIVE_STATUSES and record.final_summary != summary:
+            record.final_summary = summary
+            try:
+                self._save_record(record)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed freezing final_summary for %s: %s", record.run_id, exc)
 
         out = record.to_dict()
-        out["summary"] = {
-            "discovered": total_discovered,
-            "pending_total": total_pending,
-            "planned": total_planned,
-            "ingested": total_ingested,
-            "skipped": total_skipped,
-            "failed": total_failed,
-            "rows": total_rows,
-            "silver_bytes": total_silver_bytes,
-            "shards_reported": len(shards),
-            "shards_expected": max(1, record.spec.tasks),
-        }
-        out["shards"] = [s.to_dict() for s in shards]
-        out["recent_events"] = merged_events
+        out["summary"] = summary
+        if include_details:
+            merged_events: list[dict[str, Any]] = []
+            for s in shards:
+                merged_events.extend(s.recent_events)
+            merged_events.sort(key=lambda e: str(e.get("ts") or ""), reverse=True)
+            out["shards"] = [s.to_dict() for s in shards]
+            out["recent_events"] = merged_events[:_MAX_MERGED_EVENTS]
+        else:
+            out["shards"] = []
+            out["recent_events"] = []
         return out
 
-    def list_runs(self, *, reconcile: bool = True) -> list[dict[str, Any]]:
+    def list_runs(
+        self,
+        *,
+        reconcile: bool = True,
+        include_details: bool = True,
+    ) -> list[dict[str, Any]]:
         listed = self._storage.list_metadata(f"{RUNS_PREFIX}/")
-        records: list[RunRecord] = []
+        run_paths: list[str] = []
+        shards_by_run: dict[str, list[str]] = {}
         for rel_path in listed:
             parts = rel_path.split("/")
             if len(parts) == 4 and parts[3] == "run.json":
-                raw = self._storage.read_text(rel_path)
-                if not raw:
-                    continue
-                try:
-                    records.append(RunRecord.from_dict(json.loads(raw)))
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Skipping corrupt run record %s: %s", rel_path, exc)
+                run_paths.append(rel_path)
+            elif len(parts) == 5 and parts[3] == "shards" and parts[4].endswith(".json"):
+                shards_by_run.setdefault(parts[2], []).append(rel_path)
+
+        if not run_paths:
+            return []
+
+        def _read_record(rel_path: str) -> RunRecord | None:
+            raw = self._storage.read_text(rel_path)
+            if not raw:
+                return None
+            try:
+                return RunRecord.from_dict(json.loads(raw))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping corrupt run record %s: %s", rel_path, exc)
+                return None
+
+        if len(run_paths) > 1:
+            with ThreadPoolExecutor(max_workers=min(24, len(run_paths))) as pool:
+                loaded_records = list(pool.map(_read_record, run_paths))
+        else:
+            loaded_records = [_read_record(run_paths[0])]
+
+        records = [rec for rec in loaded_records if rec is not None]
         records.sort(key=lambda r: r.created_at_utc, reverse=True)
-        return [self._merge_view(rec, reconcile=reconcile) for rec in records]
+
+        def _build_view(rec: RunRecord) -> dict[str, Any]:
+            return self._merge_view(
+                rec,
+                reconcile=reconcile,
+                include_details=include_details,
+                shard_paths=shards_by_run.get(rec.run_id, ()),
+            )
+
+        if len(records) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(records))) as pool:
+                return list(pool.map(_build_view, records))
+        return [_build_view(rec) for rec in records]
 
     def get_run(self, run_id: str, *, reconcile: bool = True) -> dict[str, Any]:
         record = self._load_record(run_id)
-        return self._merge_view(record, reconcile=reconcile)
+        return self._merge_view(record, reconcile=reconcile, include_details=True)
 
     def start_run(self, spec: RunSpec) -> dict[str, Any]:
         norm_spec = validate_and_normalize_spec(spec)
@@ -907,6 +1000,7 @@ class RunManager:
         record.status = "queued"
         record.error = None
         record.finished_at_utc = None
+        record.final_summary = None
         record.cli_command = format_cli_command(cli_args, tasks=record.spec.tasks)
         self._save_record(record)
         try:
@@ -1338,7 +1432,7 @@ def _slice_pending_counts(
     """Return `(discovered, pending)` counts using receipt + Silver size verification."""
     from massive_ingest.datasets import get_dataset_spec
     from massive_ingest.manifest import DatasetManifest
-    from massive_ingest.pipeline import silver_relative_path
+    from massive_ingest.storage import silver_relative_path
 
     if not spec.start_date or not spec.end_date:
         return 0, 0

@@ -27,10 +27,8 @@ from zoneinfo import ZoneInfo
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.datasets import get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
-from massive_ingest.massive_s3 import MassiveS3Client, iter_year_months
-from massive_ingest.pipeline import silver_relative_path
 from massive_ingest.runs import RunManager, validate_run_id
-from massive_ingest.storage import create_storage_backend
+from massive_ingest.storage import create_storage_backend, silver_relative_path
 from massive_ingest.universe import parse_dates_spec
 
 logger = logging.getLogger(__name__)
@@ -326,6 +324,8 @@ def _make_handler(
             if cached is not None and (now - cached[0]) < _S3_MONTH_CACHE_TTL_SECONDS:
                 return cached[1]
         try:
+            from massive_ingest.massive_s3 import MassiveS3Client
+
             client = MassiveS3Client(config.massive)
             m_start = dt.date(year, month, 1)
             if month == 12:
@@ -369,101 +369,105 @@ def _make_handler(
         total_rows = 0
         total_silver_bytes = 0
 
-        for ds_id in known_dataset_ids:
-            try:
-                manifest = DatasetManifest.load(ds_id, storage)
-                silver_sizes = storage.list_files_with_sizes(f"silver/{ds_id}/")
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed loading lake summary for %s: %s", ds_id, exc)
-                continue
+        # Fetch all dataset receipt metadata and Silver object sizes concurrently in parallel.
+        futures_by_ds: dict[str, tuple[Any, Any]] = {}
+        max_pool = max(2, min(8, len(known_dataset_ids) * 2))
+        with ThreadPoolExecutor(max_workers=max_pool) as pool:
+            for ds_id in known_dataset_ids:
+                f_manifest = pool.submit(DatasetManifest.load, ds_id, storage)
+                f_sizes = pool.submit(storage.list_files_with_sizes, f"silver/{ds_id}/")
+                futures_by_ds[ds_id] = (f_manifest, f_sizes)
 
-            manifests[ds_id] = manifest
-            silver_sizes_by_ds[ds_id] = silver_sizes
-            dates = sorted(manifest.fingerprints)
-            if not dates:
+            for ds_id in known_dataset_ids:
+                f_manifest, f_sizes = futures_by_ds[ds_id]
+                try:
+                    manifest = f_manifest.result()
+                    silver_sizes = f_sizes.result()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed loading lake summary for %s: %s", ds_id, exc)
+                    continue
+
+                manifests[ds_id] = manifest
+                silver_sizes_by_ds[ds_id] = silver_sizes
+                dates = sorted(manifest.fingerprints)
+                if not dates:
+                    lake_summary.append(
+                        {
+                            "dataset": ds_id,
+                            "days": 0,
+                            "start_date": None,
+                            "end_date": None,
+                            "rows": 0,
+                            "silver_bytes": 0,
+                        }
+                    )
+                    continue
+
+                ds_rows = 0
+                ds_bytes = 0
+                for d_str in dates:
+                    entry: ManifestEntry | None = manifest.entries.get(d_str)
+                    fp = manifest.fingerprints[d_str]
+                    trading_date = dt.date.fromisoformat(d_str)
+                    rel_path = silver_relative_path(ds_id, trading_date)
+                    actual_size = silver_sizes.get(rel_path)
+
+                    expected_size = (
+                        entry.silver_size_bytes if entry is not None else fp.silver_size_bytes
+                    )
+                    verified = bool(
+                        actual_size is not None
+                        and actual_size > 0
+                        and (expected_size <= 0 or actual_size == expected_size)
+                    )
+
+                    row_count = entry.row_count if entry is not None else fp.row_count
+                    silver_bytes = actual_size if actual_size is not None else expected_size
+                    ds_rows += row_count
+                    ds_bytes += silver_bytes
+                    full_market = entry.full_market if entry is not None else fp.full_market
+
+                    records.append(
+                        {
+                            "storage_path": rel_path,
+                            "silver_uri": (
+                                entry.silver_uri if entry is not None else storage.uri_for(rel_path)
+                            ),
+                            "dataset": ds_id,
+                            "trading_date": d_str,
+                            "ingested_at_utc": (
+                                entry.ingested_at_utc if entry is not None else fp.ingested_at_utc
+                            ),
+                            "full_market": full_market,
+                            "row_count": row_count,
+                            "distinct_tickers": (
+                                entry.distinct_tickers if entry is not None else fp.distinct_tickers
+                            ),
+                            "silver_size_bytes": silver_bytes,
+                            "source_size_bytes": (
+                                entry.source_size_bytes
+                                if entry is not None
+                                else fp.source_size_bytes
+                            ),
+                            "source_etag": (
+                                entry.source_etag if entry is not None else fp.source_etag
+                            ),
+                            "verified": verified,
+                        }
+                    )
+
+                total_rows += ds_rows
+                total_silver_bytes += ds_bytes
                 lake_summary.append(
                     {
                         "dataset": ds_id,
-                        "days": 0,
-                        "start_date": None,
-                        "end_date": None,
-                        "rows": 0,
-                        "silver_bytes": 0,
+                        "days": len(dates),
+                        "start_date": dates[0],
+                        "end_date": dates[-1],
+                        "rows": ds_rows,
+                        "silver_bytes": ds_bytes,
                     }
                 )
-                continue
-
-            # Fetch full receipt JSONs in parallel so ingested_at_utc & source size are present.
-            missing_entries = [d for d in dates if d not in manifest.entries]
-            if missing_entries:
-                with ThreadPoolExecutor(max_workers=16) as pool:
-                    list(pool.map(manifest.read_entry, missing_entries))
-
-            ds_rows = 0
-            ds_bytes = 0
-            for d_str in dates:
-                entry: ManifestEntry | None = manifest.entries.get(d_str)
-                fp = manifest.fingerprints[d_str]
-                trading_date = dt.date.fromisoformat(d_str)
-                rel_path = silver_relative_path(ds_id, trading_date)
-                actual_size = silver_sizes.get(rel_path)
-
-                expected_size = (
-                    entry.silver_size_bytes if entry is not None else fp.silver_size_bytes
-                )
-                verified = bool(
-                    actual_size is not None
-                    and actual_size > 0
-                    and (expected_size <= 0 or actual_size == expected_size)
-                )
-
-                row_count = entry.row_count if entry is not None else fp.row_count
-                silver_bytes = (
-                    actual_size
-                    if actual_size is not None
-                    else (entry.silver_size_bytes if entry is not None else fp.silver_size_bytes)
-                )
-                ds_rows += row_count
-                ds_bytes += silver_bytes
-                full_market = entry.full_market if entry is not None else fp.full_market
-
-                records.append(
-                    {
-                        "storage_path": rel_path,
-                        "silver_uri": (
-                            entry.silver_uri if entry is not None else storage.uri_for(rel_path)
-                        ),
-                        "dataset": ds_id,
-                        "trading_date": d_str,
-                        "ingested_at_utc": (
-                            entry.ingested_at_utc if entry is not None else fp.ingested_at_utc
-                        ),
-                        "full_market": full_market,
-                        "row_count": row_count,
-                        "distinct_tickers": (
-                            entry.distinct_tickers if entry is not None else fp.distinct_tickers
-                        ),
-                        "silver_size_bytes": silver_bytes,
-                        "source_size_bytes": (
-                            entry.source_size_bytes if entry is not None else 0
-                        ),
-                        "source_etag": entry.source_etag if entry is not None else fp.source_etag,
-                        "verified": verified,
-                    }
-                )
-
-            total_rows += ds_rows
-            total_silver_bytes += ds_bytes
-            lake_summary.append(
-                {
-                    "dataset": ds_id,
-                    "days": len(dates),
-                    "start_date": dates[0],
-                    "end_date": dates[-1],
-                    "rows": ds_rows,
-                    "silver_bytes": ds_bytes,
-                }
-            )
 
         records.sort(key=lambda r: (r["trading_date"], r["dataset"]), reverse=True)
         index_data = {
@@ -533,6 +537,8 @@ def _make_handler(
         idx = _load_lake_index(force_refresh=force_refresh)
         manifests: dict[str, DatasetManifest] = idx["manifests"]
         silver_sizes_by_ds: dict[str, dict[str, int]] = idx["silver_sizes"]
+
+        from massive_ingest.massive_s3 import iter_year_months
 
         months = iter_year_months(min_d, max_d)
         use_s3_calendar = len(months) <= _MAX_S3_ESTIMATE_MONTHS
@@ -802,20 +808,19 @@ def _make_handler(
                 return
 
             if path == "/api/meta":
-                force_refresh = query.get("refresh", [""])[0] == "1"
-                idx = _load_lake_index(force_refresh=force_refresh)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "storage_uri": storage.root_uri,
-                        "backend": manager.backend_name,
-                        "default_datasets": list(DEFAULT_DATASETS),
-                        "datasets": DATASET_CATALOG,
-                        "lake_summary": idx["lake_summary"],
-                        "totals": idx["totals"],
-                        "keep_bronze_default": config.storage.keep_bronze,
-                    },
-                )
+                payload: dict[str, Any] = {
+                    "storage_uri": storage.root_uri,
+                    "backend": manager.backend_name,
+                    "default_datasets": list(DEFAULT_DATASETS),
+                    "datasets": DATASET_CATALOG,
+                    "keep_bronze_default": config.storage.keep_bronze,
+                }
+                if query.get("include_summary", [""])[0] == "1":
+                    force_refresh = query.get("refresh", [""])[0] == "1"
+                    idx = _load_lake_index(force_refresh=force_refresh)
+                    payload["lake_summary"] = idx["lake_summary"]
+                    payload["totals"] = idx["totals"]
+                self._send_json(HTTPStatus.OK, payload)
                 return
 
             if path == "/api/ingested":
@@ -823,7 +828,7 @@ def _make_handler(
                 return
 
             if path == "/api/runs":
-                runs = manager.list_runs(reconcile=True)
+                runs = manager.list_runs(reconcile=True, include_details=False)
                 self._send_json(
                     HTTPStatus.OK,
                     {"backend": manager.backend_name, "runs": runs},

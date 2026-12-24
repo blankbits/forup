@@ -17,8 +17,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import duckdb
-
 from massive_ingest.storage import StorageBackend, create_storage_backend
 
 logger = logging.getLogger(__name__)
@@ -258,6 +256,8 @@ class UniverseCatalog:
             local_parquet = Path(tmpdir) / "universe_memberships.parquet"
             backend.download_file(MEMBERSHIPS_REL_PATH, local_parquet)
             parquet_sql = str(local_parquet).replace("'", "''")
+            import duckdb
+
             con = duckdb.connect(database=":memory:")
             try:
                 rows = con.execute(

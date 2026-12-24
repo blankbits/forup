@@ -41,7 +41,12 @@ from massive_ingest.convert import (
 from massive_ingest.datasets import DatasetSpec, get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.massive_s3 import MassiveS3Client, MassiveSource, RemoteFlatFile
-from massive_ingest.storage import StorageBackend, verify_local_parquet
+from massive_ingest.storage import (
+    StorageBackend,
+    bronze_relative_path,
+    silver_relative_path,
+    verify_local_parquet,
+)
 
 if TYPE_CHECKING:
     from massive_ingest.runs import RunShardTracker
@@ -112,22 +117,6 @@ class _WorkItem:
     remote: RemoteFlatFile
     reason: str
     manifest: DatasetManifest
-
-
-def bronze_relative_path(dataset: str, trading_date: dt.date) -> str:
-    clean = dataset.strip("/")
-    return (
-        f"bronze/{clean}/{trading_date:%Y}/{trading_date:%m}/"
-        f"{trading_date:%Y-%m-%d}.csv.gz"
-    )
-
-
-def silver_relative_path(dataset: str, trading_date: dt.date) -> str:
-    clean = dataset.strip("/")
-    return (
-        f"silver/{clean}/year={trading_date:%Y}/month={trading_date:%m}/"
-        f"date={trading_date:%Y-%m-%d}/data.parquet"
-    )
 
 
 class IngestionPipeline:

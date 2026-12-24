@@ -718,3 +718,107 @@ def test_cli_runs_batch_checks_env_credentials(
     assert rc == 0
     assert captured["source"] is None
     assert captured["count"] == 1
+
+
+def test_list_runs_freezes_terminal_summary_and_skips_shard_reads(tmp_path: Path) -> None:
+    storage = LocalStorage(tmp_path / "lake")
+
+    class _CountingBackend:
+        name = "fake"
+
+        def __init__(self) -> None:
+            self.state = "running"
+
+        def launch(self, cli_args: list[str], *, tasks: int, run_id: str) -> LaunchResult:
+            del cli_args, tasks
+            return LaunchResult(execution_name=f"projects/test/executions/{run_id}")
+
+        def get_status(self, *, execution_name: str | None, pid: int | None) -> BackendStatus:
+            del execution_name, pid
+            return BackendStatus(state=self.state)
+
+        def cancel(self, *, execution_name: str | None, pid: int | None) -> None:
+            del execution_name, pid
+
+    backend = _CountingBackend()
+    mgr = RunManager(storage=storage, backend=backend)
+
+    started = mgr.start_run(
+        RunSpec(
+            name="Freeze test",
+            datasets=("us_stocks_sip/trades_v1",),
+            dates=("2026-12-18",),
+            tasks=2,
+        )
+    )
+    run_id = started["run_id"]
+    t0 = RunShardTracker(storage, run_id, shard_index=0, shard_count=2, generation=1)
+    t0.set_plan(discovered=2, pending_total=2, planned=1, skipped=0)
+    t0.record_ingested(
+        dataset="us_stocks_sip/trades_v1",
+        trading_date="2026-12-18",
+        reason="new",
+        rows=150,
+        silver_bytes=4096,
+    )
+    t0.finish(status="completed")
+
+    t1 = RunShardTracker(storage, run_id, shard_index=1, shard_count=2, generation=1)
+    t1.set_plan(discovered=2, pending_total=2, planned=1, skipped=0)
+    t1.finish(status="completed")
+
+    # First lightweight list call reconciles to completed and freezes final_summary in run.json.
+    first_list = mgr.list_runs(reconcile=True, include_details=False)
+    assert len(first_list) == 1
+    assert first_list[0]["status"] == "completed"
+    assert first_list[0]["shards"] == []
+    assert first_list[0]["recent_events"] == []
+    assert first_list[0]["summary"]["ingested"] == 1
+    assert first_list[0]["summary"]["rows"] == 150
+    assert first_list[0]["summary"]["silver_bytes"] == 4096
+
+    # Wrap read_text to verify second list call reads ONLY run.json (0 shard reads).
+    read_paths: list[str] = []
+    orig_read_text = storage.read_text
+
+    def _spy_read_text(relative_path: str) -> str | None:
+        read_paths.append(relative_path)
+        return orig_read_text(relative_path)
+
+    storage.read_text = _spy_read_text  # type: ignore[method-assign]
+    second_list = mgr.list_runs(reconcile=True, include_details=False)
+    assert len(second_list) == 1
+    assert second_list[0]["summary"]["rows"] == 150
+    assert not any("/shards/" in p for p in read_paths)
+    assert len(read_paths) == 1
+
+    # Full detail endpoint still loads both shards and recent events.
+    detail = mgr.get_run(run_id, reconcile=True)
+    assert len(detail["shards"]) == 2
+    assert len(detail["recent_events"]) == 1
+
+    # Resuming clears final_summary.
+    storage.read_text = orig_read_text  # type: ignore[method-assign]
+    raw_rec = json.loads(storage.read_text(f"_meta/_runs/{run_id}/run.json") or "{}")
+    raw_rec["status"] = "failed"
+    storage.write_text(f"_meta/_runs/{run_id}/run.json", json.dumps(raw_rec))
+    resumed = mgr.resume_run(run_id)
+    assert resumed["generation"] == 2
+    assert "final_summary" not in resumed
+
+
+def test_web_module_does_not_eagerly_import_duckdb() -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, massive_ingest.web; assert 'duckdb' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

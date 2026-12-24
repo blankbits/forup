@@ -33,14 +33,17 @@ import signal
 import sys
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from massive_ingest.config import PipelineConfig, RunControlConfig, load_config
 from massive_ingest.manifest import DatasetManifest
-from massive_ingest.massive_s3 import MassiveS3Client, MassiveSource
-from massive_ingest.pipeline import IngestionPipeline, SyncSummary
 from massive_ingest.runs import RunManager, RunShardTracker, RunSpec, build_batch_plan
 from massive_ingest.storage import create_storage_backend
 from massive_ingest.universe import parse_dates_spec
+
+if TYPE_CHECKING:
+    from massive_ingest.massive_s3 import MassiveSource
+    from massive_ingest.pipeline import IngestionPipeline, SyncSummary
 
 
 def _load_dotenv_if_present(dotenv_path: Path = Path(".env")) -> None:
@@ -150,6 +153,9 @@ def _build_pipeline(
     config: PipelineConfig,
     args: argparse.Namespace,
 ) -> tuple[IngestionPipeline, RunShardTracker | None]:
+    from massive_ingest.massive_s3 import MassiveS3Client
+    from massive_ingest.pipeline import IngestionPipeline
+
     source = MassiveS3Client(config.massive)
     storage = create_storage_backend(config.storage.root_uri)
 
@@ -408,6 +414,8 @@ def _cmd_runs(
 
         source: MassiveSource | None = None
         if os.getenv("MASSIVE_S3_ACCESS_KEY_ID") and os.getenv("MASSIVE_S3_SECRET_ACCESS_KEY"):
+            from massive_ingest.massive_s3 import MassiveS3Client
+
             source = MassiveS3Client(config.massive)
         else:
             logging.getLogger(__name__).warning(

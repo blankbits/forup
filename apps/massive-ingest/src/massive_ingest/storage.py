@@ -9,6 +9,7 @@ All pipeline paths are expressed relative to a configured `root_uri`:
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import shutil
 import threading
@@ -18,6 +19,22 @@ from typing import Protocol
 GCS_UPLOAD_CHUNK_SIZE = 16 * 1024 * 1024  # 16 MiB
 GCS_UPLOAD_TIMEOUT_SECONDS = 600
 _PARQUET_MAGIC = b"PAR1"
+
+
+def bronze_relative_path(dataset: str, trading_date: dt.date) -> str:
+    clean = dataset.strip("/")
+    return (
+        f"bronze/{clean}/{trading_date:%Y}/{trading_date:%m}/"
+        f"{trading_date:%Y-%m-%d}.csv.gz"
+    )
+
+
+def silver_relative_path(dataset: str, trading_date: dt.date) -> str:
+    clean = dataset.strip("/")
+    return (
+        f"silver/{clean}/year={trading_date:%Y}/month={trading_date:%m}/"
+        f"date={trading_date:%Y-%m-%d}/data.parquet"
+    )
 
 
 def _is_temp_object(name: str) -> bool:
@@ -249,6 +266,13 @@ class GCSStorage:
                     "GCS storage requires the `gcs` extra: pip install -e '.[gcs]'"
                 ) from exc
             client = storage.Client()
+            try:
+                from requests.adapters import HTTPAdapter
+
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+                client._http.mount("https://", adapter)
+            except Exception:  # noqa: BLE001
+                pass
 
         self._client = client
         self._bucket = self._client.bucket(self._bucket_name)
@@ -303,9 +327,12 @@ class GCSStorage:
 
     def read_text(self, relative_path: str) -> str | None:
         blob = self._bucket.blob(self._blob_name(relative_path))
-        if not blob.exists():
-            return None
-        return str(blob.download_as_text(encoding="utf-8"))
+        try:
+            return str(blob.download_as_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            if "404" in str(exc) or exc.__class__.__name__ == "NotFound":
+                return None
+            raise
 
     def write_text(
         self,
@@ -342,8 +369,6 @@ class GCSStorage:
     def delete_file(self, relative_path: str) -> bool:
         blob = self._bucket.blob(self._blob_name(relative_path))
         try:
-            if not blob.exists():
-                return False
             blob.delete()
             return True
         except Exception as exc:  # noqa: BLE001
