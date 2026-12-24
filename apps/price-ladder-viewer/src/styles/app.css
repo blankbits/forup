@@ -135,6 +135,12 @@ select {
   color: #e0f2fe;
 }
 
+.top-clock-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
 .top-clock {
   display: inline-flex;
   align-items: center;
@@ -598,34 +604,51 @@ select {
   line-height: 1.35;
 }
 
-/* Historical Playback Controls (directly below symbol row inside each ladder) */
-.historical-bar {
-  display: flex;
-  flex-direction: column;
+/* Top-Bar Historical Playback Controls (visible only in Historical mode) */
+.top-historical-controls {
+  display: inline-flex;
+  align-items: center;
   gap: 5px;
-  padding: 5px 6px;
-  background: #080d14;
-  border: 1px solid var(--border-subtle);
+  padding: 2px 6px;
+  background: #070b11;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
-.historical-bar-invalid {
-  border-color: rgba(239, 68, 68, 0.55);
+.top-historical-controls-invalid {
+  border-color: rgba(239, 68, 68, 0.65);
 }
 
-.historical-time-row {
-  display: flex;
+.top-hist-time-form {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
   min-width: 0;
+}
+
+.top-hist-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.top-hist-transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .historical-date-input,
 .historical-time-input {
-  height: 24px;
-  padding: 0 6px;
-  background: #070b11;
-  border: 1px solid var(--border-strong);
+  height: 22px;
+  padding: 0 5px;
+  background: #0b1017;
+  border: 1px solid var(--border-subtle);
   border-radius: 4px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -636,11 +659,11 @@ select {
 }
 
 .historical-date-input {
-  flex: 1.15 1 112px;
+  width: 110px;
 }
 
 .historical-time-input {
-  flex: 0.95 1 88px;
+  width: 86px;
 }
 
 .historical-date-input:focus,
@@ -660,19 +683,11 @@ select {
 
 .historical-load-btn {
   flex-shrink: 0;
-  min-width: 40px;
-}
-
-.historical-transport-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-  min-width: 0;
+  min-width: 38px;
 }
 
 .historical-play-btn {
-  min-width: 68px;
+  min-width: 64px;
   font-family: var(--font-mono);
   flex-shrink: 0;
 }
@@ -686,15 +701,15 @@ select {
   appearance: none;
   -webkit-appearance: none;
   -moz-appearance: none;
-  height: 24px;
-  min-width: 58px;
-  padding: 0 22px 0 8px;
-  background-color: #070b11;
+  height: 22px;
+  min-width: 54px;
+  padding: 0 20px 0 7px;
+  background-color: #0b1017;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2394a3b8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
-  background-position: right 7px center;
+  background-position: right 6px center;
   background-size: 10px 10px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   border-radius: 4px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -719,8 +734,9 @@ select {
   color: #ffffff;
 }
 
-.historical-clock {
-  margin-left: auto;
+.top-hist-clock {
+  min-width: 52px;
+  text-align: right;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 10.5px;
@@ -728,6 +744,56 @@ select {
   color: var(--text-secondary);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+/* Grayed-out "No data" state for unavailable historical symbols */
+.ladder-panel-no-data {
+  border-color: var(--border-subtle);
+}
+
+.ladder-panel-no-data .ladder-header-top {
+  filter: grayscale(0.85);
+  opacity: 0.85;
+  position: relative;
+  z-index: 6;
+}
+
+.ladder-panel-no-data .stats-ribbon,
+.ladder-panel-no-data .ladder-controls,
+.ladder-panel-no-data .ladder-footer {
+  filter: grayscale(1);
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.ladder-panel-no-data .canvas-host,
+.ladder-panel-no-data .tape-panel {
+  filter: grayscale(1);
+  opacity: 0.25;
+  pointer-events: none;
+}
+
+.ladder-no-data-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(7, 10, 15, 0.38);
+  pointer-events: none;
+  z-index: 5;
+}
+
+.ladder-no-data-badge {
+  padding: 5px 12px;
+  border-radius: 6px;
+  background: rgba(15, 22, 33, 0.92);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
 }
 
 /* Quote & Stats Ribbon */
@@ -1180,6 +1246,12 @@ select {
   display: none;
 }
 
+@media (max-width: 1620px) {
+  .top-bar-historical .telemetry-strip {
+    display: none;
+  }
+}
+
 @media (max-width: 1180px) {
   .telemetry-strip {
     display: none;
@@ -1212,10 +1284,47 @@ select {
     min-width: 0;
   }
 
+  .top-historical-controls {
+    order: 4;
+    width: 100%;
+    flex-wrap: wrap;
+    padding: 5px 6px;
+    gap: 5px;
+  }
+
+  .top-hist-time-form {
+    width: 100%;
+    display: flex;
+  }
+
+  .historical-date-input {
+    flex: 1.15 1 112px;
+    width: auto;
+  }
+
+  .historical-time-input {
+    flex: 0.95 1 88px;
+    width: auto;
+  }
+
+  .top-hist-divider {
+    display: none;
+  }
+
+  .top-hist-transport {
+    width: 100%;
+    display: flex;
+    align-items: center;
+  }
+
+  .top-hist-clock {
+    margin-left: auto;
+  }
+
   .top-clock-wrap {
     display: flex;
     align-items: center;
-    order: 4;
+    order: 5;
     width: 100%;
   }
 
@@ -1229,7 +1338,7 @@ select {
   }
 
   .btn-paused-pill {
-    order: 4;
+    order: 5;
   }
 
   .btn-data-sources {
@@ -1242,7 +1351,7 @@ select {
   }
 
   .add-symbol-form {
-    order: 5;
+    order: 6;
     width: 100%;
   }
 
@@ -1385,7 +1494,7 @@ select {
     padding: 0 6px;
   }
 
-  .historical-time-row {
+  .top-hist-time-form {
     gap: 3px;
   }
 
@@ -1399,7 +1508,7 @@ select {
     min-width: 60px;
   }
 
-  .historical-clock {
+  .top-hist-clock {
     font-size: 10px;
   }
 }

@@ -18,7 +18,7 @@ import type {
 type FrameListener = (frame: PackedLadderFrame) => void;
 type StatusListener = (assetClass: AssetClass, state: ConnectionState, message: string) => void;
 type HistoricalNeedChunkListener = (fromNs: string) => void;
-type HistoricalStateListener = (state: HistoricalPlaybackState) => void;
+type HistoricalClockListener = (state: HistoricalPlaybackState) => void;
 
 /**
  * Main-thread bridge to the dedicated Market Data Web Worker.
@@ -30,7 +30,7 @@ class FeedHub {
   private statusListeners = new Set<StatusListener>();
   private statusByClass = new Map<AssetClass, { state: ConnectionState; message: string }>();
   private chunkListeners = new Map<string, HistoricalNeedChunkListener>();
-  private histStateListeners = new Map<string, HistoricalStateListener>();
+  private clockListeners = new Set<HistoricalClockListener>();
 
   private ensureWorker(): Worker {
     if (!this.worker) {
@@ -59,15 +59,15 @@ class FeedHub {
         } else if (msg.type === 'historical-need-chunk') {
           const cb = this.chunkListeners.get(msg.ladderId);
           if (cb) cb(msg.fromNs);
-        } else if (msg.type === 'historical-state') {
-          const cb = this.histStateListeners.get(msg.ladderId);
-          if (cb) {
-            cb({
-              playing: msg.playing,
-              speed: msg.speed,
-              currentTimeMs: msg.currentTimeMs,
-              eof: msg.eof,
-            });
+        } else if (msg.type === 'historical-clock') {
+          const state: HistoricalPlaybackState = {
+            playing: msg.playing,
+            speed: msg.speed,
+            currentTimeMs: msg.currentTimeMs,
+            eof: msg.eof,
+          };
+          for (const cb of this.clockListeners) {
+            cb(state);
           }
         }
       };
@@ -105,7 +105,6 @@ class FeedHub {
   unregisterLadder(ladderId: string): void {
     this.frameListeners.delete(ladderId);
     this.chunkListeners.delete(ladderId);
-    this.histStateListeners.delete(ladderId);
     this.post({ type: 'unregister-ladder', ladderId });
   }
 
@@ -155,9 +154,7 @@ class FeedHub {
     startTimeMs: number,
     maxTimestampMs: number,
     bootstrap: BootstrapPayload,
-    chunk: HistoricalChunkMessage,
-    speed: PlaybackSpeed,
-    autoPlay = false
+    chunk: HistoricalChunkMessage
   ): void {
     this.post({
       type: 'historical-load',
@@ -167,8 +164,6 @@ class FeedHub {
       maxTimestampMs,
       bootstrap,
       chunk,
-      speed,
-      autoPlay,
     });
   }
 
@@ -180,13 +175,14 @@ class FeedHub {
     });
   }
 
-  controlHistorical(
-    ladderId: string,
-    update: { playing?: boolean; speed?: PlaybackSpeed }
-  ): void {
+  controlHistoricalGlobal(update: {
+    playing?: boolean;
+    speed?: PlaybackSpeed;
+    startTimeMs?: number;
+    resetClock?: boolean;
+  }): void {
     this.post({
-      type: 'historical-control',
-      ladderId,
+      type: 'historical-control-global',
       ...update,
     });
   }
@@ -207,15 +203,10 @@ class FeedHub {
     };
   }
 
-  subscribeHistoricalState(
-    ladderId: string,
-    listener: HistoricalStateListener
-  ): () => void {
-    this.histStateListeners.set(ladderId, listener);
+  subscribeHistoricalClock(listener: HistoricalClockListener): () => void {
+    this.clockListeners.add(listener);
     return () => {
-      if (this.histStateListeners.get(ladderId) === listener) {
-        this.histStateListeners.delete(ladderId);
-      }
+      this.clockListeners.delete(listener);
     };
   }
 

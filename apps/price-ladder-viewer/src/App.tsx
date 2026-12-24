@@ -15,17 +15,25 @@ import {
 import {
   ASSET_CLASS_OPTIONS,
   DEFAULT_TIME_ZONE,
+  epochMsToZonedDateTime,
+  formatShortTimeInZone,
+  getTimeZoneAbbrAt,
   inferInstrumentSpec,
   INSTRUMENT_CATALOG,
   isValidTimeZone,
+  tradingDateForEpochMs,
+  zonedDateTimeToEpochMs,
 } from './engine/priceUtils';
-import type {
-  AppMode,
-  AssetClass,
-  ConnectionState,
-  FeedConnectionConfig,
-  HistoricalAvailability,
-  InstrumentSpec,
+import {
+  PLAYBACK_SPEEDS,
+  type AppMode,
+  type AssetClass,
+  type ConnectionState,
+  type FeedConnectionConfig,
+  type HistoricalAvailability,
+  type HistoricalPlaybackState,
+  type InstrumentSpec,
+  type PlaybackSpeed,
 } from './types/market';
 
 interface LadderSlot {
@@ -98,6 +106,10 @@ const INITIAL_CONFIG: FeedConnectionConfig = {
   futuresExchange: '',
 };
 
+function formatSpeedLabel(speed: PlaybackSpeed): string {
+  return speed < 1 ? `${String(speed).slice(1)}X` : `${speed}X`;
+}
+
 export const App: React.FC = () => {
   const savedInitialRef = useRef<LadderSlot[] | null>(loadSavedLayout());
   const [ladders, setLadders] = useState<LadderSlot[]>(
@@ -115,6 +127,30 @@ export const App: React.FC = () => {
   const [historicalAvailability, setHistoricalAvailability] =
     useState<HistoricalAvailability | null>(null);
   const [historicalAvailError, setHistoricalAvailError] = useState<string | null>(null);
+
+  // Global Historical playback controls state (shared across all side-by-side ladders)
+  const [histDateInput, setHistDateInput] = useState('');
+  const [histTimeInput, setHistTimeInput] = useState('');
+  const [histStartEpochMs, setHistStartEpochMs] = useState<number | null>(null);
+  const [histTradingDate, setHistTradingDate] = useState('');
+  const [histDateError, setHistDateError] = useState<string | null>(null);
+  const [histLoadSeq, setHistLoadSeq] = useState(0);
+  const [histSpeed, setHistSpeed] = useState<PlaybackSpeed>(1);
+  const [histClockState, setHistClockState] = useState<HistoricalPlaybackState>({
+    playing: false,
+    speed: 1,
+    currentTimeMs: 0,
+    eof: false,
+  });
+  const [ladderHistStatus, setLadderHistStatus] = useState<
+    Record<string, 'loading' | 'valid' | 'no-data'>
+  >({});
+
+  const histStartEpochRef = useRef<number | null>(null);
+  const histInputDirtyRef = useRef(false);
+  const histTimeZoneRef = useRef(timeZone);
+  histTimeZoneRef.current = timeZone;
+
   const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
   const [resumeEpoch, setResumeEpoch] = useState(0);
   const [statusMap, setStatusMap] = useState<
@@ -319,15 +355,169 @@ export const App: React.FC = () => {
     };
   }, [appMode, historicalAvailability]);
 
-  // Subscribe to worker connection statuses & push initial config
+  // Subscribe to worker connection statuses, global historical clock & push initial config
   useEffect(() => {
-    const unsub = feedHub.subscribeStatus((assetClass, state, message) => {
+    const unsubStatus = feedHub.subscribeStatus((assetClass, state, message) => {
       setStatusMap((prev) => ({ ...prev, [assetClass]: { state, message } }));
+    });
+    const unsubClock = feedHub.subscribeHistoricalClock((nextClock) => {
+      setHistClockState(nextClock);
     });
     feedHub.setAppMode(appMode);
     feedHub.setConfig(config);
-    return unsub;
+    return () => {
+      unsubStatus();
+      unsubClock();
+    };
   }, []);
+
+  // Keep displayed historical date/time inputs aligned to the same UTC instant across TZ changes
+  useEffect(() => {
+    if (histStartEpochRef.current === null) return;
+    const zoned = epochMsToZonedDateTime(histStartEpochRef.current, timeZone);
+    setHistDateInput(zoned.date);
+    setHistTimeInput(zoned.time);
+  }, [timeZone]);
+
+  // Default global historical start time to latest available trading date at 09:30:00 America/New_York
+  useEffect(() => {
+    if (appMode !== 'historical' || !historicalAvailability?.maxDate) return;
+    if (histStartEpochRef.current !== null || histDateInput) return;
+    const defaultEpoch = zonedDateTimeToEpochMs(
+      historicalAvailability.maxDate,
+      '09:30:00',
+      DEFAULT_TIME_ZONE
+    );
+    if (defaultEpoch === null) return;
+    histStartEpochRef.current = defaultEpoch;
+    const zoned = epochMsToZonedDateTime(defaultEpoch, histTimeZoneRef.current);
+    setHistDateInput(zoned.date);
+    setHistTimeInput(zoned.time);
+    setHistStartEpochMs(defaultEpoch);
+    setHistTradingDate(historicalAvailability.maxDate);
+    setHistDateError(null);
+    feedHub.controlHistoricalGlobal({
+      resetClock: true,
+      startTimeMs: defaultEpoch,
+      playing: false,
+      speed: histSpeed,
+    });
+    setHistLoadSeq((n) => n + 1);
+  }, [appMode, historicalAvailability, histDateInput, histSpeed]);
+
+  const applyHistoricalStartTime = useCallback(
+    (dateStr: string, timeStr: string, autoPlay = false) => {
+      if (!dateStr || !timeStr) {
+        setHistDateError('Invalid date/time');
+        feedHub.controlHistoricalGlobal({ playing: false });
+        return;
+      }
+      const startMs = zonedDateTimeToEpochMs(dateStr, timeStr, timeZone);
+      if (startMs === null) {
+        setHistDateError('Invalid date/time');
+        feedHub.controlHistoricalGlobal({ playing: false });
+        return;
+      }
+      histStartEpochRef.current = startMs;
+      const tradingDate = tradingDateForEpochMs(startMs);
+      setHistStartEpochMs(startMs);
+      setHistTradingDate(tradingDate);
+
+      if (
+        historicalAvailability &&
+        historicalAvailability.dates.length > 0 &&
+        !historicalAvailability.dates.includes(tradingDate)
+      ) {
+        setHistDateError(
+          `No data for ${tradingDate} (${historicalAvailability.minDate} – ${historicalAvailability.maxDate})`
+        );
+        feedHub.controlHistoricalGlobal({ playing: false, resetClock: true, startTimeMs: startMs });
+        return;
+      }
+
+      setHistDateError(null);
+      feedHub.controlHistoricalGlobal({
+        resetClock: true,
+        startTimeMs: startMs,
+        playing: false,
+        speed: histSpeed,
+      });
+      setHistLoadSeq((n) => n + 1);
+      if (autoPlay) {
+        window.setTimeout(() => {
+          feedHub.controlHistoricalGlobal({ playing: true, speed: histSpeed });
+        }, 200);
+      }
+    },
+    [timeZone, historicalAvailability, histSpeed]
+  );
+
+  // Debounced auto-apply when the user edits the top-bar historical date or time
+  useEffect(() => {
+    if (appMode !== 'historical' || !histInputDirtyRef.current) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(histDateInput) || !/^\d{2}:\d{2}(:\d{2})?$/.test(histTimeInput)) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      histInputDirtyRef.current = false;
+      applyHistoricalStartTime(histDateInput, histTimeInput, false);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [appMode, histDateInput, histTimeInput, applyHistoricalStartTime]);
+
+  const handleHistDateChange = (nextDate: string) => {
+    histInputDirtyRef.current = true;
+    setHistDateInput(nextDate);
+    feedHub.controlHistoricalGlobal({ playing: false });
+    if (
+      historicalAvailability &&
+      historicalAvailability.dates.length > 0 &&
+      /^\d{4}-\d{2}-\d{2}$/.test(nextDate)
+    ) {
+      const candidateMs = zonedDateTimeToEpochMs(
+        nextDate,
+        histTimeInput || '09:30:00',
+        timeZone
+      );
+      if (candidateMs !== null) {
+        const td = tradingDateForEpochMs(candidateMs);
+        if (!historicalAvailability.dates.includes(td)) {
+          setHistDateError(
+            `No data for ${td} (${historicalAvailability.minDate} – ${historicalAvailability.maxDate})`
+          );
+          return;
+        }
+      }
+    }
+    setHistDateError(null);
+  };
+
+  const handleHistTimeChange = (nextTime: string) => {
+    histInputDirtyRef.current = true;
+    setHistTimeInput(nextTime);
+    feedHub.controlHistoricalGlobal({ playing: false });
+    setHistDateError(null);
+  };
+
+  const handleHistLoadSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    histInputDirtyRef.current = false;
+    applyHistoricalStartTime(histDateInput, histTimeInput, false);
+  };
+
+  const handleHistSpeedChange = (nextSpeed: PlaybackSpeed) => {
+    setHistSpeed(nextSpeed);
+    feedHub.controlHistoricalGlobal({ speed: nextSpeed });
+  };
+
+  const handleLadderHistStatusChange = useCallback(
+    (ladderId: string, status: 'loading' | 'valid' | 'no-data') => {
+      setLadderHistStatus((prev) =>
+        prev[ladderId] === status ? prev : { ...prev, [ladderId]: status }
+      );
+    },
+    []
+  );
 
   const handleSelectMode = useCallback(
     (nextMode: AppMode) => {
@@ -336,6 +526,7 @@ export const App: React.FC = () => {
         resumeFeed();
       }
       setShowConnModal(false);
+      setLadderHistStatus({});
       setAppMode(nextMode);
     },
     [appMode, resumeFeed]
@@ -393,6 +584,12 @@ export const App: React.FC = () => {
       }
       return next;
     });
+    setLadderHistStatus((prev) => {
+      if (!(id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
   };
 
   const updateLadderSpec = (id: string, spec: InstrumentSpec) => {
@@ -440,9 +637,41 @@ export const App: React.FC = () => {
     []
   );
 
+  const histStatuses = ladders.map((l) => ladderHistStatus[l.id]);
+  const histAnyLoading = histStatuses.some((s) => s === 'loading');
+  const histValidCount = histStatuses.filter((s) => s === 'valid').length;
+  const histCanPlay =
+    appMode === 'historical' &&
+    !histDateError &&
+    !historicalAvailError &&
+    !histAnyLoading &&
+    histValidCount > 0;
+  const histTzAbbr = getTimeZoneAbbrAt(
+    histStartEpochMs ?? histStartEpochRef.current ?? Date.now(),
+    timeZone
+  );
+  const histReplayClockMs =
+    histClockState.currentTimeMs > 0
+      ? histClockState.currentTimeMs
+      : histStartEpochMs ?? 0;
+  const histReplayClockLabel =
+    histReplayClockMs > 0 ? formatShortTimeInZone(histReplayClockMs, timeZone) : '—';
+
+  const handleHistPlayToggle = () => {
+    if (!histCanPlay) return;
+    if (histClockState.eof) {
+      applyHistoricalStartTime(histDateInput, histTimeInput, true);
+      return;
+    }
+    feedHub.controlHistoricalGlobal({
+      playing: !histClockState.playing,
+      speed: histSpeed,
+    });
+  };
+
   return (
     <div className="app-shell">
-      <header className="top-bar">
+      <header className={`top-bar ${appMode === 'historical' ? 'top-bar-historical' : ''}`}>
         <div className="brand-group">
           <div className="brand-title-row">
             <div className="brand-mark">
@@ -467,6 +696,99 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {appMode === 'historical' && (
+            <div
+              className={`top-historical-controls ${
+                histDateError || historicalAvailError ? 'top-historical-controls-invalid' : ''
+              }`}
+              role="group"
+              aria-label="Historical playback controls"
+              title={histDateError || historicalAvailError || undefined}
+            >
+              <form className="top-hist-time-form" onSubmit={handleHistLoadSubmit}>
+                <input
+                  type="date"
+                  className="historical-date-input"
+                  aria-label="Historical start date"
+                  value={histDateInput}
+                  min={historicalAvailability?.minDate ?? undefined}
+                  max={historicalAvailability?.maxDate ?? undefined}
+                  onChange={(e) => handleHistDateChange(e.target.value)}
+                />
+                <input
+                  type="time"
+                  step="1"
+                  className="historical-time-input"
+                  aria-label="Historical start time"
+                  value={histTimeInput}
+                  onChange={(e) => handleHistTimeChange(e.target.value)}
+                />
+                {histTzAbbr && <span className="historical-tz-label">{histTzAbbr}</span>}
+                <button
+                  type="submit"
+                  className="btn btn-xs btn-primary historical-load-btn"
+                  disabled={histAnyLoading}
+                >
+                  {histAnyLoading ? '…' : 'Load'}
+                </button>
+              </form>
+
+              <span className="top-hist-divider" aria-hidden="true" />
+
+              <div className="top-hist-transport">
+                <button
+                  type="button"
+                  className={`btn btn-xs historical-play-btn ${
+                    histClockState.playing ? 'btn-toggle-on' : ''
+                  }`}
+                  onClick={handleHistPlayToggle}
+                  disabled={!histCanPlay}
+                  aria-label={
+                    histClockState.playing
+                      ? 'Pause replay'
+                      : histClockState.eof
+                      ? 'Replay from start'
+                      : 'Play replay'
+                  }
+                >
+                  {histClockState.playing
+                    ? '❚❚ Pause'
+                    : histClockState.eof
+                    ? '↻ Replay'
+                    : '▶ Play'}
+                </button>
+
+                <select
+                  className="historical-speed-select"
+                  aria-label="Playback speed"
+                  title="Playback speed"
+                  value={histSpeed}
+                  onChange={(e) => {
+                    const next = Number(e.target.value) as PlaybackSpeed;
+                    if (PLAYBACK_SPEEDS.includes(next)) {
+                      handleHistSpeedChange(next);
+                    }
+                  }}
+                >
+                  {PLAYBACK_SPEEDS.map((spd) => (
+                    <option key={spd} value={spd}>
+                      {formatSpeedLabel(spd)}
+                    </option>
+                  ))}
+                </select>
+
+                <span
+                  className="top-hist-clock"
+                  title={`Replay clock (${timeZone})`}
+                  aria-label="Replay timestamp"
+                >
+                  {histReplayClockLabel}
+                </span>
+              </div>
+            </div>
+          )}
+
           <div className="top-clock-wrap">
             <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
           </div>
@@ -626,6 +948,11 @@ export const App: React.FC = () => {
               feedMode={config.mode}
               historicalAvailability={historicalAvailability}
               historicalAvailError={historicalAvailError}
+              historicalStartEpochMs={histStartEpochMs}
+              historicalTradingDate={histTradingDate}
+              historicalDateError={histDateError}
+              historicalLoadSeq={histLoadSeq}
+              onHistoricalStatusChange={handleLadderHistStatusChange}
               timeZone={timeZone}
               resumeEpoch={resumeEpoch}
               connectionStatus={

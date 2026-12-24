@@ -3,34 +3,25 @@ import { feedHub } from '../engine/FeedHub';
 import { LadderCanvasRenderer } from '../engine/LadderCanvasRenderer';
 import {
   ASSET_CLASS_OPTIONS,
-  DEFAULT_TIME_ZONE,
-  epochMsToZonedDateTime,
   formatCompactNumber,
   formatPrice,
-  formatShortTimeInZone,
   formatSize,
   formatTickSize,
   formatTimestampMs,
   getExchangeLabel,
-  getTimeZoneAbbrAt,
   inferInstrumentSpec,
   priceToTick,
-  tradingDateForEpochMs,
-  zonedDateTimeToEpochMs,
 } from '../engine/priceUtils';
-import {
-  PLAYBACK_SPEEDS,
-  type AppMode,
-  type AssetClass,
-  type ConnectionState,
-  type FeedSourceMode,
-  type HistoricalAvailability,
-  type HistoricalPlaybackState,
-  type InstrumentSpec,
-  type LadderDisplayConfig,
-  type LadderFrameHeader,
-  type PlaybackSpeed,
-  type TimeSalesPrint,
+import type {
+  AppMode,
+  AssetClass,
+  ConnectionState,
+  FeedSourceMode,
+  HistoricalAvailability,
+  InstrumentSpec,
+  LadderDisplayConfig,
+  LadderFrameHeader,
+  TimeSalesPrint,
 } from '../types/market';
 
 interface PriceLadderPanelProps {
@@ -46,6 +37,11 @@ interface PriceLadderPanelProps {
   feedMode: FeedSourceMode;
   historicalAvailability: HistoricalAvailability | null;
   historicalAvailError: string | null;
+  historicalStartEpochMs: number | null;
+  historicalTradingDate: string;
+  historicalDateError: string | null;
+  historicalLoadSeq: number;
+  onHistoricalStatusChange: (ladderId: string, status: 'loading' | 'valid' | 'no-data') => void;
   timeZone: string;
   resumeEpoch?: number;
   connectionStatus: { state: ConnectionState; message: string };
@@ -80,10 +76,6 @@ const DEFAULT_DISPLAY: LadderDisplayConfig = {
   groupMult: 1,
 };
 
-function formatSpeedLabel(speed: PlaybackSpeed): string {
-  return speed < 1 ? `${String(speed).slice(1)}X` : `${speed}X`;
-}
-
 export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   ladderId,
   spec,
@@ -97,6 +89,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   feedMode,
   historicalAvailability,
   historicalAvailError,
+  historicalStartEpochMs,
+  historicalTradingDate,
+  historicalDateError,
+  historicalLoadSeq,
+  onHistoricalStatusChange,
   timeZone,
   resumeEpoch = 0,
   connectionStatus,
@@ -122,29 +119,14 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const [assetClassInput, setAssetClassInput] = useState<AssetClass>(spec.assetClass);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
 
-  // Historical playback state
-  const [histDateInput, setHistDateInput] = useState('');
-  const [histTimeInput, setHistTimeInput] = useState('');
-  const [histSpeed, setHistSpeed] = useState<PlaybackSpeed>(1);
-  const [histState, setHistState] = useState<HistoricalPlaybackState>({
-    playing: false,
-    speed: 1,
-    currentTimeMs: 0,
-    eof: false,
-  });
-  const [histLoading, setHistLoading] = useState(false);
-  const [histValid, setHistValid] = useState(false);
-  const [histError, setHistError] = useState<string | null>(null);
-  const [histReloadToken, setHistReloadToken] = useState(0);
+  // Per-ladder historical data availability status (controls grayed-out "No data" state)
+  const [histStatus, setHistStatus] = useState<'loading' | 'valid' | 'no-data'>('loading');
+  const [histNoDataDetail, setHistNoDataDetail] = useState<string | null>(null);
+  const [localReloadToken, setLocalReloadToken] = useState(0);
 
-  const histStartEpochRef = useRef<number | null>(null);
   const histTradingDateRef = useRef<string>('');
   const histAbortRef = useRef<AbortController | null>(null);
   const chunkAbortRef = useRef<AbortController | null>(null);
-  const histSpeedRef = useRef<PlaybackSpeed>(histSpeed);
-  histSpeedRef.current = histSpeed;
-  const histTimeZoneRef = useRef<string>(timeZone);
-  histTimeZoneRef.current = timeZone;
   const prevAppModeRef = useRef<AppMode>(appMode);
 
   // Throttled 10Hz HUD state so React never re-renders on hot ticks
@@ -344,9 +326,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       if (appMode === 'live') {
         histAbortRef.current?.abort();
         chunkAbortRef.current?.abort();
-        setHistError(null);
-        setHistValid(false);
-        setHistLoading(false);
+        setHistStatus('loading');
+        setHistNoDataDetail(null);
       }
     }
   }, [appMode]);
@@ -359,12 +340,15 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     };
   }, []);
 
-  // Subscribe to worker historical replay state & lookahead chunk requests
+  // Report per-ladder historical status to App so global Play/Load buttons stay accurate
   useEffect(() => {
     if (appMode !== 'historical') return;
-    const unsubState = feedHub.subscribeHistoricalState(ladderId, (nextState) => {
-      setHistState(nextState);
-    });
+    onHistoricalStatusChange(ladderId, histStatus);
+  }, [appMode, ladderId, histStatus, onHistoricalStatusChange]);
+
+  // Subscribe to worker lookahead chunk requests for historical mode
+  useEffect(() => {
+    if (appMode !== 'historical') return;
     const unsubChunk = feedHub.subscribeHistoricalNeedChunk(ladderId, (fromNs) => {
       const dateStr = histTradingDateRef.current;
       if (!dateStr) return;
@@ -388,312 +372,156 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               events: data.events,
             });
           } else {
-            setHistError(data?.message || 'Historical chunk fetch failed.');
-            feedHub.controlHistorical(ladderId, { playing: false });
+            setHistNoDataDetail(data?.message || 'Historical chunk fetch failed.');
           }
         })
         .catch((err) => {
           if (ctrl.signal.aborted) return;
-          setHistError(`Historical chunk unavailable: ${String(err)}`);
-          feedHub.controlHistorical(ladderId, { playing: false });
+          setHistNoDataDetail(`Historical chunk unavailable: ${String(err)}`);
         });
     });
 
     return () => {
-      unsubState();
       unsubChunk();
       chunkAbortRef.current?.abort();
     };
   }, [ladderId, spec.symbol, appMode]);
 
-  // Keep displayed historical date/time inputs representing the exact same instant across TZ changes
-  useEffect(() => {
-    if (histStartEpochRef.current === null) return;
-    const zoned = epochMsToZonedDateTime(histStartEpochRef.current, timeZone);
-    setHistDateInput(zoned.date);
-    setHistTimeInput(zoned.time);
-  }, [timeZone]);
-
-  // Default historical start time to latest available trading date at 09:30:00 America/New_York
-  useEffect(() => {
-    if (appMode !== 'historical' || !historicalAvailability?.maxDate) return;
-    if (histStartEpochRef.current !== null || histDateInput) return;
-    const defaultEpoch = zonedDateTimeToEpochMs(
-      historicalAvailability.maxDate,
-      '09:30:00',
-      DEFAULT_TIME_ZONE
-    );
-    if (defaultEpoch === null) return;
-    histStartEpochRef.current = defaultEpoch;
-    const zoned = epochMsToZonedDateTime(defaultEpoch, histTimeZoneRef.current);
-    setHistDateInput(zoned.date);
-    setHistTimeInput(zoned.time);
-  }, [appMode, historicalAvailability, histDateInput]);
-
-  // Core historical validation + session loader
-  const loadHistoricalSession = useCallback(
-    (
-      targetSymbol: string,
-      targetAssetClass: AssetClass,
-      dateStr: string,
-      timeStr: string,
-      autoPlay = false
-    ) => {
-      histAbortRef.current?.abort();
-      chunkAbortRef.current?.abort();
-
-      if (targetAssetClass !== 'stocks') {
-        setHistLoading(false);
-        setHistValid(false);
-        setHistError('Historical playback currently supports US Equities (Eq) only.');
-        feedHub.clearHistorical(ladderId);
-        return;
-      }
-
-      if (!dateStr || !timeStr) {
-        setHistLoading(false);
-        setHistValid(false);
-        setHistError('Enter a valid start date and time.');
-        feedHub.clearHistorical(ladderId);
-        return;
-      }
-
-      const startMs = zonedDateTimeToEpochMs(dateStr, timeStr, timeZone);
-      if (startMs === null) {
-        setHistLoading(false);
-        setHistValid(false);
-        setHistError('Enter a valid start date and time.');
-        feedHub.clearHistorical(ladderId);
-        return;
-      }
-
-      histStartEpochRef.current = startMs;
-      const tradingDate = tradingDateForEpochMs(startMs);
-      histTradingDateRef.current = tradingDate;
-
-      if (
-        historicalAvailability &&
-        historicalAvailability.dates.length > 0 &&
-        !historicalAvailability.dates.includes(tradingDate)
-      ) {
-        setHistLoading(false);
-        setHistValid(false);
-        setHistError(
-          `No historical data for ${tradingDate} (available: ${historicalAvailability.minDate} – ${historicalAvailability.maxDate}).`
-        );
-        feedHub.clearHistorical(ladderId);
-        return;
-      }
-
-      const ctrl = new AbortController();
-      histAbortRef.current = ctrl;
-      setHistLoading(true);
-      setHistError(null);
-
-      const qs = new URLSearchParams({
-        symbol: targetSymbol.trim().toUpperCase(),
-        date: tradingDate,
-        startTimeMs: String(startMs),
-        assetClass: targetAssetClass,
-        windowSec: '60',
-      });
-
-      fetch(`/api/historical/session?${qs.toString()}`, { signal: ctrl.signal })
-        .then((res) => res.json())
-        .then((data) => {
-          if (ctrl.signal.aborted) return;
-          setHistLoading(false);
-
-          if (!data?.ok) {
-            setHistValid(false);
-            setHistError(data?.message || 'Unable to load historical data.');
-            feedHub.clearHistorical(ladderId);
-            return;
-          }
-
-          if (!data.valid) {
-            setHistValid(false);
-            let msg = data.message || 'Invalid symbol or start time for historical data.';
-            if (
-              data.reason === 'time_out_of_range' &&
-              Number.isFinite(data.minTimestampMs) &&
-              Number.isFinite(data.maxTimestampMs)
-            ) {
-              const tzAbbr = getTimeZoneAbbrAt(data.minTimestampMs, timeZone);
-              const minStr = formatShortTimeInZone(data.minTimestampMs, timeZone);
-              const maxStr = formatShortTimeInZone(data.maxTimestampMs, timeZone);
-              msg = `${msg} (valid: ${minStr} – ${maxStr}${tzAbbr ? ` ${tzAbbr}` : ''})`;
-            }
-            setHistError(msg);
-            feedHub.clearHistorical(ladderId);
-            return;
-          }
-
-          setHistValid(true);
-          setHistError(null);
-          const now = Date.now();
-          feedHub.loadHistorical(
-            ladderId,
-            tradingDate,
-            data.startTimeMs,
-            data.maxTimestampMs,
-            {
-              session: data.bootstrap?.session ?? null,
-              quote: data.bootstrap?.quote
-                ? {
-                    kind: 'quote',
-                    symbol: data.symbol,
-                    bidPrice: data.bootstrap.quote.bidPrice,
-                    bidSize: data.bootstrap.quote.bidSize,
-                    askPrice: data.bootstrap.quote.askPrice,
-                    askSize: data.bootstrap.quote.askSize,
-                    bidExchange: data.bootstrap.quote.bidExchange ?? 0,
-                    askExchange: data.bootstrap.quote.askExchange ?? 0,
-                    timestampMs: data.bootstrap.quote.timestampMs ?? data.startTimeMs,
-                    exchangeTimestampMs: data.bootstrap.quote.timestampMs ?? data.startTimeMs,
-                    receivedAtMs: now,
-                  }
-                : null,
-              trades: Array.isArray(data.bootstrap?.trades)
-                ? data.bootstrap.trades.map(
-                    (t: {
-                      price: number;
-                      size: number;
-                      exchange?: number;
-                      timestampMs?: number;
-                    }) => ({
-                      kind: 'trade' as const,
-                      symbol: data.symbol,
-                      price: t.price,
-                      size: t.size,
-                      exchange: t.exchange ?? 0,
-                      sideHint: 0 as const,
-                      timestampMs: t.timestampMs ?? data.startTimeMs,
-                      exchangeTimestampMs: t.timestampMs ?? data.startTimeMs,
-                      receivedAtMs: now,
-                    })
-                  )
-                : [],
-            },
-            data.chunk,
-            histSpeedRef.current,
-            autoPlay
-          );
-        })
-        .catch((err) => {
-          if (ctrl.signal.aborted) return;
-          setHistLoading(false);
-          setHistValid(false);
-          setHistError(`Historical data unavailable: ${String(err)}`);
-          feedHub.clearHistorical(ladderId);
-        });
-    },
-    [ladderId, timeZone, historicalAvailability]
-  );
-
-  // Auto-load session when entering historical mode, changing symbol/assetClass, or explicitly reloading
+  // Load & validate this ladder's historical session whenever global start time, symbol, or reload changes
   useEffect(() => {
     if (appMode !== 'historical') return;
-    if (!historicalAvailability) {
-      if (historicalAvailError) {
-        setHistValid(false);
-        setHistError(historicalAvailError);
-      }
+    histAbortRef.current?.abort();
+    chunkAbortRef.current?.abort();
+
+    const clearToNoData = (detail: string) => {
+      setHistStatus('no-data');
+      setHistNoDataDetail(detail);
+      latestHeaderRef.current = null;
+      latestPrintsRef.current = [];
+      setHud(null);
+      setPrints([]);
+      feedHub.clearHistorical(ladderId);
+    };
+
+    if (historicalAvailError) {
+      clearToNoData(historicalAvailError);
       return;
     }
-    if (!histDateInput || !histTimeInput) return;
-    loadHistoricalSession(spec.symbol, spec.assetClass, histDateInput, histTimeInput, false);
-    // Note: intentionally omit histDateInput/histTimeInput from deps so typing in the fields
-    // doesn't spam fetches before clicking Load/Go; TZ conversion updates histStartEpochRef cleanly.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
+    if (historicalDateError) {
+      clearToNoData(historicalDateError);
+      return;
+    }
+
+    if (spec.assetClass !== 'stocks') {
+      clearToNoData('Historical playback currently supports US Equities (Eq) only.');
+      return;
+    }
+
+    if (
+      !historicalAvailability ||
+      historicalStartEpochMs === null ||
+      !historicalTradingDate
+    ) {
+      setHistStatus('loading');
+      setHistNoDataDetail(null);
+      return;
+    }
+
+    histTradingDateRef.current = historicalTradingDate;
+    const ctrl = new AbortController();
+    histAbortRef.current = ctrl;
+    setHistStatus('loading');
+    setHistNoDataDetail(null);
+
+    const qs = new URLSearchParams({
+      symbol: spec.symbol.trim().toUpperCase(),
+      date: historicalTradingDate,
+      startTimeMs: String(historicalStartEpochMs),
+      assetClass: spec.assetClass,
+      windowSec: '60',
+    });
+
+    fetch(`/api/historical/session?${qs.toString()}`, { signal: ctrl.signal })
+      .then((res) => res.json())
+      .then((data) => {
+        if (ctrl.signal.aborted) return;
+        if (!data?.ok || !data.valid) {
+          clearToNoData(data?.message || 'No historical data available.');
+          return;
+        }
+
+        setHistStatus('valid');
+        setHistNoDataDetail(null);
+        const now = Date.now();
+        feedHub.loadHistorical(
+          ladderId,
+          historicalTradingDate,
+          data.startTimeMs,
+          data.maxTimestampMs,
+          {
+            session: data.bootstrap?.session ?? null,
+            quote: data.bootstrap?.quote
+              ? {
+                  kind: 'quote',
+                  symbol: data.symbol,
+                  bidPrice: data.bootstrap.quote.bidPrice,
+                  bidSize: data.bootstrap.quote.bidSize,
+                  askPrice: data.bootstrap.quote.askPrice,
+                  askSize: data.bootstrap.quote.askSize,
+                  bidExchange: data.bootstrap.quote.bidExchange ?? 0,
+                  askExchange: data.bootstrap.quote.askExchange ?? 0,
+                  timestampMs: data.bootstrap.quote.timestampMs ?? data.startTimeMs,
+                  exchangeTimestampMs: data.bootstrap.quote.timestampMs ?? data.startTimeMs,
+                  receivedAtMs: now,
+                }
+              : null,
+            trades: Array.isArray(data.bootstrap?.trades)
+              ? data.bootstrap.trades.map(
+                  (t: {
+                    price: number;
+                    size: number;
+                    exchange?: number;
+                    timestampMs?: number;
+                  }) => ({
+                    kind: 'trade' as const,
+                    symbol: data.symbol,
+                    price: t.price,
+                    size: t.size,
+                    exchange: t.exchange ?? 0,
+                    sideHint: 0 as const,
+                    timestampMs: t.timestampMs ?? data.startTimeMs,
+                    exchangeTimestampMs: t.timestampMs ?? data.startTimeMs,
+                    receivedAtMs: now,
+                  })
+                )
+              : [],
+          },
+          data.chunk
+        );
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        clearToNoData(`Historical data unavailable: ${String(err)}`);
+      });
+
+    return () => {
+      ctrl.abort();
+    };
   }, [
     appMode,
+    ladderId,
     spec.symbol,
     spec.assetClass,
     historicalAvailability,
     historicalAvailError,
-    histReloadToken,
-    Boolean(histDateInput && histTimeInput),
+    historicalStartEpochMs,
+    historicalTradingDate,
+    historicalDateError,
+    historicalLoadSeq,
+    localReloadToken,
   ]);
 
-  const histInputDirtyRef = useRef(false);
-
-  // Debounced auto-validation whenever the user edits historical start date or time
-  useEffect(() => {
-    if (appMode !== 'historical' || !histInputDirtyRef.current) return;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(histDateInput) || !/^\d{2}:\d{2}(:\d{2})?$/.test(histTimeInput)) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      histInputDirtyRef.current = false;
-      loadHistoricalSession(spec.symbol, spec.assetClass, histDateInput, histTimeInput, false);
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [appMode, spec.symbol, spec.assetClass, histDateInput, histTimeInput, loadHistoricalSession]);
-
-  const handleHistDateChange = (nextDate: string) => {
-    histInputDirtyRef.current = true;
-    setHistDateInput(nextDate);
-    feedHub.controlHistorical(ladderId, { playing: false });
-    setHistValid(false);
-    if (
-      historicalAvailability &&
-      historicalAvailability.dates.length > 0 &&
-      /^\d{4}-\d{2}-\d{2}$/.test(nextDate)
-    ) {
-      const candidateMs = zonedDateTimeToEpochMs(
-        nextDate,
-        histTimeInput || '09:30:00',
-        timeZone
-      );
-      if (candidateMs !== null) {
-        const td = tradingDateForEpochMs(candidateMs);
-        if (!historicalAvailability.dates.includes(td)) {
-          setHistError(
-            `No historical data for ${td} (available: ${historicalAvailability.minDate} – ${historicalAvailability.maxDate}).`
-          );
-          return;
-        }
-      }
-    }
-    setHistError(null);
-  };
-
-  const handleHistTimeChange = (nextTime: string) => {
-    histInputDirtyRef.current = true;
-    setHistTimeInput(nextTime);
-    feedHub.controlHistorical(ladderId, { playing: false });
-    setHistValid(false);
-    setHistError(null);
-  };
-
-  const handleHistoricalLoadSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    histInputDirtyRef.current = false;
-    const targetSym = symbolInput.trim().toUpperCase() || spec.symbol;
-    const targetClass = assetClassInput;
-    if (targetSym !== spec.symbol || targetClass !== spec.assetClass) {
-      const startMs = zonedDateTimeToEpochMs(histDateInput, histTimeInput, timeZone);
-      if (startMs !== null) histStartEpochRef.current = startMs;
-      onChangeSpec(inferInstrumentSpec(targetSym, targetClass));
-      return;
-    }
-    loadHistoricalSession(targetSym, targetClass, histDateInput, histTimeInput, false);
-  };
-
-  const handleHistoricalPlayToggle = () => {
-    if (!histValid || histLoading) return;
-    if (histState.eof) {
-      loadHistoricalSession(spec.symbol, spec.assetClass, histDateInput, histTimeInput, true);
-      return;
-    }
-    feedHub.controlHistorical(ladderId, { playing: !histState.playing });
-  };
-
-  const handleHistoricalSpeedChange = (nextSpeed: PlaybackSpeed) => {
-    setHistSpeed(nextSpeed);
-    feedHub.controlHistorical(ladderId, { speed: nextSpeed });
-  };
 
   // Sync display config changes to renderer + worker
   useEffect(() => {
@@ -1005,12 +833,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       nextSpec.symbol === spec.symbol &&
       nextSpec.assetClass === spec.assetClass
     ) {
-      loadHistoricalSession(nextSpec.symbol, nextSpec.assetClass, histDateInput, histTimeInput, false);
+      setLocalReloadToken((n) => n + 1);
       return;
-    }
-    if (appMode === 'historical') {
-      const startMs = zonedDateTimeToEpochMs(histDateInput, histTimeInput, timeZone);
-      if (startMs !== null) histStartEpochRef.current = startMs;
     }
     onChangeSpec(nextSpec);
   };
@@ -1023,21 +847,13 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const bidVenue = hud ? getExchangeLabel(hud.bestBidExchange, spec.assetClass) : '';
   const askVenue = hud ? getExchangeLabel(hud.bestAskExchange, spec.assetClass) : '';
 
+  const isHistNoData = appMode === 'historical' && histStatus === 'no-data';
+
+  // Keep ladder headers visually identical between Live and Historical modes.
   const alertMessage =
     appMode === 'historical'
-      ? histError
+      ? null
       : bootstrapError || (connectionStatus.state === 'error' ? connectionStatus.message : null);
-
-  const histTzAbbr = getTimeZoneAbbrAt(
-    histStartEpochRef.current ?? Date.now(),
-    timeZone
-  );
-  const replayClockMs =
-    histState.currentTimeMs > 0
-      ? histState.currentTimeMs
-      : histStartEpochRef.current ?? 0;
-  const replayClockLabel =
-    replayClockMs > 0 ? formatShortTimeInZone(replayClockMs, timeZone) : '—';
 
   return (
     <section
@@ -1045,7 +861,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         mobileHidden ? 'mobile-hidden' : ''
       } ${isDragging ? 'dragging' : ''} ${
         dropEdge === 'before' ? 'drop-before' : dropEdge === 'after' ? 'drop-after' : ''
-      }`}
+      } ${isHistNoData ? 'ladder-panel-no-data' : ''}`}
       onMouseDown={onFocus}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
@@ -1093,10 +909,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                   const nextClass = e.target.value as AssetClass;
                   setAssetClassInput(nextClass);
                   const sym = symbolInput.trim().toUpperCase() || spec.symbol;
-                  if (appMode === 'historical') {
-                    const startMs = zonedDateTimeToEpochMs(histDateInput, histTimeInput, timeZone);
-                    if (startMs !== null) histStartEpochRef.current = startMs;
-                  }
                   onChangeSpec(inferInstrumentSpec(sym, nextClass));
                 }}
                 aria-label="Asset type"
@@ -1118,23 +930,21 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               className="status-pill"
               title={
                 appMode === 'historical'
-                  ? histLoading
+                  ? histStatus === 'loading'
                     ? 'Loading historical data…'
-                    : histValid
+                    : histStatus === 'valid'
                     ? 'Historical 1s NBBO + Trades'
-                    : histError || 'Historical playback awaiting valid symbol and start time'
+                    : histNoDataDetail || 'No data'
                   : connectionStatus.message
               }
             >
               <span
                 className={`status-dot ${
                   appMode === 'historical'
-                    ? histLoading
+                    ? histStatus === 'loading'
                       ? 'connecting'
-                      : histValid
+                      : histStatus === 'valid'
                       ? 'connected'
-                      : histError
-                      ? 'error'
                       : 'disconnected'
                     : connectionStatus.state
                 }`}
@@ -1172,86 +982,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             </button>
           </div>
         </div>
-
-        {/* Historical Start Time + Playback Transport Bar (directly below symbol row) */}
-        {appMode === 'historical' && (
-          <div className={`historical-bar ${histError ? 'historical-bar-invalid' : ''}`}>
-            <form className="historical-time-row" onSubmit={handleHistoricalLoadSubmit}>
-              <input
-                type="date"
-                className="historical-date-input"
-                aria-label={`${spec.symbol} historical start date`}
-                value={histDateInput}
-                min={historicalAvailability?.minDate ?? undefined}
-                max={historicalAvailability?.maxDate ?? undefined}
-                onChange={(e) => handleHistDateChange(e.target.value)}
-              />
-              <input
-                type="time"
-                step="1"
-                className="historical-time-input"
-                aria-label={`${spec.symbol} historical start time`}
-                value={histTimeInput}
-                onChange={(e) => handleHistTimeChange(e.target.value)}
-              />
-              {histTzAbbr && <span className="historical-tz-label">{histTzAbbr}</span>}
-              <button
-                type="submit"
-                className="btn btn-xs btn-primary historical-load-btn"
-                disabled={histLoading}
-              >
-                {histLoading ? '…' : 'Load'}
-              </button>
-            </form>
-
-            <div className="historical-transport-row">
-              <button
-                type="button"
-                className={`btn btn-xs historical-play-btn ${
-                  histState.playing ? 'btn-toggle-on' : ''
-                }`}
-                onClick={handleHistoricalPlayToggle}
-                disabled={!histValid || histLoading}
-                aria-label={
-                  histState.playing
-                    ? `Pause ${spec.symbol} replay`
-                    : histState.eof
-                    ? `Replay ${spec.symbol} from start`
-                    : `Play ${spec.symbol} replay`
-                }
-              >
-                {histState.playing ? '❚❚ Pause' : histState.eof ? '↻ Replay' : '▶ Play'}
-              </button>
-
-              <select
-                className="historical-speed-select"
-                aria-label="Playback speed"
-                title="Playback speed"
-                value={histSpeed}
-                onChange={(e) => {
-                  const next = Number(e.target.value) as PlaybackSpeed;
-                  if (PLAYBACK_SPEEDS.includes(next)) {
-                    handleHistoricalSpeedChange(next);
-                  }
-                }}
-              >
-                {PLAYBACK_SPEEDS.map((spd) => (
-                  <option key={spd} value={spd}>
-                    {formatSpeedLabel(spd)}
-                  </option>
-                ))}
-              </select>
-
-              <span
-                className="historical-clock"
-                title={`Playback clock (${timeZone})`}
-                aria-label="Replay timestamp"
-              >
-                {replayClockLabel}
-              </span>
-            </div>
-          </div>
-        )}
 
         {alertMessage && (
           <div className="ladder-alert-banner" role="alert">
@@ -1374,15 +1104,13 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             onClick={() => {
               setDisplay({ ...DEFAULT_DISPLAY });
               setShowTape(DEFAULT_SHOW_TAPE);
-              if (appMode === 'historical') {
-                setHistReloadToken((n) => n + 1);
-              } else {
+              if (appMode === 'live') {
                 feedHub.resetSession(ladderId);
               }
             }}
             title={
               appMode === 'historical'
-                ? 'Reset columns to defaults & rewind replay to start time'
+                ? 'Reset columns to defaults'
                 : 'Reset columns to defaults & clear session stats'
             }
           >
@@ -1447,6 +1175,17 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               })}
             </div>
           </aside>
+        )}
+
+        {isHistNoData && (
+          <div
+            className="ladder-no-data-overlay"
+            role="status"
+            aria-label={`No data for ${spec.symbol}`}
+            title={histNoDataDetail || undefined}
+          >
+            <span className="ladder-no-data-badge">No data</span>
+          </div>
         )}
       </div>
 

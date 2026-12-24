@@ -88,8 +88,6 @@ export type WorkerInboundMessage =
       maxTimestampMs: number;
       bootstrap: BootstrapPayload;
       chunk: HistoricalChunkMessage;
-      speed: PlaybackSpeed;
-      autoPlay?: boolean;
     }
   | {
       type: 'historical-append-chunk';
@@ -97,10 +95,11 @@ export type WorkerInboundMessage =
       chunk: HistoricalChunkMessage;
     }
   | {
-      type: 'historical-control';
-      ladderId: string;
+      type: 'historical-control-global';
       playing?: boolean;
       speed?: PlaybackSpeed;
+      startTimeMs?: number;
+      resetClock?: boolean;
     }
   | {
       type: 'historical-clear';
@@ -131,29 +130,32 @@ export type WorkerOutboundMessage =
       fromNs: string;
     }
   | {
-      type: 'historical-state';
-      ladderId: string;
+      type: 'historical-clock';
       playing: boolean;
       speed: PlaybackSpeed;
       currentTimeMs: number;
       eof: boolean;
     };
 
-interface HistoricalReplayState {
+interface LadderHistoricalQueue {
   date: string;
   startTimeMs: number;
-  currentTimeMs: number;
   maxTimestampMs: number;
-  playing: boolean;
-  speed: PlaybackSpeed;
-  eof: boolean;
-  lastTickPerfMs: number;
-  lastStateEmitPerfMs: number;
   queue: HistoricalEvent[];
   cursor: number;
   nextFromNs: string | null;
   hasMore: boolean;
   prefetchRequestedFromNs: string | null;
+}
+
+interface GlobalHistoricalClock {
+  playing: boolean;
+  speed: PlaybackSpeed;
+  startTimeMs: number;
+  currentTimeMs: number;
+  eof: boolean;
+  lastTickPerfMs: number;
+  lastStateEmitPerfMs: number;
 }
 
 interface LadderViewport {
@@ -167,7 +169,7 @@ interface LadderViewport {
   autoCenter: boolean;
   dirty: boolean;
   initializedCenter: boolean;
-  historical: HistoricalReplayState | null;
+  historical: LadderHistoricalQueue | null;
 }
 
 interface ClusterSocket {
@@ -195,6 +197,16 @@ let appOrigin = '';
 let isPaused = false;
 let pauseReason = '';
 
+const globalHistorical: GlobalHistoricalClock = {
+  playing: false,
+  speed: 1,
+  startTimeMs: 0,
+  currentTimeMs: 0,
+  eof: false,
+  lastTickPerfMs: 0,
+  lastStateEmitPerfMs: 0,
+};
+
 // Telemetry ring
 let msgCountWindow = 0;
 let lastRateResetMs = performance.now();
@@ -213,26 +225,25 @@ function postStatus(assetClass: AssetClass, state: ConnectionState, message: str
   self.postMessage(payload);
 }
 
-function postHistoricalState(vp: LadderViewport): void {
-  const h = vp.historical;
-  const payload: WorkerOutboundMessage = h
-    ? {
-        type: 'historical-state',
-        ladderId: vp.ladderId,
-        playing: h.playing,
-        speed: h.speed,
-        currentTimeMs: h.currentTimeMs,
-        eof: h.eof,
-      }
-    : {
-        type: 'historical-state',
-        ladderId: vp.ladderId,
-        playing: false,
-        speed: 1,
-        currentTimeMs: 0,
-        eof: false,
-      };
+function postHistoricalClock(): void {
+  const payload: WorkerOutboundMessage = {
+    type: 'historical-clock',
+    playing: globalHistorical.playing,
+    speed: globalHistorical.speed,
+    currentTimeMs: globalHistorical.currentTimeMs,
+    eof: globalHistorical.eof,
+  };
   self.postMessage(payload);
+}
+
+function resetGlobalHistoricalClock(): void {
+  globalHistorical.playing = false;
+  globalHistorical.startTimeMs = 0;
+  globalHistorical.currentTimeMs = 0;
+  globalHistorical.eof = false;
+  globalHistorical.lastTickPerfMs = performance.now();
+  globalHistorical.lastStateEmitPerfMs = performance.now();
+  postHistoricalClock();
 }
 
 function maybeAutoCenter(vp: LadderViewport): void {
@@ -473,8 +484,8 @@ function restartFeeds(): void {
       vp.historical = null;
       vp.initializedCenter = false;
       vp.dirty = true;
-      postHistoricalState(vp);
     }
+    resetGlobalHistoricalClock();
     for (const ac of getActiveAssetClasses()) {
       postStatus(
         ac,
@@ -486,6 +497,7 @@ function restartFeeds(): void {
   }
 
   // Live WebSocket feeds
+  resetGlobalHistoricalClock();
   for (const vp of ladders.values()) {
     vp.historical = null;
     vp.engine.resetAll();
@@ -508,11 +520,9 @@ function setPaused(paused: boolean, reason?: string): void {
     isPaused = true;
     pauseReason = reason || 'Paused (idle) — interact to resume';
     closeAllSockets();
-    for (const vp of ladders.values()) {
-      if (vp.historical && vp.historical.playing) {
-        vp.historical.playing = false;
-        postHistoricalState(vp);
-      }
+    if (globalHistorical.playing) {
+      globalHistorical.playing = false;
+      postHistoricalClock();
     }
     for (const ac of getActiveAssetClasses()) {
       postStatus(ac, 'disconnected', pauseReason);
@@ -529,12 +539,7 @@ function setPaused(paused: boolean, reason?: string): void {
       syncClusterSubscriptions(ac);
     }
   } else {
-    const nowPerf = performance.now();
-    for (const vp of ladders.values()) {
-      if (vp.historical) {
-        vp.historical.lastTickPerfMs = nowPerf;
-      }
-    }
+    globalHistorical.lastTickPerfMs = performance.now();
     for (const ac of getActiveAssetClasses()) {
       postStatus(ac, 'connected', 'Historical Replay');
     }
@@ -572,20 +577,28 @@ function applyHistoricalEvent(vp: LadderViewport, ev: HistoricalEvent, nowMs: nu
 }
 
 function stepHistoricalLadders(perfNow: number, nowMs: number): void {
-  if (appMode !== 'historical' || isPaused) return;
+  if (appMode !== 'historical' || isPaused || !globalHistorical.playing || globalHistorical.eof) {
+    return;
+  }
+
+  const dtWallMs = Math.max(0, Math.min(100, perfNow - globalHistorical.lastTickPerfMs));
+  globalHistorical.lastTickPerfMs = perfNow;
+  globalHistorical.currentTimeMs += dtWallMs * globalHistorical.speed;
+
+  let loadedCount = 0;
+  let finishedCount = 0;
+  let maxLoadedTs = globalHistorical.currentTimeMs;
 
   for (const vp of ladders.values()) {
     const h = vp.historical;
-    if (!h || !h.playing || h.eof) continue;
-
-    const dtWallMs = Math.max(0, Math.min(100, perfNow - h.lastTickPerfMs));
-    h.lastTickPerfMs = perfNow;
-    h.currentTimeMs += dtWallMs * h.speed;
+    if (!h) continue;
+    loadedCount++;
+    if (h.maxTimestampMs > maxLoadedTs) maxLoadedTs = h.maxTimestampMs;
 
     const t0 = performance.now();
     let processed = 0;
 
-    while (h.cursor < h.queue.length && h.queue[h.cursor].t <= h.currentTimeMs) {
+    while (h.cursor < h.queue.length && h.queue[h.cursor].t <= globalHistorical.currentTimeMs) {
       applyHistoricalEvent(vp, h.queue[h.cursor], nowMs);
       h.cursor++;
       processed++;
@@ -608,13 +621,13 @@ function stepHistoricalLadders(perfNow: number, nowMs: number): void {
     // Lookahead prefetch when remaining buffer drops below 30s * speed or 500 events
     const remainingCount = h.queue.length - h.cursor;
     const lastBufferedMs =
-      h.queue.length > 0 ? h.queue[h.queue.length - 1].t : h.currentTimeMs;
-    const bufferedAheadMs = lastBufferedMs - h.currentTimeMs;
+      h.queue.length > 0 ? h.queue[h.queue.length - 1].t : globalHistorical.currentTimeMs;
+    const bufferedAheadMs = lastBufferedMs - globalHistorical.currentTimeMs;
     if (
       h.hasMore &&
       h.nextFromNs !== null &&
       h.prefetchRequestedFromNs !== h.nextFromNs &&
-      (bufferedAheadMs < 30_000 * h.speed || remainingCount < 500)
+      (bufferedAheadMs < 30_000 * globalHistorical.speed || remainingCount < 500)
     ) {
       h.prefetchRequestedFromNs = h.nextFromNs;
       const needMsg: WorkerOutboundMessage = {
@@ -625,25 +638,31 @@ function stepHistoricalLadders(perfNow: number, nowMs: number): void {
       self.postMessage(needMsg);
     }
 
-    // EOF detection once queue drained and no more chunks exist
     if (
       !h.hasMore &&
       h.cursor >= h.queue.length &&
-      h.currentTimeMs >= h.maxTimestampMs
+      globalHistorical.currentTimeMs >= h.maxTimestampMs
     ) {
-      h.currentTimeMs = h.maxTimestampMs;
-      h.playing = false;
-      h.eof = true;
-      h.lastStateEmitPerfMs = perfNow;
-      postHistoricalState(vp);
-      continue;
+      finishedCount++;
     }
+  }
 
-    // Emit throttled replay clock update (~10Hz)
-    if (perfNow - h.lastStateEmitPerfMs >= 100) {
-      h.lastStateEmitPerfMs = perfNow;
-      postHistoricalState(vp);
+  // Stop cleanly once every loaded ladder reaches EOF (or no ladders are loaded)
+  if (loadedCount === 0 || finishedCount === loadedCount) {
+    if (loadedCount > 0) {
+      globalHistorical.currentTimeMs = Math.min(globalHistorical.currentTimeMs, maxLoadedTs);
     }
+    globalHistorical.playing = false;
+    globalHistorical.eof = loadedCount > 0;
+    globalHistorical.lastStateEmitPerfMs = perfNow;
+    postHistoricalClock();
+    return;
+  }
+
+  // Emit throttled replay clock update (~10Hz)
+  if (perfNow - globalHistorical.lastStateEmitPerfMs >= 100) {
+    globalHistorical.lastStateEmitPerfMs = perfNow;
+    postHistoricalClock();
   }
 }
 
@@ -686,7 +705,7 @@ function flushDirtyFrames(): void {
   }
 }
 
-// Coalesced 120Hz frame publisher & replay clock driver
+// Coalesced 120Hz frame publisher & synchronized replay clock driver
 flushTimer = self.setInterval(flushDirtyFrames, 8);
 
 self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
@@ -734,6 +753,19 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         ladders.delete(msg.ladderId);
         if (appMode === 'live') {
           syncClusterSubscriptions(existing.spec.assetClass);
+        } else {
+          // If no historical ladders remain loaded, stop the global clock
+          let anyLoaded = false;
+          for (const vp of ladders.values()) {
+            if (vp.historical) {
+              anyLoaded = true;
+              break;
+            }
+          }
+          if (!anyLoaded && globalHistorical.playing) {
+            globalHistorical.playing = false;
+            postHistoricalClock();
+          }
         }
       }
       break;
@@ -812,10 +844,24 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       };
       vp.engine.applyBootstrap(normalizedBootstrap);
 
-      // Apply any events stamped exactly at or before startTimeMs immediately
+      // Sync global clock if not yet set for this start time
+      const alignTimeMs =
+        globalHistorical.currentTimeMs >= msg.startTimeMs &&
+        globalHistorical.startTimeMs === msg.startTimeMs
+          ? globalHistorical.currentTimeMs
+          : msg.startTimeMs;
+
+      if (globalHistorical.startTimeMs !== msg.startTimeMs || globalHistorical.currentTimeMs === 0) {
+        globalHistorical.startTimeMs = msg.startTimeMs;
+        globalHistorical.currentTimeMs = msg.startTimeMs;
+        globalHistorical.eof = false;
+        globalHistorical.lastTickPerfMs = nowPerf;
+        globalHistorical.lastStateEmitPerfMs = nowPerf;
+      }
+
       const events = msg.chunk.events || [];
       let cursor = 0;
-      while (cursor < events.length && events[cursor].t <= msg.startTimeMs) {
+      while (cursor < events.length && events[cursor].t <= alignTimeMs) {
         applyHistoricalEvent(vp, events[cursor], nowMs);
         cursor++;
       }
@@ -824,21 +870,10 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       vp.initializedCenter = vp.engine.bestBidTick >= 0 || vp.engine.lastTick >= 0;
       vp.dirty = true;
 
-      const atEof =
-        !msg.chunk.hasMore &&
-        cursor >= events.length &&
-        msg.startTimeMs >= msg.maxTimestampMs;
-
       vp.historical = {
         date: msg.date,
         startTimeMs: msg.startTimeMs,
-        currentTimeMs: msg.startTimeMs,
         maxTimestampMs: msg.maxTimestampMs,
-        playing: Boolean(msg.autoPlay) && !isPaused && !atEof,
-        speed: msg.speed,
-        eof: atEof,
-        lastTickPerfMs: nowPerf,
-        lastStateEmitPerfMs: nowPerf,
         queue: events,
         cursor,
         nextFromNs: msg.chunk.nextFromNs,
@@ -846,7 +881,21 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         prefetchRequestedFromNs: null,
       };
 
-      postHistoricalState(vp);
+      if (
+        msg.chunk.hasMore &&
+        msg.chunk.nextFromNs !== null &&
+        alignTimeMs >= (events[events.length - 1]?.t ?? alignTimeMs)
+      ) {
+        vp.historical.prefetchRequestedFromNs = msg.chunk.nextFromNs;
+        self.postMessage({
+          type: 'historical-need-chunk',
+          ladderId: vp.ladderId,
+          fromNs: msg.chunk.nextFromNs,
+        } satisfies WorkerOutboundMessage);
+      }
+
+      globalHistorical.eof = false;
+      postHistoricalClock();
       break;
     }
 
@@ -863,21 +912,36 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       break;
     }
 
-    case 'historical-control': {
-      const vp = ladders.get(msg.ladderId);
-      if (!vp || !vp.historical) return;
-      const h = vp.historical;
+    case 'historical-control-global': {
+      const nowPerf = performance.now();
+      if (msg.resetClock) {
+        globalHistorical.playing = false;
+        globalHistorical.eof = false;
+        if (msg.startTimeMs !== undefined) {
+          globalHistorical.startTimeMs = msg.startTimeMs;
+          globalHistorical.currentTimeMs = msg.startTimeMs;
+        }
+        globalHistorical.lastTickPerfMs = nowPerf;
+      }
       if (msg.speed !== undefined) {
-        h.speed = msg.speed;
+        globalHistorical.speed = msg.speed;
       }
       if (msg.playing !== undefined) {
-        h.playing = msg.playing && !isPaused && !h.eof;
-        if (h.playing) {
-          h.lastTickPerfMs = performance.now();
+        let anyLoaded = false;
+        for (const vp of ladders.values()) {
+          if (vp.historical) {
+            anyLoaded = true;
+            break;
+          }
+        }
+        globalHistorical.playing =
+          msg.playing && !isPaused && !globalHistorical.eof && anyLoaded;
+        if (globalHistorical.playing) {
+          globalHistorical.lastTickPerfMs = nowPerf;
         }
       }
-      h.lastStateEmitPerfMs = performance.now();
-      postHistoricalState(vp);
+      globalHistorical.lastStateEmitPerfMs = nowPerf;
+      postHistoricalClock();
       break;
     }
 
@@ -888,7 +952,17 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       vp.engine.resetAll();
       vp.initializedCenter = false;
       vp.dirty = true;
-      postHistoricalState(vp);
+      let anyLoaded = false;
+      for (const other of ladders.values()) {
+        if (other.historical) {
+          anyLoaded = true;
+          break;
+        }
+      }
+      if (!anyLoaded && globalHistorical.playing) {
+        globalHistorical.playing = false;
+        postHistoricalClock();
+      }
       break;
     }
 
