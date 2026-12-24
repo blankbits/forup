@@ -2,13 +2,87 @@ const POLL_ACTIVE_MS = 3000;
 const POLL_IDLE_MS = 60000;
 const IDLE_SLEEP_AFTER_MS = 10 * 60 * 1000;
 
+const DEFAULT_RUNS_SORT = { key: 'updated_at_utc', dir: 'desc' };
+const DEFAULT_INGESTED_SORT = { key: 'trading_date', dir: 'desc' };
+const VALID_RUNS_SORT_KEYS = new Set([
+  'name',
+  'status',
+  'dates',
+  'progress',
+  'silver_bytes',
+  'updated_at_utc',
+]);
+const VALID_INGESTED_SORT_KEYS = new Set([
+  'storage_path',
+  'dataset',
+  'trading_date',
+  'ingested_at_utc',
+  'distinct_tickers',
+  'row_count',
+  'silver_size_bytes',
+]);
+const VALID_SORT_DIRS = new Set(['asc', 'desc']);
+
+function readStateFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get('view');
+  if (view === 'ingested' || view === 'runs') {
+    state.view = view;
+  }
+  const sortKey = params.get('sort');
+  const sortDir = params.get('dir');
+  if (sortKey && VALID_RUNS_SORT_KEYS.has(sortKey)) {
+    state.sortKey = sortKey;
+  }
+  if (sortDir && VALID_SORT_DIRS.has(sortDir)) {
+    state.sortDir = sortDir;
+  }
+  const ingSortKey = params.get('ing_sort');
+  const ingSortDir = params.get('ing_dir');
+  if (ingSortKey && VALID_INGESTED_SORT_KEYS.has(ingSortKey)) {
+    state.ingestedSortKey = ingSortKey;
+  }
+  if (ingSortDir && VALID_SORT_DIRS.has(ingSortDir)) {
+    state.ingestedSortDir = ingSortDir;
+  }
+}
+
+function syncStateToUrl() {
+  const params = new URLSearchParams(window.location.search);
+  if (state.view === 'ingested') {
+    params.set('view', 'ingested');
+  } else {
+    params.delete('view');
+  }
+  if (state.sortKey !== DEFAULT_RUNS_SORT.key || state.sortDir !== DEFAULT_RUNS_SORT.dir) {
+    params.set('sort', state.sortKey);
+    params.set('dir', state.sortDir);
+  } else {
+    params.delete('sort');
+    params.delete('dir');
+  }
+  if (
+    state.ingestedSortKey !== DEFAULT_INGESTED_SORT.key
+    || state.ingestedSortDir !== DEFAULT_INGESTED_SORT.dir
+  ) {
+    params.set('ing_sort', state.ingestedSortKey);
+    params.set('ing_dir', state.ingestedSortDir);
+  } else {
+    params.delete('ing_sort');
+    params.delete('ing_dir');
+  }
+  const qs = params.toString();
+  const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+  window.history.replaceState(null, '', nextUrl);
+}
+
 const state = {
   view: 'runs', // 'runs' | 'ingested'
   meta: null,
   runs: [],
   search: '',
-  sortKey: 'updated_at_utc',
-  sortDir: 'desc',
+  sortKey: DEFAULT_RUNS_SORT.key,
+  sortDir: DEFAULT_RUNS_SORT.dir,
   selectedRunId: null,
   dateMode: 'range',
   pollTimer: null,
@@ -18,8 +92,8 @@ const state = {
   // Ingested browser state
   ingested: null,
   ingestedPrefix: '',
-  ingestedSortKey: 'trading_date',
-  ingestedSortDir: 'desc',
+  ingestedSortKey: DEFAULT_INGESTED_SORT.key,
+  ingestedSortDir: DEFAULT_INGESTED_SORT.dir,
   expandedFolders: new Set(['silver/', 'silver/us_stocks_sip/']),
   // Estimator state
   estimateTimer: null,
@@ -1003,7 +1077,7 @@ function scheduleQuietPoll() {
   }, delayMs);
 }
 
-function switchView(view) {
+function switchView(view, { updateUrl = true } = {}) {
   state.view = view;
   state.lastInteractionMs = Date.now();
   state.pollingPausedForIdle = false;
@@ -1014,6 +1088,7 @@ function switchView(view) {
   els.ingestedView.classList.toggle('hidden', view !== 'ingested');
   els.btnClearHistory.classList.toggle('hidden', view !== 'runs');
   els.searchInput.placeholder = view === 'runs' ? 'Search runs…' : 'Filter table rows…';
+  if (updateUrl) syncStateToUrl();
   if (view === 'ingested') {
     state.lakeDirty = false;
     refreshIngested(true);
@@ -1051,6 +1126,7 @@ function wireEvents() {
         state.sortKey = key;
         state.sortDir = key === 'name' || key === 'status' ? 'asc' : 'desc';
       }
+      syncStateToUrl();
       renderRunsTable();
     });
   });
@@ -1064,6 +1140,7 @@ function wireEvents() {
         state.ingestedSortKey = key;
         state.ingestedSortDir = key === 'trading_date' || key === 'ingested_at_utc' ? 'desc' : 'asc';
       }
+      syncStateToUrl();
       renderIngestedTable();
     });
   });
@@ -1207,6 +1284,7 @@ function wireEvents() {
 }
 
 (async function init() {
+  readStateFromUrl();
   wireEvents();
 
   let lastActivityTrackMs = 0;
@@ -1243,5 +1321,13 @@ function wireEvents() {
     }
   });
 
-  await Promise.all([refreshMeta(false), refreshRuns()]);
+  if (state.view === 'ingested') {
+    await Promise.all([
+      refreshMeta(false),
+      refreshRuns(),
+      switchView('ingested', { updateUrl: false }),
+    ]);
+  } else {
+    await Promise.all([refreshMeta(false), refreshRuns()]);
+  }
 })();

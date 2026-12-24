@@ -322,6 +322,16 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     assert b"POLL_IDLE_MS" in body
     assert b"IDLE_SLEEP_AFTER_MS" in body
     assert b"visibilitychange" in body
+    assert b"URLSearchParams" in body
+    assert b"replaceState" in body
+    assert b"ing_sort" in body
+    assert b"ing_dir" in body
+
+    status, _headers, body = _http_req(
+        f"{base_url}/?sort=name&dir=asc&ing_sort=silver_size_bytes&ing_dir=desc"
+    )
+    assert status == 200
+    assert b"MASSIVE INGEST" in body
 
     # Path traversal blocked.
     status, _headers, _body = _http_req(f"{base_url}/assets/../web.py")
