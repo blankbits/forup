@@ -59,7 +59,8 @@ function loadSavedAppMode(): AppMode {
 function loadSavedTimeZone(): string {
   try {
     const raw = window.localStorage.getItem(TIME_ZONE_STORAGE_KEY);
-    if (raw && isValidTimeZone(raw)) return raw;
+    const normalized = raw === 'Europe/Frankfurt' ? 'Europe/Berlin' : raw;
+    if (normalized && isValidTimeZone(normalized)) return normalized;
   } catch {
     // ignore storage errors
   }

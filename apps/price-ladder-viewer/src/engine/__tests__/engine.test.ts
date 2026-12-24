@@ -13,9 +13,12 @@ import {
   formatTickSize,
   formatTimestampMs,
   getExchangeLabel,
+  getTimeZoneAbbrAt,
   inferInstrumentSpec,
+  isValidTimeZone,
   priceToTick,
   tickToPrice,
+  TIME_ZONE_OPTIONS,
   tradingDateForEpochMs,
   zonedDateTimeToEpochMs,
 } from '../priceUtils';
@@ -485,5 +488,21 @@ describe('historical playback helpers & resetAll', () => {
     expect(engine.lastEventTimestampMs).toBe(0);
     const frame = engine.packFrame('spy', priceToTick(585, 0.01), 9, 1, false, now + 20, 0, 0);
     expect(frame.recentPrints).toHaveLength(0);
+  });
+
+  it('validates every TIME_ZONE_OPTIONS entry is a valid IANA zone with DST abbreviations', () => {
+    const winterMs = Date.parse('2025-01-15T14:30:00.000Z');
+    const summerMs = Date.parse('2025-03-31T13:30:00.000Z');
+
+    for (const opt of TIME_ZONE_OPTIONS) {
+      expect(isValidTimeZone(opt.value), opt.label).toBe(true);
+      expect(getTimeZoneAbbrAt(winterMs, opt.value), `${opt.label} winter`).toBeTruthy();
+      expect(getTimeZoneAbbrAt(summerMs, opt.value), `${opt.label} summer`).toBeTruthy();
+    }
+
+    const frankfurt = TIME_ZONE_OPTIONS.find((opt) => opt.label === 'Frankfurt');
+    expect(frankfurt?.value).toBe('Europe/Berlin');
+    expect(getTimeZoneAbbrAt(winterMs, frankfurt!.value)).toBe('GMT+1');
+    expect(getTimeZoneAbbrAt(summerMs, frankfurt!.value)).toBe('GMT+2');
   });
 });
