@@ -326,11 +326,14 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     assert b"replaceState" in body
     assert b"ing_sort" in body
     assert b"ing_dir" in body
+    assert b"estimateRunRemainingSec" in body
+    assert b"renderBatchEtaPill" in body
 
     status, _headers, body = _http_req(
         f"{base_url}/?sort=name&dir=asc&ing_sort=silver_size_bytes&ing_dir=desc"
     )
     assert status == 200
+    assert b"batch-eta-pill" in body
     assert b"MASSIVE INGEST" in body
 
     # Path traversal blocked.
@@ -832,3 +835,134 @@ def test_web_module_does_not_eagerly_import_duckdb() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_run_batch_pre_registers_queued_runs_handles_user_delete_and_cleans_up_on_stop(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    class _ManagedBackend:
+        name = "managed"
+
+        def __init__(self, state_for_launch: list[BackendStatus]) -> None:
+            self.launches: list[tuple[list[str], int, str]] = []
+            self._states = state_for_launch
+            self._exec_state: dict[str, BackendStatus] = {}
+            self.cancelled: list[str] = []
+
+        def launch(self, cli_args: list[str], *, tasks: int, run_id: str) -> LaunchResult:
+            idx = len(self.launches)
+            self.launches.append((cli_args, tasks, run_id))
+            exec_name = f"projects/test/executions/{run_id}-g{idx + 1}"
+            self._exec_state[exec_name] = (
+                self._states[idx] if idx < len(self._states) else BackendStatus(state="succeeded")
+            )
+            return LaunchResult(execution_name=exec_name)
+
+        def get_status(self, *, execution_name: str | None, pid: int | None) -> BackendStatus:
+            del pid
+            return self._exec_state.get(execution_name or "", BackendStatus(state="running"))
+
+        def cancel(self, *, execution_name: str | None, pid: int | None) -> None:
+            if execution_name:
+                self.cancelled.append(execution_name)
+
+    # 1. Verify all 3 slices pre-register as queued, slice 1 launches in place (no duplicate),
+    #    and deleting slice 2 while slice 1 runs skips slice 2 and launches slice 3.
+    storage1 = LocalStorage(tmp_path / "lake1")
+    backend1 = _ManagedBackend([BackendStatus(state="running"), BackendStatus(state="succeeded")])
+    mgr1 = RunManager(storage=storage1, backend=backend1)
+    specs3 = [
+        RunSpec(
+            name="Slice 1",
+            datasets=("us_stocks_sip/quotes_v1",),
+            start_date="2021-01-01",
+            end_date="2021-03-31",
+            tasks=1,
+        ),
+        RunSpec(
+            name="Slice 2",
+            datasets=("us_stocks_sip/quotes_v1",),
+            start_date="2021-04-01",
+            end_date="2021-06-30",
+            tasks=1,
+        ),
+        RunSpec(
+            name="Slice 3",
+            datasets=("us_stocks_sip/quotes_v1",),
+            start_date="2021-07-01",
+            end_date="2021-09-30",
+            tasks=1,
+        ),
+    ]
+
+    observed_pre_registered: list[dict] = []
+
+    def _delete_slice2_and_finish_slice1() -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            cur = mgr1.list_runs(reconcile=False, include_details=False)
+            if len(cur) == 3 and any(r["status"] == "running" for r in cur):
+                observed_pre_registered.extend(cur)
+                s2 = next(r for r in cur if r["name"] == "Slice 2")
+                assert s2["status"] == "queued"
+                assert s2["queue_position"] == 2
+                assert s2["queue_total"] == 3
+                assert s2["batch_id"]
+                mgr1.delete_run(s2["run_id"])
+                s1_exec = backend1.launches[0][2]
+                backend1._exec_state[f"projects/test/executions/{s1_exec}-g1"] = BackendStatus(
+                    state="succeeded"
+                )
+                return
+            time.sleep(0.02)
+
+    th = threading.Thread(target=_delete_slice2_and_finish_slice1, daemon=True)
+    th.start()
+    res1 = mgr1.run_batch(specs3, poll_seconds=0.02)
+    th.join(timeout=3.0)
+
+    assert len(observed_pre_registered) == 3
+    assert res1["status"] == "completed"
+    assert res1["skipped"] == ["Slice 2"]
+    assert [c["name"] for c in res1["completed"]] == ["Slice 1", "Slice 3"]
+    assert len(backend1.launches) == 2
+    # Slice 1 transitioned in-place (only Slice 1 + Slice 3 remain in storage).
+    final_runs = mgr1.list_runs(reconcile=False, include_details=False)
+    assert len(final_runs) == 2
+
+    # 2. Verify pausing slice 1 stops queue and cleans up unlaunched queued slices 2 & 3.
+    storage2 = LocalStorage(tmp_path / "lake2")
+    backend2 = _ManagedBackend([BackendStatus(state="running")])
+    mgr2 = RunManager(storage=storage2, backend=backend2)
+
+    def _pause_slice1() -> None:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            cur = mgr2.list_runs(reconcile=False, include_details=False)
+            if len(cur) == 3 and any(r["status"] == "running" for r in cur):
+                s1 = next(r for r in cur if r["name"] == "Slice 1")
+                mgr2.pause_run(s1["run_id"])
+                tr = RunShardTracker(
+                    storage2,
+                    s1["run_id"],
+                    shard_index=0,
+                    shard_count=1,
+                    generation=1,
+                )
+                tr.finish(status="paused")
+                return
+            time.sleep(0.02)
+
+    th2 = threading.Thread(target=_pause_slice1, daemon=True)
+    th2.start()
+    res2 = mgr2.run_batch(specs3, poll_seconds=0.02)
+    th2.join(timeout=3.0)
+
+    assert res2["status"] == "stopped_by_user"
+    assert len(backend2.launches) == 1
+    remaining = mgr2.list_runs(reconcile=False, include_details=False)
+    assert len(remaining) == 1
+    assert remaining[0]["name"] == "Slice 1"
+    assert remaining[0]["status"] == "paused"

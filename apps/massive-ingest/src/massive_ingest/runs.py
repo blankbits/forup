@@ -208,6 +208,9 @@ class RunRecord:
     pid: int | None = None
     error: str | None = None
     final_summary: dict[str, Any] | None = None
+    batch_id: str | None = None
+    queue_position: int | None = None
+    queue_total: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -229,6 +232,12 @@ class RunRecord:
         }
         if self.final_summary is not None:
             payload["final_summary"] = self.final_summary
+        if self.batch_id is not None:
+            payload["batch_id"] = self.batch_id
+        if self.queue_position is not None:
+            payload["queue_position"] = self.queue_position
+        if self.queue_total is not None:
+            payload["queue_total"] = self.queue_total
         return payload
 
     @classmethod
@@ -251,6 +260,13 @@ class RunRecord:
             pid=int(data["pid"]) if data.get("pid") is not None else None,
             error=data.get("error"),
             final_summary=dict(raw_final) if isinstance(raw_final, dict) else None,
+            batch_id=str(data["batch_id"]) if data.get("batch_id") else None,
+            queue_position=(
+                int(data["queue_position"]) if data.get("queue_position") is not None else None
+            ),
+            queue_total=(
+                int(data["queue_total"]) if data.get("queue_total") is not None else None
+            ),
         )
 
 
@@ -795,6 +811,14 @@ class RunManager:
         include_details: bool = True,
         shard_paths: Sequence[str] | None = None,
     ) -> dict[str, Any]:
+        # Fast path: unlaunched queued placeholders have no shards or execution handle yet.
+        if record.status == "queued" and not record.execution_name and record.pid is None:
+            out = record.to_dict()
+            out["summary"] = _compute_run_summary(record, ())
+            out["shards"] = []
+            out["recent_events"] = []
+            return out
+
         # Fast path: frozen terminal runs require zero shard reads for summary list views.
         if (
             not include_details
@@ -1075,6 +1099,79 @@ class RunManager:
             "skipped_active": skipped_active,
         }
 
+    def enqueue_run(
+        self,
+        spec: RunSpec,
+        *,
+        batch_id: str | None = None,
+        queue_position: int | None = None,
+        queue_total: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist a pre-registered `queued` run placeholder without launching it yet."""
+        norm_spec = validate_and_normalize_spec(spec)
+        run_id = generate_run_id()
+        generation = 1
+        cli_args = build_ingest_cli_args(norm_spec, run_id=run_id, generation=generation)
+        now = _utc_now()
+        ds_label = (
+            ",".join(d.rsplit("/", 1)[-1] for d in norm_spec.datasets)
+            if len(norm_spec.datasets) <= 2
+            else f"{len(norm_spec.datasets)} datasets"
+        )
+        default_name = norm_spec.name or f"{ds_label} {norm_spec.start_date}..{norm_spec.end_date}"
+        record = RunRecord(
+            run_id=run_id,
+            name=default_name,
+            status="queued",
+            control="run",
+            generation=generation,
+            created_at_utc=now,
+            updated_at_utc=now,
+            started_at_utc=None,
+            spec=norm_spec,
+            cli_command=format_cli_command(cli_args, tasks=norm_spec.tasks),
+            backend=self._backend.name,
+            execution_name=None,
+            pid=None,
+            batch_id=batch_id,
+            queue_position=queue_position,
+            queue_total=queue_total,
+        )
+        self._save_record(record)
+        return self._merge_view(record, reconcile=False, include_details=False)
+
+    def launch_queued_run(self, run_id: str) -> dict[str, Any]:
+        """Transition a pre-registered unlaunched `queued` run to `running` in place."""
+        record = self._load_record(run_id)
+        if record.status != "queued" or record.execution_name or record.pid is not None:
+            raise ValueError(f"Run {run_id!r} is not an unlaunched queued run.")
+        cli_args = build_ingest_cli_args(
+            record.spec,
+            run_id=record.run_id,
+            generation=record.generation,
+        )
+        record.started_at_utc = _utc_now()
+        record.control = "run"
+        self._save_record(record)
+        try:
+            launched = self._backend.launch(
+                cli_args,
+                tasks=record.spec.tasks,
+                run_id=record.run_id,
+            )
+        except Exception as exc:
+            record.status = "failed"
+            record.error = str(exc)
+            record.finished_at_utc = _utc_now()
+            self._save_record(record)
+            raise
+
+        record.status = "running"
+        record.execution_name = launched.execution_name
+        record.pid = launched.pid
+        self._save_record(record)
+        return self._merge_view(record, reconcile=False)
+
     def run_batch(
         self,
         specs: Sequence[RunSpec],
@@ -1084,7 +1181,7 @@ class RunManager:
         max_resumes: int = 2,
         stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Run a sequential queue of slices, skipping complete ones and attaching to active ones."""
+        """Pre-register pending slices as queued runs and execute them sequentially."""
         event = stop_event if stop_event is not None else threading.Event()
         restore_signals = (
             stop_event is None and threading.current_thread() is threading.main_thread()
@@ -1108,10 +1205,54 @@ class RunManager:
         skipped: list[str] = []
         failed: list[dict[str, Any]] = []
         total = len(specs)
+        batch_stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d-%H%M%S")
+        batch_id = f"batch-{batch_stamp}-{uuid.uuid4().hex[:6]}"
+
+        # Phase 1: fast pre-scan (cache manifest/sizes once per dataset) & pre-register queued rows.
+        plan_items: list[tuple[str, int, RunSpec, str, str]] = []
+        enqueued_ids: set[str] = set()
+
+        def _cleanup_remaining_queued(start_pos: int) -> None:
+            for m, _i, _sp, lbl, rid in plan_items[start_pos:]:
+                if m != "queued" or rid not in enqueued_ids:
+                    continue
+                try:
+                    rec = self._load_record(rid)
+                except FileNotFoundError:
+                    continue
+                if rec.status == "queued" and not rec.execution_name and rec.pid is None:
+                    self._storage.delete_prefix(f"{run_dir_prefix(rid)}/")
+                    logger.info("Cleaned up unlaunched queued slice %s (%s)", lbl, rid)
 
         try:
+            existing_runs = self.list_runs(reconcile=True, include_details=False)
+            manifests_cache: dict[str, Any] = {}
+            silver_sizes_cache: dict[str, dict[str, int]] = {}
+
+            if source is not None:
+                from massive_ingest.datasets import get_dataset_spec
+                from massive_ingest.manifest import DatasetManifest
+
+                unique_ds = sorted(
+                    {
+                        ds_name
+                        for raw_sp in specs
+                        for ds_name in validate_and_normalize_spec(raw_sp).datasets
+                    }
+                )
+                for ds_name in unique_ds:
+                    ds_spec = get_dataset_spec(ds_name)
+                    manifests_cache[ds_spec.prefix] = DatasetManifest.load(
+                        ds_spec.prefix,
+                        self._storage,
+                    )
+                    silver_sizes_cache[ds_spec.prefix] = self._storage.list_files_with_sizes(
+                        f"silver/{ds_spec.prefix}/"
+                    )
+
             for idx, raw_spec in enumerate(specs, start=1):
                 if event.is_set():
+                    _cleanup_remaining_queued(0)
                     return {
                         "status": "stopped_by_signal",
                         "total": total,
@@ -1124,21 +1265,86 @@ class RunManager:
                 target_ds = sorted(spec.datasets)
                 label = spec.name or f"{','.join(target_ds)} {spec.start_date}..{spec.end_date}"
 
-                # 1. Attach to an already-active matching run instead of duplicating.
+                # 1. Check for an already-executing matching run.
                 attached_run_id: str | None = None
-                for existing in self.list_runs(reconcile=True):
+                reused_queued_id: str | None = None
+                for existing in existing_runs:
                     ex_spec = existing.get("spec") or {}
                     if (
-                        existing.get("status") in ACTIVE_STATUSES
-                        and ex_spec.get("start_date") == spec.start_date
-                        and ex_spec.get("end_date") == spec.end_date
-                        and sorted(ex_spec.get("datasets") or ()) == target_ds
+                        ex_spec.get("start_date") != spec.start_date
+                        or ex_spec.get("end_date") != spec.end_date
+                        or sorted(ex_spec.get("datasets") or ()) != target_ds
+                    ):
+                        continue
+                    ex_status = existing.get("status")
+                    is_launched = bool(existing.get("execution_name") or existing.get("pid"))
+                    if ex_status in {"running", "pausing"} or (
+                        ex_status == "queued" and is_launched
                     ):
                         attached_run_id = str(existing["run_id"])
                         break
+                    if ex_status == "queued" and not is_launched and reused_queued_id is None:
+                        reused_queued_id = str(existing["run_id"])
 
                 if attached_run_id is not None:
-                    run_id = attached_run_id
+                    plan_items.append(("attach", idx, spec, label, attached_run_id))
+                    continue
+
+                if reused_queued_id is not None:
+                    plan_items.append(("queued", idx, spec, label, reused_queued_id))
+                    continue
+
+                # 2. Skip slice entirely if every remote file is verified in storage.
+                if source is not None and not spec.force:
+                    discovered, pending = _slice_pending_counts(
+                        self._storage,
+                        source,
+                        spec,
+                        manifests=manifests_cache,
+                        silver_sizes_by_ds=silver_sizes_cache,
+                    )
+                    if discovered > 0 and pending == 0:
+                        logger.info(
+                            "[%d/%d] SKIPPING already-complete slice %s (%d verified files)",
+                            idx,
+                            total,
+                            label,
+                            discovered,
+                        )
+                        skipped.append(label)
+                        continue
+
+                # 3. Pre-register pending slice so it appears immediately as `queued` in Web UX.
+                enqueued = self.enqueue_run(
+                    spec,
+                    batch_id=batch_id,
+                    queue_position=idx,
+                    queue_total=total,
+                )
+                rid = str(enqueued["run_id"])
+                enqueued_ids.add(rid)
+                plan_items.append(("queued", idx, spec, label, rid))
+                logger.info(
+                    "[%d/%d] QUEUED %s -> %s",
+                    idx,
+                    total,
+                    label,
+                    rid,
+                )
+
+            # Phase 2: execute planned slices sequentially.
+            for pos, (mode, idx, _spec, label, run_id) in enumerate(plan_items):
+                if event.is_set():
+                    _cleanup_remaining_queued(pos)
+                    return {
+                        "status": "stopped_by_signal",
+                        "total": total,
+                        "completed": completed,
+                        "skipped": skipped,
+                        "failed": failed,
+                    }
+
+                if mode == "attach":
                     logger.info(
                         "[%d/%d] ATTACHED to active run %s (%s)",
                         idx,
@@ -1147,22 +1353,37 @@ class RunManager:
                         label,
                     )
                 else:
-                    # 2. Skip slice entirely if every remote file is verified in storage.
-                    if source is not None and not spec.force:
-                        discovered, pending = _slice_pending_counts(self._storage, source, spec)
-                        if discovered > 0 and pending == 0:
-                            logger.info(
-                                "[%d/%d] SKIPPING already-complete slice %s (%d verified files)",
-                                idx,
-                                total,
-                                label,
-                                discovered,
-                            )
-                            skipped.append(label)
-                            continue
+                    try:
+                        rec = self._load_record(run_id)
+                    except FileNotFoundError:
+                        logger.info(
+                            "[%d/%d] SKIPPING user-removed queued slice %s (%s)",
+                            idx,
+                            total,
+                            label,
+                            run_id,
+                        )
+                        skipped.append(label)
+                        continue
 
-                    started = self.start_run(spec)
-                    run_id = str(started["run_id"])
+                    if rec.status in {"paused", "cancelled"} or rec.control in {"pause", "cancel"}:
+                        logger.warning(
+                            "STOPPED_BY_USER: queued slice %s (%s) was %s/%s",
+                            label,
+                            run_id,
+                            rec.status,
+                            rec.control,
+                        )
+                        _cleanup_remaining_queued(pos + 1)
+                        return {
+                            "status": "stopped_by_user",
+                            "total": total,
+                            "completed": completed,
+                            "skipped": skipped,
+                            "failed": failed,
+                        }
+
+                    started = self.launch_queued_run(run_id)
                     logger.info(
                         "[%d/%d] LAUNCHED %s -> %s (exec=%s)",
                         idx,
@@ -1172,7 +1393,7 @@ class RunManager:
                         started.get("execution_name"),
                     )
 
-                # 3. Poll until terminal state or stop signal.
+                # Poll until terminal state or stop signal.
                 resumes_used = 0
                 last_log_ts = 0.0
                 while True:
@@ -1182,6 +1403,7 @@ class RunManager:
                             label,
                             run_id,
                         )
+                        _cleanup_remaining_queued(pos + 1)
                         return {
                             "status": "stopped_by_signal",
                             "total": total,
@@ -1198,6 +1420,7 @@ class RunManager:
                             run_id,
                             label,
                         )
+                        _cleanup_remaining_queued(pos + 1)
                         return {
                             "status": "stopped_by_user",
                             "total": total,
@@ -1250,6 +1473,7 @@ class RunManager:
                             run_id,
                             st,
                         )
+                        _cleanup_remaining_queued(pos + 1)
                         return {
                             "status": "stopped_by_user",
                             "total": total,
@@ -1281,6 +1505,7 @@ class RunManager:
                                 "summary": s,
                             }
                         )
+                        _cleanup_remaining_queued(pos + 1)
                         return {
                             "status": "failed",
                             "total": total,
@@ -1428,6 +1653,9 @@ def _slice_pending_counts(
     storage: StorageBackend,
     source: MassiveSource,
     spec: RunSpec,
+    *,
+    manifests: dict[str, Any] | None = None,
+    silver_sizes_by_ds: dict[str, dict[str, int]] | None = None,
 ) -> tuple[int, int]:
     """Return `(discovered, pending)` counts using receipt + Silver size verification."""
     from massive_ingest.datasets import get_dataset_spec
@@ -1444,8 +1672,16 @@ def _slice_pending_counts(
 
     for ds_name in spec.datasets:
         ds_spec = get_dataset_spec(ds_name)
-        manifest = DatasetManifest.load(ds_spec.prefix, storage)
-        silver_sizes = storage.list_files_with_sizes(f"silver/{ds_spec.prefix}/")
+        manifest = (
+            manifests[ds_spec.prefix]
+            if manifests is not None and ds_spec.prefix in manifests
+            else DatasetManifest.load(ds_spec.prefix, storage)
+        )
+        silver_sizes = (
+            silver_sizes_by_ds[ds_spec.prefix]
+            if silver_sizes_by_ds is not None and ds_spec.prefix in silver_sizes_by_ds
+            else storage.list_files_with_sizes(f"silver/{ds_spec.prefix}/")
+        )
         remote_files = source.list_files(ds_spec.prefix, start_d, end_d)
         for rf in remote_files:
             discovered += 1

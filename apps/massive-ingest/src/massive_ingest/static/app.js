@@ -110,6 +110,7 @@ const els = {
   tableEmpty: document.getElementById('table-empty'),
   searchInput: document.getElementById('search-input'),
   searchCount: document.getElementById('search-count'),
+  batchEtaPill: document.getElementById('batch-eta-pill'),
   btnClearHistory: document.getElementById('btn-clear-history'),
   btnNewRun: document.getElementById('btn-new-run'),
   btnHelp: document.getElementById('btn-help'),
@@ -205,14 +206,156 @@ function shortDataset(ds) {
   return parts[parts.length - 1] || ds;
 }
 
+const STATUS_SORT_RANK = {
+  running: 0,
+  pausing: 1,
+  queued: 2,
+  failed: 3,
+  paused: 4,
+  cancelled: 5,
+  completed: 6,
+};
+
 function isActiveStatus(st) {
   return st === 'queued' || st === 'running' || st === 'pausing';
+}
+
+function isQueuedPlaceholder(run) {
+  return Boolean(run && run.status === 'queued' && !run.execution_name && !run.pid);
+}
+
+function isExecutingRun(run) {
+  if (!run) return false;
+  return (
+    run.status === 'running'
+    || run.status === 'pausing'
+    || (run.status === 'queued' && Boolean(run.execution_name || run.pid))
+  );
 }
 
 function statusPillHtml(status) {
   const st = String(status || 'unknown').toLowerCase();
   const pulse = isActiveStatus(st) ? '<span class="pulse-dot"></span>' : '';
   return `<span class="status-pill status-${esc(st)}">${pulse}${esc(st)}</span>`;
+}
+
+function runStatusPillHtml(run) {
+  if (isQueuedPlaceholder(run)) {
+    return '<span class="status-pill status-scheduled">queued</span>';
+  }
+  return statusPillHtml(run?.status);
+}
+
+function datasetKeyFor(spec) {
+  return [...(spec?.datasets || [])].sort().join(',');
+}
+
+function fallbackRunSeconds(datasetKey) {
+  if (datasetKey.includes('quotes_v1')) return 1140;
+  if (datasetKey.includes('trades_v1')) return 900;
+  if (datasetKey.includes('day_aggs_v1') || datasetKey.includes('minute_aggs_v1')) return 120;
+  return 600;
+}
+
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+function fmtDurationShort(seconds) {
+  const sec = Math.max(0, Math.round(Number(seconds || 0)));
+  if (sec < 60) return '<1m';
+  const totalMin = Math.round(sec / 60);
+  if (totalMin < 60) return `${totalMin}m`;
+  const hrs = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return mins > 0 ? `${hrs}h ${mins}m` : `${hrs}h`;
+}
+
+function buildDurationModel(runs) {
+  const samplesByKey = new Map();
+  const completed = [...(runs || [])]
+    .filter((r) => r.status === 'completed' && r.finished_at_utc && (r.started_at_utc || r.created_at_utc))
+    .sort((a, b) => String(b.finished_at_utc).localeCompare(String(a.finished_at_utc)));
+
+  for (const r of completed) {
+    const key = datasetKeyFor(r.spec);
+    if (!key) continue;
+    const ing = Number(r.summary?.ingested || 0);
+    if (ing < 5) continue;
+    const startMs = Date.parse(r.started_at_utc || r.created_at_utc);
+    const endMs = Date.parse(r.finished_at_utc);
+    const durSec = (endMs - startMs) / 1000;
+    if (!Number.isFinite(durSec) || durSec <= 5 || durSec > 86400) continue;
+    let list = samplesByKey.get(key);
+    if (!list) {
+      list = [];
+      samplesByKey.set(key, list);
+    }
+    if (list.length < 8) {
+      list.push({ durSec, ing, secPerFile: durSec / ing });
+    }
+  }
+
+  const model = new Map();
+  for (const [key, list] of samplesByKey.entries()) {
+    model.set(key, {
+      runSec: median(list.map((s) => s.durSec)),
+      secPerFile: median(list.map((s) => s.secPerFile)),
+    });
+  }
+  return model;
+}
+
+function estimateRunRemainingSec(run, model) {
+  const key = datasetKeyFor(run?.spec);
+  const stats = model.get(key);
+  const baseRunSec = stats?.runSec || fallbackRunSeconds(key);
+  if (isQueuedPlaceholder(run)) {
+    return baseRunSec;
+  }
+  const startRaw = run?.started_at_utc || run?.created_at_utc;
+  const startMs = startRaw ? Date.parse(startRaw) : NaN;
+  const elapsedSec = Number.isFinite(startMs) ? Math.max(0, (Date.now() - startMs) / 1000) : 0;
+  const s = run?.summary || {};
+  const planned = Number(s.planned || 0);
+  const ingested = Number(s.ingested || 0);
+  const estTotalSec = (planned > 0 && stats?.secPerFile) ? stats.secPerFile * planned : baseRunSec;
+  const modelRemaining = Math.max(60, estTotalSec - elapsedSec);
+  if (ingested >= 10 && planned > ingested && elapsedSec > 0) {
+    const paceRemaining = (elapsedSec / ingested) * (planned - ingested);
+    return Math.max(60, (paceRemaining * 0.5) + (modelRemaining * 0.5));
+  }
+  return modelRemaining;
+}
+
+function renderBatchEtaPill(model) {
+  if (!els.batchEtaPill) return;
+  if (state.view !== 'runs') {
+    els.batchEtaPill.classList.add('hidden');
+    return;
+  }
+  const executing = state.runs.filter((r) => isExecutingRun(r));
+  const queued = state.runs.filter((r) => isQueuedPlaceholder(r));
+  if (executing.length === 0 && queued.length === 0) {
+    els.batchEtaPill.classList.add('hidden');
+    return;
+  }
+  let totalRemainingSec = 0;
+  for (const r of executing) {
+    totalRemainingSec += estimateRunRemainingSec(r, model);
+  }
+  for (const r of queued) {
+    totalRemainingSec += estimateRunRemainingSec(r, model);
+  }
+  const parts = [];
+  if (executing.length > 0) parts.push(`${executing.length} running`);
+  if (queued.length > 0) parts.push(`${queued.length} queued`);
+  parts.push(`~${fmtDurationShort(totalRemainingSec)} left`);
+  els.batchEtaPill.textContent = parts.join(' · ');
+  els.batchEtaPill.classList.remove('hidden');
 }
 
 function showBanner(msg, target = els.errorBanner) {
@@ -282,10 +425,17 @@ function filteredRuns() {
         va = (a.name || a.run_id).toLowerCase();
         vb = (b.name || b.run_id).toLowerCase();
         break;
-      case 'status':
-        va = a.status;
-        vb = b.status;
+      case 'status': {
+        const ra = STATUS_SORT_RANK[a.status] ?? 99;
+        const rb = STATUS_SORT_RANK[b.status] ?? 99;
+        if (ra !== rb) return (ra - rb) * dir;
+        if (isQueuedPlaceholder(a) && isQueuedPlaceholder(b)) {
+          return ((a.queue_position ?? 9999) - (b.queue_position ?? 9999)) * dir;
+        }
+        va = a.updated_at_utc || '';
+        vb = b.updated_at_utc || '';
         break;
+      }
       case 'dates':
         va = a.spec?.start_date || '';
         vb = b.spec?.start_date || '';
@@ -324,7 +474,8 @@ function renderDatesCell(spec) {
 
 function renderActionButtons(run) {
   const buttons = [];
-  if (run.status === 'running' || run.status === 'queued') {
+  const placeholder = isQueuedPlaceholder(run);
+  if (run.status === 'running' || (run.status === 'queued' && !placeholder)) {
     buttons.push(
       `<button type="button" class="btn btn-amber btn-xs" data-action="pause" data-run-id="${esc(run.run_id)}" title="Signal shards to pause cleanly after current file">Pause</button>`
     );
@@ -334,13 +485,19 @@ function renderActionButtons(run) {
       `<button type="button" class="btn btn-green btn-xs" data-action="resume" data-run-id="${esc(run.run_id)}" title="Launch a new generation skipping verified files">Resume</button>`
     );
   }
+  const delTitle = placeholder
+    ? 'Remove this queued slice before it launches'
+    : 'Cancel active execution and delete run metadata (keeps ingested Parquet files)';
   buttons.push(
-    `<button type="button" class="btn btn-danger btn-xs" data-action="delete" data-run-id="${esc(run.run_id)}" title="Cancel active execution and delete run metadata (keeps ingested Parquet files)">Delete</button>`
+    `<button type="button" class="btn btn-danger btn-xs" data-action="delete" data-run-id="${esc(run.run_id)}" title="${delTitle}">Delete</button>`
   );
   return `<div class="btn-row">${buttons.join('')}</div>`;
 }
 
 function renderRunsTable() {
+  const durationModel = buildDurationModel(state.runs);
+  renderBatchEtaPill(durationModel);
+
   const rows = filteredRuns();
   if (state.view === 'runs') {
     els.searchCount.textContent = `${rows.length} / ${state.runs.length}`;
@@ -370,6 +527,9 @@ function renderRunsTable() {
   els.runsTbody.innerHTML = rows
     .map((r) => {
       const s = r.summary || {};
+      const placeholder = isQueuedPlaceholder(r);
+      const executing = isExecutingRun(r);
+      const estSec = (placeholder || executing) ? estimateRunRemainingSec(r, durationModel) : 0;
       const total = Math.max(s.discovered || 0, (s.ingested || 0) + (s.skipped || 0) + (s.failed || 0));
       const pctOk = total > 0 ? Math.min(100, ((s.ingested || 0) / total) * 100) : 0;
       const pctSkip = total > 0 ? Math.min(100 - pctOk, ((s.skipped || 0) / total) * 100) : 0;
@@ -377,9 +537,23 @@ function renderRunsTable() {
       const dsTags = (r.spec?.datasets || [])
         .map((d) => `<span class="scope-tag ds">${esc(shortDataset(d))}</span>`)
         .join('');
-      const progText = total > 0
-        ? `${s.ingested || 0} ok · ${s.skipped || 0} skip${s.failed ? ` · ${s.failed} fail` : ''} / ${total}`
-        : `${s.shards_reported || 0}/${s.shards_expected || 1} shards`;
+
+      let progText;
+      if (placeholder) {
+        progText = r.queue_position && r.queue_total
+          ? `Queued (#${r.queue_position}/${r.queue_total}) · ~${fmtDurationShort(estSec)} est.`
+          : `Queued · ~${fmtDurationShort(estSec)} est.`;
+      } else if (total > 0) {
+        progText = `${s.ingested || 0} ok · ${s.skipped || 0} skip${s.failed ? ` · ${s.failed} fail` : ''} / ${total}`;
+        if (executing) progText += ` · ~${fmtDurationShort(estSec)} left`;
+      } else {
+        progText = `${s.shards_reported || 0}/${s.shards_expected || 1} shards`;
+        if (executing) progText += ` · ~${fmtDurationShort(estSec)} left`;
+      }
+
+      const updatedHtml = placeholder
+        ? `<span class="cell-mono">Queued</span><span class="cell-sub">~${fmtDurationShort(estSec)} est.</span>`
+        : `<span class="cell-mono">${esc(fmtRelativeTime(r.updated_at_utc))}</span><span class="cell-sub">gen ${r.generation || 1}</span>`;
 
       return `
         <tr data-run-id="${esc(r.run_id)}">
@@ -387,7 +561,7 @@ function renderRunsTable() {
             <span class="cell-run-name">${esc(r.name || r.run_id)}</span>
             <span class="cell-run-id">${esc(r.run_id)}</span>
           </td>
-          <td>${statusPillHtml(r.status)}</td>
+          <td>${runStatusPillHtml(r)}</td>
           <td>${renderDatesCell(r.spec)}</td>
           <td>${dsTags}</td>
           <td class="progress-wrap">
@@ -402,10 +576,7 @@ function renderRunsTable() {
             <span class="cell-mono">${fmtInt(s.rows || 0)}</span>
             <span class="cell-sub">${fmtBytes(s.silver_bytes || 0)}</span>
           </td>
-          <td>
-            <span class="cell-mono">${esc(fmtRelativeTime(r.updated_at_utc))}</span>
-            <span class="cell-sub">gen ${r.generation || 1}</span>
-          </td>
+          <td>${updatedHtml}</td>
           <td class="cell-actions">${renderActionButtons(r)}</td>
         </tr>
       `;
@@ -1059,7 +1230,7 @@ async function refreshRuns() {
 function scheduleQuietPoll() {
   stopPollTimer();
   if (document.hidden) return;
-  const hasActive = state.runs.some((r) => isActiveStatus(r.status));
+  const hasActive = state.runs.some((r) => isExecutingRun(r));
   if (!hasActive && Date.now() - state.lastInteractionMs >= IDLE_SLEEP_AFTER_MS) {
     state.pollingPausedForIdle = true;
     return;
@@ -1087,6 +1258,9 @@ function switchView(view, { updateUrl = true } = {}) {
   els.runsView.classList.toggle('hidden', view !== 'runs');
   els.ingestedView.classList.toggle('hidden', view !== 'ingested');
   els.btnClearHistory.classList.toggle('hidden', view !== 'runs');
+  if (els.batchEtaPill && view !== 'runs') {
+    els.batchEtaPill.classList.add('hidden');
+  }
   els.searchInput.placeholder = view === 'runs' ? 'Search runs…' : 'Filter table rows…';
   if (updateUrl) syncStateToUrl();
   if (view === 'ingested') {
