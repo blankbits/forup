@@ -116,12 +116,7 @@ code {
   border-radius: 6px;
 }
 
-.tab-group.compact {
-  padding: 1px;
-}
-
-.view-tab-btn,
-.tab-btn {
+.view-tab-btn {
   height: 24px;
   padding: 0 10px;
   border: none;
@@ -136,19 +131,12 @@ code {
   transition: background 100ms, color 100ms;
 }
 
-.tab-group.compact .tab-btn {
-  height: 22px;
-  padding: 0 8px;
-}
-
-.view-tab-btn:hover,
-.tab-btn:hover {
+.view-tab-btn:hover {
   color: var(--text-primary);
   background: rgba(148, 163, 184, 0.08);
 }
 
-.view-tab-btn.active,
-.tab-btn.active {
+.view-tab-btn.active {
   background: var(--bg-hover);
   color: #7dd3fc;
 }
@@ -350,13 +338,6 @@ code {
   background: #0a0f16;
   border-bottom: 1px solid var(--border-subtle);
   flex-shrink: 0;
-  flex-wrap: wrap;
-}
-
-.subbar-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   flex-wrap: wrap;
 }
 

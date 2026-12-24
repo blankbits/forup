@@ -34,6 +34,15 @@
             <span id="search-count" class="filter-count">0 / 0</span>
           </div>
 
+          <button
+            type="button"
+            id="btn-clear-history"
+            class="btn btn-danger"
+            title="Clear run history metadata under _meta/_runs/ (keeps all ingested Parquet data)"
+          >
+            Clear History
+          </button>
+
           <button type="button" id="btn-new-run" class="btn btn-primary">
             + New Run
           </button>
@@ -53,27 +62,6 @@
       <main class="workspace-main">
         <!-- RUNS VIEW -->
         <section id="runs-view" class="table-panel" aria-label="Ingestion runs">
-          <div class="panel-subbar">
-            <div class="tab-group compact" role="tablist" aria-label="Filter runs by status">
-              <button type="button" class="tab-btn active" data-filter="all">ALL</button>
-              <button type="button" class="tab-btn" data-filter="active">ACTIVE</button>
-              <button type="button" class="tab-btn" data-filter="paused">PAUSED</button>
-              <button type="button" class="tab-btn" data-filter="completed">DONE</button>
-              <button type="button" class="tab-btn" data-filter="failed">FAILED</button>
-            </div>
-            <div class="subbar-right">
-              <span id="runs-subbar-meta" class="muted-mono"></span>
-              <button
-                type="button"
-                id="btn-clear-history"
-                class="btn btn-danger btn-xs"
-                title="Clear run history metadata under _meta/_runs/ (keeps all ingested Parquet data)"
-              >
-                Clear History
-              </button>
-            </div>
-          </div>
-
           <div id="error-banner" class="alert-banner hidden" role="alert"></div>
 
           <div id="table-scroll" class="table-scroll">
@@ -109,9 +97,6 @@
 
           <footer class="table-footer">
             <span id="footer-status">Connecting…</span>
-            <span class="footer-right">
-              Full US equities market &middot; Parquet V2 ZSTD-9 &middot; 1s NBBO &middot; CLI-driven
-            </span>
           </footer>
         </section>
 

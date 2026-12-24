@@ -299,6 +299,10 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     assert b"ingested-symbol-input" not in body
     assert b"btn-tree-root" not in body
     assert b"btn-clear-history" in body
+    assert b"Full US equities market" not in body
+    assert b"CLI-driven" not in body
+    assert b'data-filter="all"' not in body
+    assert b"runs-subbar-meta" not in body
     assert b'data-view="ingested"' in body
     assert b"ingested-view" in body
     assert b"skip-estimate-box" in body

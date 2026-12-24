@@ -6,7 +6,6 @@ const state = {
   view: 'runs', // 'runs' | 'ingested'
   meta: null,
   runs: [],
-  filterTab: 'all',
   search: '',
   sortKey: 'updated_at_utc',
   sortDir: 'desc',
@@ -34,7 +33,6 @@ const state = {
 const els = {
   runsView: document.getElementById('runs-view'),
   ingestedView: document.getElementById('ingested-view'),
-  runsSubbarMeta: document.getElementById('runs-subbar-meta'),
   errorBanner: document.getElementById('error-banner'),
   runsTbody: document.getElementById('runs-tbody'),
   tableEmpty: document.getElementById('table-empty'),
@@ -190,10 +188,6 @@ async function apiJson(url, options = {}) {
 function filteredRuns() {
   const q = state.search.trim().toLowerCase();
   const filtered = state.runs.filter((r) => {
-    if (state.filterTab === 'active' && !isActiveStatus(r.status)) return false;
-    if (state.filterTab === 'paused' && r.status !== 'paused' && r.status !== 'pausing') return false;
-    if (state.filterTab === 'completed' && r.status !== 'completed') return false;
-    if (state.filterTab === 'failed' && r.status !== 'failed' && r.status !== 'cancelled') return false;
     if (!q) return true;
     const hay = [
       r.run_id,
@@ -280,8 +274,6 @@ function renderRunsTable() {
   if (state.view === 'runs') {
     els.searchCount.textContent = `${rows.length} / ${state.runs.length}`;
   }
-  const activeCount = state.runs.filter((r) => isActiveStatus(r.status)).length;
-  els.runsSubbarMeta.textContent = `${activeCount} active · ${state.runs.length} total`;
   els.btnClearHistory.disabled = state.runs.length === 0;
 
   document.querySelectorAll('th.sortable .sort-indicator').forEach((el) => {
@@ -298,7 +290,7 @@ function renderRunsTable() {
     els.tableEmpty.textContent =
       state.runs.length === 0
         ? 'No ingestion runs yet. Click "+ New Run" to kick off full-market raw trades, quotes, or bar ingestion.'
-        : 'No runs match the active filter.';
+        : 'No runs match your search.';
     els.tableEmpty.classList.remove('hidden');
     return;
   }
@@ -956,16 +948,18 @@ function stopPollTimer() {
 
 function updateFooterPollStatus() {
   const count = state.runs.length;
+  const activeCount = state.runs.filter((r) => isActiveStatus(r.status)).length;
+  const activePart = activeCount > 0 ? ` · ${activeCount} active` : '';
   const backendSuffix = state.lastBackend ? ` · backend=${state.lastBackend}` : '';
   if (state.pollingPausedForIdle) {
     els.footerStatus.textContent =
-      `Idle · auto-refresh paused (interact or reload to resume) · ${count} run(s)${backendSuffix}`;
+      `Idle · auto-refresh paused (interact or reload to resume) · ${count} run(s)${activePart}${backendSuffix}`;
     return;
   }
-  const hasActive = state.runs.some((r) => isActiveStatus(r.status));
+  const hasActive = activeCount > 0;
   const rateLabel = hasActive ? 'auto-refresh 3s' : 'idle refresh 60s';
   const timePrefix = state.lastUpdatedTime ? `Updated ${state.lastUpdatedTime}` : 'Ready';
-  els.footerStatus.textContent = `${timePrefix} · ${count} run(s) · ${rateLabel}${backendSuffix}`;
+  els.footerStatus.textContent = `${timePrefix} · ${count} run(s)${activePart} · ${rateLabel}${backendSuffix}`;
 }
 
 async function refreshRuns() {
@@ -1027,6 +1021,7 @@ function switchView(view) {
   });
   els.runsView.classList.toggle('hidden', view !== 'runs');
   els.ingestedView.classList.toggle('hidden', view !== 'ingested');
+  els.btnClearHistory.classList.toggle('hidden', view !== 'runs');
   els.searchInput.placeholder = view === 'runs' ? 'Search runs…' : 'Filter table rows…';
   if (view === 'ingested') {
     state.lakeDirty = false;
@@ -1045,15 +1040,6 @@ function switchView(view) {
 function wireEvents() {
   document.querySelectorAll('.view-tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
-  });
-
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.filterTab = btn.dataset.filter;
-      renderRunsTable();
-    });
   });
 
   els.searchInput.addEventListener('input', () => {
