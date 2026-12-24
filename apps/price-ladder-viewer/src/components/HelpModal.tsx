@@ -39,7 +39,7 @@ const COLUMN_DEFS = [
     badge: 'Mode',
     title: 'Live vs. Historical Playback',
     description:
-      'Switch between Live market feeds and Historical replay using the top-bar mode picker. Historical mode replays stored 1s NBBO quotes and tick-by-tick trades from your chosen start time with Play/Pause and .5X, 1X, 2X, and 5X speed controls.',
+      'Switch between Live market feeds and Historical replay using the top-bar mode picker. Historical mode replays stored 1s NBBO quotes and tick-by-tick trades from your chosen start time with Play/Pause and .1X to 10X speed controls.',
   },
 ];
 

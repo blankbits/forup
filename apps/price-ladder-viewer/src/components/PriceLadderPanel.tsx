@@ -81,7 +81,7 @@ const DEFAULT_DISPLAY: LadderDisplayConfig = {
 };
 
 function formatSpeedLabel(speed: PlaybackSpeed): string {
-  return speed === 0.5 ? '.5X' : `${speed}X`;
+  return speed < 1 ? `${String(speed).slice(1)}X` : `${speed}X`;
 }
 
 export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
@@ -1223,25 +1223,24 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                 {histState.playing ? '❚❚ Pause' : histState.eof ? '↻ Replay' : '▶ Play'}
               </button>
 
-              <div
-                className="historical-speed-group"
-                role="group"
+              <select
+                className="historical-speed-select"
                 aria-label="Playback speed"
+                title="Playback speed"
+                value={histSpeed}
+                onChange={(e) => {
+                  const next = Number(e.target.value) as PlaybackSpeed;
+                  if (PLAYBACK_SPEEDS.includes(next)) {
+                    handleHistoricalSpeedChange(next);
+                  }
+                }}
               >
                 {PLAYBACK_SPEEDS.map((spd) => (
-                  <button
-                    key={spd}
-                    type="button"
-                    className={`btn btn-xs historical-speed-btn ${
-                      histSpeed === spd ? 'btn-toggle-on' : ''
-                    }`}
-                    aria-pressed={histSpeed === spd}
-                    onClick={() => handleHistoricalSpeedChange(spd)}
-                  >
+                  <option key={spd} value={spd}>
                     {formatSpeedLabel(spd)}
-                  </button>
+                  </option>
                 ))}
-              </div>
+              </select>
 
               <span
                 className="historical-clock"

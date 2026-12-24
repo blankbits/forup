@@ -410,7 +410,7 @@ describe('idlePolicy', () => {
 
 describe('historical playback helpers & resetAll', () => {
   it('exposes the required playback speed options', () => {
-    expect(PLAYBACK_SPEEDS).toEqual([0.5, 1, 2, 5]);
+    expect(PLAYBACK_SPEEDS).toEqual([0.1, 0.5, 1, 2, 5, 10]);
   });
 
   it('converts EST and EDT wall-clock date/times accurately to UTC epoch ms', () => {

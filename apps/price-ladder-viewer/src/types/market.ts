@@ -13,9 +13,9 @@ export type PriceFormat = 'decimal' | 'treasury32' | 'treasury32_half' | 'treasu
 
 export type AppMode = 'live' | 'historical';
 
-export type PlaybackSpeed = 0.5 | 1 | 2 | 5;
+export type PlaybackSpeed = 0.1 | 0.5 | 1 | 2 | 5 | 10;
 
-export const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = [0.5, 1, 2, 5];
+export const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = [0.1, 0.5, 1, 2, 5, 10];
 
 export type FeedSourceMode = 'massive-realtime' | 'massive-delayed' | 'custom-ws';
 

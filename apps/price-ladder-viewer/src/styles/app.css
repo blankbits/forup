@@ -682,18 +682,41 @@ select {
   cursor: not-allowed;
 }
 
-.historical-speed-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
+.historical-speed-select {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  height: 24px;
+  min-width: 58px;
+  padding: 0 22px 0 8px;
+  background-color: #070b11;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%2394a3b8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+  background-size: 10px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
   flex-shrink: 0;
 }
 
-.historical-speed-btn {
-  min-width: 30px;
-  padding: 0 5px;
-  font-family: var(--font-mono);
-  font-size: 10px;
+.historical-speed-select:hover {
+  border-color: rgba(148, 163, 184, 0.55);
+}
+
+.historical-speed-select:focus {
+  outline: none;
+  border-color: #38bdf8;
+}
+
+.historical-speed-select option {
+  background: #0d131d;
+  color: #ffffff;
 }
 
 .historical-clock {
@@ -1331,7 +1354,8 @@ select {
   .add-symbol-select,
   .add-symbol-input,
   .historical-date-input,
-  .historical-time-input {
+  .historical-time-input,
+  .historical-speed-select {
     min-height: 30px;
   }
 
@@ -1373,12 +1397,6 @@ select {
 
   .historical-play-btn {
     min-width: 60px;
-  }
-
-  .historical-speed-btn {
-    min-width: 26px;
-    padding: 0 4px;
-    font-size: 9.5px;
   }
 
   .historical-clock {
