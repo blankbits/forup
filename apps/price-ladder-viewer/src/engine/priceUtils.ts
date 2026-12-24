@@ -230,14 +230,14 @@ export function formatTickSize(tickSize: number): string {
 export const DEFAULT_TIME_ZONE = 'America/New_York';
 
 export const TIME_ZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: 'America/New_York', label: 'New York' },
-  { value: 'America/Chicago', label: 'Chicago' },
   { value: 'America/Los_Angeles', label: 'Los Angeles' },
+  { value: 'America/Chicago', label: 'Chicago' },
+  { value: 'America/New_York', label: 'New York' },
   { value: 'UTC', label: 'UTC' },
   { value: 'Europe/London', label: 'London' },
   { value: 'Europe/Berlin', label: 'Frankfurt' },
-  { value: 'Asia/Tokyo', label: 'Tokyo' },
   { value: 'Asia/Hong_Kong', label: 'Hong Kong' },
+  { value: 'Asia/Tokyo', label: 'Tokyo' },
   { value: 'Australia/Sydney', label: 'Sydney' },
 ];
 

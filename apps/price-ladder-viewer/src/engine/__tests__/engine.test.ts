@@ -587,5 +587,16 @@ describe('historical playback helpers & resetAll', () => {
 
     expect(TIME_ZONE_OPTIONS.some((opt) => opt.value === 'Asia/Hong_Kong')).toBe(true);
     expect(TIME_ZONE_OPTIONS.some((opt) => opt.value === 'Asia/Singapore')).toBe(false);
+    expect(TIME_ZONE_OPTIONS.map((opt) => opt.value)).toEqual([
+      'America/Los_Angeles',
+      'America/Chicago',
+      'America/New_York',
+      'UTC',
+      'Europe/London',
+      'Europe/Berlin',
+      'Asia/Hong_Kong',
+      'Asia/Tokyo',
+      'Australia/Sydney',
+    ]);
   });
 });

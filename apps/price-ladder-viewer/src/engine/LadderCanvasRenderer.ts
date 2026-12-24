@@ -84,7 +84,9 @@ const COLORS = {
   hoverBorder: 'rgba(148, 163, 184, 0.35)',
 
   markerHigh: '#38bdf8',
+  markerHighGlow: 'rgba(56, 189, 248, 0.24)',
   markerLow: '#fb923c',
+  markerLowGlow: 'rgba(251, 146, 60, 0.24)',
   markerVwap: '#fbbf24',
   markerOpen: '#94a3b8',
 };
@@ -376,6 +378,8 @@ export class LadderCanvasRenderer {
 
     const bestBidTick = header.bestBidTick;
     const bestAskTick = header.bestAskTick;
+    let highRowY = -1;
+    let lowRowY = -1;
 
     // 3. Paint visible price rows
     for (let i = 0; i < rowCount; i++) {
@@ -402,6 +406,9 @@ export class LadderCanvasRenderer {
       const isOpen = (flags & ROW_FLAG_OPEN) !== 0;
       const isGhostBid = (flags & ROW_FLAG_GHOST_BID) !== 0;
       const isGhostAsk = (flags & ROW_FLAG_GHOST_ASK) !== 0;
+
+      if (isHigh) highRowY = y;
+      if (isLow) lowRowY = y;
 
       const textY = y + rowH * 0.5 + 0.5;
 
@@ -648,6 +655,40 @@ export class LadderCanvasRenderer {
       }
     }
     ctx.stroke();
+
+    // Session High / Low horizontal laser lines matching column M indicator colors
+    if (highRowY >= 0) {
+      const ly = Math.max(l.headerHeight + 0.5, highRowY + 0.5);
+      ctx.strokeStyle = COLORS.markerHighGlow;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, ly);
+      ctx.lineTo(w, ly);
+      ctx.stroke();
+
+      ctx.strokeStyle = COLORS.markerHigh;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, ly);
+      ctx.lineTo(w, ly);
+      ctx.stroke();
+    }
+    if (lowRowY >= 0) {
+      const ly = lowRowY + rowH - 0.5;
+      ctx.strokeStyle = COLORS.markerLowGlow;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, ly);
+      ctx.lineTo(w, ly);
+      ctx.stroke();
+
+      ctx.strokeStyle = COLORS.markerLow;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, ly);
+      ctx.lineTo(w, ly);
+      ctx.stroke();
+    }
 
     // Mid-spread emphasis rule between Best Ask and Best Bid
     if (bestBidTick >= 0 && bestAskTick >= 0) {
