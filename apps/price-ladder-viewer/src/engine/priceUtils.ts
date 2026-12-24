@@ -238,7 +238,6 @@ export const TIME_ZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> 
   { value: 'Europe/Berlin', label: 'Frankfurt' },
   { value: 'Asia/Tokyo', label: 'Tokyo' },
   { value: 'Asia/Hong_Kong', label: 'Hong Kong' },
-  { value: 'Asia/Singapore', label: 'Singapore' },
   { value: 'Australia/Sydney', label: 'Sydney' },
 ];
 

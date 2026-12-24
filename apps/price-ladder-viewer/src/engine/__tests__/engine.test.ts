@@ -504,5 +504,8 @@ describe('historical playback helpers & resetAll', () => {
     expect(frankfurt?.value).toBe('Europe/Berlin');
     expect(getTimeZoneAbbrAt(winterMs, frankfurt!.value)).toBe('GMT+1');
     expect(getTimeZoneAbbrAt(summerMs, frankfurt!.value)).toBe('GMT+2');
+
+    expect(TIME_ZONE_OPTIONS.some((opt) => opt.value === 'Asia/Hong_Kong')).toBe(true);
+    expect(TIME_ZONE_OPTIONS.some((opt) => opt.value === 'Asia/Singapore')).toBe(false);
   });
 });
