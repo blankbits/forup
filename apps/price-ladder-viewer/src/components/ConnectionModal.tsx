@@ -55,8 +55,6 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 setDraft({ ...draft, mode: e.target.value as FeedSourceMode })
               }
             >
-              <option value="sim-l2">Simulator — L2 Depth Book</option>
-              <option value="sim-l1">Simulator — L1 NBBO + Tape</option>
               <option value="massive-realtime">Massive — Real-Time</option>
               <option value="massive-delayed">Massive — Delayed</option>
               <option value="custom-ws">Custom WebSocket</option>

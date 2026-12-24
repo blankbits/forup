@@ -35,6 +35,12 @@ const COLUMN_DEFS = [
     description:
       'H = Session High, L = Session Low, VW = Session VWAP, O = Session Open. Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
   },
+  {
+    badge: 'Mode',
+    title: 'Live vs. Historical Playback',
+    description:
+      'Switch between Live market feeds and Historical replay using the top-bar mode picker. Historical mode replays stored 1s NBBO quotes and tick-by-tick trades from your chosen start time with Play/Pause and .5X, 1X, 2X, and 5X speed controls.',
+  },
 ];
 
 export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {

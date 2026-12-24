@@ -116,6 +116,23 @@ export class OrderBookEngine {
     this.prints = [];
   }
 
+  /** Reset both order book depth and session stats/prints cleanly (e.g., mode switch or replay reload). */
+  resetAll(): void {
+    this.resetBook();
+    this.bestBidExchange = 0;
+    this.bestAskExchange = 0;
+    this.lastPrice = 0;
+    this.lastTick = -1;
+    this.lastSize = 0;
+    this.lastSide = 0;
+    this.lastEventTimestampMs = 0;
+    this.wireLatencyMs = 0;
+    this.resetSession();
+    this.openPrice = 0;
+    this.highPrice = 0;
+    this.lowPrice = 0;
+  }
+
   /**
    * Seed the order book, session stats, VAP, and Time & Sales from a REST bootstrap snapshot
    * so live ladders display immediate prices, volume, and recent prints before the next WS tick.

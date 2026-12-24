@@ -4,15 +4,16 @@ import {
   getMassiveWsUrl,
   parseMassivePayload,
 } from '../engine/providers/massive';
-import { priceToTick, tickToPrice } from '../engine/priceUtils';
 import type {
+  AppMode,
   AssetClass,
   ConnectionState,
   FeedConnectionConfig,
+  HistoricalEvent,
   InstrumentSpec,
-  NormalizedDepthLevel,
   NormalizedQuote,
   NormalizedTrade,
+  PlaybackSpeed,
 } from '../types/market';
 
 export interface BootstrapPayload {
@@ -25,6 +26,12 @@ export interface BootstrapPayload {
   } | null;
   quote?: NormalizedQuote | null;
   trades?: NormalizedTrade[];
+}
+
+export interface HistoricalChunkMessage {
+  nextFromNs: string | null;
+  hasMore: boolean;
+  events: HistoricalEvent[];
 }
 
 export type WorkerInboundMessage =
@@ -70,6 +77,36 @@ export type WorkerInboundMessage =
       origin: string;
     }
   | {
+      type: 'set-app-mode';
+      appMode: AppMode;
+    }
+  | {
+      type: 'historical-load';
+      ladderId: string;
+      date: string;
+      startTimeMs: number;
+      maxTimestampMs: number;
+      bootstrap: BootstrapPayload;
+      chunk: HistoricalChunkMessage;
+      speed: PlaybackSpeed;
+      autoPlay?: boolean;
+    }
+  | {
+      type: 'historical-append-chunk';
+      ladderId: string;
+      chunk: HistoricalChunkMessage;
+    }
+  | {
+      type: 'historical-control';
+      ladderId: string;
+      playing?: boolean;
+      speed?: PlaybackSpeed;
+    }
+  | {
+      type: 'historical-clear';
+      ladderId: string;
+    }
+  | {
       type: 'set-paused';
       paused: boolean;
       reason?: string;
@@ -87,7 +124,37 @@ export type WorkerOutboundMessage =
       assetClass: AssetClass;
       state: ConnectionState;
       message: string;
+    }
+  | {
+      type: 'historical-need-chunk';
+      ladderId: string;
+      fromNs: string;
+    }
+  | {
+      type: 'historical-state';
+      ladderId: string;
+      playing: boolean;
+      speed: PlaybackSpeed;
+      currentTimeMs: number;
+      eof: boolean;
     };
+
+interface HistoricalReplayState {
+  date: string;
+  startTimeMs: number;
+  currentTimeMs: number;
+  maxTimestampMs: number;
+  playing: boolean;
+  speed: PlaybackSpeed;
+  eof: boolean;
+  lastTickPerfMs: number;
+  lastStateEmitPerfMs: number;
+  queue: HistoricalEvent[];
+  cursor: number;
+  nextFromNs: string | null;
+  hasMore: boolean;
+  prefetchRequestedFromNs: string | null;
+}
 
 interface LadderViewport {
   ladderId: string;
@@ -100,9 +167,7 @@ interface LadderViewport {
   autoCenter: boolean;
   dirty: boolean;
   initializedCenter: boolean;
-  simMidTick: number;
-  simSpreadTicks: number;
-  simMomentum: number;
+  historical: HistoricalReplayState | null;
 }
 
 interface ClusterSocket {
@@ -118,13 +183,13 @@ interface ClusterSocket {
 const ladders = new Map<string, LadderViewport>();
 const sockets = new Map<AssetClass, ClusterSocket>();
 
+let appMode: AppMode = 'live';
 let currentConfig: FeedConnectionConfig = {
-  mode: 'sim-l2',
+  mode: 'massive-realtime',
   route: 'relay',
   apiKey: '',
   customWsUrl: '',
   futuresExchange: '',
-  simSpeed: 'active',
 };
 let appOrigin = '';
 let isPaused = false;
@@ -136,7 +201,6 @@ let lastRateResetMs = performance.now();
 let currentMsgPerSec = 0;
 let ewmaProcessUs = 12;
 
-let simTimer: number | null = null;
 let flushTimer: number | null = null;
 
 function postStatus(assetClass: AssetClass, state: ConnectionState, message: string): void {
@@ -149,245 +213,26 @@ function postStatus(assetClass: AssetClass, state: ConnectionState, message: str
   self.postMessage(payload);
 }
 
-function seedSimulatorBook(vp: LadderViewport): void {
-  const { spec, engine } = vp;
-  engine.resetBook();
-  engine.resetSession();
-
-  const refTick = priceToTick(spec.referencePrice, spec.tickSize);
-  vp.simMidTick = refTick;
-  vp.simSpreadTicks = spec.assetClass === 'stocks' ? 1 : 1;
-  vp.simMomentum = 0;
-
-  const now = Date.now();
-  const baseSize = spec.avgLevelSize;
-
-  // Seed initial VAP bell curve around reference price so the ladder looks immediately informative
-  for (let offset = -12; offset <= 12; offset++) {
-    const weight = Math.exp(-(offset * offset) / 28);
-    const p = tickToPrice(refTick + offset, spec.tickSize);
-    const vol = Math.max(1, Math.round(baseSize * 12 * weight * (0.7 + Math.random() * 0.6)));
-    engine.applyTrade({
-      kind: 'trade',
-      symbol: spec.symbol,
-      price: p,
-      size: vol,
-      exchange: spec.assetClass === 'stocks' ? 12 : 0,
-      sideHint: Math.random() > 0.48 ? 1 : -1,
-      timestampMs: now - 1000,
-      exchangeTimestampMs: now - 1000,
-      receivedAtMs: now - 1000,
-    });
-  }
-
-  if (currentConfig.mode === 'sim-l2') {
-    const bids: NormalizedDepthLevel[] = [];
-    const asks: NormalizedDepthLevel[] = [];
-    for (let i = 0; i < 24; i++) {
-      const bTick = refTick - i;
-      const aTick = refTick + vp.simSpreadTicks + i;
-      const depthProfile = 0.65 + Math.sin(i * 0.35) * 0.25 + Math.random() * 0.85;
-      bids.push({
-        price: tickToPrice(bTick, spec.tickSize),
-        size: Math.max(1, Math.round(baseSize * depthProfile)),
-        orderCount: Math.max(1, Math.round(2 + Math.random() * 14)),
-      });
-      asks.push({
-        price: tickToPrice(aTick, spec.tickSize),
-        size: Math.max(1, Math.round(baseSize * depthProfile)),
-        orderCount: Math.max(1, Math.round(2 + Math.random() * 14)),
-      });
-    }
-    engine.applyDepth({
-      kind: 'depth',
-      symbol: spec.symbol,
-      snapshot: true,
-      bids,
-      asks,
-      timestampMs: now,
-      receivedAtMs: now,
-    });
-  } else {
-    // Massive-faithful L1 NBBO
-    engine.applyQuote({
-      kind: 'quote',
-      symbol: spec.symbol,
-      bidPrice: tickToPrice(refTick, spec.tickSize),
-      bidSize: Math.max(1, Math.round(baseSize * (0.7 + Math.random() * 0.8))),
-      askPrice: tickToPrice(refTick + vp.simSpreadTicks, spec.tickSize),
-      askSize: Math.max(1, Math.round(baseSize * (0.7 + Math.random() * 0.8))),
-      bidExchange: spec.assetClass === 'stocks' ? 12 : 0,
-      askExchange: spec.assetClass === 'stocks' ? 11 : 0,
-      timestampMs: now,
-      exchangeTimestampMs: now,
-      receivedAtMs: now,
-    });
-  }
-
-  vp.centerTick = refTick;
-  vp.initializedCenter = true;
-  vp.dirty = true;
-}
-
-function stepSimulator(): void {
-  if (currentConfig.mode !== 'sim-l2' && currentConfig.mode !== 'sim-l1') return;
-  if (ladders.size === 0) return;
-
-  const t0 = performance.now();
-  const now = Date.now();
-  const isStress = currentConfig.simSpeed === 'stress';
-  const batchPerLadder =
-    currentConfig.simSpeed === 'stress' ? 65 : currentConfig.simSpeed === 'active' ? 6 : 2;
-
-  const stockExchanges = [10, 11, 12, 15, 19, 8];
-
-  for (const vp of ladders.values()) {
-    const { spec, engine } = vp;
-    const baseSize = spec.avgLevelSize;
-
-    for (let k = 0; k < batchPerLadder; k++) {
-      msgCountWindow++;
-
-      // Ornstein-Uhlenbeck momentum walk with occasional liquidity sweep
-      const r = Math.random();
-      if (r < (isStress ? 0.08 : 0.14)) {
-        vp.simMomentum = vp.simMomentum * 0.72 + (Math.random() - 0.5) * 0.9;
-        if (Math.abs(vp.simMomentum) > 0.42) {
-          const step = vp.simMomentum > 0 ? 1 : -1;
-          vp.simMidTick += step;
-          vp.simMomentum *= 0.3;
-        }
+function postHistoricalState(vp: LadderViewport): void {
+  const h = vp.historical;
+  const payload: WorkerOutboundMessage = h
+    ? {
+        type: 'historical-state',
+        ladderId: vp.ladderId,
+        playing: h.playing,
+        speed: h.speed,
+        currentTimeMs: h.currentTimeMs,
+        eof: h.eof,
       }
-
-      // Dynamic spread for equities / crypto (1-3 ticks), tight 1 tick for liquid futures
-      if (r > 0.96) {
-        vp.simSpreadTicks =
-          spec.assetClass === 'futures' ? 1 : Math.random() < 0.75 ? 1 : Math.random() < 0.85 ? 2 : 3;
-      }
-
-      const bestBidTick = vp.simMidTick;
-      const bestAskTick = vp.simMidTick + vp.simSpreadTicks;
-
-      if (currentConfig.mode === 'sim-l2') {
-        // Incremental L2 pulling/stacking updates across top 18 levels
-        const bids: NormalizedDepthLevel[] = [];
-        const asks: NormalizedDepthLevel[] = [];
-
-        // Keep top-of-book synchronized cleanly
-        const levelsToTouch = isStress ? 2 : 3;
-        for (let m = 0; m < levelsToTouch; m++) {
-          const lvlOffset = Math.floor(Math.pow(Math.random(), 1.8) * 18);
-          const isBid = Math.random() < 0.5;
-          const tick = isBid ? bestBidTick - lvlOffset : bestAskTick + lvlOffset;
-          const sizeMult =
-            lvlOffset === 0
-              ? 0.45 + Math.random() * 1.4
-              : 0.55 + Math.random() * 1.65;
-          const newSize = Math.max(1, Math.round(baseSize * sizeMult));
-          const lvl: NormalizedDepthLevel = {
-            price: tickToPrice(tick, spec.tickSize),
-            size: newSize,
-            orderCount: Math.max(1, Math.round(1 + Math.random() * 16)),
-          };
-          if (isBid) bids.push(lvl);
-          else asks.push(lvl);
-        }
-
-        // Clean crossed levels if mid shifted
-        if (engine.bestBidTick > bestBidTick) {
-          for (let t = bestBidTick + 1; t <= engine.bestBidTick; t++) {
-            bids.push({ price: tickToPrice(t, spec.tickSize), size: 0 });
-          }
-        }
-        if (engine.bestAskTick >= 0 && engine.bestAskTick < bestAskTick) {
-          for (let t = engine.bestAskTick; t < bestAskTick; t++) {
-            asks.push({ price: tickToPrice(t, spec.tickSize), size: 0 });
-          }
-        }
-
-        // Ensure immediate inside touch always has resting size
-        if (engine.bestBidTick !== bestBidTick) {
-          bids.push({
-            price: tickToPrice(bestBidTick, spec.tickSize),
-            size: Math.max(1, Math.round(baseSize * (0.5 + Math.random() * 1.2))),
-            orderCount: Math.max(1, Math.round(3 + Math.random() * 12)),
-          });
-        }
-        if (engine.bestAskTick !== bestAskTick) {
-          asks.push({
-            price: tickToPrice(bestAskTick, spec.tickSize),
-            size: Math.max(1, Math.round(baseSize * (0.5 + Math.random() * 1.2))),
-            orderCount: Math.max(1, Math.round(3 + Math.random() * 12)),
-          });
-        }
-
-        engine.applyDepth({
-          kind: 'depth',
-          symbol: spec.symbol,
-          snapshot: false,
-          bids,
-          asks,
-          timestampMs: now,
-          receivedAtMs: now,
-        });
-      } else {
-        // Massive-faithful L1 NBBO quote
-        const bx =
-          spec.assetClass === 'stocks'
-            ? stockExchanges[Math.floor(Math.random() * stockExchanges.length)]
-            : 0;
-        const ax =
-          spec.assetClass === 'stocks'
-            ? stockExchanges[Math.floor(Math.random() * stockExchanges.length)]
-            : 0;
-        engine.applyQuote({
-          kind: 'quote',
-          symbol: spec.symbol,
-          bidPrice: tickToPrice(bestBidTick, spec.tickSize),
-          bidSize: Math.max(1, Math.round(baseSize * (0.35 + Math.random() * 1.5))),
-          askPrice: tickToPrice(bestAskTick, spec.tickSize),
-          askSize: Math.max(1, Math.round(baseSize * (0.35 + Math.random() * 1.5))),
-          bidExchange: bx,
-          askExchange: ax,
-          timestampMs: now,
-          exchangeTimestampMs: now,
-          receivedAtMs: now,
-        });
-      }
-
-      // Trade prints (~30% of events)
-      if (Math.random() < 0.32) {
-        const liftAsk = Math.random() < 0.5 + vp.simMomentum * 0.15;
-        const tradeTick = liftAsk ? bestAskTick : bestBidTick;
-        const tradeSize = Math.max(
-          1,
-          Math.round(baseSize * (0.04 + Math.pow(Math.random(), 3) * 0.65))
-        );
-        engine.applyTrade({
-          kind: 'trade',
-          symbol: spec.symbol,
-          price: tickToPrice(tradeTick, spec.tickSize),
-          size: tradeSize,
-          exchange:
-            spec.assetClass === 'stocks'
-              ? Math.random() < 0.2
-                ? 4 // TRF/Dark pool print
-                : stockExchanges[Math.floor(Math.random() * stockExchanges.length)]
-              : 0,
-          sideHint: liftAsk ? 1 : -1,
-          timestampMs: now,
-          exchangeTimestampMs: now,
-          receivedAtMs: now,
-        });
-      }
-    }
-
-    maybeAutoCenter(vp);
-    vp.dirty = true;
-  }
-
-  const dtUs = (performance.now() - t0) * 1000;
-  ewmaProcessUs = ewmaProcessUs * 0.9 + dtUs * 0.1;
+    : {
+        type: 'historical-state',
+        ladderId: vp.ladderId,
+        playing: false,
+        speed: 1,
+        currentTimeMs: 0,
+        eof: false,
+      };
+  self.postMessage(payload);
 }
 
 function maybeAutoCenter(vp: LadderViewport): void {
@@ -439,12 +284,7 @@ function getActiveSymbolsForClass(assetClass: AssetClass): string[] {
 }
 
 function syncClusterSubscriptions(assetClass: AssetClass): void {
-  if (isPaused) return;
-  const isLive =
-    currentConfig.mode === 'massive-realtime' ||
-    currentConfig.mode === 'massive-delayed' ||
-    currentConfig.mode === 'custom-ws';
-  if (!isLive) return;
+  if (appMode !== 'live' || isPaused) return;
 
   const symbols = getActiveSymbolsForClass(assetClass);
   const existing = sockets.get(assetClass);
@@ -481,7 +321,7 @@ function syncClusterSubscriptions(assetClass: AssetClass): void {
 }
 
 function openClusterSocket(assetClass: AssetClass): void {
-  if (isPaused) return;
+  if (appMode !== 'live' || isPaused) return;
   const sock: ClusterSocket = {
     assetClass,
     ws: null,
@@ -532,7 +372,6 @@ function openClusterSocket(assetClass: AssetClass): void {
     sock.backoffMs = 1000;
     sock.state = 'authenticating';
     if (currentConfig.mode === 'custom-ws' && !currentConfig.apiKey.trim()) {
-      // Custom WS may not require auth handshake
       sock.authenticated = true;
       sock.state = 'connected';
       postStatus(assetClass, 'connected', 'Connected to custom WebSocket');
@@ -540,11 +379,11 @@ function openClusterSocket(assetClass: AssetClass): void {
       return;
     }
     postStatus(assetClass, 'authenticating', 'Socket open, authenticating feed...');
-    // If routing via server relay with server-side key, send auth frame with key (or empty string to let server inject env key)
     ws.send(JSON.stringify({ action: 'auth', params: currentConfig.apiKey.trim() }));
   };
 
   ws.onmessage = (event) => {
+    if (appMode !== 'live') return;
     const t0 = performance.now();
     const receivedAtMs = Date.now();
     const raw = typeof event.data === 'string' ? event.data : '';
@@ -572,7 +411,6 @@ function openClusterSocket(assetClass: AssetClass): void {
         continue;
       }
 
-      // Route normalized event to every matching ladder viewport
       for (const vp of ladders.values()) {
         if (vp.spec.symbol.toUpperCase() !== ev.symbol) continue;
         if (ev.kind === 'quote') {
@@ -600,7 +438,7 @@ function openClusterSocket(assetClass: AssetClass): void {
     sock.ws = null;
     sock.authenticated = false;
     sock.subscribedSymbols.clear();
-    if (sockets.get(assetClass) !== sock || isPaused) return; // intentionally closed or paused
+    if (sockets.get(assetClass) !== sock || appMode !== 'live' || isPaused) return;
     sock.state = 'disconnected';
     postStatus(
       assetClass,
@@ -612,6 +450,7 @@ function openClusterSocket(assetClass: AssetClass): void {
     sock.reconnectTimer = self.setTimeout(() => {
       if (
         !isPaused &&
+        appMode === 'live' &&
         sockets.get(assetClass) === sock &&
         getActiveSymbolsForClass(assetClass).length > 0
       ) {
@@ -625,60 +464,42 @@ function getActiveAssetClasses(): Set<AssetClass> {
   return new Set(Array.from(ladders.values()).map((v) => v.spec.assetClass));
 }
 
-function startSimulatorLoop(): void {
-  if (simTimer !== null) {
-    self.clearInterval(simTimer);
-    simTimer = null;
-  }
-  const intervalMs =
-    currentConfig.simSpeed === 'stress' ? 16 : currentConfig.simSpeed === 'active' ? 40 : 110;
-  simTimer = self.setInterval(stepSimulator, intervalMs);
-  for (const ac of getActiveAssetClasses()) {
-    postStatus(
-      ac,
-      'connected',
-      currentConfig.mode === 'sim-l2'
-        ? `Simulated L2 Order Book (${currentConfig.simSpeed})`
-        : `Simulated L1 NBBO + Tape (${currentConfig.simSpeed})`
-    );
-  }
-}
-
 function restartFeeds(): void {
   closeAllSockets();
-  if (simTimer !== null) {
-    self.clearInterval(simTimer);
-    simTimer = null;
-  }
 
-  if (currentConfig.mode === 'sim-l2' || currentConfig.mode === 'sim-l1') {
+  if (appMode === 'historical') {
     for (const vp of ladders.values()) {
-      seedSimulatorBook(vp);
-    }
-    if (isPaused) {
-      for (const ac of getActiveAssetClasses()) {
-        postStatus(ac, 'disconnected', pauseReason || 'Paused (idle) — interact to resume');
-      }
-      return;
-    }
-    startSimulatorLoop();
-  } else {
-    // Live / Delayed provider WebSocket or Custom WS
-    for (const vp of ladders.values()) {
-      vp.engine.resetBook();
-      vp.engine.resetSession();
+      vp.engine.resetAll();
+      vp.historical = null;
       vp.initializedCenter = false;
       vp.dirty = true;
-    }
-    if (isPaused) {
-      for (const ac of getActiveAssetClasses()) {
-        postStatus(ac, 'disconnected', pauseReason || 'Paused (idle) — interact to resume');
-      }
-      return;
+      postHistoricalState(vp);
     }
     for (const ac of getActiveAssetClasses()) {
-      syncClusterSubscriptions(ac);
+      postStatus(
+        ac,
+        isPaused ? 'disconnected' : 'connected',
+        isPaused ? pauseReason || 'Paused (idle) — interact to resume' : 'Historical Replay'
+      );
     }
+    return;
+  }
+
+  // Live WebSocket feeds
+  for (const vp of ladders.values()) {
+    vp.historical = null;
+    vp.engine.resetAll();
+    vp.initializedCenter = false;
+    vp.dirty = true;
+  }
+  if (isPaused) {
+    for (const ac of getActiveAssetClasses()) {
+      postStatus(ac, 'disconnected', pauseReason || 'Paused (idle) — interact to resume');
+    }
+    return;
+  }
+  for (const ac of getActiveAssetClasses()) {
+    syncClusterSubscriptions(ac);
   }
 }
 
@@ -687,9 +508,11 @@ function setPaused(paused: boolean, reason?: string): void {
     isPaused = true;
     pauseReason = reason || 'Paused (idle) — interact to resume';
     closeAllSockets();
-    if (simTimer !== null) {
-      self.clearInterval(simTimer);
-      simTimer = null;
+    for (const vp of ladders.values()) {
+      if (vp.historical && vp.historical.playing) {
+        vp.historical.playing = false;
+        postHistoricalState(vp);
+      }
     }
     for (const ac of getActiveAssetClasses()) {
       postStatus(ac, 'disconnected', pauseReason);
@@ -701,17 +524,137 @@ function setPaused(paused: boolean, reason?: string): void {
   isPaused = false;
   pauseReason = '';
 
-  if (currentConfig.mode === 'sim-l2' || currentConfig.mode === 'sim-l1') {
-    startSimulatorLoop();
-  } else {
+  if (appMode === 'live') {
     for (const ac of getActiveAssetClasses()) {
       syncClusterSubscriptions(ac);
+    }
+  } else {
+    const nowPerf = performance.now();
+    for (const vp of ladders.values()) {
+      if (vp.historical) {
+        vp.historical.lastTickPerfMs = nowPerf;
+      }
+    }
+    for (const ac of getActiveAssetClasses()) {
+      postStatus(ac, 'connected', 'Historical Replay');
+    }
+  }
+}
+
+function applyHistoricalEvent(vp: LadderViewport, ev: HistoricalEvent, nowMs: number): void {
+  if (ev.k === 'q') {
+    vp.engine.applyQuote({
+      kind: 'quote',
+      symbol: vp.spec.symbol,
+      bidPrice: ev.bp > 0 ? ev.bp : null,
+      bidSize: ev.bs,
+      askPrice: ev.ap > 0 ? ev.ap : null,
+      askSize: ev.as,
+      bidExchange: ev.bx,
+      askExchange: ev.ax,
+      timestampMs: ev.t,
+      exchangeTimestampMs: ev.t,
+      receivedAtMs: nowMs,
+    });
+  } else {
+    vp.engine.applyTrade({
+      kind: 'trade',
+      symbol: vp.spec.symbol,
+      price: ev.p,
+      size: ev.s,
+      exchange: ev.x,
+      sideHint: 0,
+      timestampMs: ev.t,
+      exchangeTimestampMs: ev.t,
+      receivedAtMs: nowMs,
+    });
+  }
+}
+
+function stepHistoricalLadders(perfNow: number, nowMs: number): void {
+  if (appMode !== 'historical' || isPaused) return;
+
+  for (const vp of ladders.values()) {
+    const h = vp.historical;
+    if (!h || !h.playing || h.eof) continue;
+
+    const dtWallMs = Math.max(0, Math.min(100, perfNow - h.lastTickPerfMs));
+    h.lastTickPerfMs = perfNow;
+    h.currentTimeMs += dtWallMs * h.speed;
+
+    const t0 = performance.now();
+    let processed = 0;
+
+    while (h.cursor < h.queue.length && h.queue[h.cursor].t <= h.currentTimeMs) {
+      applyHistoricalEvent(vp, h.queue[h.cursor], nowMs);
+      h.cursor++;
+      processed++;
+    }
+
+    if (processed > 0) {
+      msgCountWindow += processed;
+      maybeAutoCenter(vp);
+      vp.dirty = true;
+      const dtUs = (performance.now() - t0) * 1000;
+      ewmaProcessUs = ewmaProcessUs * 0.9 + dtUs * 0.1;
+    }
+
+    // Compact consumed events periodically to keep memory flat during long replays
+    if (h.cursor >= 2048 && h.cursor * 2 >= h.queue.length) {
+      h.queue = h.queue.slice(h.cursor);
+      h.cursor = 0;
+    }
+
+    // Lookahead prefetch when remaining buffer drops below 30s * speed or 500 events
+    const remainingCount = h.queue.length - h.cursor;
+    const lastBufferedMs =
+      h.queue.length > 0 ? h.queue[h.queue.length - 1].t : h.currentTimeMs;
+    const bufferedAheadMs = lastBufferedMs - h.currentTimeMs;
+    if (
+      h.hasMore &&
+      h.nextFromNs !== null &&
+      h.prefetchRequestedFromNs !== h.nextFromNs &&
+      (bufferedAheadMs < 30_000 * h.speed || remainingCount < 500)
+    ) {
+      h.prefetchRequestedFromNs = h.nextFromNs;
+      const needMsg: WorkerOutboundMessage = {
+        type: 'historical-need-chunk',
+        ladderId: vp.ladderId,
+        fromNs: h.nextFromNs,
+      };
+      self.postMessage(needMsg);
+    }
+
+    // EOF detection once queue drained and no more chunks exist
+    if (
+      !h.hasMore &&
+      h.cursor >= h.queue.length &&
+      h.currentTimeMs >= h.maxTimestampMs
+    ) {
+      h.currentTimeMs = h.maxTimestampMs;
+      h.playing = false;
+      h.eof = true;
+      h.lastStateEmitPerfMs = perfNow;
+      postHistoricalState(vp);
+      continue;
+    }
+
+    // Emit throttled replay clock update (~10Hz)
+    if (perfNow - h.lastStateEmitPerfMs >= 100) {
+      h.lastStateEmitPerfMs = perfNow;
+      postHistoricalState(vp);
     }
   }
 }
 
 function flushDirtyFrames(): void {
   const perfNow = performance.now();
+  const nowMs = Date.now();
+
+  if (appMode === 'historical') {
+    stepHistoricalLadders(perfNow, nowMs);
+  }
+
   const elapsed = perfNow - lastRateResetMs;
   if (elapsed >= 500) {
     currentMsgPerSec = Math.round((msgCountWindow * 1000) / elapsed);
@@ -719,9 +662,7 @@ function flushDirtyFrames(): void {
     lastRateResetMs = perfNow;
   }
 
-  const nowMs = Date.now();
   for (const vp of ladders.values()) {
-    // Always repaint if dirty or if flashes are actively decaying
     if (!vp.dirty) continue;
     const packed = vp.engine.packFrame(
       vp.ladderId,
@@ -741,12 +682,11 @@ function flushDirtyFrames(): void {
       buffer: packed.rows.buffer as ArrayBuffer,
       recentPrints: packed.recentPrints,
     };
-    // Zero-copy Transferable ArrayBuffer handoff
     self.postMessage(msg, [packed.rows.buffer as ArrayBuffer]);
   }
 }
 
-// Coalesced 120Hz frame publisher (decouples network bursts from main thread paint)
+// Coalesced 120Hz frame publisher & replay clock driver
 flushTimer = self.setInterval(flushDirtyFrames, 8);
 
 self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
@@ -766,41 +706,24 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         autoCenter: msg.autoCenter,
         dirty: true,
         initializedCenter: false,
-        simMidTick: priceToTick(msg.spec.referencePrice, msg.spec.tickSize),
-        simSpreadTicks: 1,
-        simMomentum: 0,
+        historical: null,
       };
       ladders.set(msg.ladderId, vp);
 
-      if (currentConfig.mode === 'sim-l2' || currentConfig.mode === 'sim-l1') {
-        seedSimulatorBook(vp);
-        if (isPaused) {
-          postStatus(
-            msg.spec.assetClass,
-            'disconnected',
-            pauseReason || 'Paused (idle) — interact to resume'
-          );
-        } else if (simTimer === null) {
-          restartFeeds();
-        } else {
-          postStatus(
-            msg.spec.assetClass,
-            'connected',
-            currentConfig.mode === 'sim-l2'
-              ? `Simulated L2 Order Book (${currentConfig.simSpeed})`
-              : `Simulated L1 NBBO + Tape (${currentConfig.simSpeed})`
-          );
-        }
+      if (appMode === 'historical') {
+        postStatus(
+          msg.spec.assetClass,
+          isPaused ? 'disconnected' : 'connected',
+          isPaused ? pauseReason || 'Paused (idle) — interact to resume' : 'Historical Replay'
+        );
+      } else if (isPaused) {
+        postStatus(
+          msg.spec.assetClass,
+          'disconnected',
+          pauseReason || 'Paused (idle) — interact to resume'
+        );
       } else {
-        if (isPaused) {
-          postStatus(
-            msg.spec.assetClass,
-            'disconnected',
-            pauseReason || 'Paused (idle) — interact to resume'
-          );
-        } else {
-          syncClusterSubscriptions(msg.spec.assetClass);
-        }
+        syncClusterSubscriptions(msg.spec.assetClass);
       }
       break;
     }
@@ -809,7 +732,9 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const existing = ladders.get(msg.ladderId);
       if (existing) {
         ladders.delete(msg.ladderId);
-        syncClusterSubscriptions(existing.spec.assetClass);
+        if (appMode === 'live') {
+          syncClusterSubscriptions(existing.spec.assetClass);
+        }
       }
       break;
     }
@@ -855,7 +780,115 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     case 'set-config': {
       appOrigin = msg.origin;
       currentConfig = msg.config;
+      if (appMode === 'live') {
+        restartFeeds();
+      }
+      break;
+    }
+
+    case 'set-app-mode': {
+      if (appMode === msg.appMode) return;
+      appMode = msg.appMode;
       restartFeeds();
+      break;
+    }
+
+    case 'historical-load': {
+      const vp = ladders.get(msg.ladderId);
+      if (!vp) return;
+      const nowMs = Date.now();
+      const nowPerf = performance.now();
+      vp.engine.resetAll();
+
+      // Normalize receivedAtMs to current wall clock so flashes & ghost trails match live mode
+      const normalizedBootstrap: BootstrapPayload = {
+        session: msg.bootstrap.session ?? null,
+        quote: msg.bootstrap.quote
+          ? { ...msg.bootstrap.quote, receivedAtMs: nowMs }
+          : null,
+        trades: Array.isArray(msg.bootstrap.trades)
+          ? msg.bootstrap.trades.map((t) => ({ ...t, receivedAtMs: nowMs }))
+          : [],
+      };
+      vp.engine.applyBootstrap(normalizedBootstrap);
+
+      // Apply any events stamped exactly at or before startTimeMs immediately
+      const events = msg.chunk.events || [];
+      let cursor = 0;
+      while (cursor < events.length && events[cursor].t <= msg.startTimeMs) {
+        applyHistoricalEvent(vp, events[cursor], nowMs);
+        cursor++;
+      }
+
+      vp.centerTick = vp.engine.getMidTick();
+      vp.initializedCenter = vp.engine.bestBidTick >= 0 || vp.engine.lastTick >= 0;
+      vp.dirty = true;
+
+      const atEof =
+        !msg.chunk.hasMore &&
+        cursor >= events.length &&
+        msg.startTimeMs >= msg.maxTimestampMs;
+
+      vp.historical = {
+        date: msg.date,
+        startTimeMs: msg.startTimeMs,
+        currentTimeMs: msg.startTimeMs,
+        maxTimestampMs: msg.maxTimestampMs,
+        playing: Boolean(msg.autoPlay) && !isPaused && !atEof,
+        speed: msg.speed,
+        eof: atEof,
+        lastTickPerfMs: nowPerf,
+        lastStateEmitPerfMs: nowPerf,
+        queue: events,
+        cursor,
+        nextFromNs: msg.chunk.nextFromNs,
+        hasMore: msg.chunk.hasMore,
+        prefetchRequestedFromNs: null,
+      };
+
+      postHistoricalState(vp);
+      break;
+    }
+
+    case 'historical-append-chunk': {
+      const vp = ladders.get(msg.ladderId);
+      if (!vp || !vp.historical) return;
+      const h = vp.historical;
+      if (msg.chunk.events.length > 0) {
+        h.queue.push(...msg.chunk.events);
+      }
+      h.nextFromNs = msg.chunk.nextFromNs;
+      h.hasMore = msg.chunk.hasMore;
+      h.prefetchRequestedFromNs = null;
+      break;
+    }
+
+    case 'historical-control': {
+      const vp = ladders.get(msg.ladderId);
+      if (!vp || !vp.historical) return;
+      const h = vp.historical;
+      if (msg.speed !== undefined) {
+        h.speed = msg.speed;
+      }
+      if (msg.playing !== undefined) {
+        h.playing = msg.playing && !isPaused && !h.eof;
+        if (h.playing) {
+          h.lastTickPerfMs = performance.now();
+        }
+      }
+      h.lastStateEmitPerfMs = performance.now();
+      postHistoricalState(vp);
+      break;
+    }
+
+    case 'historical-clear': {
+      const vp = ladders.get(msg.ladderId);
+      if (!vp) return;
+      vp.historical = null;
+      vp.engine.resetAll();
+      vp.initializedCenter = false;
+      vp.dirty = true;
+      postHistoricalState(vp);
       break;
     }
 
@@ -866,5 +899,4 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
   }
 };
 
-// Keep TypeScript happy about flushTimer lifecycle reference
 void flushTimer;

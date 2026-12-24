@@ -10,6 +10,8 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@duckdb/node-api": "1.4.5-r.1",
+    "google-auth-library": "^11.4.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "ws": "^8.18.0"

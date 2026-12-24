@@ -11,16 +11,15 @@ export type AssetClass = KnownAssetClass | (string & {});
 
 export type PriceFormat = 'decimal' | 'treasury32' | 'treasury32_half' | 'treasury32_quarter';
 
-export type FeedSourceMode =
-  | 'sim-l2'
-  | 'sim-l1'
-  | 'massive-realtime'
-  | 'massive-delayed'
-  | 'custom-ws';
+export type AppMode = 'live' | 'historical';
+
+export type PlaybackSpeed = 0.5 | 1 | 2 | 5;
+
+export const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = [0.5, 1, 2, 5];
+
+export type FeedSourceMode = 'massive-realtime' | 'massive-delayed' | 'custom-ws';
 
 export type ConnectionRoute = 'relay' | 'direct';
-
-export type SimSpeed = 'normal' | 'active' | 'stress';
 
 export type ConnectionState =
   | 'disconnected'
@@ -49,7 +48,6 @@ export interface FeedConnectionConfig {
   apiKey: string;
   customWsUrl: string;
   futuresExchange: '' | 'cme' | 'cbot' | 'comex' | 'nymex';
-  simSpeed: SimSpeed;
 }
 
 export interface NormalizedQuote {
@@ -197,4 +195,71 @@ export interface LadderDisplayConfig {
   autoCenter: boolean;
   rowHeight: number;
   groupMult: number;
+}
+
+export interface HistoricalQuoteEvent {
+  k: 'q';
+  t: number;
+  bp: number;
+  bs: number;
+  ap: number;
+  as: number;
+  bx: number;
+  ax: number;
+}
+
+export interface HistoricalTradeEvent {
+  k: 't';
+  t: number;
+  p: number;
+  s: number;
+  x: number;
+}
+
+export type HistoricalEvent = HistoricalQuoteEvent | HistoricalTradeEvent;
+
+export interface HistoricalChunkPayload {
+  fromNs: string;
+  nextFromNs: string | null;
+  hasMore: boolean;
+  events: HistoricalEvent[];
+}
+
+export interface HistoricalAvailability {
+  ok: boolean;
+  dates: string[];
+  minDate: string | null;
+  maxDate: string | null;
+  assetClasses: string[];
+  storageConfigured: boolean;
+}
+
+export interface HistoricalValidationResult {
+  ok: boolean;
+  valid: boolean;
+  reason?:
+    | 'unsupported_asset_class'
+    | 'invalid_symbol'
+    | 'date_unavailable'
+    | 'invalid_time'
+    | 'symbol_not_found'
+    | 'incomplete_data'
+    | 'time_out_of_range';
+  message?: string;
+  symbol?: string;
+  date?: string;
+  minDate?: string | null;
+  maxDate?: string | null;
+  startTimeMs?: number;
+  minTimestampMs?: number;
+  maxTimestampMs?: number;
+  quoteCount?: number;
+  tradeCount?: number;
+}
+
+export interface HistoricalPlaybackState {
+  playing: boolean;
+  speed: PlaybackSpeed;
+  currentTimeMs: number;
+  eof: boolean;
 }

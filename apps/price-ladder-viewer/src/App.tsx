@@ -20,9 +20,11 @@ import {
   isValidTimeZone,
 } from './engine/priceUtils';
 import type {
+  AppMode,
   AssetClass,
   ConnectionState,
   FeedConnectionConfig,
+  HistoricalAvailability,
   InstrumentSpec,
 } from './types/market';
 
@@ -33,7 +35,18 @@ interface LadderSlot {
 
 const LAYOUT_STORAGE_KEY = 'price-ladder-viewer-layout-v1';
 const TIME_ZONE_STORAGE_KEY = 'price-ladder-viewer-tz-v1';
+const APP_MODE_STORAGE_KEY = 'price-ladder-viewer-mode-v1';
 const QUICK_LAUNCH_SYMBOLS = ['SPY', 'NVDA', 'AAPL', 'TSLA', 'QQQ', 'MSFT', 'ESH7', 'NQH7'];
+
+function loadSavedAppMode(): AppMode {
+  try {
+    const raw = window.localStorage.getItem(APP_MODE_STORAGE_KEY);
+    if (raw === 'historical' || raw === 'live') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'live';
+}
 
 function loadSavedTimeZone(): string {
   try {
@@ -78,12 +91,11 @@ const DEFAULT_LADDERS: LadderSlot[] = [
 ];
 
 const INITIAL_CONFIG: FeedConnectionConfig = {
-  mode: 'sim-l2',
+  mode: 'massive-realtime',
   route: 'relay',
   apiKey: '',
   customWsUrl: '',
   futuresExchange: '',
-  simSpeed: 'active',
 };
 
 export const App: React.FC = () => {
@@ -94,11 +106,15 @@ export const App: React.FC = () => {
   const [focusedId, setFocusedId] = useState<string>(
     (savedInitialRef.current ?? DEFAULT_LADDERS)[0]?.id ?? ''
   );
+  const [appMode, setAppMode] = useState<AppMode>(loadSavedAppMode);
   const [timeZone, setTimeZone] = useState<string>(loadSavedTimeZone);
   const [config, setConfig] = useState<FeedConnectionConfig>(INITIAL_CONFIG);
   const [showConnModal, setShowConnModal] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [serverHasKey, setServerHasKey] = useState(false);
+  const [historicalAvailability, setHistoricalAvailability] =
+    useState<HistoricalAvailability | null>(null);
+  const [historicalAvailError, setHistoricalAvailError] = useState<string | null>(null);
   const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
   const [resumeEpoch, setResumeEpoch] = useState(0);
   const [statusMap, setStatusMap] = useState<
@@ -247,35 +263,83 @@ export const App: React.FC = () => {
     }
   }, [timeZone]);
 
-  // Check if server has a live provider key configured; if so, default straight to live relay
+  // Persist selected top-level mode (live | historical) across reloads
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(APP_MODE_STORAGE_KEY, appMode);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [appMode]);
+
+  // Keep worker synced to active top-level mode before opening any live stream
+  useEffect(() => {
+    feedHub.setAppMode(appMode);
+  }, [appMode]);
+
+  // Check if server has a live provider key configured
   useEffect(() => {
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (Boolean(data?.providers?.massive)) {
           setServerHasKey(true);
-          const liveConfig: FeedConnectionConfig = {
-            ...INITIAL_CONFIG,
-            mode: 'massive-realtime',
-            route: 'relay',
-          };
-          setConfig(liveConfig);
-          feedHub.setConfig(liveConfig);
         }
       })
       .catch(() => {
-        // Standalone static preview without server stays on simulator
+        // ignore health check errors when offline
       });
   }, []);
+
+  // Load historical trading date availability whenever Historical mode is active
+  useEffect(() => {
+    if (appMode !== 'historical' || historicalAvailability) return;
+    let cancelled = false;
+    setHistoricalAvailError(null);
+    fetch('/api/historical/availability')
+      .then((res) => res.json())
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.ok && Array.isArray(data.dates)) {
+          setHistoricalAvailability(data as HistoricalAvailability);
+          setHistoricalAvailError(null);
+        } else {
+          setHistoricalAvailError(
+            data?.message || 'Unable to load historical trading date availability.'
+          );
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setHistoricalAvailError(`Historical availability unavailable: ${String(err)}`);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [appMode, historicalAvailability]);
 
   // Subscribe to worker connection statuses & push initial config
   useEffect(() => {
     const unsub = feedHub.subscribeStatus((assetClass, state, message) => {
       setStatusMap((prev) => ({ ...prev, [assetClass]: { state, message } }));
     });
+    feedHub.setAppMode(appMode);
     feedHub.setConfig(config);
     return unsub;
   }, []);
+
+  const handleSelectMode = useCallback(
+    (nextMode: AppMode) => {
+      if (nextMode === appMode) return;
+      if (pauseReasonRef.current !== null) {
+        resumeFeed();
+      }
+      setShowConnModal(false);
+      setAppMode(nextMode);
+    },
+    [appMode, resumeFeed]
+  );
 
   const applyConfig = useCallback(
     (next: FeedConnectionConfig) => {
@@ -380,10 +444,32 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <header className="top-bar">
         <div className="brand-group">
-          <div className="brand-mark">
-            <span>PRICE LADDER VIEWER</span>
+          <div className="brand-title-row">
+            <div className="brand-mark">
+              <span>PRICE LADDER VIEWER</span>
+            </div>
+            <div className="mode-picker" role="group" aria-label="Viewer mode">
+              <button
+                type="button"
+                className={`mode-picker-btn ${appMode === 'live' ? 'active' : ''}`}
+                aria-pressed={appMode === 'live'}
+                onClick={() => handleSelectMode('live')}
+              >
+                Live
+              </button>
+              <button
+                type="button"
+                className={`mode-picker-btn ${appMode === 'historical' ? 'active' : ''}`}
+                aria-pressed={appMode === 'historical'}
+                onClick={() => handleSelectMode('historical')}
+              >
+                Historical
+              </button>
+            </div>
           </div>
-          <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+          <div className="top-clock-wrap">
+            <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+          </div>
         </div>
 
         <div className="toolbar-right">
@@ -463,13 +549,15 @@ export const App: React.FC = () => {
             </button>
           )}
 
-          <button
-            type="button"
-            className="btn btn-data-sources"
-            onClick={() => setShowConnModal(true)}
-          >
-            Data Sources
-          </button>
+          {appMode === 'live' && (
+            <button
+              type="button"
+              className="btn btn-data-sources"
+              onClick={() => setShowConnModal(true)}
+            >
+              Data Sources
+            </button>
+          )}
 
           <button
             type="button"
@@ -534,13 +622,16 @@ export const App: React.FC = () => {
               mobileHidden={slot.id !== activeId}
               isDragging={draggedId === slot.id}
               dropEdge={dropTarget?.id === slot.id ? dropTarget.edge : null}
+              appMode={appMode}
               feedMode={config.mode}
+              historicalAvailability={historicalAvailability}
+              historicalAvailError={historicalAvailError}
               timeZone={timeZone}
               resumeEpoch={resumeEpoch}
               connectionStatus={
                 statusMap[slot.spec.assetClass] ?? {
                   state: 'connecting',
-                  message: 'Initializing stream…',
+                  message: appMode === 'historical' ? 'Historical Replay' : 'Initializing stream…',
                 }
               }
               onFocus={() => setFocusedId(slot.id)}

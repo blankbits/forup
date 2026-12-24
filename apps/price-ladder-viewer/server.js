@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
+import { createHistoricalStore } from './historicalStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,6 +13,7 @@ const DIST_DIR = path.join(__dirname, 'dist');
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 const SERVER_MASSIVE_API_KEY = (process.env.MASSIVE_API_KEY || '').trim();
+const historicalStore = createHistoricalStore();
 
 const ALLOWED_CLASSES = new Set(['stocks', 'futures', 'options', 'crypto', 'forex']);
 const ALLOWED_EXCHANGES = new Set(['', 'cme', 'cbot', 'comex', 'nymex']);
@@ -666,24 +668,93 @@ function serveStaticFile(reqPath, res) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function handleHistoricalRequest(url, res) {
+  try {
+    if (url.pathname === '/api/historical/availability') {
+      const refresh = url.searchParams.get('refresh') === '1';
+      const data = await historicalStore.getAvailability(refresh);
+      sendJson(res, 200, data);
+      return;
+    }
+
+    if (url.pathname === '/api/historical/validate') {
+      const data = await historicalStore.validate({
+        symbol: url.searchParams.get('symbol') || '',
+        date: url.searchParams.get('date') || '',
+        startTimeMs: url.searchParams.get('startTimeMs'),
+        assetClass: url.searchParams.get('assetClass') || 'stocks',
+      });
+      sendJson(res, 200, data);
+      return;
+    }
+
+    if (url.pathname === '/api/historical/session') {
+      const windowSec = Number(url.searchParams.get('windowSec') || '60');
+      const data = await historicalStore.getSession({
+        symbol: url.searchParams.get('symbol') || '',
+        date: url.searchParams.get('date') || '',
+        startTimeMs: url.searchParams.get('startTimeMs'),
+        assetClass: url.searchParams.get('assetClass') || 'stocks',
+        windowSec: Number.isFinite(windowSec) ? windowSec : 60,
+      });
+      sendJson(res, 200, data);
+      return;
+    }
+
+    if (url.pathname === '/api/historical/chunk') {
+      const windowSec = Number(url.searchParams.get('windowSec') || '60');
+      const data = await historicalStore.getChunk({
+        symbol: url.searchParams.get('symbol') || '',
+        date: url.searchParams.get('date') || '',
+        fromNs: url.searchParams.get('fromNs'),
+        windowSec: Number.isFinite(windowSec) ? windowSec : 60,
+      });
+      sendJson(res, data.ok ? 200 : data.status || 400, data);
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, message: 'Unknown historical endpoint' });
+  } catch (err) {
+    console.error('[historical]', url.pathname, err?.message || err);
+    sendJson(res, 502, {
+      ok: false,
+      message: `Historical data error: ${err?.message || String(err)}`,
+    });
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
   if (url.pathname === '/api/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        providers: {
-          massive: Boolean(SERVER_MASSIVE_API_KEY),
-        },
-      })
-    );
+    sendJson(res, 200, {
+      ok: true,
+      providers: {
+        massive: Boolean(SERVER_MASSIVE_API_KEY),
+      },
+      historical: {
+        configured: Boolean(historicalStore.storageUri),
+        storageUri: historicalStore.storageUri,
+      },
+    });
     return;
   }
 
   if (url.pathname === '/api/bootstrap' && req.method === 'GET') {
     void handleBootstrap(req, res, url);
+    return;
+  }
+
+  if (url.pathname.startsWith('/api/historical/') && req.method === 'GET') {
+    void handleHistoricalRequest(url, res);
     return;
   }
 

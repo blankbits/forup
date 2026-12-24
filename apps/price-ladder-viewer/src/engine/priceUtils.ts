@@ -281,6 +281,154 @@ export function formatTimestampMs(
   return formatted.startsWith('24:') ? `00:${formatted.slice(3)}` : formatted;
 }
 
+const shortTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+const zonedPartsFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getShortTimeFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = shortTimeFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    shortTimeFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function getZonedPartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = zonedPartsFormatters.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      timeZoneName: 'short',
+    });
+    zonedPartsFormatters.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function extractZonedParts(epochMs: number, timeZone: string) {
+  const parts = getZonedPartsFormatter(timeZone).formatToParts(new Date(epochMs));
+  let year = 1970;
+  let month = 1;
+  let day = 1;
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  let tzAbbr = '';
+  for (const part of parts) {
+    if (part.type === 'year') year = Number(part.value);
+    else if (part.type === 'month') month = Number(part.value);
+    else if (part.type === 'day') day = Number(part.value);
+    else if (part.type === 'hour') hour = part.value === '24' ? 0 : Number(part.value);
+    else if (part.type === 'minute') minute = Number(part.value);
+    else if (part.type === 'second') second = Number(part.value);
+    else if (part.type === 'timeZoneName') tzAbbr = part.value;
+  }
+  return { year, month, day, hour, minute, second, tzAbbr };
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+
+/** Format an epoch millisecond timestamp as HH:MM:SS in the selected IANA time zone. */
+export function formatShortTimeInZone(
+  timestampMs: number,
+  timeZone: string = DEFAULT_TIME_ZONE
+): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return '—';
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  const formatted = getShortTimeFormatter(safeTz).format(new Date(timestampMs));
+  return formatted.startsWith('24:') ? `00:${formatted.slice(3)}` : formatted;
+}
+
+/** Convert epoch ms to `{ date: 'YYYY-MM-DD', time: 'HH:MM:SS', tzAbbr }` in the selected IANA time zone. */
+export function epochMsToZonedDateTime(
+  epochMs: number,
+  timeZone: string = DEFAULT_TIME_ZONE
+): { date: string; time: string; tzAbbr: string } {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  const p = extractZonedParts(epochMs, safeTz);
+  return {
+    date: `${p.year}-${pad2(p.month)}-${pad2(p.day)}`,
+    time: `${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}`,
+    tzAbbr: p.tzAbbr,
+  };
+}
+
+/** Compute the US equities SIP trading date (`YYYY-MM-DD` in America/New_York) for an epoch ms. */
+export function tradingDateForEpochMs(epochMs: number): string {
+  return epochMsToZonedDateTime(epochMs, DEFAULT_TIME_ZONE).date;
+}
+
+/** Return the short timezone abbreviation (e.g. EST, EDT, JST) for an epoch ms in `timeZone`. */
+export function getTimeZoneAbbrAt(epochMs: number, timeZone: string = DEFAULT_TIME_ZONE): string {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  return extractZonedParts(epochMs, safeTz).tzAbbr;
+}
+
+/**
+ * Convert a wall-clock date (`YYYY-MM-DD`) and time (`HH:MM` or `HH:MM:SS`) in an IANA time zone
+ * to UTC epoch milliseconds, adjusting iteratively across DST transitions.
+ */
+export function zonedDateTimeToEpochMs(
+  dateStr: string,
+  timeStr: string,
+  timeZone: string = DEFAULT_TIME_ZONE
+): number | null {
+  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec((dateStr || '').trim());
+  const tm = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec((timeStr || '').trim());
+  if (!dm || !tm) return null;
+
+  const year = Number(dm[1]);
+  const month = Number(dm[2]);
+  const day = Number(dm[3]);
+  const hour = Number(tm[1]);
+  const minute = Number(tm[2]);
+  const second = tm[3] ? Number(tm[3]) : 0;
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+
+  // Validate calendar date rollover (e.g. reject 2025-02-30)
+  const checkUtc = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    checkUtc.getUTCFullYear() !== year ||
+    checkUtc.getUTCMonth() !== month - 1 ||
+    checkUtc.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  const targetUtcMs = checkUtc.getTime();
+  let guessMs = targetUtcMs;
+
+  // Two-pass offset refinement handles DST transitions cleanly
+  for (let i = 0; i < 3; i++) {
+    const p = extractZonedParts(guessMs, safeTz);
+    const asUtcMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const diffMs = targetUtcMs - asUtcMs;
+    if (diffMs === 0) break;
+    guessMs += diffMs;
+  }
+
+  return guessMs;
+}
+
 /** Convert floating-point price to exact integer tick index. */
 export function priceToTick(price: number, tickSize: number): number {
   return Math.round(price / tickSize);

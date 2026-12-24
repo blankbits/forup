@@ -6,7 +6,9 @@ import {
   parseMassivePayload,
 } from '../providers/massive';
 import {
+  epochMsToZonedDateTime,
   formatPrice,
+  formatShortTimeInZone,
   formatSize,
   formatTickSize,
   formatTimestampMs,
@@ -14,6 +16,8 @@ import {
   inferInstrumentSpec,
   priceToTick,
   tickToPrice,
+  tradingDateForEpochMs,
+  zonedDateTimeToEpochMs,
 } from '../priceUtils';
 import {
   IDLE_SLEEP_AFTER_MS,
@@ -21,6 +25,7 @@ import {
   pauseMessageForReason,
 } from '../idlePolicy';
 import {
+  PLAYBACK_SPEEDS,
   ROW_FLAG_BEST_ASK,
   ROW_FLAG_BEST_BID,
   ROW_FLAG_GHOST_BID,
@@ -400,5 +405,85 @@ describe('idlePolicy', () => {
   it('formats distinct pause messages for idle and hidden reasons', () => {
     expect(pauseMessageForReason('idle')).toBe('Paused (idle) — interact to resume');
     expect(pauseMessageForReason('hidden')).toBe('Paused while tab is hidden');
+  });
+});
+
+describe('historical playback helpers & resetAll', () => {
+  it('exposes the required playback speed options', () => {
+    expect(PLAYBACK_SPEEDS).toEqual([0.5, 1, 2, 5]);
+  });
+
+  it('converts EST and EDT wall-clock date/times accurately to UTC epoch ms', () => {
+    // Winter (EST = UTC-5): 2025-01-02 09:30:00 EST -> 2025-01-02T14:30:00Z
+    const estMs = zonedDateTimeToEpochMs('2025-01-02', '09:30:00', 'America/New_York');
+    expect(estMs).toBe(Date.parse('2025-01-02T14:30:00.000Z'));
+    expect(epochMsToZonedDateTime(estMs!, 'America/New_York')).toEqual({
+      date: '2025-01-02',
+      time: '09:30:00',
+      tzAbbr: 'EST',
+    });
+    expect(formatShortTimeInZone(estMs!, 'America/New_York')).toBe('09:30:00');
+
+    // Summer (EDT = UTC-4): 2025-07-02 09:30:00 EDT -> 2025-07-02T13:30:00Z
+    const edtMs = zonedDateTimeToEpochMs('2025-07-02', '09:30:00', 'America/New_York');
+    expect(edtMs).toBe(Date.parse('2025-07-02T13:30:00.000Z'));
+    expect(epochMsToZonedDateTime(edtMs!, 'America/New_York').tzAbbr).toBe('EDT');
+
+    // Cross-midnight Tokyo conversion resolves back to the US SIP NY trading date
+    const tokyo = epochMsToZonedDateTime(estMs!, 'Asia/Tokyo');
+    expect(tokyo.date).toBe('2025-01-02');
+    expect(tokyo.time).toBe('23:30:00');
+    const lateUsMs = zonedDateTimeToEpochMs('2025-01-03', '00:30:00', 'Asia/Tokyo');
+    expect(lateUsMs).toBe(Date.parse('2025-01-02T15:30:00.000Z'));
+    expect(tradingDateForEpochMs(lateUsMs!)).toBe('2025-01-02');
+
+    // Rejects invalid calendar rollover
+    expect(zonedDateTimeToEpochMs('2025-02-30', '09:30:00', 'America/New_York')).toBeNull();
+  });
+
+  it('resetAll clears book depth, session stats, last trade, and prints', () => {
+    const spec = inferInstrumentSpec('SPY');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+    engine.applyQuote({
+      kind: 'quote',
+      symbol: 'SPY',
+      bidPrice: 585.1,
+      bidSize: 300,
+      askPrice: 585.12,
+      askSize: 400,
+      bidExchange: 12,
+      askExchange: 11,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 585.12,
+      size: 100,
+      exchange: 12,
+      sideHint: 1,
+      timestampMs: now + 10,
+      exchangeTimestampMs: now + 10,
+      receivedAtMs: now + 10,
+    });
+    expect(engine.totalVolume).toBe(100);
+    expect(engine.bestBidTick).toBeGreaterThan(0);
+
+    engine.resetAll();
+    expect(engine.bestBidTick).toBe(-1);
+    expect(engine.bestAskTick).toBe(-1);
+    expect(engine.lastPrice).toBe(0);
+    expect(engine.lastTick).toBe(-1);
+    expect(engine.openPrice).toBe(0);
+    expect(engine.highPrice).toBe(0);
+    expect(engine.lowPrice).toBe(0);
+    expect(engine.totalVolume).toBe(0);
+    expect(engine.pocTick).toBe(-1);
+    expect(engine.lastEventTimestampMs).toBe(0);
+    const frame = engine.packFrame('spy', priceToTick(585, 0.01), 9, 1, false, now + 20, 0, 0);
+    expect(frame.recentPrints).toHaveLength(0);
   });
 });

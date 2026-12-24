@@ -80,6 +80,13 @@ select {
   flex-shrink: 0;
 }
 
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .brand-mark {
   display: flex;
   align-items: center;
@@ -89,6 +96,43 @@ select {
   letter-spacing: 0.04em;
   color: var(--text-primary);
   white-space: nowrap;
+}
+
+.mode-picker {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  background: #070b11;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.mode-picker-btn {
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 100ms, border-color 100ms, color 100ms;
+}
+
+.mode-picker-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.mode-picker-btn.active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
 }
 
 .top-clock {
@@ -552,6 +596,115 @@ select {
   color: #fecaca;
   font-size: 10.5px;
   line-height: 1.35;
+}
+
+/* Historical Playback Controls (directly below symbol row inside each ladder) */
+.historical-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px 6px;
+  background: #080d14;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.historical-bar-invalid {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.historical-time-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.historical-date-input,
+.historical-time-input {
+  height: 24px;
+  padding: 0 6px;
+  background: #070b11;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--text-primary);
+  color-scheme: dark;
+  min-width: 0;
+}
+
+.historical-date-input {
+  flex: 1.15 1 112px;
+}
+
+.historical-time-input {
+  flex: 0.95 1 88px;
+}
+
+.historical-date-input:focus,
+.historical-time-input:focus {
+  outline: none;
+  border-color: #38bdf8;
+}
+
+.historical-tz-label {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.historical-load-btn {
+  flex-shrink: 0;
+  min-width: 40px;
+}
+
+.historical-transport-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  min-width: 0;
+}
+
+.historical-play-btn {
+  min-width: 68px;
+  font-family: var(--font-mono);
+  flex-shrink: 0;
+}
+
+.historical-play-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.historical-speed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.historical-speed-btn {
+  min-width: 30px;
+  padding: 0 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.historical-clock {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Quote & Stats Ribbon */
@@ -1026,10 +1179,21 @@ select {
   }
 
   .brand-group {
-    display: flex;
+    display: contents;
+  }
+
+  .brand-title-row {
     order: 1;
     margin-right: auto;
+    gap: 6px;
     min-width: 0;
+  }
+
+  .top-clock-wrap {
+    display: flex;
+    align-items: center;
+    order: 4;
+    width: 100%;
   }
 
   .top-clock {
@@ -1041,9 +1205,13 @@ select {
     display: contents;
   }
 
+  .btn-paused-pill {
+    order: 4;
+  }
+
   .btn-data-sources {
     order: 2;
-    padding: 0 8px;
+    padding: 0 7px;
   }
 
   .btn-help {
@@ -1051,7 +1219,7 @@ select {
   }
 
   .add-symbol-form {
-    order: 4;
+    order: 5;
     width: 100%;
   }
 
@@ -1154,9 +1322,16 @@ select {
     padding: 0 8px;
   }
 
+  .mode-picker-btn {
+    min-height: 26px;
+    padding: 0 8px;
+  }
+
   .control-select,
   .add-symbol-select,
-  .add-symbol-input {
+  .add-symbol-input,
+  .historical-date-input,
+  .historical-time-input {
     min-height: 30px;
   }
 
@@ -1165,18 +1340,48 @@ select {
   }
 }
 
-@media (max-width: 420px) {
-  .brand-group {
-    gap: 6px;
+@media (max-width: 440px) {
+  .brand-title-row {
+    gap: 5px;
   }
 
   .brand-mark {
-    font-size: 11.5px;
-    letter-spacing: 0.02em;
+    font-size: 10.5px;
+    letter-spacing: 0.01em;
+  }
+
+  .mode-picker-btn {
+    height: 20px;
+    padding: 0 6px;
+    font-size: 10px;
   }
 
   .btn-data-sources {
-    font-size: 10.5px;
+    font-size: 10px;
     padding: 0 6px;
+  }
+
+  .historical-time-row {
+    gap: 3px;
+  }
+
+  .historical-date-input,
+  .historical-time-input {
+    font-size: 10px;
+    padding: 0 4px;
+  }
+
+  .historical-play-btn {
+    min-width: 60px;
+  }
+
+  .historical-speed-btn {
+    min-width: 26px;
+    padding: 0 4px;
+    font-size: 9.5px;
+  }
+
+  .historical-clock {
+    font-size: 10px;
   }
 }
