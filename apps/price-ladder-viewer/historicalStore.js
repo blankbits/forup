@@ -876,7 +876,10 @@ export function createHistoricalStore(options = {}) {
         range.maxNs
       );
 
-      return { bootstrap: { session, quote, trades }, chunk: firstChunk };
+      return {
+        bootstrap: { sessionComplete: true, session, quote, trades },
+        chunk: firstChunk,
+      };
     });
 
     return {

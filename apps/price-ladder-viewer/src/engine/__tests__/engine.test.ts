@@ -32,7 +32,11 @@ import {
   ROW_FLAG_BEST_ASK,
   ROW_FLAG_BEST_BID,
   ROW_FLAG_GHOST_BID,
+  ROW_FLAG_HIGH,
   ROW_FLAG_LAST_TRADE,
+  ROW_FLAG_LOW,
+  ROW_FLAG_OPEN,
+  ROW_FLAG_VWAP,
   ROW_STRIDE,
 } from '../../types/market';
 
@@ -226,9 +230,19 @@ describe('OrderBookEngine binary frame packing', () => {
 
     expect(frame.header.bestBidPrice).toBe(6042.5);
     expect(frame.header.bestAskPrice).toBe(6042.75);
-    expect(frame.header.totalVolume).toBe(15);
+    expect(frame.header.hasFullSessionStats).toBe(false);
+    expect(frame.header.openPrice).toBe(0);
+    expect(frame.header.highPrice).toBe(0);
+    expect(frame.header.lowPrice).toBe(0);
+    expect(frame.header.vwap).toBe(0);
+    expect(frame.header.totalVolume).toBe(0);
     expect(frame.header.lastSide).toBe(1);
     expect(frame.rows.length).toBe(11 * ROW_STRIDE);
+
+    const sessionMask = ROW_FLAG_OPEN | ROW_FLAG_HIGH | ROW_FLAG_LOW | ROW_FLAG_VWAP;
+    for (let i = 0; i < frame.header.rowCount; i++) {
+      expect(frame.rows[i * ROW_STRIDE + 10] & sessionMask).toBe(0);
+    }
 
     // Inspect center row (6042.50 = bestBid + lastTrade)
     const centerIdx = 5 * ROW_STRIDE;
@@ -284,6 +298,7 @@ describe('OrderBookEngine binary frame packing', () => {
     const now = Date.now();
 
     engine.applyBootstrap({
+      sessionComplete: true,
       session: {
         open: 599.1,
         high: 602.5,
@@ -338,6 +353,7 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(frame.header.lastPrice).toBe(601.19);
     expect(frame.header.lastSize).toBe(250);
     expect(frame.header.lastSide).toBe(1);
+    expect(frame.header.hasFullSessionStats).toBe(true);
     expect(frame.header.openPrice).toBe(599.1);
     expect(frame.header.highPrice).toBe(602.5);
     expect(frame.header.lowPrice).toBe(598.4);
@@ -347,6 +363,70 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(frame.recentPrints[0].price).toBe(601.19);
     expect(frame.recentPrints[0].side).toBe(1);
     expect(frame.recentPrints[1].side).toBe(-1);
+  });
+
+  it('gates O/H/L/VWAP/VOL and M flags when sessionComplete is false vs true', () => {
+    const spec = inferInstrumentSpec('ESH7', 'futures');
+    const now = Date.now();
+    const sessionMask = ROW_FLAG_OPEN | ROW_FLAG_HIGH | ROW_FLAG_LOW | ROW_FLAG_VWAP;
+
+    // 1. Partial live futures bootstrap (session: null, sessionComplete: false)
+    const liveFut = new OrderBookEngine(spec);
+    liveFut.applyBootstrap({
+      sessionComplete: false,
+      session: null,
+      trades: [
+        {
+          kind: 'trade',
+          symbol: 'ESH7',
+          price: 6042.5,
+          size: 10,
+          exchange: 0,
+          sideHint: 1,
+          timestampMs: now,
+          exchangeTimestampMs: now,
+          receivedAtMs: now,
+        },
+      ],
+    });
+    const liveFrame = liveFut.packFrame('fut-live', priceToTick(6042.5, 0.25), 5, 1, false, now + 5, 1, 5);
+    expect(liveFrame.header.hasFullSessionStats).toBe(false);
+    expect(liveFrame.header.openPrice).toBe(0);
+    expect(liveFrame.header.highPrice).toBe(0);
+    expect(liveFrame.header.lowPrice).toBe(0);
+    expect(liveFrame.header.vwap).toBe(0);
+    expect(liveFrame.header.totalVolume).toBe(0);
+    for (let i = 0; i < liveFrame.header.rowCount; i++) {
+      expect(liveFrame.rows[i * ROW_STRIDE + 10] & sessionMask).toBe(0);
+    }
+
+    // 2. Historical start-of-session bootstrap (session: null, sessionComplete: true)
+    const histFut = new OrderBookEngine(spec);
+    histFut.applyBootstrap({
+      sessionComplete: true,
+      session: null,
+      trades: [],
+    });
+    histFut.applyTrade({
+      kind: 'trade',
+      symbol: 'ESH7',
+      price: 6042.5,
+      size: 10,
+      exchange: 0,
+      sideHint: 1,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    const histFrame = histFut.packFrame('fut-hist', priceToTick(6042.5, 0.25), 5, 1, false, now + 5, 1, 5);
+    expect(histFrame.header.hasFullSessionStats).toBe(true);
+    expect(histFrame.header.openPrice).toBe(6042.5);
+    expect(histFrame.header.highPrice).toBe(6042.5);
+    expect(histFrame.header.lowPrice).toBe(6042.5);
+    expect(histFrame.header.vwap).toBe(6042.5);
+    expect(histFrame.header.totalVolume).toBe(10);
+    const centerFlags = histFrame.rows[2 * ROW_STRIDE + 10];
+    expect(centerFlags & sessionMask).toBe(sessionMask);
   });
 
   it('tracks running cumAtPrice volume per price level on Time & Sales prints', () => {

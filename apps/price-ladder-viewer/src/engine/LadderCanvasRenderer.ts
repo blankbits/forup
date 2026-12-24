@@ -7,7 +7,6 @@ import {
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
-  ROW_FLAG_POC,
   ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
@@ -50,8 +49,6 @@ const COLORS = {
 
   priceBg: '#0f141d',
   priceText: '#d6e1f0',
-  priceSpreadBg: '#1b170e',
-  priceSpreadText: '#fbbf24',
 
   bidZoneBg: '#091526',
   bidBestBg: '#1d4ed8',
@@ -77,7 +74,6 @@ const COLORS = {
   vapBuyBar: 'rgba(16, 185, 129, 0.44)',
   vapSellBar: 'rgba(239, 68, 68, 0.44)',
   vapText: '#c7d4e6',
-  pocBorder: '#f59e0b',
 
   lastBuyBg: '#059669',
   lastSellBg: '#dc2626',
@@ -400,19 +396,12 @@ export class LadderCanvasRenderer {
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;
       const isLast = (flags & ROW_FLAG_LAST_TRADE) !== 0;
-      const isPoc = (flags & ROW_FLAG_POC) !== 0;
       const isHigh = (flags & ROW_FLAG_HIGH) !== 0;
       const isLow = (flags & ROW_FLAG_LOW) !== 0;
       const isVwap = (flags & ROW_FLAG_VWAP) !== 0;
       const isOpen = (flags & ROW_FLAG_OPEN) !== 0;
       const isGhostBid = (flags & ROW_FLAG_GHOST_BID) !== 0;
       const isGhostAsk = (flags & ROW_FLAG_GHOST_ASK) !== 0;
-
-      const inSpread =
-        bestBidTick >= 0 &&
-        bestAskTick >= 0 &&
-        tick > bestBidTick &&
-        tick < bestAskTick;
 
       const textY = y + rowH * 0.5 + 0.5;
 
@@ -462,11 +451,7 @@ export class LadderCanvasRenderer {
         ctx.fillRect(l.askSizeX + l.askSizeW - 3, y, 3, rowH);
       }
 
-      // Price cell background (spread / last trade pill / POC highlight)
-      if (inSpread) {
-        ctx.fillStyle = COLORS.priceSpreadBg;
-        ctx.fillRect(l.priceX, y, l.priceW, rowH);
-      }
+      // Price cell background (last trade pill)
       if (isLast) {
         ctx.fillStyle =
           header.lastSide > 0
@@ -475,10 +460,6 @@ export class LadderCanvasRenderer {
               ? COLORS.lastSellBg
               : COLORS.lastNeutralBg;
         ctx.fillRect(l.priceX + 2, y + 1, l.priceW - 4, rowH - 2);
-      } else if (isPoc) {
-        ctx.strokeStyle = COLORS.pocBorder;
-        ctx.lineWidth = 1;
-        ctx.strokeRect(l.priceX + 1.5, y + 1.5, l.priceW - 3, rowH - 3);
       }
 
       // Marker column badges (H / L / VW / O)
@@ -531,11 +512,7 @@ export class LadderCanvasRenderer {
       // Price Label (cached zero-allocation lookup)
       ctx.font = isLast || isBestBid || isBestAsk ? monoBold : monoFont;
       ctx.textAlign = 'center';
-      ctx.fillStyle = isLast
-        ? COLORS.lastText
-        : inSpread
-          ? COLORS.priceSpreadText
-          : COLORS.priceText;
+      ctx.fillStyle = isLast ? COLORS.lastText : COLORS.priceText;
       ctx.fillText(
         this.priceCache.get(tick),
         l.priceX + l.priceW / 2,
@@ -589,14 +566,10 @@ export class LadderCanvasRenderer {
             ctx.fillStyle = COLORS.vapSellBar;
             ctx.fillRect(l.vapX + 2 + buyW, y + 2, sellW, rowH - 4);
           }
-          if (isPoc) {
-            ctx.fillStyle = COLORS.pocBorder;
-            ctx.fillRect(l.vapX + 2, y + rowH - 2, fullW, 1.5);
-          }
 
           ctx.font = smallMono;
           ctx.textAlign = 'right';
-          ctx.fillStyle = isPoc ? '#fde68a' : COLORS.vapText;
+          ctx.fillStyle = COLORS.vapText;
           ctx.fillText(
             formatSize(totalVap, assetClass),
             l.vapX + l.vapW - 4,

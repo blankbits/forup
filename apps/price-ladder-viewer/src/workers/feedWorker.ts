@@ -17,6 +17,7 @@ import type {
 } from '../types/market';
 
 export interface BootstrapPayload {
+  sessionComplete?: boolean;
   session?: {
     open?: number;
     high?: number;
@@ -834,6 +835,7 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
 
       // Normalize receivedAtMs to current wall clock so flashes & ghost trails match live mode
       const normalizedBootstrap: BootstrapPayload = {
+        sessionComplete: msg.bootstrap.sessionComplete,
         session: msg.bootstrap.session ?? null,
         quote: msg.bootstrap.quote
           ? { ...msg.bootstrap.quote, receivedAtMs: nowMs }

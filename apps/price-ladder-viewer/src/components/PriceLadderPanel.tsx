@@ -123,6 +123,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const [histStatus, setHistStatus] = useState<'loading' | 'valid' | 'no-data'>('loading');
   const [histNoDataDetail, setHistNoDataDetail] = useState<string | null>(null);
   const [localReloadToken, setLocalReloadToken] = useState(0);
+  const [liveBootstrapSeq, setLiveBootstrapSeq] = useState(0);
 
   const histTradingDateRef = useRef<string>('');
   const histAbortRef = useRef<AbortController | null>(null);
@@ -266,6 +267,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         setBootstrapError(null);
         const now = Date.now();
         feedHub.applyBootstrap(ladderId, {
+          sessionComplete: Boolean(data.sessionComplete),
           session: data.session ?? null,
           quote: data.quote
             ? {
@@ -313,7 +315,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [ladderId, spec.symbol, spec.assetClass, appMode, feedMode, resumeEpoch]);
+  }, [ladderId, spec.symbol, spec.assetClass, appMode, feedMode, resumeEpoch, liveBootstrapSeq]);
 
   // Clear stale HUD / prints when switching top-level mode
   useEffect(() => {
@@ -460,6 +462,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           data.startTimeMs,
           data.maxTimestampMs,
           {
+            sessionComplete: data.bootstrap?.sessionComplete !== false,
             session: data.bootstrap?.session ?? null,
             quote: data.bootstrap?.quote
               ? {
@@ -846,6 +849,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   const bidVenue = hud ? getExchangeLabel(hud.bestBidExchange, spec.assetClass) : '';
   const askVenue = hud ? getExchangeLabel(hud.bestAskExchange, spec.assetClass) : '';
+  const hasBboVenue = Boolean(bidVenue || askVenue);
+  const showSessionStats = Boolean(hud?.hasFullSessionStats);
 
   const isHistNoData = appMode === 'historical' && histStatus === 'no-data';
 
@@ -990,49 +995,55 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         )}
 
         {/* Session Markers (consistent with M column) & Summary Stats */}
-        <div className="stats-ribbon">
-          <div className="mini-stats session-markers-row">
-            <div className="mini-stat" title="Session Open">
-              <span className="mini-stat-label marker-label-open">O</span>
-              <span className="mini-stat-val">
-                {openPrice > 0 ? formatPrice(openPrice, spec.decimals, spec.priceFormat) : '—'}
-              </span>
+        {(showSessionStats || hasBboVenue) && (
+          <div className="stats-ribbon">
+            <div className="mini-stats session-markers-row">
+              {showSessionStats && (
+                <>
+                  <div className="mini-stat" title="Session Open">
+                    <span className="mini-stat-label marker-label-open">O</span>
+                    <span className="mini-stat-val">
+                      {openPrice > 0 ? formatPrice(openPrice, spec.decimals, spec.priceFormat) : '—'}
+                    </span>
+                  </div>
+                  <div className="mini-stat" title="Session High">
+                    <span className="mini-stat-label marker-label-high">H</span>
+                    <span className="mini-stat-val">
+                      {highPrice > 0 ? formatPrice(highPrice, spec.decimals, spec.priceFormat) : '—'}
+                    </span>
+                  </div>
+                  <div className="mini-stat" title="Session Low">
+                    <span className="mini-stat-label marker-label-low">L</span>
+                    <span className="mini-stat-val">
+                      {lowPrice > 0 ? formatPrice(lowPrice, spec.decimals, spec.priceFormat) : '—'}
+                    </span>
+                  </div>
+                  <div className="mini-stat" title="Session VWAP">
+                    <span className="mini-stat-label marker-label-vwap">VWAP</span>
+                    <span className="mini-stat-val">
+                      {vwapPrice > 0 ? formatPrice(vwapPrice, spec.decimals, spec.priceFormat) : '—'}
+                    </span>
+                  </div>
+                  <div className="mini-stat">
+                    <span className="mini-stat-label">VOL</span>
+                    <span className="mini-stat-val">{formatCompactNumber(hud?.totalVolume ?? 0)}</span>
+                  </div>
+                </>
+              )}
+              {hasBboVenue && (
+                <div className="mini-stat">
+                  <span className="mini-stat-label">BBO</span>
+                  <span
+                    className="mini-stat-val mini-stat-bbo"
+                    title={`${bidVenue || '—'}/${askVenue || '—'}`}
+                  >
+                    {bidVenue || '—'}/{askVenue || '—'}
+                  </span>
+                </div>
+              )}
             </div>
-            <div className="mini-stat" title="Session High">
-              <span className="mini-stat-label marker-label-high">H</span>
-              <span className="mini-stat-val">
-                {highPrice > 0 ? formatPrice(highPrice, spec.decimals, spec.priceFormat) : '—'}
-              </span>
-            </div>
-            <div className="mini-stat" title="Session Low">
-              <span className="mini-stat-label marker-label-low">L</span>
-              <span className="mini-stat-val">
-                {lowPrice > 0 ? formatPrice(lowPrice, spec.decimals, spec.priceFormat) : '—'}
-              </span>
-            </div>
-            <div className="mini-stat" title="Session VWAP">
-              <span className="mini-stat-label marker-label-vwap">VWAP</span>
-              <span className="mini-stat-val">
-                {vwapPrice > 0 ? formatPrice(vwapPrice, spec.decimals, spec.priceFormat) : '—'}
-              </span>
-            </div>
-            <div className="mini-stat">
-              <span className="mini-stat-label">VOL</span>
-              <span className="mini-stat-val">{formatCompactNumber(hud?.totalVolume ?? 0)}</span>
-            </div>
-            {(bidVenue || askVenue) && (
-              <div className="mini-stat">
-                <span className="mini-stat-label">BBO</span>
-                <span
-                  className="mini-stat-val mini-stat-bbo"
-                  title={`${bidVenue || '—'}/${askVenue || '—'}`}
-                >
-                  {bidVenue || '—'}/{askVenue || '—'}
-                </span>
-              </div>
-            )}
           </div>
-        </div>
+        )}
       </div>
 
       {/* Ladder Action Controls */}
@@ -1106,6 +1117,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               setShowTape(DEFAULT_SHOW_TAPE);
               if (appMode === 'live') {
                 feedHub.resetSession(ladderId);
+                setLiveBootstrapSeq((n) => n + 1);
               }
             }}
             title={

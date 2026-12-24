@@ -167,6 +167,7 @@ export interface LadderFrameHeader {
   highPrice: number;
   lowPrice: number;
   vwap: number;
+  hasFullSessionStats: boolean;
   pocTick: number;
   pocVolume: number;
   totalVolume: number;

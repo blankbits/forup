@@ -15,7 +15,7 @@ const COLUMN_DEFS = [
     badge: 'VAP',
     title: 'VAP / LTQ — Volume-at-Price & Last Traded Quantity',
     description:
-      'Horizontal volume profile histogram per price row. Green bars show buy-aggressor volume, red bars show sell-aggressor volume, the gold outline marks the Point of Control (POC), and the pill badge shows the Last Traded Quantity (LTQ).',
+      'Horizontal volume profile histogram per price row. Green bars show buy-aggressor volume, red bars show sell-aggressor volume, and the pill badge shows the Last Traded Quantity (LTQ).',
   },
   {
     badge: 'Trail',
@@ -33,7 +33,7 @@ const COLUMN_DEFS = [
     badge: 'M',
     title: 'Markers Column & Navigation',
     description:
-      'H = Session High, L = Session Low, VW = Session VWAP, O = Session Open. Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
+      'H = Session High, L = Session Low, VW = Session VWAP, O = Session Open (shown when full-session data is available). Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
   },
   {
     badge: 'Mode',

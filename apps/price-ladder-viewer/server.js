@@ -457,7 +457,14 @@ async function handleBootstrap(req, res, url) {
 
       const ticker = snapRes.ok && snapRes.body?.ticker ? snapRes.body.ticker : null;
       const day = ticker?.day || null;
-      const session = day
+      const hasSessionValues = Boolean(
+        day &&
+          (Number(day.o) > 0 ||
+            Number(day.h) > 0 ||
+            Number(day.l) > 0 ||
+            Number(day.v) > 0)
+      );
+      const session = hasSessionValues
         ? {
             open: Number(day.o) || 0,
             high: Number(day.h) || 0,
@@ -467,6 +474,7 @@ async function handleBootstrap(req, res, url) {
             vwap: Number(day.vw) || 0,
           }
         : null;
+      const sessionComplete = hasSessionValues;
 
       let quote = null;
       const qRow = quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results[0] : null;
@@ -535,6 +543,7 @@ async function handleBootstrap(req, res, url) {
           quote,
           trades,
           session,
+          sessionComplete,
         })
       );
       return;
@@ -611,6 +620,7 @@ async function handleBootstrap(req, res, url) {
           quote,
           trades,
           session: null,
+          sessionComplete: false,
         })
       );
       return;

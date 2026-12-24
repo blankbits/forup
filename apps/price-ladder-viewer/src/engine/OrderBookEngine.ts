@@ -77,6 +77,7 @@ export class OrderBookEngine {
   lowPrice = 0;
   totalVolume = 0;
   notionalSum = 0;
+  hasFullSessionStats = false;
   pocTick = -1;
   pocVolume = 0;
 
@@ -111,6 +112,7 @@ export class OrderBookEngine {
     this.lowPrice = this.lastPrice;
     this.totalVolume = 0;
     this.notionalSum = 0;
+    this.hasFullSessionStats = false;
     this.pocTick = -1;
     this.pocVolume = 0;
     this.prints = [];
@@ -138,6 +140,7 @@ export class OrderBookEngine {
    * so live ladders display immediate prices, volume, and recent prints before the next WS tick.
    */
   applyBootstrap(data: {
+    sessionComplete?: boolean;
     session?: {
       open?: number;
       high?: number;
@@ -149,7 +152,19 @@ export class OrderBookEngine {
     trades?: NormalizedTrade[];
   }): void {
     const s = data.session;
-    if (s) {
+    const complete =
+      data.sessionComplete !== undefined
+        ? Boolean(data.sessionComplete)
+        : Boolean(
+            s &&
+              ((s.open ?? 0) > 0 ||
+                (s.high ?? 0) > 0 ||
+                (s.low ?? 0) > 0 ||
+                (s.volume ?? 0) > 0)
+          );
+    this.hasFullSessionStats = complete;
+
+    if (complete && s) {
       if (s.open && s.open > 0) this.openPrice = s.open;
       if (s.high && s.high > 0) this.highPrice = s.high;
       if (s.low && s.low > 0) this.lowPrice = s.low;
@@ -167,13 +182,13 @@ export class OrderBookEngine {
     }
 
     // Preserve official full-session volume & VWAP when larger than the replayed recent prints
-    if (s && s.volume && s.volume > this.totalVolume) {
+    if (complete && s && s.volume && s.volume > this.totalVolume) {
       this.totalVolume = s.volume;
       if (s.vwap && s.vwap > 0) {
         this.notionalSum = s.vwap * s.volume;
       }
     }
-    if (s) {
+    if (complete && s) {
       if (s.high && s.high > this.highPrice) this.highPrice = s.high;
       if (s.low && s.low > 0 && (this.lowPrice === 0 || s.low < this.lowPrice)) {
         this.lowPrice = s.low;
@@ -518,15 +533,22 @@ export class OrderBookEngine {
     const bestAskGrouped = this.bestAskTick >= 0 ? groupTickCeil(this.bestAskTick, mult) : -1;
     const lastGrouped = this.lastTick >= 0 ? groupTickNearest(this.lastTick, mult) : -1;
     const pocGrouped = this.pocTick >= 0 ? groupTickNearest(this.pocTick, mult) : -1;
+    const hasFull = this.hasFullSessionStats;
     const highGrouped =
-      this.highPrice > 0 ? groupTickNearest(priceToTick(this.highPrice, this.spec.tickSize), mult) : -1;
+      hasFull && this.highPrice > 0
+        ? groupTickNearest(priceToTick(this.highPrice, this.spec.tickSize), mult)
+        : -1;
     const lowGrouped =
-      this.lowPrice > 0 ? groupTickNearest(priceToTick(this.lowPrice, this.spec.tickSize), mult) : -1;
-    const vwapPrice = this.totalVolume > 0 ? this.notionalSum / this.totalVolume : 0;
+      hasFull && this.lowPrice > 0
+        ? groupTickNearest(priceToTick(this.lowPrice, this.spec.tickSize), mult)
+        : -1;
+    const vwapPrice = hasFull && this.totalVolume > 0 ? this.notionalSum / this.totalVolume : 0;
     const vwapGrouped =
       vwapPrice > 0 ? groupTickNearest(priceToTick(vwapPrice, this.spec.tickSize), mult) : -1;
     const openGrouped =
-      this.openPrice > 0 ? groupTickNearest(priceToTick(this.openPrice, this.spec.tickSize), mult) : -1;
+      hasFull && this.openPrice > 0
+        ? groupTickNearest(priceToTick(this.openPrice, this.spec.tickSize), mult)
+        : -1;
 
     let maxRowDepth = 1;
     let maxRowVap = 1;
@@ -652,13 +674,14 @@ export class OrderBookEngine {
       lastPrice: this.lastPrice,
       lastSize: this.lastSize,
       lastSide: this.lastSide,
-      openPrice: this.openPrice,
-      highPrice: this.highPrice,
-      lowPrice: this.lowPrice,
+      openPrice: hasFull ? this.openPrice : 0,
+      highPrice: hasFull ? this.highPrice : 0,
+      lowPrice: hasFull ? this.lowPrice : 0,
       vwap: vwapPrice,
+      hasFullSessionStats: hasFull,
       pocTick: this.pocTick,
       pocVolume: this.pocVolume,
-      totalVolume: this.totalVolume,
+      totalVolume: hasFull ? this.totalVolume : 0,
       maxRowDepth,
       maxRowVap,
       isL1Only: this.isL1Only,
