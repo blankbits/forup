@@ -24,7 +24,6 @@ const el = {
   tableHeadRow: document.getElementById('table-head-row'),
   tableBody: document.getElementById('table-body'),
   tableEmpty: document.getElementById('table-empty'),
-  footerStatus: document.getElementById('footer-status'),
   historyModal: document.getElementById('history-modal'),
   historyTitle: document.getElementById('history-modal-title'),
   historySubtitle: document.getElementById('history-modal-subtitle'),
@@ -204,7 +203,6 @@ async function loadMembers(universeId, asOfDate) {
   state.membersAbort = controller;
 
   showError('');
-  el.footerStatus.textContent = `Loading ${universeId} as of ${asOfDate}…`;
 
   try {
     const url = `/api/universes/${encodeURIComponent(universeId)}/members?date=${encodeURIComponent(
@@ -216,7 +214,6 @@ async function loadMembers(universeId, asOfDate) {
       showError(data.error || `Failed to load ${universeId} constituents (${res.status})`);
       state.rows = [];
       renderTable();
-      el.footerStatus.textContent = 'Query failed.';
       return;
     }
 
@@ -232,13 +229,9 @@ async function loadMembers(universeId, asOfDate) {
     updateExportLink();
     syncUrlParams();
     renderTable();
-    el.footerStatus.textContent =
-      `${data.universe_id} · ${data.count} constituents as of ${data.as_of_date} · ` +
-      `Coverage ${data.coverage_start} .. ${data.coverage_end} · Click any row for history`;
   } catch (err) {
     if (err.name === 'AbortError') return;
     showError(`Network error loading constituents: ${err.message}`);
-    el.footerStatus.textContent = 'Network error.';
   }
 }
 
@@ -453,7 +446,6 @@ async function init() {
     state.universes = data.universes || [];
     if (state.universes.length === 0) {
       showError('No universes are defined in _meta/manifest.json.');
-      el.footerStatus.textContent = 'No universes available.';
       return;
     }
 
@@ -467,7 +459,6 @@ async function init() {
     selectUniverse(initial.universe_id, reqDate || initial.coverage_end);
   } catch (err) {
     showError(`Failed to load universes: ${err.message}`);
-    el.footerStatus.textContent = 'Failed to load universes.';
   }
 }
 

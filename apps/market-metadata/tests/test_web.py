@@ -51,6 +51,8 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert b'id="universe-select"' in body
     assert b'id="date-input"' in body
     assert b"brand-dot" not in body
+    assert b"table-footer" not in body
+    assert b"footer-status" not in body
     assert b"DEFINED UNIVERSES" not in body
     assert b"telemetry-strip" not in body
 

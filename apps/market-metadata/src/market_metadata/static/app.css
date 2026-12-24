@@ -448,25 +448,6 @@ code {
   font-size: 12px;
 }
 
-.table-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 26px;
-  padding: 4px 12px;
-  background: var(--bg-header);
-  border-top: 1px solid var(--border-subtle);
-  font-size: 10.5px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.footer-right {
-  font-family: var(--font-mono);
-  font-size: 10px;
-}
-
 .coverage-pill {
   display: inline-flex;
   align-items: center;
@@ -684,9 +665,5 @@ code {
 
   .workspace-main {
     padding: 4px;
-  }
-
-  .footer-right {
-    display: none;
   }
 }
