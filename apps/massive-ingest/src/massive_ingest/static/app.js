@@ -15,8 +15,6 @@ const state = {
   pollInFlight: false,
   pollingPausedForIdle: false,
   lastInteractionMs: Date.now(),
-  lastBackend: '',
-  lastUpdatedTime: '',
   // Ingested browser state
   ingested: null,
   ingestedPrefix: '',
@@ -38,7 +36,6 @@ const els = {
   tableEmpty: document.getElementById('table-empty'),
   searchInput: document.getElementById('search-input'),
   searchCount: document.getElementById('search-count'),
-  footerStatus: document.getElementById('footer-status'),
   btnClearHistory: document.getElementById('btn-clear-history'),
   btnNewRun: document.getElementById('btn-new-run'),
   btnHelp: document.getElementById('btn-help'),
@@ -946,30 +943,12 @@ function stopPollTimer() {
   }
 }
 
-function updateFooterPollStatus() {
-  const count = state.runs.length;
-  const activeCount = state.runs.filter((r) => isActiveStatus(r.status)).length;
-  const activePart = activeCount > 0 ? ` · ${activeCount} active` : '';
-  const backendSuffix = state.lastBackend ? ` · backend=${state.lastBackend}` : '';
-  if (state.pollingPausedForIdle) {
-    els.footerStatus.textContent =
-      `Idle · auto-refresh paused (interact or reload to resume) · ${count} run(s)${activePart}${backendSuffix}`;
-    return;
-  }
-  const hasActive = activeCount > 0;
-  const rateLabel = hasActive ? 'auto-refresh 3s' : 'idle refresh 60s';
-  const timePrefix = state.lastUpdatedTime ? `Updated ${state.lastUpdatedTime}` : 'Ready';
-  els.footerStatus.textContent = `${timePrefix} · ${count} run(s)${activePart} · ${rateLabel}${backendSuffix}`;
-}
-
 async function refreshRuns() {
   if (state.pollInFlight) return;
   state.pollInFlight = true;
   try {
     const data = await apiJson('/api/runs');
     state.runs = data.runs || [];
-    state.lastBackend = data.backend || '';
-    state.lastUpdatedTime = new Date().toLocaleTimeString();
     const totalIngested = state.runs.reduce((acc, r) => acc + (r.summary?.ingested || 0), 0);
     if (state.lastIngestedTotal !== null && totalIngested !== state.lastIngestedTotal) {
       state.lakeDirty = true;
@@ -995,11 +974,9 @@ function scheduleQuietPoll() {
   const hasActive = state.runs.some((r) => isActiveStatus(r.status));
   if (!hasActive && Date.now() - state.lastInteractionMs >= IDLE_SLEEP_AFTER_MS) {
     state.pollingPausedForIdle = true;
-    updateFooterPollStatus();
     return;
   }
   state.pollingPausedForIdle = false;
-  updateFooterPollStatus();
   if (state.view !== 'runs' && !hasActive) return;
   const delayMs = hasActive ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   state.pollTimer = setTimeout(() => {
