@@ -145,7 +145,8 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
+  height: 28px;
+  padding: 0 8px;
   background: #070b11;
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
@@ -643,9 +644,9 @@ select {
   flex-shrink: 0;
 }
 
-.historical-date-input,
-.historical-time-input {
+.historical-date-input {
   height: 22px;
+  width: 114px;
   padding: 0 5px;
   background: #0b1017;
   border: 1px solid var(--border-subtle);
@@ -658,27 +659,69 @@ select {
   min-width: 0;
 }
 
-.historical-date-input {
-  width: 110px;
-}
-
-.historical-time-input {
-  width: 86px;
-}
-
-.historical-date-input:focus,
-.historical-time-input:focus {
+.historical-date-input:focus {
   outline: none;
   border-color: #38bdf8;
 }
 
-.historical-tz-label {
+.historical-time-picker {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  background: #0b1017;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+  transition: border-color 100ms;
+}
+
+.historical-time-picker:focus-within {
+  border-color: #38bdf8;
+}
+
+.historical-time-picker .historical-time-input {
+  height: 100%;
+  width: 108px;
+  padding: 0 2px 0 5px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--text-primary);
+  color-scheme: dark;
+  min-width: 0;
+}
+
+.historical-time-picker .historical-time-input:focus {
+  outline: none;
+}
+
+.historical-tz-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 100%;
+  padding: 0 6px;
+  background: transparent;
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
   font-weight: 600;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+  cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: background 100ms, color 100ms;
+}
+
+.historical-tz-btn:hover,
+.historical-tz-btn.open {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .historical-load-btn {
@@ -732,18 +775,6 @@ select {
 .historical-speed-select option {
   background: #0d131d;
   color: #ffffff;
-}
-
-.top-hist-clock {
-  min-width: 52px;
-  text-align: right;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 
 /* Grayed-out "No data" state for unavailable historical symbols */
@@ -1298,13 +1329,19 @@ select {
   }
 
   .historical-date-input {
-    flex: 1.15 1 112px;
+    flex: 1 1 112px;
     width: auto;
   }
 
-  .historical-time-input {
-    flex: 0.95 1 88px;
+  .historical-time-picker {
+    flex: 1.35 1 160px;
+    min-width: 0;
+  }
+
+  .historical-time-picker .historical-time-input {
+    flex: 1 1 0;
     width: auto;
+    min-width: 0;
   }
 
   .top-hist-divider {
@@ -1317,10 +1354,6 @@ select {
     align-items: center;
   }
 
-  .top-hist-clock {
-    margin-left: auto;
-  }
-
   .top-clock-wrap {
     display: flex;
     align-items: center;
@@ -1329,8 +1362,9 @@ select {
   }
 
   .top-clock {
+    height: 22px;
     font-size: 10px;
-    padding: 2px 6px;
+    padding: 0 6px;
   }
 
   .toolbar-right {
@@ -1463,9 +1497,14 @@ select {
   .add-symbol-select,
   .add-symbol-input,
   .historical-date-input,
-  .historical-time-input,
+  .historical-time-picker,
   .historical-speed-select {
     min-height: 30px;
+  }
+
+  .historical-time-picker .historical-time-input {
+    min-height: 0;
+    height: 100%;
   }
 
   .mobile-tab-pill {
@@ -1498,17 +1537,22 @@ select {
     gap: 3px;
   }
 
-  .historical-date-input,
-  .historical-time-input {
+  .historical-date-input {
     font-size: 10px;
     padding: 0 4px;
   }
 
-  .historical-play-btn {
-    min-width: 60px;
+  .historical-time-picker .historical-time-input {
+    font-size: 10px;
+    padding: 0 2px 0 4px;
   }
 
-  .top-hist-clock {
-    font-size: 10px;
+  .historical-tz-btn {
+    padding: 0 4px;
+    font-size: 9.5px;
+  }
+
+  .historical-play-btn {
+    min-width: 60px;
   }
 }

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ConnectionModal } from './components/ConnectionModal';
 import { HelpModal } from './components/HelpModal';
 import { PriceLadderPanel } from './components/PriceLadderPanel';
-import { TopBarClock } from './components/TopBarClock';
+import { TimeZonePickerButton, TopBarClock } from './components/TopBarClock';
 import { feedHub } from './engine/FeedHub';
 import {
   ACTIVITY_THROTTLE_MS,
@@ -646,16 +646,18 @@ export const App: React.FC = () => {
     !historicalAvailError &&
     !histAnyLoading &&
     histValidCount > 0;
-  const histTzAbbr = getTimeZoneAbbrAt(
-    histStartEpochMs ?? histStartEpochRef.current ?? Date.now(),
-    timeZone
-  );
   const histReplayClockMs =
     histClockState.currentTimeMs > 0
       ? histClockState.currentTimeMs
       : histStartEpochMs ?? 0;
+  const histReplayTzAbbr =
+    histReplayClockMs > 0 ? getTimeZoneAbbrAt(histReplayClockMs, timeZone) : '';
   const histReplayClockLabel =
-    histReplayClockMs > 0 ? formatShortTimeInZone(histReplayClockMs, timeZone) : '—';
+    histReplayClockMs > 0
+      ? histReplayTzAbbr
+        ? `${formatShortTimeInZone(histReplayClockMs, timeZone)} ${histReplayTzAbbr}`
+        : formatShortTimeInZone(histReplayClockMs, timeZone)
+      : '—';
 
   const handleHistPlayToggle = () => {
     if (!histCanPlay) return;
@@ -716,15 +718,21 @@ export const App: React.FC = () => {
                   max={historicalAvailability?.maxDate ?? undefined}
                   onChange={(e) => handleHistDateChange(e.target.value)}
                 />
-                <input
-                  type="time"
-                  step="1"
-                  className="historical-time-input"
-                  aria-label="Historical start time"
-                  value={histTimeInput}
-                  onChange={(e) => handleHistTimeChange(e.target.value)}
-                />
-                {histTzAbbr && <span className="historical-tz-label">{histTzAbbr}</span>}
+                <div className="historical-time-picker">
+                  <input
+                    type="time"
+                    step="1"
+                    className="historical-time-input"
+                    aria-label="Historical start time"
+                    value={histTimeInput}
+                    onChange={(e) => handleHistTimeChange(e.target.value)}
+                  />
+                  <TimeZonePickerButton
+                    timeZone={timeZone}
+                    onChangeTimeZone={setTimeZone}
+                    referenceEpochMs={histStartEpochMs ?? histStartEpochRef.current ?? undefined}
+                  />
+                </div>
                 <button
                   type="submit"
                   className="btn btn-xs btn-primary historical-load-btn"
@@ -777,20 +785,22 @@ export const App: React.FC = () => {
                     </option>
                   ))}
                 </select>
-
-                <span
-                  className="top-hist-clock"
-                  title={`Replay clock (${timeZone})`}
-                  aria-label="Replay timestamp"
-                >
-                  {histReplayClockLabel}
-                </span>
               </div>
             </div>
           )}
 
           <div className="top-clock-wrap">
-            <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+            {appMode === 'live' ? (
+              <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+            ) : (
+              <span
+                className="top-clock top-hist-clock"
+                title={`Historical replay time (${timeZone})`}
+                aria-label="Historical replay time"
+              >
+                {histReplayClockLabel}
+              </span>
+            )}
           </div>
         </div>
 

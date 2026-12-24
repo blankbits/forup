@@ -88,40 +88,65 @@ function getTzAbbr(date: Date, timeZone: string): string {
 
 const MENU_WIDTH = 184;
 
-/**
- * Isolated single clock & time zone dropdown so ticking updates never re-render App or ladders.
- */
-export const TopBarClock: React.FC<TopBarClockProps> = ({
+interface TimeZoneMenuProps {
+  timeZone: string;
+  referenceDate: Date;
+  menuPos: { top: number; left: number };
+  menuRef: React.RefObject<HTMLDivElement | null>;
+  onSelect: (tz: string) => void;
+}
+
+const TimeZoneMenu: React.FC<TimeZoneMenuProps> = ({
   timeZone,
-  onChangeTimeZone,
-}) => {
-  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
-  const [now, setNow] = useState<Date>(() => new Date());
+  referenceDate,
+  menuPos,
+  menuRef,
+  onSelect,
+}) => (
+  <div
+    ref={menuRef}
+    className="tz-menu"
+    role="listbox"
+    aria-label="Select time zone"
+    style={{ top: menuPos.top, left: menuPos.left, width: MENU_WIDTH }}
+  >
+    {TIME_ZONE_OPTIONS.map((opt) => {
+      const active = opt.value === timeZone;
+      return (
+        <button
+          key={opt.value}
+          type="button"
+          role="option"
+          aria-selected={active}
+          className={`tz-option ${active ? 'active' : ''}`}
+          onClick={() => onSelect(opt.value)}
+        >
+          <span>{opt.label}</span>
+          <span className="tz-option-abbr">{getTzAbbr(referenceDate, opt.value)}</span>
+        </button>
+      );
+    })}
+  </div>
+);
+
+function useTimeZoneMenu(btnRef: React.RefObject<HTMLButtonElement | null>) {
   const [open, setOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number }>({ top: 44, left: 12 });
-  const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNow(new Date());
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, []);
+  const computePos = () => {
+    const btn = btnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const maxLeft = Math.max(8, window.innerWidth - MENU_WIDTH - 8);
+    setMenuPos({
+      top: Math.round(rect.bottom + 5),
+      left: Math.round(Math.min(Math.max(8, rect.left), maxLeft)),
+    });
+  };
 
   useEffect(() => {
     if (!open) return;
-
-    const updatePosition = () => {
-      const btn = btnRef.current;
-      if (!btn) return;
-      const rect = btn.getBoundingClientRect();
-      const maxLeft = Math.max(8, window.innerWidth - MENU_WIDTH - 8);
-      setMenuPos({
-        top: Math.round(rect.bottom + 5),
-        left: Math.round(Math.min(Math.max(8, rect.left), maxLeft)),
-      });
-    };
 
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
@@ -143,7 +168,7 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({
 
     const handleResize = () => setOpen(false);
 
-    updatePosition();
+    computePos();
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
     window.addEventListener('resize', handleResize);
@@ -152,7 +177,96 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({
       document.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('resize', handleResize);
     };
-  }, [open]);
+  }, [open, btnRef]);
+
+  const toggle = () => {
+    if (!open) computePos();
+    setOpen((v) => !v);
+  };
+
+  return { open, setOpen, menuPos, menuRef, toggle };
+}
+
+interface TimeZonePickerButtonProps {
+  timeZone: string;
+  onChangeTimeZone: (tz: string) => void;
+  referenceEpochMs?: number;
+  className?: string;
+  ariaLabel?: string;
+}
+
+/**
+ * Compact DST-aware timezone dropdown button for embedding inside the historical time picker.
+ */
+export const TimeZonePickerButton: React.FC<TimeZonePickerButtonProps> = ({
+  timeZone,
+  onChangeTimeZone,
+  referenceEpochMs,
+  className = '',
+  ariaLabel = 'Historical time zone',
+}) => {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const { open, setOpen, menuPos, menuRef, toggle } = useTimeZoneMenu(btnRef);
+
+  const refDate =
+    referenceEpochMs !== undefined && Number.isFinite(referenceEpochMs) && referenceEpochMs > 0
+      ? new Date(referenceEpochMs)
+      : new Date();
+  const tzAbbr = getTzAbbr(refDate, safeTz) || safeTz;
+
+  return (
+    <>
+      <button
+        ref={btnRef}
+        type="button"
+        className={`historical-tz-btn ${open ? 'open' : ''} ${className}`.trim()}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel}
+        title={`${safeTz} (${tzAbbr}) — Click to change time zone`}
+        onClick={toggle}
+      >
+        <span>{tzAbbr}</span>
+        <span className="top-clock-caret" aria-hidden="true">
+          ▾
+        </span>
+      </button>
+
+      {open && (
+        <TimeZoneMenu
+          timeZone={safeTz}
+          referenceDate={refDate}
+          menuPos={menuPos}
+          menuRef={menuRef}
+          onSelect={(tz) => {
+            onChangeTimeZone(tz);
+            setOpen(false);
+          }}
+        />
+      )}
+    </>
+  );
+};
+
+/**
+ * Isolated single clock & time zone dropdown so ticking updates never re-render App or ladders.
+ */
+export const TopBarClock: React.FC<TopBarClockProps> = ({
+  timeZone,
+  onChangeTimeZone,
+}) => {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  const [now, setNow] = useState<Date>(() => new Date());
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const { open, setOpen, menuPos, menuRef, toggle } = useTimeZoneMenu(btnRef);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNow(new Date());
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const clockLabel = formatClockInZone(now, safeTz);
   const fullTitle = `${getTitleFormatter(safeTz).format(now)} — Click to change time zone`;
@@ -167,17 +281,7 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({
         aria-expanded={open}
         aria-label="Time zone clock"
         title={fullTitle}
-        onClick={() => {
-          if (!open && btnRef.current) {
-            const rect = btnRef.current.getBoundingClientRect();
-            const maxLeft = Math.max(8, window.innerWidth - MENU_WIDTH - 8);
-            setMenuPos({
-              top: Math.round(rect.bottom + 5),
-              left: Math.round(Math.min(Math.max(8, rect.left), maxLeft)),
-            });
-          }
-          setOpen((v) => !v);
-        }}
+        onClick={toggle}
       >
         <span>{clockLabel}</span>
         <span className="top-clock-caret" aria-hidden="true">
@@ -186,33 +290,16 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({
       </button>
 
       {open && (
-        <div
-          ref={menuRef}
-          className="tz-menu"
-          role="listbox"
-          aria-label="Select time zone"
-          style={{ top: menuPos.top, left: menuPos.left, width: MENU_WIDTH }}
-        >
-          {TIME_ZONE_OPTIONS.map((opt) => {
-            const active = opt.value === safeTz;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={`tz-option ${active ? 'active' : ''}`}
-                onClick={() => {
-                  onChangeTimeZone(opt.value);
-                  setOpen(false);
-                }}
-              >
-                <span>{opt.label}</span>
-                <span className="tz-option-abbr">{getTzAbbr(now, opt.value)}</span>
-              </button>
-            );
-          })}
-        </div>
+        <TimeZoneMenu
+          timeZone={safeTz}
+          referenceDate={now}
+          menuPos={menuPos}
+          menuRef={menuRef}
+          onSelect={(tz) => {
+            onChangeTimeZone(tz);
+            setOpen(false);
+          }}
+        />
       )}
     </>
   );
