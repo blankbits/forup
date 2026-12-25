@@ -57,7 +57,7 @@ SESSION_LEVELS_SCHEMA_VERSION = 1
 TOD_PROFILES_STAGE = "tod_volume_profiles"
 TOD_PROFILES_SCHEMA_VERSION = 3
 
-_TOD_INSTRUMENT_BATCH_SIZE = 50
+_TOD_INSTRUMENT_BATCH_SIZE = 100
 _MAD_SCALE = 1.4826
 
 
@@ -79,6 +79,20 @@ def _quote_sql_str(value: str) -> str:
 
 def _sql_path_list(paths: list[Path]) -> str:
     return "[" + ", ".join(_quote_sql_str(str(p)) for p in paths) + "]"
+
+
+def _bulk_insert_unnest(
+    con: duckdb.DuckDBPyConnection,
+    table_name: str,
+    col_types: tuple[str, ...],
+    rows: list[tuple[object, ...]],
+) -> None:
+    """Bulk-insert Python tuples via DuckDB UNNEST (~100x faster than executemany)."""
+    if not rows:
+        return
+    cols_data = [[row[i] for row in rows] for i in range(len(col_types))]
+    exprs = ", ".join(f"unnest(?::{dtype}[])" for dtype in col_types)
+    con.execute(f"INSERT INTO {table_name} SELECT {exprs}", cols_data)
 
 
 def _configure_duckdb(
@@ -288,8 +302,10 @@ def build_session_levels_for_date(
             con.execute(
                 "CREATE TEMP TABLE active_members (composite_figi VARCHAR, ticker VARCHAR)"
             )
-            con.executemany(
-                "INSERT INTO active_members VALUES (?, ?)",
+            _bulk_insert_unnest(
+                con,
+                "active_members",
+                ("VARCHAR", "VARCHAR"),
                 [(figi, sym) for figi, sym in active_members],
             )
 
@@ -311,9 +327,13 @@ def build_session_levels_for_date(
 
             if prior_available:
                 active_figis = [figi for figi, _sym in active_members]
-                factor_rows = _build_split_factors_rows(
-                    active_figis, hist_days, trading_date, refdata
-                )
+                sparse_factor_rows = [
+                    row
+                    for row in _build_split_factors_rows(
+                        active_figis, hist_days, trading_date, refdata
+                    )
+                    if row[4]
+                ]
                 con.execute(
                     """
                     CREATE TEMP TABLE split_factors (
@@ -325,9 +345,11 @@ def build_session_levels_for_date(
                     )
                     """
                 )
-                con.executemany(
-                    "INSERT INTO split_factors VALUES (?, ?, ?, ?, ?)",
-                    factor_rows,
+                _bulk_insert_unnest(
+                    con,
+                    "split_factors",
+                    ("VARCHAR", "DATE", "DOUBLE", "DOUBLE", "BOOLEAN"),
+                    sparse_factor_rows,
                 )
 
                 rollup_rels = [rel for _d, rel, _sz, is_r in prior_available if is_r]
@@ -356,14 +378,17 @@ def build_session_levels_for_date(
                             r.composite_figi,
                             CAST(r.trading_date AS DATE) AS hist_date,
                             r.is_early_close,
-                            r.settled_high * sf.price_adj AS adj_high,
-                            r.settled_low * sf.price_adj AS adj_low,
-                            r.settled_close * sf.price_adj AS adj_close,
-                            COALESCE(r.settled_rth_volume, 0)::DOUBLE * sf.vol_adj AS adj_vol,
+                            r.settled_high * COALESCE(sf.price_adj, 1.0) AS adj_high,
+                            r.settled_low * COALESCE(sf.price_adj, 1.0) AS adj_low,
+                            r.settled_close * COALESCE(sf.price_adj, 1.0) AS adj_close,
+                            COALESCE(r.settled_rth_volume, 0)::DOUBLE
+                                * COALESCE(sf.vol_adj, 1.0) AS adj_vol,
                             COALESCE(r.settled_rth_dollar_volume, 0.0)::DOUBLE AS dollar_vol,
-                            sf.split_adjusted
+                            COALESCE(sf.split_adjusted, false) AS split_adjusted
                         FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
-                        INNER JOIN split_factors AS sf
+                        SEMI JOIN active_members AS am
+                          ON r.composite_figi = am.composite_figi
+                        LEFT JOIN split_factors AS sf
                           ON r.composite_figi = sf.composite_figi
                          AND CAST(r.trading_date AS DATE) = sf.hist_date
                         WHERE r.settled_high IS NOT NULL AND r.settled_low IS NOT NULL
@@ -386,12 +411,13 @@ def build_session_levels_for_date(
                             b.composite_figi,
                             DATE '{h_day.isoformat()}' AS hist_date,
                             {str(h_sess.is_early_close).upper()} AS is_early_close,
-                            max({sh_expr}) * sf.price_adj AS adj_high,
-                            min({sl_expr}) * sf.price_adj AS adj_low,
+                            max({sh_expr}) * COALESCE(sf.price_adj, 1.0) AS adj_high,
+                            min({sl_expr}) * COALESCE(sf.price_adj, 1.0) AS adj_low,
                             arg_max({sc_expr}, b.bucket_end_ts) FILTER (
                                 WHERE ({sc_expr}) IS NOT NULL
-                            ) * sf.price_adj AS adj_close,
-                            COALESCE(SUM({sv_expr}), 0)::DOUBLE * sf.vol_adj AS adj_vol,
+                            ) * COALESCE(sf.price_adj, 1.0) AS adj_close,
+                            COALESCE(SUM({sv_expr}), 0)::DOUBLE
+                                * COALESCE(sf.vol_adj, 1.0) AS adj_vol,
                             COALESCE(
                                 SUM(
                                     CASE
@@ -402,9 +428,11 @@ def build_session_levels_for_date(
                                 ),
                                 0.0
                             )::DOUBLE AS dollar_vol,
-                            sf.split_adjusted
+                            COALESCE(sf.split_adjusted, false) AS split_adjusted
                         FROM read_parquet({bar_sql}) AS b
-                        INNER JOIN split_factors AS sf
+                        SEMI JOIN active_members AS am
+                          ON b.composite_figi = am.composite_figi
+                        LEFT JOIN split_factors AS sf
                           ON b.composite_figi = sf.composite_figi
                          AND sf.hist_date = DATE '{h_day.isoformat()}'
                         WHERE b.is_rth
@@ -1221,19 +1249,25 @@ def compute_tod_baselines_for_points(
                 )
                 """
             )
-            if sparse_split_rows:
-                con.executemany(
-                    "INSERT INTO split_factors VALUES (?, ?, ?, ?, ?)", sparse_split_rows
-                )
+            _bulk_insert_unnest(
+                con,
+                "split_factors",
+                ("VARCHAR", "DATE", "DOUBLE", "DOUBLE", "BOOLEAN"),
+                sparse_split_rows,
+            )
             con.execute(
                 "CREATE TEMP TABLE v10s_pool_map (target_bin SMALLINT, src_bin SMALLINT)"
             )
-            if pool_pairs:
-                con.executemany("INSERT INTO v10s_pool_map VALUES (?, ?)", pool_pairs)
+            _bulk_insert_unnest(
+                con,
+                "v10s_pool_map",
+                ("SMALLINT", "SMALLINT"),
+                pool_pairs,
+            )
 
             paths_sql = _sql_path_list(rollup_paths) if rollup_paths else ""
 
-            # Batch over 50 instruments at a time so sparse_bins + sparse_cum stay <250 MB RAM.
+            # Batch over instruments so sparse_bins + sparse_cum stay well under 1 GB RAM.
             for batch_start in range(0, len(needed_figis), _TOD_INSTRUMENT_BATCH_SIZE):
                 batch_figis = needed_figis[
                     batch_start : batch_start + _TOD_INSTRUMENT_BATCH_SIZE
@@ -1244,14 +1278,22 @@ def compute_tod_baselines_for_points(
                     for b_idx in needed_by_figi[f_id]
                 ]
                 con.execute("CREATE OR REPLACE TEMP TABLE batch_figis (composite_figi VARCHAR)")
-                con.executemany(
-                    "INSERT INTO batch_figis VALUES (?)", [(f,) for f in batch_figis]
+                _bulk_insert_unnest(
+                    con,
+                    "batch_figis",
+                    ("VARCHAR",),
+                    [(f,) for f in batch_figis],
                 )
                 con.execute(
                     "CREATE OR REPLACE TEMP TABLE needed_bins "
                     "(composite_figi VARCHAR, target_bin SMALLINT)"
                 )
-                con.executemany("INSERT INTO needed_bins VALUES (?, ?)", batch_pairs)
+                _bulk_insert_unnest(
+                    con,
+                    "needed_bins",
+                    ("VARCHAR", "SMALLINT"),
+                    batch_pairs,
+                )
                 con.execute(
                     """
                     CREATE OR REPLACE TEMP TABLE sparse_bins (

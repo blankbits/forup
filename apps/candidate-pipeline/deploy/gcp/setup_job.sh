@@ -22,6 +22,11 @@ JOB_TIMEOUT="${JOB_TIMEOUT:-3600s}"
 JOB_PARALLELISM="${JOB_PARALLELISM:-20}"
 DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-8GB}"
 
+LITE_JOB_NAME="${LITE_JOB_NAME:-${JOB_NAME}-lite}"
+LITE_JOB_MEMORY="${LITE_JOB_MEMORY:-8Gi}"
+LITE_JOB_CPU="${LITE_JOB_CPU:-4}"
+LITE_DUCKDB_MEMORY_LIMIT="${LITE_DUCKDB_MEMORY_LIMIT:-4GB}"
+
 echo "==> 1. Build and push container image via Cloud Build: ${IMAGE}"
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit \
   --project="${PROJECT_ID}" \
@@ -32,7 +37,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit \
   "${APP_DIR}" \
   --quiet
 
-echo "==> 2. Deploy Cloud Run Job: ${JOB_NAME}"
+echo "==> 2. Deploy Cloud Run Job (bars / full): ${JOB_NAME} (${JOB_CPU} vCPU / ${JOB_MEMORY})"
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --project="${PROJECT_ID}" \
   --billing-project="${PROJECT_ID}" \
@@ -47,7 +52,26 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME},FORUP_UNIVERSE_ID=SP500,FORUP_DUCKDB_MEMORY_LIMIT=${DUCKDB_MEMORY_LIMIT},FORUP_DUCKDB_THREADS=${JOB_CPU}" \
   --quiet
 
-echo "Deployed ${JOB_NAME} (${IMAGE})."
-echo "Example execution:"
+echo "==> 3. Deploy Cloud Run Job (baselines/candidates/features): ${LITE_JOB_NAME} (${LITE_JOB_CPU} vCPU / ${LITE_JOB_MEMORY})"
+CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${LITE_JOB_NAME}" \
+  --project="${PROJECT_ID}" \
+  --billing-project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --image="${IMAGE}" \
+  --service-account="${SA_EMAIL}" \
+  --cpu="${LITE_JOB_CPU}" \
+  --memory="${LITE_JOB_MEMORY}" \
+  --task-timeout="${JOB_TIMEOUT}" \
+  --max-retries=1 \
+  --parallelism="${JOB_PARALLELISM}" \
+  --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME},FORUP_UNIVERSE_ID=SP500,FORUP_DUCKDB_MEMORY_LIMIT=${LITE_DUCKDB_MEMORY_LIMIT},FORUP_DUCKDB_THREADS=${LITE_JOB_CPU}" \
+  --quiet
+
+echo "Deployed ${JOB_NAME} and ${LITE_JOB_NAME} (${IMAGE})."
+echo "Example executions:"
+echo "  # Stage 1A (bars + rollups): 8 vCPU / 16Gi"
 echo "  gcloud run jobs execute ${JOB_NAME} --project=${PROJECT_ID} --region=${REGION} --tasks=20 \\"
 echo "    --args=build-bars,--start,2025-01-02,--end,2025-12-31 --quiet"
+echo "  # Stages 1B-2 (baselines, candidates, features): 4 vCPU / 8Gi"
+echo "  gcloud run jobs execute ${LITE_JOB_NAME} --project=${PROJECT_ID} --region=${REGION} --tasks=20 \\"
+echo "    --args=run,--start,2025-01-02,--end,2025-12-31,--stages,baselines,candidates,features --quiet"

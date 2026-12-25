@@ -123,9 +123,24 @@ def _lerp(a: float | None, b: float | None, alpha: float) -> float | None:
     return a + (b - a) * alpha
 
 
-def _local_burst_z(
+def _bulk_insert_unnest(
+    con: duckdb.DuckDBPyConnection,
+    table_name: str,
+    col_types: tuple[str, ...],
+    rows: list[tuple[object, ...]],
+) -> None:
+    """Bulk-insert Python tuples via DuckDB UNNEST (~100x faster than executemany)."""
+    if not rows:
+        return
+    cols_data = [[row[i] for row in rows] for i in range(len(col_types))]
+    exprs = ", ".join(f"unnest(?::{dtype}[])" for dtype in col_types)
+    con.execute(f"INSERT INTO {table_name} SELECT {exprs}", cols_data)
+
+
+def _local_burst_z_from_lookup(
     current_vol: float,
-    prefix: list[int],
+    burst_lookup: dict[tuple[str, int, int, int], int],
+    figi: str,
     sec_since_open: int,
     *,
     bucket_s: int,
@@ -135,8 +150,8 @@ def _local_burst_z(
 ) -> tuple[float | None, float | None]:
     """Compute causal same-session burst z-score & linear ratio strictly excluding current window.
 
-    Uses dense clock-second prefix sums `prefix[0..session_duration_s]` where `prefix[t]` is
-    cumulative RTH volume through `sec_since_open == t`.
+    Uses exact DuckDB-aggregated prior bucket volumes keyed by `(figi, sec_since_open, bucket_s, k)`
+    where bucket `k` covers `(sec_since_open - (k + 1) * bucket_s, sec_since_open - k * bucket_s]`.
     """
     max_buckets = (lookback_s // bucket_s) - 1
     prior_vols: list[float] = []
@@ -145,7 +160,7 @@ def _local_burst_z(
         start_s = end_s - bucket_s
         if start_s < 0:
             break
-        prior_vols.append(float(prefix[end_s] - prefix[start_s]))
+        prior_vols.append(float(burst_lookup.get((figi, sec_since_open, bucket_s, k), 0)))
 
     if len(prior_vols) < min_prior_buckets:
         return None, None
@@ -219,7 +234,7 @@ def _build_tod_lookup(
     if not figis:
         return {}
     con.execute("CREATE OR REPLACE TEMP TABLE cand_figis (composite_figi VARCHAR)")
-    con.executemany("INSERT INTO cand_figis VALUES (?)", [(f,) for f in sorted(figis)])
+    _bulk_insert_unnest(con, "cand_figis", ("VARCHAR",), [(f,) for f in sorted(figis)])
 
     tod_sql = _quote_sql_str(str(tod_local))
     rel = con.sql(
@@ -379,12 +394,175 @@ def detect_level_touches_for_date(
                 rec = dict(zip(level_cols, row, strict=True))
                 levels_by_figi[str(rec["composite_figi"])] = rec
 
-            # 2. Compute exact dense clock-second RANGE rolling windows & running price context
-            #    in DuckDB over RTH live-tape `trades_1s` bars, keeping only price-eligible bars
-            #    that are active in `session_levels`.
-            bars_rel_q = con.sql(
-                f"""
-                WITH rth AS (
+            # 2. Compute exact dense clock-second rolling windows & running price context
+            #    in DuckDB over RTH live-tape `trades_1s` bars.
+            #    In the default `retouch_mode == "none"`, find each `(figi, side, window_td)`
+            #    first-touch second in DuckDB first, then aggregate rolling windows ONLY for
+            #    those ~600-1,000 touched `(figi, sec_since_open)` points (no full-session
+            #    RANGE window buffers and no 2M-row Python fetchall).
+            has_touched_points_table = False
+            if retouch_mode == "none":
+                level_unions = [
+                    f"""
+                    SELECT
+                        composite_figi,
+                        '{side}' AS side,
+                        CAST({w} AS SMALLINT) AS window_td,
+                        CAST({side}_{w}td AS DOUBLE) * (1.0 - {eps!r}) AS hi_thresh,
+                        CAST({side}_{w}td AS DOUBLE) * (1.0 + {eps!r}) AS lo_thresh
+                    FROM read_parquet({levels_sql})
+                    WHERE {side}_{w}td IS NOT NULL AND {side}_{w}td_date IS NOT NULL
+                    """
+                    for side in ("high", "low")
+                    for w in _LEVEL_WINDOWS
+                ]
+                con.execute(
+                    "CREATE TEMP TABLE active_levels AS " + " UNION ALL ".join(level_unions)
+                )
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE touched_points AS
+                    WITH price_bars AS (
+                        SELECT
+                            b.composite_figi,
+                            b.sec_since_open,
+                            b.open,
+                            b.high,
+                            b.low,
+                            last_value(b.close IGNORE NULLS) OVER (
+                                PARTITION BY b.composite_figi
+                                ORDER BY b.sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                            ) AS prev_rth_close,
+                            COUNT(b.high) OVER (
+                                PARTITION BY b.composite_figi
+                                ORDER BY b.sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            ) AS price_bar_seq
+                        FROM read_parquet({bars_sql}) AS b
+                        SEMI JOIN (SELECT DISTINCT composite_figi FROM active_levels) AS af
+                          ON b.composite_figi = af.composite_figi
+                        WHERE b.is_rth
+                    ),
+                    eligible AS (
+                        SELECT * FROM price_bars WHERE high IS NOT NULL AND low IS NOT NULL
+                    ),
+                    first_touches AS (
+                        SELECT
+                            b.composite_figi,
+                            al.side,
+                            al.window_td,
+                            MIN(b.sec_since_open) AS sec_since_open
+                        FROM eligible AS b
+                        INNER JOIN active_levels AS al
+                          ON b.composite_figi = al.composite_figi
+                        WHERE (
+                            al.side = 'high' AND (
+                                (b.price_bar_seq = 1
+                                    AND (b.open >= al.hi_thresh OR b.high >= al.hi_thresh))
+                                OR (b.price_bar_seq > 1
+                                    AND b.prev_rth_close IS NOT NULL
+                                    AND b.prev_rth_close > al.lo_thresh
+                                    AND b.low <= al.lo_thresh)
+                                OR (b.price_bar_seq > 1
+                                    AND (b.prev_rth_close IS NULL
+                                        OR b.prev_rth_close <= al.lo_thresh)
+                                    AND b.high >= al.hi_thresh)
+                            )
+                        ) OR (
+                            al.side = 'low' AND (
+                                (b.price_bar_seq = 1
+                                    AND (b.open <= al.lo_thresh OR b.low <= al.lo_thresh))
+                                OR (b.price_bar_seq > 1
+                                    AND b.prev_rth_close IS NOT NULL
+                                    AND b.prev_rth_close < al.hi_thresh
+                                    AND b.high >= al.hi_thresh)
+                                OR (b.price_bar_seq > 1
+                                    AND (b.prev_rth_close IS NULL
+                                        OR b.prev_rth_close >= al.hi_thresh)
+                                    AND b.low <= al.lo_thresh)
+                            )
+                        )
+                        GROUP BY b.composite_figi, al.side, al.window_td
+                    )
+                    SELECT DISTINCT composite_figi, sec_since_open
+                    FROM first_touches
+                    """
+                )
+                has_touched_points_table = True
+                bars_rel_q = con.sql(
+                    f"""
+                    WITH agg AS (
+                        SELECT
+                            tp.composite_figi,
+                            tp.sec_since_open,
+                            COALESCE(
+                                SUM(b.volume) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 10
+                                ),
+                                0
+                            )::BIGINT AS vol_10s,
+                            COALESCE(
+                                SUM(b.volume) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 60
+                                ),
+                                0
+                            )::BIGINT AS vol_60s,
+                            COALESCE(
+                                SUM(b.volume) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 300
+                                ),
+                                0
+                            )::BIGINT AS vol_300s,
+                            COALESCE(SUM(b.volume), 0)::BIGINT AS cum_vol,
+                            COALESCE(
+                                SUM(b.dollar_volume) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 60
+                                ),
+                                0.0
+                            )::DOUBLE AS dollar_vol_60s,
+                            COALESCE(SUM(b.dollar_volume), 0.0)::DOUBLE AS cum_dollar_vol,
+                            COALESCE(
+                                SUM(b.trade_count) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 10
+                                ),
+                                0
+                            )::UINTEGER AS trade_count_10s,
+                            COALESCE(
+                                SUM(b.trade_count) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 60
+                                ),
+                                0
+                            )::UINTEGER AS trade_count_60s,
+                            COALESCE(
+                                SUM(b.iso_volume) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 60
+                                ),
+                                0
+                            )::BIGINT AS iso_vol_60s,
+                            COALESCE(
+                                SUM(b.odd_lot_volume) FILTER (
+                                    WHERE b.sec_since_open > tp.sec_since_open - 60
+                                ),
+                                0
+                            )::BIGINT AS odd_lot_vol_60s,
+                            arg_min(b.open, b.sec_since_open) FILTER (
+                                WHERE b.open IS NOT NULL
+                            ) AS rth_open_price,
+                            max(b.high) AS intraday_high_so_far,
+                            min(b.low) AS intraday_low_so_far,
+                            arg_max(b.close, b.sec_since_open) FILTER (
+                                WHERE b.close IS NOT NULL
+                                  AND b.sec_since_open < tp.sec_since_open
+                            ) AS prev_rth_close,
+                            COUNT(b.high) AS price_bar_seq
+                        FROM touched_points AS tp
+                        INNER JOIN read_parquet({bars_sql}) AS b
+                          ON b.composite_figi = tp.composite_figi
+                         AND b.is_rth
+                         AND b.sec_since_open <= tp.sec_since_open
+                        GROUP BY tp.composite_figi, tp.sec_since_open
+                    )
                     SELECT
                         b.composite_figi,
                         b.ticker,
@@ -399,112 +577,155 @@ def detect_level_touches_for_date(
                             ELSE NULL
                         END AS vwap,
                         b.volume,
-                        b.dollar_volume,
-                        b.trade_count,
-                        b.iso_volume,
-                        b.odd_lot_volume,
-                        b.has_later_corrected_trade
-                    FROM read_parquet({bars_sql}) AS b
-                    SEMI JOIN read_parquet({levels_sql}) AS l
-                      ON b.composite_figi = l.composite_figi
-                    WHERE b.is_rth
-                ),
-                enriched AS (
-                    SELECT
-                        composite_figi,
-                        ticker,
-                        bucket_end_ts,
-                        sec_since_open,
-                        open,
-                        high,
-                        low,
-                        close,
-                        vwap,
-                        volume,
-                        has_later_corrected_trade,
-                        SUM(volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 9 PRECEDING AND CURRENT ROW
-                        )::BIGINT AS vol_10s,
-                        SUM(volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
-                        )::BIGINT AS vol_60s,
-                        SUM(volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 299 PRECEDING AND CURRENT ROW
-                        )::BIGINT AS vol_300s,
-                        SUM(volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        )::BIGINT AS cum_vol,
-                        SUM(dollar_volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
-                        )::DOUBLE AS dollar_vol_60s,
-                        SUM(dollar_volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        )::DOUBLE AS cum_dollar_vol,
-                        SUM(trade_count) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 9 PRECEDING AND CURRENT ROW
-                        )::UINTEGER AS trade_count_10s,
-                        SUM(trade_count) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
-                        )::UINTEGER AS trade_count_60s,
-                        SUM(iso_volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
-                        )::BIGINT AS iso_vol_60s,
-                        SUM(odd_lot_volume) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
-                        )::BIGINT AS odd_lot_vol_60s,
-                        first_value(open IGNORE NULLS) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        ) AS rth_open_price,
-                        max(high) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        ) AS intraday_high_so_far,
-                        min(low) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        ) AS intraday_low_so_far,
-                        last_value(close IGNORE NULLS) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                        ) AS prev_rth_close,
-                        COUNT(high) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        ) AS price_bar_seq
-                    FROM rth
+                        b.has_later_corrected_trade,
+                        a.vol_10s,
+                        a.vol_60s,
+                        a.vol_300s,
+                        a.cum_vol,
+                        a.dollar_vol_60s,
+                        a.cum_dollar_vol,
+                        a.trade_count_10s,
+                        a.trade_count_60s,
+                        a.iso_vol_60s,
+                        a.odd_lot_vol_60s,
+                        a.rth_open_price,
+                        a.intraday_high_so_far,
+                        a.intraday_low_so_far,
+                        a.prev_rth_close,
+                        a.price_bar_seq
+                    FROM agg AS a
+                    INNER JOIN read_parquet({bars_sql}) AS b
+                      ON b.composite_figi = a.composite_figi
+                     AND b.sec_since_open = a.sec_since_open
+                     AND b.is_rth
+                    WHERE b.high IS NOT NULL AND b.low IS NOT NULL
+                    ORDER BY b.composite_figi, b.sec_since_open
+                    """
                 )
-                SELECT *
-                FROM enriched
-                WHERE high IS NOT NULL AND low IS NOT NULL
-                ORDER BY composite_figi, sec_since_open
-                """
-            )
+            else:
+                bars_rel_q = con.sql(
+                    f"""
+                    WITH rth AS (
+                        SELECT
+                            b.composite_figi,
+                            b.ticker,
+                            b.bucket_end_ts,
+                            b.sec_since_open,
+                            b.open,
+                            b.high,
+                            b.low,
+                            b.close,
+                            CASE WHEN b.volume > 0
+                                THEN b.dollar_volume::DOUBLE / b.volume
+                                ELSE NULL
+                            END AS vwap,
+                            b.volume,
+                            b.dollar_volume,
+                            b.trade_count,
+                            b.iso_volume,
+                            b.odd_lot_volume,
+                            b.has_later_corrected_trade
+                        FROM read_parquet({bars_sql}) AS b
+                        SEMI JOIN read_parquet({levels_sql}) AS l
+                          ON b.composite_figi = l.composite_figi
+                        WHERE b.is_rth
+                    ),
+                    enriched AS (
+                        SELECT
+                            composite_figi,
+                            ticker,
+                            bucket_end_ts,
+                            sec_since_open,
+                            open,
+                            high,
+                            low,
+                            close,
+                            vwap,
+                            volume,
+                            has_later_corrected_trade,
+                            SUM(volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 9 PRECEDING AND CURRENT ROW
+                            )::BIGINT AS vol_10s,
+                            SUM(volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
+                            )::BIGINT AS vol_60s,
+                            SUM(volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 299 PRECEDING AND CURRENT ROW
+                            )::BIGINT AS vol_300s,
+                            SUM(volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            )::BIGINT AS cum_vol,
+                            SUM(dollar_volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
+                            )::DOUBLE AS dollar_vol_60s,
+                            SUM(dollar_volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            )::DOUBLE AS cum_dollar_vol,
+                            SUM(trade_count) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 9 PRECEDING AND CURRENT ROW
+                            )::UINTEGER AS trade_count_10s,
+                            SUM(trade_count) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
+                            )::UINTEGER AS trade_count_60s,
+                            SUM(iso_volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
+                            )::BIGINT AS iso_vol_60s,
+                            SUM(odd_lot_volume) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                RANGE BETWEEN 59 PRECEDING AND CURRENT ROW
+                            )::BIGINT AS odd_lot_vol_60s,
+                            first_value(open IGNORE NULLS) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            ) AS rth_open_price,
+                            max(high) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            ) AS intraday_high_so_far,
+                            min(low) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            ) AS intraday_low_so_far,
+                            last_value(close IGNORE NULLS) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                            ) AS prev_rth_close,
+                            COUNT(high) OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            ) AS price_bar_seq
+                        FROM rth
+                    )
+                    SELECT *
+                    FROM enriched
+                    WHERE high IS NOT NULL AND low IS NOT NULL
+                    ORDER BY composite_figi, sec_since_open
+                    """
+                )
             bar_cols = list(bars_rel_q.columns)
             col_idx = {c: i for i, c in enumerate(bar_cols)}
             bar_rows = bars_rel_q.fetchall()
@@ -717,62 +938,95 @@ def detect_level_touches_for_date(
             # Release large per-second bar buffers before secondary queries / TOD scoring.
             del bar_rows, bars_by_figi, bars_rel_q
 
-            # 4a. Compute exact clock-second same-session burst z-scores (and legacy TOD
-            #     lookup when refdata is absent) while the initial DuckDB connection is open.
+            # 4a. Compute exact clock-second same-session burst z-scores via DuckDB GROUP BY
+            #     over only the candidate `(composite_figi, sec_since_open)` points (no 5M-row
+            #     Python fetchall or per-instrument dense prefix arrays).
             cand_figis = {c["composite_figi"] for c in raw_candidates}
-            prefix_by_figi: dict[str, list[int]] = {}
-            if cand_figis:
-                con.execute("CREATE OR REPLACE TEMP TABLE burst_figis (composite_figi VARCHAR)")
-                con.executemany(
-                    "INSERT INTO burst_figis VALUES (?)", [(f,) for f in sorted(cand_figis)]
-                )
-                vol_rows = con.execute(
+            burst_lookup: dict[tuple[str, int, int, int], int] = {}
+            if raw_candidates:
+                if has_touched_points_table:
+                    burst_points_tbl = "touched_points"
+                else:
+                    burst_points_tbl = "burst_points"
+                    cand_points = sorted(
+                        {
+                            (str(c["composite_figi"]), int(c["sec_since_open"]))
+                            for c in raw_candidates
+                        }
+                    )
+                    con.execute(
+                        "CREATE OR REPLACE TEMP TABLE burst_points "
+                        "(composite_figi VARCHAR, sec_since_open INTEGER)"
+                    )
+                    _bulk_insert_unnest(
+                        con, "burst_points", ("VARCHAR", "INTEGER"), cand_points
+                    )
+
+                burst_rows = con.execute(
                     f"""
-                    SELECT b.composite_figi, b.sec_since_open, b.volume
-                    FROM read_parquet({bars_sql}) AS b
-                    SEMI JOIN burst_figis AS bf ON b.composite_figi = bf.composite_figi
-                    WHERE b.is_rth AND b.sec_since_open >= 1
-                    ORDER BY b.composite_figi, b.sec_since_open
+                    WITH base AS (
+                        SELECT
+                            tp.composite_figi,
+                            tp.sec_since_open,
+                            CAST((tp.sec_since_open - b.sec_since_open) // 10 AS SMALLINT) AS b10_k,
+                            CAST((tp.sec_since_open - b.sec_since_open) // 60 AS SMALLINT) AS b60_k,
+                            b.volume
+                        FROM {burst_points_tbl} AS tp
+                        INNER JOIN read_parquet({bars_sql}) AS b
+                          ON b.composite_figi = tp.composite_figi
+                         AND b.is_rth
+                         AND b.sec_since_open >= 1
+                         AND b.sec_since_open <= tp.sec_since_open - 10
+                         AND b.sec_since_open > tp.sec_since_open - 1800
+                    ),
+                    b10 AS (
+                        SELECT
+                            composite_figi,
+                            sec_since_open,
+                            10 AS bucket_s,
+                            b10_k AS k,
+                            SUM(volume)::BIGINT AS vol
+                        FROM base
+                        WHERE b10_k BETWEEN 1 AND 29
+                        GROUP BY composite_figi, sec_since_open, b10_k
+                    ),
+                    b60 AS (
+                        SELECT
+                            composite_figi,
+                            sec_since_open,
+                            60 AS bucket_s,
+                            b60_k AS k,
+                            SUM(volume)::BIGINT AS vol
+                        FROM base
+                        WHERE b60_k BETWEEN 1 AND 29
+                        GROUP BY composite_figi, sec_since_open, b60_k
+                    )
+                    SELECT * FROM b10
+                    UNION ALL
+                    SELECT * FROM b60
                     """
                 ).fetchall()
-
-                # Determine session duration from levels_by_figi.
-                sess_dur = max(
-                    int(levels_by_figi[f]["session_duration_s"]) for f in cand_figis
-                )
-                per_figi_sec: dict[str, list[tuple[int, int]]] = defaultdict(list)
-                for f_id, sec_s, vol in vol_rows:
-                    per_figi_sec[str(f_id)].append((int(sec_s), int(vol)))
-                del vol_rows
-
-                for f_id in cand_figis:
-                    arr = [0] * (sess_dur + 1)
-                    for sec_s, vol in per_figi_sec.get(f_id, ()):
-                        if 1 <= sec_s <= sess_dur:
-                            arr[sec_s] += vol
-                    running = 0
-                    for s_idx in range(1, sess_dur + 1):
-                        running += arr[s_idx]
-                        arr[s_idx] = running
-                    prefix_by_figi[f_id] = arr
-                del per_figi_sec
+                for f_id, sec_s, bucket_s, k_val, vol in burst_rows:
+                    burst_lookup[(str(f_id), int(sec_s), int(bucket_s), int(k_val))] = int(vol)
+                del burst_rows
 
             for cand in raw_candidates:
-                figi = cand["composite_figi"]
+                figi = str(cand["composite_figi"])
                 sec = int(cand["sec_since_open"])
-                prefix = prefix_by_figi[figi]
-                burst10_z, _burst10_r = _local_burst_z(
+                burst10_z, _burst10_r = _local_burst_z_from_lookup(
                     float(cand["vol_10s"]),
-                    prefix,
+                    burst_lookup,
+                    figi,
                     sec,
                     bucket_s=10,
                     lookback_s=300,
                     min_prior_buckets=6,
                     z_eps=z_eps,
                 )
-                burst60_z, burst60_r = _local_burst_z(
+                burst60_z, burst60_r = _local_burst_z_from_lookup(
                     float(cand["vol_60s"]),
-                    prefix,
+                    burst_lookup,
+                    figi,
                     sec,
                     bucket_s=60,
                     lookback_s=1800,
@@ -783,7 +1037,7 @@ def detect_level_touches_for_date(
                 cand["local_burst_60s_vs_1800s_z"] = burst60_z
                 cand["local_burst_60s_ratio"] = burst60_r
 
-            del prefix_by_figi
+            del burst_lookup
 
             tod_lookup: dict[tuple[str, int], dict[str, float | None]]
             if refdata is None:
@@ -998,12 +1252,11 @@ def detect_level_touches_for_date(
             out_con.execute(f"CREATE TEMP TABLE level_touches ({cols_ddl})")
             if raw_candidates:
                 col_names = [name for name, _ in schema_cols]
-                placeholders = ", ".join("?" for _ in col_names)
-                insert_rows = [tuple(c[name] for name in col_names) for c in raw_candidates]
-                out_con.executemany(
-                    f"INSERT INTO level_touches VALUES ({placeholders})",
-                    insert_rows,
+                col_types = tuple(
+                    dtype.replace(" NOT NULL", "") for _, dtype in schema_cols
                 )
+                insert_rows = [tuple(c[name] for name in col_names) for c in raw_candidates]
+                _bulk_insert_unnest(out_con, "level_touches", col_types, insert_rows)
 
             copy_opts = _parquet_copy_options(config)
             out_con.execute(
