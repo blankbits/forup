@@ -139,6 +139,8 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert b"MARKET METADATA" in body
     assert b'data-view="universes"' in body
     assert b'data-view="splits"' in body
+    assert b'data-view="changes"' in body
+    assert b'id="changes-view"' in body
     assert b'id="universe-select"' in body
     assert b'id="date-input"' in body
     assert b"brand-dot" not in body
@@ -324,3 +326,41 @@ def test_graceful_behavior_without_splits_table(web_server_no_splits: tuple[str,
 
     status, _headers, _body = _http_get(f"{base_url}/api/splits/export.tsv?scope=ALL")
     assert status == 404
+
+
+def test_changes_endpoints_and_export(web_server: tuple[str, Path]) -> None:
+    base_url, refdata_dir = web_server
+    meta = MarketMetadata(refdata_dir)
+
+    status, _headers, body = _http_get(f"{base_url}/api/universes/SP500/changes")
+    assert status == 200
+    data = json.loads(body)
+    assert data["universe_id"] == "SP500"
+    assert data["counts"] == {"ADDED": 252, "REMOVED": 253, "RENAMED": 26}
+    assert data["count"] == 531
+
+    status, _headers, body = _http_get(
+        f"{base_url}/api/universes/SP500/changes?action=RENAMED"
+    )
+    assert status == 200
+    renames = json.loads(body)
+    assert renames["count"] == 26
+    assert all(r["action"] == "RENAMED" for r in renames["rows"])
+
+    expected_tsv = meta.export_universe_changes_tsv("SP500", action="RENAMED").encode("utf-8")
+    status, headers, body = _http_get(
+        f"{base_url}/api/universes/SP500/changes.tsv?action=RENAMED"
+    )
+    assert status == 200
+    assert headers["content-type"] == "text/tab-separated-values; charset=utf-8"
+    assert 'filename="sp500_changes.tsv"' in headers["content-disposition"]
+    assert body == expected_tsv
+
+    status, _headers, _body = _http_get(
+        f"{base_url}/api/universes/SP500/changes?action=INVALID"
+    )
+    assert status == 400
+
+    status, _headers, _body = _http_get(f"{base_url}/api/universes/UNKNOWN/changes")
+    assert status == 404
+

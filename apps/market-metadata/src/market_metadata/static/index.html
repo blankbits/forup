@@ -21,6 +21,9 @@
             <button type="button" id="tab-splits" class="view-tab-btn" data-view="splits">
               SPLITS
             </button>
+            <button type="button" id="tab-changes" class="view-tab-btn" data-view="changes">
+              CHANGES
+            </button>
           </div>
 
           <div id="universes-controls" class="selectors-group">
@@ -56,6 +59,38 @@
               class="toolbar-date"
               aria-label="End execution date"
               title="To execution date (inclusive)"
+            />
+          </div>
+
+          <div id="changes-controls" class="selectors-group hidden">
+            <select
+              id="changes-universe-select"
+              class="toolbar-select"
+              aria-label="Changes universe"
+            ></select>
+            <select
+              id="changes-action-select"
+              class="toolbar-select"
+              aria-label="Filter by change action"
+            >
+              <option value="ALL">ALL</option>
+              <option value="ADDED">ADDED</option>
+              <option value="REMOVED">REMOVED</option>
+              <option value="RENAMED">RENAMED</option>
+            </select>
+            <input
+              type="date"
+              id="changes-start-input"
+              class="toolbar-date"
+              aria-label="Start change date"
+              title="From effective date (inclusive)"
+            />
+            <input
+              type="date"
+              id="changes-end-input"
+              class="toolbar-date"
+              aria-label="End change date"
+              title="To effective date (inclusive)"
             />
           </div>
         </div>
@@ -107,7 +142,7 @@
             type="button"
             id="btn-help"
             class="btn btn-help"
-            title="Schema, split adjustment factors, and TSV export details"
+            title="Schema, split adjustment factors, changes, and TSV export details"
             aria-label="Help"
           >
             ?
@@ -196,6 +231,42 @@
             <div id="splits-table-empty" class="empty-state hidden"></div>
           </div>
         </section>
+
+        <section id="changes-view" class="table-panel hidden" aria-label="Universe membership changes">
+          <div id="changes-error-banner" class="alert-banner hidden" role="alert"></div>
+
+          <div id="changes-table-scroll" class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr id="changes-head-row">
+                  <th class="col-date sortable" data-sort="date">
+                    DATE <span class="sort-indicator"></span>
+                  </th>
+                  <th class="sortable" data-sort="action">
+                    ACTION <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-sym sortable" data-sort="symbol">
+                    SYMBOL <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-sym sortable" data-sort="prev_symbol">
+                    PREV SYMBOL <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-name sortable" data-sort="name">
+                    NAME <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-figi sortable" data-sort="instrument_id">
+                    COMPOSITE FIGI <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-cik sortable" data-sort="cik">
+                    CIK <span class="sort-indicator"></span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody id="changes-table-body"></tbody>
+            </table>
+            <div id="changes-table-empty" class="empty-state hidden"></div>
+          </div>
+        </section>
       </main>
     </div>
 
@@ -271,6 +342,19 @@
               </div>
             </div>
             <div class="help-row">
+              <span class="help-badge">CHG</span>
+              <div class="help-content">
+                <span class="help-item-title">Universe Change Log</span>
+                <span class="help-item-desc">
+                  Derived directly from membership interval boundaries after
+                  <code>coverage_start</code>: <code>ADDED</code> for new entries,
+                  <code>REMOVED</code> for exits, and <code>RENAMED</code> when the same
+                  <code>COMPOSITE FIGI</code> (or <code>CIK</code>) closes one symbol and opens
+                  another on the exact same date.
+                </span>
+              </div>
+            </div>
+            <div class="help-row">
               <span class="help-badge">SPLIT</span>
               <div class="help-content">
                 <span class="help-item-title">Corporate Splits &amp; PIT Adjustment</span>
@@ -292,8 +376,8 @@
                 <span class="help-item-desc">
                   In <strong>UNIVERSES</strong>, export downloads the full point-in-time constituent
                   list matching <code>market-metadata export &lt;UNIVERSE&gt; --date YYYY-MM-DD</code>.
-                  In <strong>SPLITS</strong>, export downloads all matching split rows for the
-                  selected scope, date range, and search query.
+                  In <strong>SPLITS</strong> and <strong>CHANGES</strong>, export downloads all
+                  matching rows for the selected filters and search query.
                 </span>
               </div>
             </div>

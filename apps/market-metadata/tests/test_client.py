@@ -404,3 +404,42 @@ def test_gcs_storage_uses_local_parquet_cache(built_refdata: Path) -> None:
     assert downloads == ["silver/universe_memberships.parquet"]
 
 
+def test_universe_changes_and_export_tsv(built_refdata: Path) -> None:
+    meta = MarketMetadata(built_refdata)
+
+    all_events = meta.universe_changes_rows("SP500")
+    counts = {"ADDED": 0, "REMOVED": 0, "RENAMED": 0}
+    for ev in all_events:
+        counts[str(ev["action"])] += 1
+    assert counts == {"ADDED": 252, "REMOVED": 253, "RENAMED": 26}
+
+    renames = meta.universe_changes_rows("sp500", action="renamed")
+    pairs = {(ev["date"], ev["prev_symbol"], ev["symbol"]) for ev in renames}
+    # Under Armour same-day swap, FISV -> FI -> FISV round-trip, RE -> EG, WLTW -> WTW.
+    assert ("2016-12-07", "UA", "UAA") in pairs
+    assert ("2016-12-07", "UA.C", "UA") in pairs
+    assert ("2022-01-10", "WLTW", "WTW") in pairs
+    assert ("2023-06-07", "FISV", "FI") in pairs
+    assert ("2023-07-10", "RE", "EG") in pairs
+    assert ("2025-11-11", "FI", "FISV") in pairs
+
+    # Date range + search filters.
+    recent_adds = meta.universe_changes_rows("SP500", action="ADDED", start="2026-12-21")
+    assert {ev["symbol"] for ev in recent_adds} == {"LNG", "ROIV"}
+
+    meta_hits = meta.universe_changes_rows("SP500", query="META")
+    assert any(ev["action"] == "RENAMED" and ev["prev_symbol"] == "FB" for ev in meta_hits)
+
+    with pytest.raises(ValueError, match="Unsupported action"):
+        meta.universe_changes_rows("SP500", action="BOGUS")
+
+    tsv = meta.export_universe_changes_tsv("SP500", action="RENAMED")
+    lines = tsv.strip().split("\n")
+    assert len(lines) == 27  # 1 header + 26 renames
+    assert lines[0] == (
+        "date\tuniverse_id\taction\tsymbol\tprev_symbol\tname\t"
+        "instrument_id\tshare_class_figi\tcik"
+    )
+
+
+

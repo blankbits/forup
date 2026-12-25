@@ -10,6 +10,7 @@ import os
 import tempfile
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -53,6 +54,20 @@ DEFAULT_SPLITS_EXPORT_COLUMNS: tuple[str, ...] = (
     "observed_price_jump_ratio",
     "split_id",
 )
+
+DEFAULT_CHANGES_EXPORT_COLUMNS: tuple[str, ...] = (
+    "date",
+    "universe_id",
+    "action",
+    "symbol",
+    "prev_symbol",
+    "name",
+    "instrument_id",
+    "share_class_figi",
+    "cik",
+)
+
+_VALID_CHANGE_ACTIONS: frozenset[str] = frozenset({"ADDED", "REMOVED", "RENAMED"})
 
 
 class CoverageError(ValueError):
@@ -836,3 +851,204 @@ class MarketMetadata:
             con.close()
 
         return [_row_to_interval_dict(row) for row in fetched]
+
+    def universe_changes_rows(
+        self,
+        universe_id: str,
+        *,
+        action: str | None = None,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, str | None]]:
+        """Derive ADDED, REMOVED, and FIGI/CIK-linked RENAMED events for `universe_id`."""
+        uid = universe_id.upper()
+        cov_start, _cov_end = self.universe_coverage(uid)
+
+        action_filter: str | None = None
+        if action is not None and action.strip() and action.strip().upper() != "ALL":
+            normalized = action.strip().upper()
+            if normalized not in _VALID_CHANGE_ACTIONS:
+                allowed = ", ".join(sorted(_VALID_CHANGE_ACTIONS))
+                raise ValueError(
+                    f"Unsupported action {action!r}; expected ALL or one of: {allowed}"
+                )
+            action_filter = normalized
+
+        start_date = _coerce_date(start) if start is not None else None
+        end_date = _coerce_date(end) if end is not None else None
+        q = query.strip().lower() if query is not None and query.strip() else None
+
+        memberships_path = self._local_table_path("universe_memberships")
+        con = duckdb.connect(database=":memory:")
+        try:
+            rows = con.execute(
+                """
+                SELECT symbol, valid_from, valid_to, name, instrument_id, share_class_figi, cik
+                FROM read_parquet(?)
+                WHERE universe_id = ?
+                ORDER BY valid_from, symbol
+                """,
+                [memberships_path, uid],
+            ).fetchall()
+        finally:
+            con.close()
+
+        def _canonical_key(iid: str | None, cik: str | None) -> str | None:
+            if iid:
+                return f"FIGI:{iid}"
+            if cik:
+                return f"CIK:{cik}"
+            return None
+
+        opened: dict[
+            tuple[dt.date, str | None],
+            list[tuple[str, str, str | None, str | None, str | None]],
+        ] = defaultdict(list)
+        closed: dict[
+            tuple[dt.date, str | None],
+            list[tuple[str, str, str | None, str | None, str | None]],
+        ] = defaultdict(list)
+
+        for row in rows:
+            sym = str(row[0])
+            vf = row[1] if isinstance(row[1], dt.date) else dt.date.fromisoformat(str(row[1]))
+            vt = (
+                None
+                if row[2] is None
+                else (row[2] if isinstance(row[2], dt.date) else dt.date.fromisoformat(str(row[2])))
+            )
+            name = str(row[3])
+            iid = str(row[4]) if row[4] is not None else None
+            sc_figi = str(row[5]) if row[5] is not None else None
+            cik = str(row[6]) if row[6] is not None else None
+            ckey = _canonical_key(iid, cik)
+
+            if vf > cov_start:
+                opened[(vf, ckey)].append((sym, name, iid, sc_figi, cik))
+            if vt is not None:
+                closed[(vt, ckey)].append((sym, name, iid, sc_figi, cik))
+
+        events: list[dict[str, str | None]] = []
+        matched_closed_keys: set[tuple[dt.date, str | None]] = set()
+
+        for (ev_date, ckey), o_list in opened.items():
+            c_list = closed.get((ev_date, ckey), []) if ckey is not None else []
+            if (
+                ckey is not None
+                and len(o_list) == 1
+                and len(c_list) == 1
+                and o_list[0][0] != c_list[0][0]
+            ):
+                new_sym, new_name, iid, sc_figi, cik = o_list[0]
+                old_sym = c_list[0][0]
+                matched_closed_keys.add((ev_date, ckey))
+                events.append(
+                    {
+                        "date": ev_date.isoformat(),
+                        "universe_id": uid,
+                        "action": "RENAMED",
+                        "symbol": new_sym,
+                        "prev_symbol": old_sym,
+                        "name": new_name,
+                        "instrument_id": iid,
+                        "share_class_figi": sc_figi,
+                        "cik": cik,
+                    }
+                )
+            else:
+                for sym, name, iid, sc_figi, cik in o_list:
+                    events.append(
+                        {
+                            "date": ev_date.isoformat(),
+                            "universe_id": uid,
+                            "action": "ADDED",
+                            "symbol": sym,
+                            "prev_symbol": None,
+                            "name": name,
+                            "instrument_id": iid,
+                            "share_class_figi": sc_figi,
+                            "cik": cik,
+                        }
+                    )
+
+        for (ev_date, ckey), c_list in closed.items():
+            if (ev_date, ckey) in matched_closed_keys:
+                continue
+            for sym, name, iid, sc_figi, cik in c_list:
+                events.append(
+                    {
+                        "date": ev_date.isoformat(),
+                        "universe_id": uid,
+                        "action": "REMOVED",
+                        "symbol": sym,
+                        "prev_symbol": None,
+                        "name": name,
+                        "instrument_id": iid,
+                        "share_class_figi": sc_figi,
+                        "cik": cik,
+                    }
+                )
+
+        filtered: list[dict[str, str | None]] = []
+        for ev in events:
+            ev_dt = dt.date.fromisoformat(str(ev["date"]))
+            if action_filter is not None and ev["action"] != action_filter:
+                continue
+            if start_date is not None and ev_dt < start_date:
+                continue
+            if end_date is not None and ev_dt > end_date:
+                continue
+            if q is not None:
+                hay = (
+                    ev["symbol"],
+                    ev["prev_symbol"],
+                    ev["name"],
+                    ev["instrument_id"],
+                    ev["share_class_figi"],
+                    ev["cik"],
+                    ev["action"],
+                )
+                if not any(v and q in v.lower() for v in hay):
+                    continue
+            filtered.append(ev)
+
+        filtered.sort(key=lambda r: (str(r["action"]), str(r["symbol"])))
+        filtered.sort(key=lambda r: str(r["date"]), reverse=True)
+        return filtered
+
+    def export_universe_changes_tsv(
+        self,
+        universe_id: str,
+        *,
+        action: str | None = None,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        query: str | None = None,
+        columns: Sequence[str] | None = None,
+    ) -> str:
+        """Export filtered change events for `universe_id` as a clean TSV."""
+        selected = tuple(columns) if columns is not None else DEFAULT_CHANGES_EXPORT_COLUMNS
+        if not selected:
+            raise ValueError("columns must contain at least one column name")
+        unknown = [col for col in selected if col not in DEFAULT_CHANGES_EXPORT_COLUMNS]
+        if unknown:
+            known = ", ".join(DEFAULT_CHANGES_EXPORT_COLUMNS)
+            raise ValueError(
+                f"Unknown export column(s): {', '.join(unknown)}; valid columns: {known}"
+            )
+
+        rows = self.universe_changes_rows(
+            universe_id,
+            action=action,
+            start=start,
+            end=end,
+            query=query,
+        )
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
+        writer.writerow(selected)
+        for row in rows:
+            writer.writerow([_format_cell(row.get(col)) for col in selected])
+        return buf.getvalue()
+

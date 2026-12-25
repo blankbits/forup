@@ -507,8 +507,11 @@ code {
 /* Status Badges */
 .badge-active,
 .badge-verified,
+.badge-added,
 .badge-small-ratio,
 .badge-mismatch,
+.badge-removed,
+.badge-renamed,
 .badge-muted {
   display: inline-flex;
   align-items: center;
@@ -522,7 +525,8 @@ code {
 }
 
 .badge-active,
-.badge-verified {
+.badge-verified,
+.badge-added {
   background: rgba(16, 185, 129, 0.14);
   border: 1px solid rgba(16, 185, 129, 0.35);
   color: #34d399;
@@ -534,7 +538,14 @@ code {
   color: #7dd3fc;
 }
 
-.badge-mismatch {
+.badge-renamed {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fcd34d;
+}
+
+.badge-mismatch,
+.badge-removed {
   background: rgba(220, 38, 38, 0.16);
   border: 1px solid rgba(239, 68, 68, 0.45);
   color: #fca5a5;

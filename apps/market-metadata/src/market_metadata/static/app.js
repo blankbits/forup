@@ -1,7 +1,7 @@
 const SPLITS_PAGE_SIZE = 500;
 
 const state = {
-  view: 'universes', // 'universes' | 'splits'
+  view: 'universes', // 'universes' | 'splits' | 'changes'
   universes: [],
   activeUniverseId: null,
   asOfDate: '',
@@ -26,21 +26,38 @@ const state = {
   splitsLoadedOnce: false,
   splitsDebounceTimer: null,
 
+  changesUniverseId: null,
+  changesAction: 'ALL',
+  changesStart: '',
+  changesEnd: '',
+  changesFilterText: '',
+  changesSortKey: 'date',
+  changesSortDir: 'desc',
+  changesRows: [],
+  changesLoadedOnce: false,
+
   membersAbort: null,
   splitsAbort: null,
+  changesAbort: null,
   historyAbort: null,
 };
 
 const el = {
   tabUniverses: document.getElementById('tab-universes'),
   tabSplits: document.getElementById('tab-splits'),
+  tabChanges: document.getElementById('tab-changes'),
   universesControls: document.getElementById('universes-controls'),
   splitsControls: document.getElementById('splits-controls'),
+  changesControls: document.getElementById('changes-controls'),
   universeSelect: document.getElementById('universe-select'),
   dateInput: document.getElementById('date-input'),
   splitsScopeSelect: document.getElementById('splits-scope-select'),
   splitsStartInput: document.getElementById('splits-start-input'),
   splitsEndInput: document.getElementById('splits-end-input'),
+  changesUniverseSelect: document.getElementById('changes-universe-select'),
+  changesActionSelect: document.getElementById('changes-action-select'),
+  changesStartInput: document.getElementById('changes-start-input'),
+  changesEndInput: document.getElementById('changes-end-input'),
   filterInput: document.getElementById('filter-input'),
   filterCount: document.getElementById('filter-count'),
   btnClearFilter: document.getElementById('btn-clear-filter'),
@@ -48,14 +65,19 @@ const el = {
   btnDownloadTsv: document.getElementById('btn-download-tsv'),
   universesView: document.getElementById('universes-view'),
   splitsView: document.getElementById('splits-view'),
+  changesView: document.getElementById('changes-view'),
   errorBanner: document.getElementById('error-banner'),
   splitsErrorBanner: document.getElementById('splits-error-banner'),
+  changesErrorBanner: document.getElementById('changes-error-banner'),
   tableHeadRow: document.getElementById('table-head-row'),
   tableBody: document.getElementById('table-body'),
   tableEmpty: document.getElementById('table-empty'),
   splitsHeadRow: document.getElementById('splits-head-row'),
   splitsTableBody: document.getElementById('splits-table-body'),
   splitsTableEmpty: document.getElementById('splits-table-empty'),
+  changesHeadRow: document.getElementById('changes-head-row'),
+  changesTableBody: document.getElementById('changes-table-body'),
+  changesTableEmpty: document.getElementById('changes-table-empty'),
   historyModal: document.getElementById('history-modal'),
   historyTitle: document.getElementById('history-modal-title'),
   historySubtitle: document.getElementById('history-modal-subtitle'),
@@ -111,6 +133,19 @@ function statusBadgeInfo(status) {
   }
 }
 
+function changeBadgeInfo(action) {
+  switch (action) {
+    case 'ADDED':
+      return { cls: 'badge-added', label: 'ADDED' };
+    case 'REMOVED':
+      return { cls: 'badge-removed', label: 'REMOVED' };
+    case 'RENAMED':
+      return { cls: 'badge-renamed', label: 'RENAMED' };
+    default:
+      return { cls: 'badge-muted', label: String(action || 'UNKNOWN').toUpperCase() };
+  }
+}
+
 function syncUrlParams() {
   const params = new URLSearchParams();
   params.set('view', state.view);
@@ -122,13 +157,24 @@ function syncUrlParams() {
       params.set('sort', state.universesSortKey);
       params.set('dir', state.universesSortDir);
     }
-  } else {
+  } else if (state.view === 'splits') {
     if (state.splitsScope) params.set('scope', state.splitsScope);
     if (state.splitsStart) params.set('start', state.splitsStart);
     if (state.splitsEnd) params.set('end', state.splitsEnd);
     if (state.splitsSortKey !== 'execution_date' || state.splitsSortDir !== 'desc') {
       params.set('sort', state.splitsSortKey);
       params.set('dir', state.splitsSortDir);
+    }
+  } else {
+    if (state.changesUniverseId) params.set('universe', state.changesUniverseId);
+    if (state.changesAction && state.changesAction !== 'ALL') {
+      params.set('action', state.changesAction);
+    }
+    if (state.changesStart) params.set('start', state.changesStart);
+    if (state.changesEnd) params.set('end', state.changesEnd);
+    if (state.changesSortKey !== 'date' || state.changesSortDir !== 'desc') {
+      params.set('sort', state.changesSortKey);
+      params.set('dir', state.changesSortDir);
     }
   }
 
@@ -161,6 +207,19 @@ function buildSplitsExportUrl() {
   return `/api/splits/export.tsv?${params.toString()}`;
 }
 
+function buildChangesExportUrl() {
+  const params = new URLSearchParams();
+  if (state.changesAction && state.changesAction !== 'ALL') {
+    params.set('action', state.changesAction);
+  }
+  if (state.changesStart) params.set('start', state.changesStart);
+  if (state.changesEnd) params.set('end', state.changesEnd);
+  if (state.changesFilterText.trim()) params.set('q', state.changesFilterText.trim());
+  const uid = encodeURIComponent(state.changesUniverseId || '');
+  const qs = params.toString();
+  return `/api/universes/${uid}/changes.tsv${qs ? `?${qs}` : ''}`;
+}
+
 function updateExportControls() {
   if (state.view === 'universes') {
     if (!state.activeUniverseId || !state.asOfDate) {
@@ -183,7 +242,7 @@ function updateExportControls() {
       `Download full canonical TSV for ${state.activeUniverseId} on ${state.asOfDate}${filteredNote}`;
     el.btnCopyTsv.title =
       `Copy full canonical TSV for ${state.activeUniverseId} on ${state.asOfDate}${filteredNote}`;
-  } else {
+  } else if (state.view === 'splits') {
     if (!state.splitsAvailable) {
       el.btnDownloadTsv.setAttribute('href', '#');
       el.btnDownloadTsv.title = 'No splits table available';
@@ -197,12 +256,30 @@ function updateExportControls() {
       `Download all${qNote} splits for scope ${state.splitsScope} as canonical TSV`;
     el.btnCopyTsv.title =
       `Copy all${qNote} splits for scope ${state.splitsScope} as canonical TSV`;
+  } else {
+    if (!state.changesUniverseId) {
+      el.btnDownloadTsv.setAttribute('href', '#');
+      el.btnDownloadTsv.title = 'No universe selected';
+      return;
+    }
+    const url = buildChangesExportUrl();
+    el.btnDownloadTsv.setAttribute('href', url);
+    el.btnDownloadTsv.setAttribute(
+      'download',
+      `${state.changesUniverseId.toLowerCase()}_changes.tsv`
+    );
+    const qNote = state.changesFilterText.trim() ? ' matching current search' : '';
+    el.btnDownloadTsv.title =
+      `Download all${qNote} changes for ${state.changesUniverseId} as canonical TSV`;
+    el.btnCopyTsv.title =
+      `Copy all${qNote} changes for ${state.changesUniverseId} as canonical TSV`;
   }
 }
 
 function populateUniverseSelects() {
   el.universeSelect.replaceChildren();
   el.splitsScopeSelect.replaceChildren();
+  el.changesUniverseSelect.replaceChildren();
 
   for (const uni of state.universes) {
     const opt = createEl('option', '', uni.universe_id);
@@ -212,6 +289,10 @@ function populateUniverseSelects() {
     const scopeOpt = createEl('option', '', uni.universe_id);
     scopeOpt.value = uni.universe_id;
     el.splitsScopeSelect.append(scopeOpt);
+
+    const chgOpt = createEl('option', '', uni.universe_id);
+    chgOpt.value = uni.universe_id;
+    el.changesUniverseSelect.append(chgOpt);
   }
 
   const allOpt = createEl('option', '', 'ALL');
@@ -220,6 +301,7 @@ function populateUniverseSelects() {
 
   if (state.activeUniverseId) el.universeSelect.value = state.activeUniverseId;
   if (state.splitsScope) el.splitsScopeSelect.value = state.splitsScope;
+  if (state.changesUniverseId) el.changesUniverseSelect.value = state.changesUniverseId;
 }
 
 function updateSortIndicators(headRow, sortKey, sortDir) {
@@ -230,7 +312,7 @@ function updateSortIndicators(headRow, sortKey, sortDir) {
   });
 }
 
-function compareValues(av, bv, key, dir, tieKey) {
+function compareValues(av, bv, dir, tieKey) {
   const aEmpty = av === null || av === undefined || av === '';
   const bEmpty = bv === null || bv === undefined || bv === '';
   if (aEmpty && bEmpty) return String(tieKey(0)).localeCompare(String(tieKey(1)));
@@ -261,7 +343,7 @@ function getFilteredAndSortedUniverseRows() {
 
   filtered.sort((a, b) => {
     if (key === 'row_num') return (a.row_num - b.row_num) * dir;
-    return compareValues(a[key], b[key], key, dir, (i) => (i === 0 ? a.symbol : b.symbol));
+    return compareValues(a[key], b[key], dir, (i) => (i === 0 ? a.symbol : b.symbol));
   });
 
   return filtered;
@@ -326,7 +408,7 @@ function getSortedSplitsRows() {
   const key = state.splitsSortKey;
   const dir = state.splitsSortDir === 'desc' ? -1 : 1;
   const copy = [...state.splitsRows];
-  copy.sort((a, b) => compareValues(a[key], b[key], key, dir, (i) => (i === 0 ? a.ticker : b.ticker)));
+  copy.sort((a, b) => compareValues(a[key], b[key], dir, (i) => (i === 0 ? a.ticker : b.ticker)));
   return copy;
 }
 
@@ -400,6 +482,85 @@ function renderSplitsTable() {
   }
 
   el.splitsTableBody.append(frag);
+}
+
+function getFilteredAndSortedChangesRows() {
+  const query = state.changesFilterText.trim().toLowerCase();
+  const filtered = !query
+    ? [...state.changesRows]
+    : state.changesRows.filter((row) =>
+        [
+          row.symbol,
+          row.prev_symbol,
+          row.name,
+          row.instrument_id,
+          row.share_class_figi,
+          row.cik,
+          row.action,
+        ]
+          .filter(Boolean)
+          .some((val) => String(val).toLowerCase().includes(query))
+      );
+
+  const key = state.changesSortKey;
+  const dir = state.changesSortDir === 'desc' ? -1 : 1;
+  filtered.sort((a, b) => compareValues(a[key], b[key], dir, (i) => (i === 0 ? a.symbol : b.symbol)));
+  return filtered;
+}
+
+function renderChangesTable() {
+  updateSortIndicators(el.changesHeadRow, state.changesSortKey, state.changesSortDir);
+  const visible = getFilteredAndSortedChangesRows();
+  if (state.view === 'changes') {
+    el.filterCount.textContent = `${visible.length} / ${state.changesRows.length}`;
+    el.btnClearFilter.classList.toggle('hidden', state.changesFilterText.length === 0);
+  }
+
+  el.changesTableBody.replaceChildren();
+  if (visible.length === 0) {
+    el.changesTableEmpty.classList.remove('hidden');
+    el.changesTableEmpty.textContent = state.changesFilterText.trim()
+      ? `No changes match "${state.changesFilterText.trim()}".`
+      : 'No universe changes found for the selected filters.';
+    return;
+  }
+
+  el.changesTableEmpty.classList.add('hidden');
+  const frag = document.createDocumentFragment();
+  for (const row of visible) {
+    const tr = createEl('tr');
+    tr.title = `Click to inspect ${row.symbol} intervals and splits`;
+    tr.addEventListener('click', () => {
+      if (row.instrument_id) {
+        openInstrumentFromSplit(row.instrument_id, row.symbol);
+      } else {
+        openSymbolHistory(row.symbol, state.changesUniverseId);
+      }
+    });
+
+    const tdDate = createEl('td', 'cell-mono', row.date);
+    const badge = changeBadgeInfo(row.action);
+    const tdAction = createEl('td', '');
+    tdAction.append(createEl('span', badge.cls, badge.label));
+    const tdSym = createEl('td', 'cell-sym', row.symbol);
+    const tdPrev = createEl(
+      'td',
+      row.prev_symbol ? 'cell-mono' : 'cell-missing',
+      row.prev_symbol || '—'
+    );
+    const tdName = createEl('td', 'cell-name', row.name);
+    tdName.title = row.name;
+    const tdFigi = createEl(
+      'td',
+      row.instrument_id ? 'cell-mono' : 'cell-missing',
+      row.instrument_id || '—'
+    );
+    const tdCik = createEl('td', row.cik ? 'cell-mono' : 'cell-missing', row.cik || '—');
+
+    tr.append(tdDate, tdAction, tdSym, tdPrev, tdName, tdFigi, tdCik);
+    frag.append(tr);
+  }
+  el.changesTableBody.append(frag);
 }
 
 function renderHelpSplitsValidation() {
@@ -545,6 +706,53 @@ async function loadSplits({ append = false } = {}) {
   }
 }
 
+async function loadChanges() {
+  if (!state.changesUniverseId) {
+    renderChangesTable();
+    return;
+  }
+  if (state.changesAbort) state.changesAbort.abort();
+  const controller = new AbortController();
+  state.changesAbort = controller;
+
+  showBanner(el.changesErrorBanner, '');
+  const params = new URLSearchParams();
+  if (state.changesAction && state.changesAction !== 'ALL') {
+    params.set('action', state.changesAction);
+  }
+  if (state.changesStart) params.set('start', state.changesStart);
+  if (state.changesEnd) params.set('end', state.changesEnd);
+  const qs = params.toString();
+  const url = `/api/universes/${encodeURIComponent(state.changesUniverseId)}/changes${
+    qs ? `?${qs}` : ''
+  }`;
+
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const data = await res.json();
+    if (!res.ok) {
+      showBanner(el.changesErrorBanner, data.error || `Failed to load changes (${res.status})`);
+      state.changesRows = [];
+      renderChangesTable();
+      return;
+    }
+
+    state.changesRows = data.rows || [];
+    state.changesLoadedOnce = true;
+    el.changesStartInput.min = data.coverage_start || '';
+    el.changesStartInput.max = data.coverage_end || '';
+    el.changesEndInput.min = data.coverage_start || '';
+    el.changesEndInput.max = data.coverage_end || '';
+
+    updateExportControls();
+    syncUrlParams();
+    renderChangesTable();
+  } catch (err) {
+    if (err.name === 'AbortError') return;
+    showBanner(el.changesErrorBanner, `Network error loading changes: ${err.message}`);
+  }
+}
+
 function selectUniverse(universeId, requestedDate) {
   const uni = state.universes.find((u) => u.universe_id === universeId);
   if (!uni) return;
@@ -569,41 +777,56 @@ function selectUniverse(universeId, requestedDate) {
 
 function setView(nextView) {
   if (nextView === 'splits' && !state.splitsAvailable) return;
-  state.view = nextView === 'splits' ? 'splits' : 'universes';
+  if (nextView === 'splits' || nextView === 'changes') {
+    state.view = nextView;
+  } else {
+    state.view = 'universes';
+  }
 
   const isUni = state.view === 'universes';
-  el.tabUniverses.classList.toggle('active', isUni);
-  el.tabSplits.classList.toggle('active', !isUni);
-  el.universesControls.classList.toggle('hidden', !isUni);
-  el.splitsControls.classList.toggle('hidden', isUni);
-  el.universesView.classList.toggle('hidden', !isUni);
-  el.splitsView.classList.toggle('hidden', isUni);
+  const isSplits = state.view === 'splits';
+  const isChanges = state.view === 'changes';
 
-  el.filterInput.value = isUni ? state.universesFilterText : state.splitsFilterText;
-  el.filterInput.placeholder = isUni
-    ? 'Filter symbol, name, FIGI, CIK…'
-    : 'Filter ticker, FIGI, type, status…';
+  el.tabUniverses.classList.toggle('active', isUni);
+  el.tabSplits.classList.toggle('active', isSplits);
+  el.tabChanges.classList.toggle('active', isChanges);
+  el.universesControls.classList.toggle('hidden', !isUni);
+  el.splitsControls.classList.toggle('hidden', !isSplits);
+  el.changesControls.classList.toggle('hidden', !isChanges);
+  el.universesView.classList.toggle('hidden', !isUni);
+  el.splitsView.classList.toggle('hidden', !isSplits);
+  el.changesView.classList.toggle('hidden', !isChanges);
+
+  if (isUni) {
+    el.filterInput.value = state.universesFilterText;
+    el.filterInput.placeholder = 'Filter symbol, name, FIGI, CIK…';
+  } else if (isSplits) {
+    el.filterInput.value = state.splitsFilterText;
+    el.filterInput.placeholder = 'Filter ticker, FIGI, type, status…';
+  } else {
+    el.filterInput.value = state.changesFilterText;
+    el.filterInput.placeholder = 'Filter symbol, prev, name, FIGI…';
+  }
 
   updateExportControls();
   syncUrlParams();
 
   if (isUni) {
     renderUniversesTable();
-  } else if (!state.splitsLoadedOnce) {
-    loadSplits();
+  } else if (isSplits) {
+    if (!state.splitsLoadedOnce) loadSplits();
+    else renderSplitsTable();
+  } else if (!state.changesLoadedOnce) {
+    loadChanges();
   } else {
-    renderSplitsTable();
+    renderChangesTable();
   }
 }
 
 function buildIntervalsSection(intervals) {
   const section = createEl('div', 'modal-section');
   section.append(
-    createEl(
-      'div',
-      'modal-section-title',
-      `MEMBERSHIP INTERVALS (${intervals.length})`
-    )
+    createEl('div', 'modal-section-title', `MEMBERSHIP INTERVALS (${intervals.length})`)
   );
   if (intervals.length === 0) {
     section.append(createEl('div', 'muted-mono', 'No universe membership intervals found.'));
@@ -718,21 +941,22 @@ function buildSplitsSection(splits, pitSummary) {
   return section;
 }
 
-async function openSymbolHistory(symbol) {
-  if (!state.activeUniverseId) return;
+async function openSymbolHistory(symbol, explicitUniverseId) {
+  const uid = explicitUniverseId || state.activeUniverseId;
+  if (!uid) return;
   if (state.historyAbort) state.historyAbort.abort();
   const controller = new AbortController();
   state.historyAbort = controller;
 
   el.historyTitle.textContent = symbol;
-  el.historySubtitle.textContent = state.activeUniverseId;
+  el.historySubtitle.textContent = uid;
   el.historyBody.replaceChildren(createEl('div', 'empty-state', 'Loading instrument history…'));
   el.historyModal.classList.remove('hidden');
 
   try {
     const params = new URLSearchParams({ symbol });
-    if (state.asOfDate) params.set('as_of', state.asOfDate);
-    const url = `/api/universes/${encodeURIComponent(state.activeUniverseId)}/history?${params.toString()}`;
+    if (state.asOfDate && state.view === 'universes') params.set('as_of', state.asOfDate);
+    const url = `/api/universes/${encodeURIComponent(uid)}/history?${params.toString()}`;
     const res = await fetch(url, { signal: controller.signal });
     const data = await res.json();
     if (!res.ok) {
@@ -779,10 +1003,13 @@ async function openInstrumentFromSplit(compositeFigi, ticker) {
       return;
     }
 
-    el.historyBody.replaceChildren(
-      buildSplitsSection(data.splits || [], null),
-      buildIntervalsSection(data.intervals || [])
-    );
+    const first = state.view === 'changes'
+      ? buildIntervalsSection(data.intervals || [])
+      : buildSplitsSection(data.splits || [], null);
+    const second = state.view === 'changes'
+      ? buildSplitsSection(data.splits || [], null)
+      : buildIntervalsSection(data.intervals || []);
+    el.historyBody.replaceChildren(first, second);
   } catch (err) {
     if (err.name === 'AbortError') return;
     el.historyBody.replaceChildren(
@@ -801,7 +1028,12 @@ async function copyTsvToClipboard() {
   if (!url || url === '#') return;
   const original = el.btnCopyTsv.textContent;
   el.btnCopyTsv.disabled = true;
-  const banner = state.view === 'universes' ? el.errorBanner : el.splitsErrorBanner;
+  const banner =
+    state.view === 'universes'
+      ? el.errorBanner
+      : state.view === 'splits'
+        ? el.splitsErrorBanner
+        : el.changesErrorBanner;
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -822,6 +1054,7 @@ async function copyTsvToClipboard() {
 function bindEvents() {
   el.tabUniverses.addEventListener('click', () => setView('universes'));
   el.tabSplits.addEventListener('click', () => setView('splits'));
+  el.tabChanges.addEventListener('click', () => setView('changes'));
 
   el.universeSelect.addEventListener('change', () => {
     if (!el.universeSelect.value) return;
@@ -848,16 +1081,40 @@ function bindEvents() {
     loadSplits();
   });
 
+  el.changesUniverseSelect.addEventListener('change', () => {
+    state.changesUniverseId = el.changesUniverseSelect.value;
+    loadChanges();
+  });
+
+  el.changesActionSelect.addEventListener('change', () => {
+    state.changesAction = el.changesActionSelect.value || 'ALL';
+    loadChanges();
+  });
+
+  el.changesStartInput.addEventListener('change', () => {
+    state.changesStart = el.changesStartInput.value || '';
+    loadChanges();
+  });
+
+  el.changesEndInput.addEventListener('change', () => {
+    state.changesEnd = el.changesEndInput.value || '';
+    loadChanges();
+  });
+
   el.filterInput.addEventListener('input', () => {
     if (state.view === 'universes') {
       state.universesFilterText = el.filterInput.value;
       updateExportControls();
       renderUniversesTable();
-    } else {
+    } else if (state.view === 'splits') {
       state.splitsFilterText = el.filterInput.value;
       updateExportControls();
       clearTimeout(state.splitsDebounceTimer);
       state.splitsDebounceTimer = setTimeout(() => loadSplits(), 200);
+    } else {
+      state.changesFilterText = el.filterInput.value;
+      updateExportControls();
+      renderChangesTable();
     }
   });
 
@@ -867,10 +1124,14 @@ function bindEvents() {
       state.universesFilterText = '';
       updateExportControls();
       renderUniversesTable();
-    } else {
+    } else if (state.view === 'splits') {
       state.splitsFilterText = '';
       updateExportControls();
       loadSplits();
+    } else {
+      state.changesFilterText = '';
+      updateExportControls();
+      renderChangesTable();
     }
     el.filterInput.focus();
   });
@@ -901,6 +1162,20 @@ function bindEvents() {
     }
     syncUrlParams();
     renderSplitsTable();
+  });
+
+  el.changesHeadRow.addEventListener('click', (event) => {
+    const th = event.target.closest('th.sortable');
+    if (!th || !th.dataset.sort) return;
+    const key = th.dataset.sort;
+    if (state.changesSortKey === key) {
+      state.changesSortDir = state.changesSortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      state.changesSortKey = key;
+      state.changesSortDir = key === 'date' ? 'desc' : 'asc';
+    }
+    syncUrlParams();
+    renderChangesTable();
   });
 
   el.btnCopyTsv.addEventListener('click', copyTsvToClipboard);
@@ -956,6 +1231,7 @@ async function init() {
     const reqUid = (params.get('universe') || '').toUpperCase();
     const reqDate = params.get('date') || '';
     const reqScope = (params.get('scope') || '').toUpperCase();
+    const reqAction = (params.get('action') || 'ALL').toUpperCase();
     const reqStart = params.get('start') || '';
     const reqEnd = params.get('end') || '';
 
@@ -966,12 +1242,17 @@ async function init() {
       reqScope === 'ALL' || state.universes.some((u) => u.universe_id === reqScope)
         ? reqScope
         : initialUni.universe_id;
-    state.splitsStart = reqStart;
-    state.splitsEnd = reqEnd;
-    el.splitsStartInput.value = reqStart;
-    el.splitsEndInput.value = reqEnd;
+    state.changesUniverseId = initialUni.universe_id;
+    state.changesAction = ['ALL', 'ADDED', 'REMOVED', 'RENAMED'].includes(reqAction)
+      ? reqAction
+      : 'ALL';
+    el.changesActionSelect.value = state.changesAction;
 
     if (reqView === 'splits' && state.splitsAvailable) {
+      state.splitsStart = reqStart;
+      state.splitsEnd = reqEnd;
+      el.splitsStartInput.value = reqStart;
+      el.splitsEndInput.value = reqEnd;
       if (reqSort) {
         state.splitsSortKey = reqSort;
         state.splitsSortDir = params.get('dir') === 'asc' ? 'asc' : 'desc';
@@ -979,6 +1260,18 @@ async function init() {
       populateUniverseSelects();
       selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end);
       setView('splits');
+    } else if (reqView === 'changes') {
+      state.changesStart = reqStart;
+      state.changesEnd = reqEnd;
+      el.changesStartInput.value = reqStart;
+      el.changesEndInput.value = reqEnd;
+      if (reqSort) {
+        state.changesSortKey = reqSort;
+        state.changesSortDir = params.get('dir') === 'asc' ? 'asc' : 'desc';
+      }
+      populateUniverseSelects();
+      selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end);
+      setView('changes');
     } else {
       if (reqSort) {
         state.universesSortKey = reqSort;

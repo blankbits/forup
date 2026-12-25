@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from market_metadata.build import MANIFEST_REL_PATH, build_refdata
 from market_metadata.client import (
+    DEFAULT_CHANGES_EXPORT_COLUMNS,
     DEFAULT_EXPORT_COLUMNS,
     DEFAULT_SPLITS_EXPORT_COLUMNS,
     CoverageError,
@@ -509,6 +510,86 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                 },
             )
 
+        def _handle_changes(self, raw_uid: str, query: dict[str, list[str]]) -> None:
+            uid = unquote(raw_uid).strip().upper()
+            try:
+                cov_start, cov_end = meta.universe_coverage(uid)
+            except KeyError as exc:
+                self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+                return
+
+            raw_action = (query.get("action", [""])[0] or "").strip() or None
+            raw_q = (query.get("q", [""])[0] or "").strip() or None
+            try:
+                start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
+                end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+                rows = meta.universe_changes_rows(
+                    uid,
+                    action=raw_action,
+                    start=start_date,
+                    end=end_date,
+                    query=raw_q,
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+            counts = {"ADDED": 0, "REMOVED": 0, "RENAMED": 0}
+            for row in rows:
+                act = str(row.get("action") or "")
+                if act in counts:
+                    counts[act] += 1
+
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "universe_id": uid,
+                    "coverage_start": cov_start.isoformat(),
+                    "coverage_end": cov_end.isoformat(),
+                    "count": len(rows),
+                    "counts": counts,
+                    "columns": list(DEFAULT_CHANGES_EXPORT_COLUMNS),
+                    "rows": rows,
+                },
+            )
+
+        def _handle_changes_export_tsv(self, raw_uid: str, query: dict[str, list[str]]) -> None:
+            uid = unquote(raw_uid).strip().upper()
+            try:
+                meta.universe_coverage(uid)
+            except KeyError as exc:
+                self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+                return
+
+            raw_action = (query.get("action", [""])[0] or "").strip() or None
+            raw_q = (query.get("q", [""])[0] or "").strip() or None
+            try:
+                start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
+                end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+                columns = _parse_columns_param(query.get("columns", [None])[0])
+                tsv_text = meta.export_universe_changes_tsv(
+                    uid,
+                    action=raw_action,
+                    start=start_date,
+                    end=end_date,
+                    query=raw_q,
+                    columns=columns,
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+            filename = f"{uid.lower()}_changes.tsv"
+            self._send_bytes(
+                HTTPStatus.OK,
+                tsv_text.encode("utf-8"),
+                "text/tab-separated-values; charset=utf-8",
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
         def _dispatch(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
@@ -559,6 +640,12 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                         return
                     if action == "history":
                         self._handle_history(raw_uid, query)
+                        return
+                    if action == "changes":
+                        self._handle_changes(raw_uid, query)
+                        return
+                    if action == "changes.tsv":
+                        self._handle_changes_export_tsv(raw_uid, query)
                         return
 
             if path.startswith("/api/"):

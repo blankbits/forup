@@ -89,6 +89,8 @@ Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-mm.cloud
 | `GET /api/universes/<universe_id>/members[?date=YYYY-MM-DD]` | Point-in-time constituent rows (defaults to `coverage_end`) |
 | `GET /api/universes/<universe_id>/export.tsv[?date=YYYY-MM-DD&columns=...]` | Downloadable canonical TSV matching `export_universe_tsv` |
 | `GET /api/universes/<universe_id>/history?symbol=<SYMBOL>[&as_of=YYYY-MM-DD]` | Membership intervals, FIGI-linked corporate splits, and cumulative PIT factors |
+| `GET /api/universes/<universe_id>/changes[?action=...&start=...&end=...&q=...]` | Derived `ADDED`, `REMOVED`, and FIGI/CIK-linked `RENAMED` universe events |
+| `GET /api/universes/<universe_id>/changes.tsv[?action=...&start=...&end=...&q=...&columns=...]` | Downloadable canonical TSV of matching universe changes |
 | `GET /api/splits[?scope=<UNIVERSE\|ALL>&start=...&end=...&q=...&limit=...&offset=...]` | Filterable, paginated corporate splits table |
 | `GET /api/splits/export.tsv[?scope=...&start=...&end=...&q=...&columns=...]` | Downloadable canonical TSV of all matching splits |
 | `GET /api/splits/instrument?composite_figi=<FIGI>[&ticker=<SYM>]` | Splits and membership intervals linked to one instrument |

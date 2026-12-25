@@ -2,6 +2,7 @@
 
 from market_metadata.build import BuildResult, MembershipInterval, build_refdata, load_universe_seed
 from market_metadata.client import (
+    DEFAULT_CHANGES_EXPORT_COLUMNS,
     DEFAULT_EXPORT_COLUMNS,
     DEFAULT_SPLITS_EXPORT_COLUMNS,
     CoverageError,
@@ -21,6 +22,7 @@ from market_metadata.web import create_server, serve
 __all__ = [
     "BuildResult",
     "CoverageError",
+    "DEFAULT_CHANGES_EXPORT_COLUMNS",
     "DEFAULT_EXPORT_COLUMNS",
     "DEFAULT_SPLITS_EXPORT_COLUMNS",
     "IntervalFinding",
