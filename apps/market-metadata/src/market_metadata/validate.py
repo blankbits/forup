@@ -286,8 +286,8 @@ def _count_minute_bars_in_lake(
         con = duckdb.connect(database=":memory:")
         try:
             row = con.execute(
-                "SELECT COUNT(*) FROM read_parquet(?) WHERE upper(ticker) = ?",
-                [target, symbol.upper()],
+                "SELECT COUNT(*) FROM read_parquet(?) WHERE ticker = ?",
+                [target, symbol],
             ).fetchone()
             return int(row[0]) if row is not None else 0
         finally:
@@ -336,10 +336,10 @@ def _load_symbol_dates_from_lake(
             )
             rows = con.execute(
                 """
-                SELECT DISTINCT upper(d.ticker) AS ticker,
+                SELECT DISTINCT d.ticker AS ticker,
                        CAST(d.date AS VARCHAR) AS trading_date
                 FROM read_parquet(?, hive_partitioning=true) AS d
-                SEMI JOIN scope_syms AS s ON upper(d.ticker) = s.ticker
+                SEMI JOIN scope_syms AS s ON d.ticker = s.ticker
                 """,
                 [local_paths],
             ).fetchall()

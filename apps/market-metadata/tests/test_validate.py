@@ -224,3 +224,73 @@ def test_no_massive_api_references_in_market_metadata_src() -> None:
             if forbidden in text:
                 hits.append(f"{py_file}: contains {forbidden!r}")
     assert hits == []
+
+
+def test_validate_universe_case_sensitive_preferred_does_not_mask_missing_common(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import duckdb
+
+    from market_metadata.build import build_refdata
+    from market_metadata.validate import validate_universe
+
+    seeds_root = tmp_path / "seeds"
+    u_dir = seeds_root / "casetest"
+    u_dir.mkdir(parents=True)
+    (u_dir / "coverage.json").write_text(
+        json.dumps(
+            {
+                "universe_id": "CASETEST",
+                "coverage_start": "2016-01-06",
+                "coverage_end": "2016-01-07",
+                "count_bounds": [1, 5],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (u_dir / "memberships.csv").write_text(
+        "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+        "AAP,2016-01-06,,BBG000AAP001,,,Advance Auto Parts\n",
+        encoding="utf-8",
+    )
+    refdata_dir = tmp_path / "refdata"
+    build_refdata(seeds_root=seeds_root, storage_uri=refdata_dir)
+    massive_dir = tmp_path / "massive"
+
+    for day_iso, tickers in (
+        ("2016-01-06", ["SPY", "AAP"]),
+        ("2016-01-07", ["SPY", "AAp"]),
+    ):
+        d = dt.date.fromisoformat(day_iso)
+        dest = (
+            massive_dir
+            / "silver"
+            / "us_stocks_sip"
+            / "day_aggs_v1"
+            / f"year={d:%Y}"
+            / f"month={d:%m}"
+            / f"date={d:%Y-%m-%d}"
+            / "data.parquet"
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE TABLE t (ticker VARCHAR)")
+            con.executemany("INSERT INTO t VALUES (?)", [(t,) for t in tickers])
+            con.execute(f"COPY t TO '{dest}' (FORMAT PARQUET)")
+        finally:
+            con.close()
+
+    report = validate_universe(
+        "CASETEST",
+        storage_uri=refdata_dir,
+        massive_uri=massive_dir,
+        check_intraday=False,
+    )
+    assert report.ok is False
+    assert len(report.errors) == 1
+    assert report.errors[0].symbol == "AAP"
+    assert report.errors[0].kind == "trailing_gap"
+    assert report.errors[0].gap_start == "2016-01-07"

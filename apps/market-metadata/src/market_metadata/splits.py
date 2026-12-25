@@ -58,6 +58,7 @@ DEFAULT_SMALL_RATIO_HI = 1.05
 DEFAULT_UNEXPLAINED_DROP = 0.60
 DEFAULT_UNEXPLAINED_JUMP = 1.80
 DEFAULT_WARMUP_CALENDAR_DAYS = 120
+MAX_OVERNIGHT_GAP_CALENDAR_DAYS = 10
 
 _DATE_IN_PATH_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})/")
 
@@ -513,11 +514,11 @@ def validate_splits_against_day_aggs(
             rows = con.execute(
                 """
                 SELECT CAST(d.date AS DATE) AS trading_date,
-                       upper(d.ticker) AS ticker,
+                       d.ticker AS ticker,
                        d.open,
                        d.close
                 FROM read_parquet(?, hive_partitioning=true) AS d
-                SEMI JOIN scope_syms AS s ON upper(d.ticker) = s.ticker
+                SEMI JOIN scope_syms AS s ON d.ticker = s.ticker
                 WHERE d.open > 0 AND d.close > 0
                 ORDER BY trading_date, ticker
                 """,
@@ -537,10 +538,20 @@ def validate_splits_against_day_aggs(
     for ticker, series in bars_by_ticker.items():
         series.sort(key=lambda x: x[0])
         for i, (day, open_px, _close_px) in enumerate(series):
-            prev_day = series[i - 1][0] if i > 0 else None
-            next_day = series[i + 1][0] if i + 1 < len(series) else None
+            raw_prev = series[i - 1][0] if i > 0 else None
+            raw_next = series[i + 1][0] if i + 1 < len(series) else None
+            prev_day = (
+                raw_prev
+                if raw_prev is not None and (day - raw_prev).days <= MAX_OVERNIGHT_GAP_CALENDAR_DAYS
+                else None
+            )
+            next_day = (
+                raw_next
+                if raw_next is not None and (raw_next - day).days <= MAX_OVERNIGHT_GAP_CALENDAR_DAYS
+                else None
+            )
             date_neighbors[(ticker, day)] = (prev_day, next_day)
-            if i > 0:
+            if prev_day is not None:
                 prev_close = series[i - 1][2]
                 if prev_close > 0:
                     jump_ratio_map[(ticker, day)] = open_px / prev_close

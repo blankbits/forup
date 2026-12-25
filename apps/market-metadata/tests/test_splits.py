@@ -313,3 +313,53 @@ def test_sync_splits_offline_bronze_tickers_fallback_and_missing_error(tmp_path:
     assert not unresolved
     assert records[0].composite_figi == "BBG000MYCO01"
     assert records[0].figi_resolution_source == "massive_bronze_tickers"
+
+
+def test_validate_splits_ignores_preferred_case_and_stale_prev_close(tmp_path: Path) -> None:
+    refdata_dir = tmp_path / "refdata"
+    massive_dir = tmp_path / "massive"
+    build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
+
+    bronze_path = massive_dir / SPLITS_BRONZE_REL_PATH
+    bronze_path.parent.mkdir(parents=True, exist_ok=True)
+    bronze_path.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "id": "dd-reused-2019",
+                        "ticker": "DD",
+                        "execution_date": "2019-06-03",
+                        "split_from": 3,
+                        "split_to": 1,
+                        "adjustment_type": "reverse_split",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # AAP common stock sits smoothly ~148; lowercase AAp preferred share sits ~82.
+    _write_day_agg(massive_dir, dt.date(2016, 1, 6), [("AAP", 149.0, 147.2)])
+    _write_day_agg(
+        massive_dir,
+        dt.date(2016, 1, 7),
+        [("AAP", 144.8, 148.8), ("AAp", 83.5, 82.3)],
+    )
+    _write_day_agg(massive_dir, dt.date(2016, 1, 8), [("AAP", 149.0, 145.6)])
+
+    # Stale DD bar from 2017 must NOT be used as prev_close for 2019-06-03 DD.
+    _write_day_agg(massive_dir, dt.date(2017, 8, 31), [("DD", 83.0, 83.93)])
+    _write_day_agg(massive_dir, dt.date(2019, 6, 3), [("DD", 65.67, 76.1)])
+
+    res = sync_splits(
+        storage_uri=refdata_dir,
+        massive_uri=massive_dir,
+        use_cached_bronze=True,
+        validate_bars=True,
+    )
+    assert res.validation is not None
+    assert res.validation.mismatch_count == 0
+    assert res.validation.unverified_no_bars_count == 1
+    assert not any(j.ticker == "AAP" for j in res.validation.unexplained_jumps)
