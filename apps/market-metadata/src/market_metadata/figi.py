@@ -1,9 +1,10 @@
-"""FIGI resolution helpers backed by OpenFIGI (default) or Massive Reference API.
+"""FIGI resolution helpers backed by OpenFIGI or offline Massive Bronze tickers.
 
 Resolution runs strictly offline from `market-metadata build`: `resolve_universe_figis`
 populates missing `instrument_id`, `share_class_figi`, and `cik` columns directly inside
 `seeds/<universe>/memberships.csv` so builds remain fast, reproducible, and free of
-runtime API calls.
+runtime API calls. All Massive API access is centralized in `apps/massive-ingest`;
+`--source massive` consumes `<massive_uri>/bronze/reference/tickers.json` offline.
 """
 
 from __future__ import annotations
@@ -15,15 +16,22 @@ import os
 import re
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
+from collections import defaultdict
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Any
 
 from market_metadata.build import MEMBERSHIPS_CSV_COLUMNS, load_universe_seed
+from market_metadata.storage import (
+    StorageBackend,
+    create_storage_backend,
+    default_massive_storage_uri,
+)
 
 OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
+TICKERS_BRONZE_REL_PATH = "bronze/reference/tickers.json"
 ALLOWED_SECURITY_TYPES = {"Common Stock", "REIT", "Depositary Receipt"}
 PREFERRED_SECURITY_TYPES = {"Common Stock", "REIT"}
 
@@ -285,65 +293,123 @@ def resolve_openfigi_batch(
             raise RuntimeError(f"OpenFIGI HTTP {exc.code}: {body}") from exc
 
 
-def resolve_massive_ticker(
-    symbol: str,
-    as_of_date: dt.date,
-    api_key: str,
-    base_url: str = "https://api.massive.com",
-    timeout: float = 20.0,
-    max_retries: int = 5,
-) -> dict | None:
-    """Lookup a ticker on Massive `/v3/reference/tickers` at `as_of_date`."""
-    headers = {"Authorization": f"Bearer {api_key}"}
-    for active_flag in ("true", "false"):
-        params = urllib.parse.urlencode(
-            {
-                "ticker": symbol,
-                "date": as_of_date.isoformat(),
-                "market": "stocks",
-                "active": active_flag,
-                "limit": 10,
-            }
+def load_bronze_tickers_index(
+    massive_storage: StorageBackend,
+) -> dict[str, list[dict[str, Any]]]:
+    """Load `<massive_uri>/bronze/reference/tickers.json` indexed by uppercase ticker."""
+    raw = massive_storage.read_text(TICKERS_BRONZE_REL_PATH)
+    if raw is None:
+        target = massive_storage.uri_for(TICKERS_BRONZE_REL_PATH)
+        raise FileNotFoundError(
+            f"Bronze tickers reference not found at {target}. "
+            "Run `massive-ingest sync-reference --datasets reference/tickers_v3` first."
         )
-        url = f"{base_url.rstrip('/')}/v3/reference/tickers?{params}"
-        attempt = 0
-        while True:
-            req = urllib.request.Request(url, headers=headers, method="GET")
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code == 429 and attempt < max_retries:
-                    retry_after = exc.headers.get("Retry-After")
-                    if retry_after:
-                        try:
-                            sleep_s = float(retry_after)
-                        except ValueError:
-                            sleep_s = min(60.0, 4.0 * (2**attempt))
-                    else:
-                        sleep_s = min(60.0, 4.0 * (2**attempt))
-                    attempt += 1
-                    time.sleep(max(1.0, sleep_s))
-                    continue
-                body = exc.read().decode("utf-8", errors="replace")[:300]
-                raise RuntimeError(f"Massive HTTP {exc.code}: {body}") from exc
+    payload = json.loads(raw)
+    results = payload.get("results") if isinstance(payload, dict) else payload
+    if not isinstance(results, list):
+        raise ValueError(f"Unexpected Bronze tickers payload at {TICKERS_BRONZE_REL_PATH}")
 
-        results = payload.get("results") or []
-        exact = [r for r in results if str(r.get("ticker", "")).upper() == symbol.upper()]
-        if exact:
-            match = exact[0]
-            comp_figi = str(match.get("composite_figi") or "")
-            cik = str(match.get("cik") or "")
-            if comp_figi or cik:
-                return {
-                    "composite_figi": comp_figi,
-                    "share_class_figi": str(match.get("share_class_figi") or ""),
-                    "cik": cik,
-                    "matched_name": str(match.get("name") or ""),
-                    "source": "massive" if comp_figi else "massive_cik_only",
-                }
-    return None
+    index: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        ticker = str(item.get("ticker") or "").strip().upper()
+        if not ticker:
+            continue
+        index[ticker].append(item)
+    return dict(index)
+
+
+def match_bronze_ticker(
+    symbol: str,
+    as_of_date: dt.date | str,
+    company_name: str,
+    tickers_by_symbol: dict[str, list[dict[str, Any]]],
+) -> dict[str, str] | None:
+    """Resolve `(symbol, as_of_date, company_name)` offline from Bronze tickers."""
+    as_of_iso = as_of_date.isoformat() if isinstance(as_of_date, dt.date) else str(as_of_date)[:10]
+    sym_upper = symbol.strip().upper()
+    candidates: list[dict[str, Any]] = []
+    variants = dict.fromkeys(
+        (sym_upper, sym_upper.replace(".", "-"), sym_upper.replace("-", "."))
+    )
+    for variant in variants:
+        candidates.extend(tickers_by_symbol.get(variant, ()))
+    if not candidates:
+        return None
+    seed_class = extract_share_class(company_name) if company_name.strip() else None
+    if seed_class:
+        candidates = [
+            rec
+            for rec in candidates
+            if not (
+                (cand_class := extract_share_class(str(rec.get("name") or "")))
+                and cand_class != seed_class
+            )
+        ]
+        if not candidates:
+            return None
+
+    def _rank(rec: dict[str, Any]) -> tuple[int, float, int, int, str]:
+        delisted_raw = str(rec.get("delisted_utc") or "").strip()
+        delisted_date = delisted_raw[:10] if len(delisted_raw) >= 10 else ""
+        list_raw = str(rec.get("list_date") or "").strip()
+        list_date = list_raw[:10] if len(list_raw) >= 10 else ""
+        is_active = bool(rec.get("active", False))
+
+        # Strong date-window check: prefer records alive on `as_of_iso`.
+        date_ok = 1
+        if delisted_date and delisted_date < as_of_iso:
+            date_ok = 0
+        if list_date and list_date > as_of_iso:
+            date_ok = 0
+
+        name_score = (
+            score_name_match(company_name, str(rec.get("name") or ""))
+            if company_name.strip()
+            else 0.0
+        )
+        has_figi = 1 if str(rec.get("composite_figi") or "").strip() else 0
+        active_score = 1 if is_active else 0
+        # Prefer tightest delisted_date >= as_of_iso (or active if no delisted_date).
+        recency = delisted_date or "9999-12-31"
+        return (date_ok, round(name_score, 4), has_figi, active_score, recency)
+
+    ranked = sorted(candidates, key=_rank, reverse=True)
+    # Refuse to guess between distinct historical entities sharing a ticker symbol.
+    best = ranked[0]
+    best_figi = str(best.get("composite_figi") or "").strip()
+    best_cik = str(best.get("cik") or "").strip()
+    if not (best_figi or best_cik):
+        return None
+    if len(ranked) > 1:
+        top_rank = _rank(ranked[0])
+        second_rank = _rank(ranked[1])
+        if not company_name.strip():
+            alive_ids = {
+                (str(r.get("composite_figi") or "").strip(), str(r.get("cik") or "").strip())
+                for r in ranked
+                if _rank(r)[0] == top_rank[0]
+                and (str(r.get("composite_figi") or "").strip() or str(r.get("cik") or "").strip())
+            }
+            if len(alive_ids) > 1:
+                return None
+        else:
+            distinct_ids = {
+                (str(r.get("composite_figi") or "").strip(), str(r.get("cik") or "").strip())
+                for r in ranked
+            }
+            if len(distinct_ids) > 1 and top_rank[0] == second_rank[0]:
+                if top_rank[1] < 0.45 or (top_rank[1] - second_rank[1]) < 0.12:
+                    return None
+
+    return {
+        "composite_figi": best_figi,
+        "share_class_figi": str(best.get("share_class_figi") or "").strip(),
+        "cik": best_cik,
+        "matched_name": str(best.get("name") or ""),
+        "source": "massive" if best_figi else "massive_cik_only",
+    }
 
 
 def _midpoint_date(valid_from: dt.date, valid_to: dt.date | None, fallback_end: dt.date) -> dt.date:
@@ -379,6 +445,7 @@ def resolve_universe_figis(
     limit: int | None = None,
     sleep_seconds: float | None = None,
     api_key: str | None = None,
+    massive_uri: str | Path | None = None,
 ) -> ResolutionSummary:
     """Resolve missing FIGI/CIK fields directly in `seed_dir/memberships.csv`."""
     if source not in {"openfigi", "massive"}:
@@ -446,23 +513,22 @@ def resolve_universe_figis(
             if batch_start + batch_size < len(pending) and delay > 0:
                 time.sleep(delay)
     else:
-        resolved_key = api_key if api_key is not None else os.environ.get("MASSIVE_API_KEY")
-        if not resolved_key:
-            raise RuntimeError("MASSIVE_API_KEY must be set when using --source massive")
-        delay = sleep_seconds if sleep_seconds is not None else 0.1
+        resolved_massive = (
+            str(massive_uri) if massive_uri is not None else default_massive_storage_uri()
+        )
+        massive_storage = create_storage_backend(resolved_massive)
+        tickers_index = load_bronze_tickers_index(massive_storage)
         for iv in pending:
             key = (iv.symbol, iv.valid_from.isoformat())
             mid = _midpoint_date(iv.valid_from, iv.valid_to, cov_end)
-            match = resolve_massive_ticker(iv.symbol, mid, api_key=resolved_key)
+            match = match_bronze_ticker(iv.symbol, mid, iv.name, tickers_index)
             if match is not None:
                 if match["composite_figi"]:
                     rows_by_key[key]["instrument_id"] = match["composite_figi"]
                     rows_by_key[key]["share_class_figi"] = match["share_class_figi"]
                 if match["cik"]:
                     rows_by_key[key]["cik"] = match["cik"]
-            _write_memberships_csv(csv_path, list(rows_by_key.values()))
-            if delay > 0:
-                time.sleep(delay)
+        _write_memberships_csv(csv_path, list(rows_by_key.values()))
 
     resolved_count = sum(1 for r in rows_by_key.values() if r["instrument_id"])
     unresolved_sample = [

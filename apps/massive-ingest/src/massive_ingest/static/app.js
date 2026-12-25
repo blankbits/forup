@@ -591,7 +591,8 @@ function renderRunsTable() {
 function renderStorageTreeNode(node, depth = 0) {
   const hasChildren = (node.children || []).length > 0;
   const isExpanded = state.expandedFolders.has(node.path) || depth < 2;
-  const isActive = state.ingestedPrefix === node.path || (node.path === 'silver/' && !state.ingestedPrefix);
+  const isRootDefault = node.path === '' || (node.path === 'silver/' && depth === 0);
+  const isActive = state.ingestedPrefix === node.path || (isRootDefault && !state.ingestedPrefix);
   const padLeft = 6 + depth * 12;
   const chevron = hasChildren ? (isExpanded ? '▾' : '▸') : '·';
   let html = `
@@ -612,13 +613,22 @@ function renderStorageTreeNode(node, depth = 0) {
 }
 
 function renderBreadcrumb() {
-  const prefix = state.ingestedPrefix || 'silver/';
-  const parts = prefix.replace(/\/$/, '').split('/').filter(Boolean);
+  const rootName = state.ingested?.tree?.name || 'silver';
+  const prefix = state.ingestedPrefix || '';
+  if (!prefix && rootName === 'massive') {
+    els.ingestedBreadcrumb.innerHTML = '<button type="button" class="crumb-btn" data-crumb-path="">massive</button>';
+    return;
+  }
+  const effective = prefix || `${rootName}/`;
+  const parts = effective.replace(/\/$/, '').split('/').filter(Boolean);
   const crumbs = [];
+  if (rootName === 'massive') {
+    crumbs.push('<button type="button" class="crumb-btn" data-crumb-path="">massive</button>');
+  }
   let acc = '';
   parts.forEach((part, idx) => {
     acc += `${part}/`;
-    if (idx > 0) crumbs.push('<span class="crumb-sep">/</span>');
+    if (idx > 0 || rootName === 'massive') crumbs.push('<span class="crumb-sep">/</span>');
     crumbs.push(`<button type="button" class="crumb-btn" data-crumb-path="${esc(acc)}">${esc(part)}</button>`);
   });
   els.ingestedBreadcrumb.innerHTML = crumbs.join('');
@@ -676,7 +686,7 @@ function renderIngestedTable() {
 
   if (files.length === 0) {
     els.ingestedTbody.innerHTML = '';
-    els.ingestedEmpty.textContent = 'No ingested Parquet files match this path.';
+    els.ingestedEmpty.textContent = 'No ingested files match this path.';
     els.ingestedEmpty.classList.remove('hidden');
   } else {
     els.ingestedEmpty.classList.add('hidden');
@@ -692,7 +702,8 @@ function renderIngestedTable() {
         const tickersLabel = f.distinct_tickers !== null && f.distinct_tickers !== undefined
           ? fmtInt(f.distinct_tickers)
           : '—';
-        const ratio = f.source_size_bytes > 0 && f.silver_size_bytes > 0
+        const isRef = String(f.dataset || '').startsWith('reference/');
+        const ratio = !isRef && f.source_size_bytes > 0 && f.silver_size_bytes > 0
           ? `${(f.source_size_bytes / f.silver_size_bytes).toFixed(1)}× smaller`
           : '';
         return `
@@ -714,13 +725,13 @@ function renderIngestedTable() {
   }
 
   els.ingestedFooterStatus.textContent =
-    `${data.total_files} file(s) · ${fmtInt(data.total_rows)} rows · ${fmtBytes(data.total_silver_bytes)} Silver Parquet`;
+    `${data.total_files} file(s) · ${fmtInt(data.total_rows)} rows/records · ${fmtBytes(data.total_silver_bytes)}`;
 }
 
 async function refreshIngested(force = false) {
   const params = new URLSearchParams();
   if (force) params.set('refresh', '1');
-  if (state.ingestedPrefix && state.ingestedPrefix !== 'silver/') {
+  if (state.ingestedPrefix) {
     params.set('prefix', state.ingestedPrefix);
   }
   try {
@@ -738,11 +749,14 @@ function openFileInspector(dataset, tradingDate) {
   );
   if (!f) return;
 
+  const isRef = String(dataset || '').startsWith('reference/');
   els.fileModalTitle.textContent = `${shortDataset(dataset)} · ${tradingDate}`;
-  els.fileModalBadge.textContent = f.full_market === false ? 'LEGACY FILTERED' : 'FULL US MARKET';
-  const ratio = f.source_size_bytes > 0 && f.silver_size_bytes > 0
+  els.fileModalBadge.textContent = isRef
+    ? 'BRONZE REFERENCE'
+    : (f.full_market === false ? 'LEGACY FILTERED' : 'FULL US MARKET');
+  const ratio = !isRef && f.source_size_bytes > 0 && f.silver_size_bytes > 0
     ? `${(f.source_size_bytes / f.silver_size_bytes).toFixed(2)}× smaller`
-    : '—';
+    : (isRef ? 'Raw JSON' : '—');
   const legacyNote = f.full_market === false
     ? '<div class="alert-banner inline-alert">This file was ingested under an older filtered configuration. Re-running this date upgrades it to the full US equities market automatically.</div>'
     : '';
@@ -757,21 +771,21 @@ function openFileInspector(dataset, tradingDate) {
         <span class="stat-value">${f.distinct_tickers !== null && f.distinct_tickers !== undefined ? fmtInt(f.distinct_tickers) : '—'}</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">Rows</span>
+        <span class="stat-label">${isRef ? 'Records' : 'Rows'}</span>
         <span class="stat-value">${fmtInt(f.row_count)}</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">Silver / Source</span>
-        <span class="stat-value" style="font-size:12px">${fmtBytes(f.silver_size_bytes)} / ${fmtBytes(f.source_size_bytes)}</span>
+        <span class="stat-label">${isRef ? 'Bronze Size' : 'Silver / Source'}</span>
+        <span class="stat-value" style="font-size:12px">${isRef ? fmtBytes(f.silver_size_bytes) : `${fmtBytes(f.silver_size_bytes)} / ${fmtBytes(f.source_size_bytes)}`}</span>
       </div>
     </div>
     <div class="detail-grid">
       <div class="stat-card">
         <span class="stat-label">Coverage</span>
-        <span class="stat-value" style="font-size:12px">${f.full_market === false ? 'Legacy Filtered' : 'Full US Market'}</span>
+        <span class="stat-value" style="font-size:12px">${isRef ? 'Massive REST' : (f.full_market === false ? 'Legacy Filtered' : 'Full US Market')}</span>
       </div>
       <div class="stat-card">
-        <span class="stat-label">Compression</span>
+        <span class="stat-label">${isRef ? 'Format' : 'Compression'}</span>
         <span class="stat-value" style="font-size:12px">${esc(ratio)}</span>
       </div>
       <div class="stat-card">
@@ -785,8 +799,8 @@ function openFileInspector(dataset, tradingDate) {
     </div>
     ${legacyNote}
     <div class="cli-preview-box">
-      <div class="cli-preview-head"><span>GCS URI &amp; ETAG</span></div>
-      <code class="cli-preview-code">${esc(f.silver_uri)}\nETag: ${esc(f.source_etag || '—')}</code>
+      <div class="cli-preview-head"><span>${isRef ? 'GCS URI &amp; SHA-256' : 'GCS URI &amp; ETAG'}</span></div>
+      <code class="cli-preview-code">${esc(f.silver_uri)}\n${isRef ? 'SHA-256' : 'ETag'}: ${esc(f.source_etag || '—')}</code>
     </div>
   `;
   els.fileModal.classList.remove('hidden');
@@ -969,9 +983,13 @@ async function fetchEstimate() {
         `${data.skip_percent.toFixed(1)}% skipped — ${skipped} / ${total} already ingested · ${data.to_ingest_files} to run${legacyNote}`;
     }
 
-    els.estimateSource.textContent = data.calendar_source === 'massive_s3'
-      ? `Massive S3 exact · ${data.date_count}d`
-      : `NYSE calendar est. · ${data.date_count}d`;
+    if (data.calendar_source === 'reference_snapshot') {
+      els.estimateSource.textContent = 'Massive REST snapshot';
+    } else if (data.calendar_source === 'massive_s3') {
+      els.estimateSource.textContent = `Massive S3 exact · ${data.date_count}d`;
+    } else {
+      els.estimateSource.textContent = `NYSE calendar est. · ${data.date_count}d`;
+    }
 
     els.estimateBreakdown.innerHTML = (data.by_dataset || [])
       .map((ds) => {

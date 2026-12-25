@@ -271,3 +271,45 @@ def test_validate_splits_catches_off_by_one_date_mismatch(tmp_path: Path) -> Non
     assert res.validation.mismatch_count == 1
     assert res.validation.mismatches[0].kind == "off_by_one_date"
     assert "2024-06-10" in res.validation.mismatches[0].detail
+
+
+def test_sync_splits_offline_bronze_tickers_fallback_and_missing_error(tmp_path: Path) -> None:
+    refdata_dir = tmp_path / "refdata"
+    massive_dir = tmp_path / "massive"
+    build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
+
+    with pytest.raises(FileNotFoundError, match="massive-ingest sync-reference"):
+        sync_splits(storage_uri=refdata_dir, massive_uri=massive_dir, validate_bars=False)
+
+    # Verify offline bronze_tickers_index resolves an in-scope symbol lacking membership FIGI.
+    memberships = [
+        ("SP500", "MYCO", dt.date(2024, 1, 1), None, None, None),
+    ]
+    raw = [
+        {
+            "id": "myco-split",
+            "ticker": "MYCO",
+            "execution_date": "2024-06-10",
+            "split_from": 1,
+            "split_to": 2,
+        }
+    ]
+    tickers_index = {
+        "MYCO": [
+            {
+                "ticker": "MYCO",
+                "name": "MyCo Inc.",
+                "composite_figi": "BBG000MYCO01",
+                "cik": "0000123456",
+                "active": True,
+            }
+        ]
+    }
+    records, unresolved = normalize_and_resolve_splits(
+        raw,
+        memberships,
+        bronze_tickers_index=tickers_index,
+    )
+    assert not unresolved
+    assert records[0].composite_figi == "BBG000MYCO01"
+    assert records[0].figi_resolution_source == "massive_bronze_tickers"

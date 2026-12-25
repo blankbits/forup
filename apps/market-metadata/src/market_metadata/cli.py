@@ -173,6 +173,7 @@ def _cmd_resolve_figi(args: argparse.Namespace) -> int:
         source=args.source,
         resume=not args.no_resume,
         limit=args.limit,
+        massive_uri=args.massive_uri,
     )
     pct = (100.0 * summary.resolved / summary.total_intervals) if summary.total_intervals else 0.0
     print(
@@ -194,10 +195,12 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         report = validate_universe(
             args.universe,
             storage_uri=args.storage_uri,
-            max_workers=args.max_workers,
-            cache_file=Path(args.cache_file) if args.cache_file else None,
+            massive_uri=args.massive_uri,
+            start_date=args.start,
+            end_date=args.end,
+            check_intraday=not args.no_intraday,
         )
-    except (KeyError, FileNotFoundError, RuntimeError) as exc:
+    except (KeyError, FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -268,9 +271,8 @@ def _cmd_sync_splits(args: argparse.Namespace) -> int:
             storage_uri=args.storage_uri,
             massive_uri=args.massive_uri,
             universe_id=args.universe,
-            use_cached_bronze=args.from_bronze,
+            use_cached_bronze=True,
             validate_bars=not args.skip_validate,
-            resolve_remote_figi=args.resolve_remote_figi,
             start_date=args.start,
             end_date=args.end,
         )
@@ -385,23 +387,39 @@ def build_parser() -> argparse.ArgumentParser:
         "--source", choices=["openfigi", "massive"], default="openfigi", help="FIGI data source."
     )
     p_figi.add_argument(
+        "--massive-uri",
+        default=None,
+        help="Local path or gs:// URI for Massive root (used with --source massive offline).",
+    )
+    p_figi.add_argument(
         "--no-resume", action="store_true", help="Re-query all intervals from scratch."
     )
     p_figi.add_argument("--limit", type=int, default=None, help="Max intervals to query.")
     p_figi.set_defaults(func=_cmd_resolve_figi)
 
     p_val = sub.add_parser(
-        "validate", help="Validate universe intervals against Massive daily bars."
+        "validate",
+        help="Validate universe intervals offline against Silver day_aggs_v1 Parquet.",
     )
     p_val.add_argument("universe", help="Universe ID (e.g. SP500).")
     p_val.add_argument(
         "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
     )
     p_val.add_argument(
-        "--max-workers", type=int, default=10, help="Concurrent Massive API workers."
+        "--massive-uri",
+        default=None,
+        help="Local path or gs:// URI for Massive root (silver/us_stocks_sip/day_aggs_v1).",
     )
     p_val.add_argument(
-        "--cache-file", default=None, help="Optional JSON cache path for trading dates."
+        "--start", type=_parse_date, default=None, help="Optional validation start date."
+    )
+    p_val.add_argument(
+        "--end", type=_parse_date, default=None, help="Optional validation end date."
+    )
+    p_val.add_argument(
+        "--no-intraday",
+        action="store_true",
+        help="Skip minute_aggs_v1 checks for short interior halts.",
     )
     p_val.add_argument(
         "--format", choices=["text", "json"], default="text", help="Output format."
@@ -411,8 +429,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync_splits = sub.add_parser(
         "sync-splits",
         help=(
-            "Cache Massive splits Bronze JSON, resolve FIGIs, validate, "
-            "and publish Silver Parquet."
+            "Compile Silver splits.parquet offline from massive/bronze/reference/splits.json "
+            "and validate against day_aggs_v1."
         ),
     )
     p_sync_splits.add_argument(
@@ -429,15 +447,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync_splits.add_argument(
         "--from-bronze",
         action="store_true",
-        help="Rebuild Silver Parquet from cached massive/bronze/reference/splits.json offline.",
+        help="Deprecated no-op: sync-splits always compiles offline from Bronze splits.json.",
     )
     p_sync_splits.add_argument(
         "--skip-validate", action="store_true", help="Skip daily-bar jump validation."
-    )
-    p_sync_splits.add_argument(
-        "--resolve-remote-figi",
-        action="store_true",
-        help="Query Massive /v3/reference/tickers for unresolved in-scope splits.",
     )
     p_sync_splits.add_argument(
         "--start", type=_parse_date, default=None, help="Bar check start date."

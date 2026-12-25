@@ -5,15 +5,22 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from market_metadata.figi import (
+    TICKERS_BRONZE_REL_PATH,
     extract_share_class,
-    resolve_massive_ticker,
+    load_bronze_tickers_index,
+    match_bronze_ticker,
     resolve_openfigi_batch,
+    resolve_universe_figis,
     select_best_openfigi_candidate,
     to_openfigi_ticker,
 )
+from market_metadata.storage import LocalStorage
 
 
 class _FakeHTTPResponse:
@@ -168,48 +175,101 @@ def test_resolve_openfigi_batch_parses_mock_response() -> None:
     assert out == fake_payload
 
 
-def test_resolve_massive_ticker_parses_mock_response() -> None:
-    fake_payload = {
-        "results": [
+def test_match_bronze_ticker_disambiguates_reused_symbol_and_cik_only() -> None:
+    index = {
+        "UA": [
             {
-                "ticker": "FB",
-                "name": "Meta Platforms, Inc.",
-                "composite_figi": "BBG000MM2P62",
-                "share_class_figi": "BBG001SQC7X5",
-                "cik": "0001326801",
-            }
-        ]
-    }
-    captured_headers: dict[str, str] = {}
-
-    def _fake_urlopen(req: object, timeout: float = 20.0) -> _FakeHTTPResponse:
-        del timeout
-        captured_headers.update(dict(req.header_items()))  # type: ignore[attr-defined]
-        assert "apiKey" not in req.full_url  # type: ignore[attr-defined]
-        return _FakeHTTPResponse(fake_payload)
-
-    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
-        out = resolve_massive_ticker("FB", dt.date(2020, 6, 1), api_key="test-key")
-    assert captured_headers.get("Authorization") == "Bearer test-key"
-    assert out is not None
-    assert out["composite_figi"] == "BBG000MM2P62"
-    assert out["cik"] == "0001326801"
-    assert out["source"] == "massive"
-
-
-def test_resolve_massive_ticker_preserves_cik_only_match() -> None:
-    fake_payload = {
-        "results": [
+                "ticker": "UA",
+                "name": "Under Armour Class A (Legacy)",
+                "composite_figi": "BBG000BXM6V2",
+                "share_class_figi": "BBG001S7P0B9",
+                "cik": "0001336917",
+                "active": False,
+                "delisted_utc": "2016-12-07T00:00:00Z",
+            },
+            {
+                "ticker": "UA",
+                "name": "Under Armour Class C",
+                "composite_figi": "BBG009DTD8H2",
+                "share_class_figi": "BBG009DTD8J0",
+                "cik": "0001336917",
+                "active": True,
+            },
+        ],
+        "DOW": [
             {
                 "ticker": "DOW",
                 "name": "DOW CHEMICAL CO COM",
                 "cik": "0000029915",
+                "active": False,
+                "delisted_utc": "2017-09-01T00:00:00Z",
             }
-        ]
+        ],
     }
-    with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(fake_payload)):
-        out = resolve_massive_ticker("DOW", dt.date(2016, 6, 1), api_key="test-key")
-    assert out is not None
-    assert out["composite_figi"] == ""
-    assert out["cik"] == "0000029915"
-    assert out["source"] == "massive_cik_only"
+
+    old_ua = match_bronze_ticker("UA", dt.date(2016, 4, 8), "Under Armour Class A", index)
+    assert old_ua is not None
+    assert old_ua["composite_figi"] == "BBG000BXM6V2"
+    assert old_ua["source"] == "massive"
+
+    new_ua = match_bronze_ticker("UA", dt.date(2020, 4, 8), "Under Armour Class C", index)
+    assert new_ua is not None
+    assert new_ua["composite_figi"] == "BBG009DTD8H2"
+
+    dow = match_bronze_ticker("DOW", dt.date(2016, 6, 1), "Dow Chemical", index)
+    assert dow is not None
+    assert dow["composite_figi"] == ""
+    assert dow["cik"] == "0000029915"
+    assert dow["source"] == "massive_cik_only"
+
+
+def test_resolve_universe_figis_massive_reads_offline_bronze(tmp_path: Path) -> None:
+    massive_dir = tmp_path / "massive"
+    storage = LocalStorage(massive_dir)
+    with pytest.raises(FileNotFoundError, match="massive-ingest sync-reference"):
+        load_bronze_tickers_index(storage)
+
+    storage.write_text(
+        TICKERS_BRONZE_REL_PATH,
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "ticker": "FB",
+                        "name": "Meta Platforms, Inc.",
+                        "composite_figi": "BBG000MM2P62",
+                        "share_class_figi": "BBG001SQC7X5",
+                        "cik": "0001326801",
+                        "active": False,
+                        "delisted_utc": "2022-06-09T00:00:00Z",
+                    }
+                ]
+            }
+        ),
+    )
+
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    (seed_dir / "coverage.json").write_text(
+        json.dumps(
+            {
+                "universe_id": "TEST",
+                "coverage_start": "2020-01-01",
+                "coverage_end": "2022-12-31",
+                "count_bounds": [0, 5],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (seed_dir / "memberships.csv").write_text(
+        "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+        "FB,2020-01-01,2022-06-09,,,,Meta Platforms Inc.\n",
+        encoding="utf-8",
+    )
+
+    summary = resolve_universe_figis(seed_dir, source="massive", massive_uri=massive_dir)
+    assert summary.resolved == 1
+    assert summary.unresolved == 0
+    csv_text = (seed_dir / "memberships.csv").read_text(encoding="utf-8")
+    assert "BBG000MM2P62" in csv_text
+    assert "0001326801" in csv_text

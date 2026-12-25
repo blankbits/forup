@@ -1,8 +1,9 @@
-"""Fast Massive daily-bar validator for compiled point-in-time universe intervals.
+"""Offline Silver-Parquet validator for compiled point-in-time universe intervals.
 
-Uses Massive's `/v2/aggs/ticker/{symbol}/range/1/day/{start}/{end}` endpoint across a
-thread pool to compare every `[valid_from, valid_to)` interval against the `SPY`
-NYSE trading calendar.
+Queries `<massive_uri>/silver/us_stocks_sip/day_aggs_v1` (and `minute_aggs_v1` for
+short-halt intraday checks) via DuckDB to compare every `[valid_from, valid_to)`
+interval against the `SPY` NYSE trading calendar. All Massive API access lives
+exclusively in `apps/massive-ingest`.
 
 Classification rules:
 - Hard errors (`is_error=True`):
@@ -14,8 +15,8 @@ Classification rules:
     trailing trading day fails validation)
 - Expected market exceptions (`is_error=False`):
   - `short_halt`: interior gap <= `max_halt_days` trading days (e.g., 1-day FDA halts;
-    when running live with `MASSIVE_API_KEY`, minute bars are checked to confirm Massive
-    data availability on the halt date)
+    when `check_intraday=True` and `minute_aggs_v1` is present for the halt date,
+    minute bars are checked to confirm availability)
   - `delist_lag`: closed interval trailing gap <= `max_delist_lag_days` trading days
     (when a caller explicitly overrides `max_delist_lag_days > 0`)
 """
@@ -23,21 +24,30 @@ Classification rules:
 from __future__ import annotations
 
 import datetime as dt
-import json
-import os
-import time
-import urllib.error
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import re
+import tempfile
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
 
+import duckdb
+
 from market_metadata.client import MarketMetadata
+from market_metadata.storage import (
+    StorageBackend,
+    create_storage_backend,
+    default_massive_storage_uri,
+)
 
 DEFAULT_CALENDAR_SYMBOL = "SPY"
 DEFAULT_MAX_HALT_DAYS = 2
 DEFAULT_MAX_DELIST_LAG_DAYS = 0
+
+DAY_AGGS_REL_PREFIX = "silver/us_stocks_sip/day_aggs_v1"
+MINUTE_AGGS_REL_PREFIX = "silver/us_stocks_sip/minute_aggs_v1"
+_DATE_IN_PATH_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})/")
 
 
 @dataclass(frozen=True)
@@ -227,97 +237,155 @@ def classify_interval_gaps(
     return findings
 
 
-def fetch_massive_trading_dates(
-    symbol: str,
+def _list_day_aggs_files(
+    massive_storage: StorageBackend,
+    *,
     start_date: dt.date,
     end_date: dt.date,
-    api_key: str,
-    *,
-    base_url: str = "https://api.massive.com",
-    timeout: float = 25.0,
-    max_retries: int = 5,
-) -> tuple[str, list[str], str | None]:
-    """Fetch all Massive daily-bar ISO dates for `symbol` over `[start_date, end_date]`."""
-    end_inclusive = (end_date + dt.timedelta(days=1)).isoformat()
-    url = (
-        f"{base_url.rstrip('/')}/v2/aggs/ticker/{symbol}/range/1/day/"
-        f"{start_date.isoformat()}/{end_inclusive}?adjusted=false&sort=asc&limit=50000"
+) -> list[tuple[dt.date, str]]:
+    """Discover `(trading_date, rel_path)` pairs under `silver/us_stocks_sip/day_aggs_v1`."""
+    out: list[tuple[dt.date, str]] = []
+    for rel in massive_storage.list_files(DAY_AGGS_REL_PREFIX):
+        if not rel.endswith(".parquet"):
+            continue
+        match = _DATE_IN_PATH_RE.search(rel)
+        if not match:
+            continue
+        day = dt.date.fromisoformat(match.group(1))
+        if start_date <= day <= end_date:
+            out.append((day, rel))
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def _minute_aggs_rel_path(iso_date: str) -> str:
+    day = dt.date.fromisoformat(iso_date)
+    return (
+        f"{MINUTE_AGGS_REL_PREFIX}/year={day:%Y}/month={day:%m}/"
+        f"date={day:%Y-%m-%d}/data.parquet"
     )
-    headers = {"Authorization": f"Bearer {api_key}"}
-
-    for attempt in range(max_retries + 1):
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            results = payload.get("results") or []
-            dates = [
-                dt.datetime.fromtimestamp(r["t"] / 1000, dt.UTC).date().isoformat()
-                for r in results
-            ]
-            lo, hi = start_date.isoformat(), end_date.isoformat()
-            clamped = [d for d in dates if lo <= d <= hi]
-            return symbol, clamped, None
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429 and attempt < max_retries:
-                retry_after = exc.headers.get("Retry-After")
-                if retry_after:
-                    try:
-                        sleep_s = float(retry_after)
-                    except ValueError:
-                        sleep_s = min(60.0, 2.0 * (attempt + 1))
-                else:
-                    sleep_s = min(60.0, 2.0 * (attempt + 1))
-                time.sleep(max(1.0, sleep_s))
-                continue
-            return symbol, [], f"HTTP {exc.code}"
-        except Exception as exc:
-            if attempt < max_retries:
-                time.sleep(1.0 * (attempt + 1))
-                continue
-            return symbol, [], f"{type(exc).__name__}: {exc}"
-    return symbol, [], "max_retries"
 
 
-def fetch_massive_minute_bar_count(
+def _count_minute_bars_in_lake(
+    massive_storage: StorageBackend,
     symbol: str,
-    trading_date: str,
-    api_key: str,
-    *,
-    base_url: str = "https://api.massive.com",
-    timeout: float = 20.0,
-) -> int:
-    """Return the number of Massive 1-minute bars available for `symbol` on `trading_date`."""
-    url = (
-        f"{base_url.rstrip('/')}/v2/aggs/ticker/{symbol}/range/1/minute/"
-        f"{trading_date}/{trading_date}?adjusted=false&limit=1"
-    )
-    req = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {api_key}"},
-        method="GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return int(payload.get("resultsCount") or len(payload.get("results") or []))
+    iso_date: str,
+) -> int | None:
+    """Return minute bar count for `(symbol, iso_date)` from Silver Parquet, or `None`."""
+    rel = _minute_aggs_rel_path(iso_date)
+    if not massive_storage.exists(rel):
+        return None
+    is_gcs = massive_storage.root_uri.startswith("gs://")
+    with tempfile.TemporaryDirectory(prefix="mm_min_chk_") as tmpdir:
+        if is_gcs:
+            local_path = Path(tmpdir) / "data.parquet"
+            massive_storage.download_file(rel, local_path)
+            target = str(local_path)
+        else:
+            target = massive_storage.uri_for(rel)
+        con = duckdb.connect(database=":memory:")
+        try:
+            row = con.execute(
+                "SELECT COUNT(*) FROM read_parquet(?) WHERE upper(ticker) = ?",
+                [target, symbol.upper()],
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+        finally:
+            con.close()
+
+
+def _load_symbol_dates_from_lake(
+    massive_storage: StorageBackend,
+    day_files: list[tuple[dt.date, str]],
+    unique_symbols: list[str],
+) -> dict[str, set[str]]:
+    """Scan `day_aggs_v1` Silver Parquet files in DuckDB for `(ticker, date)` presence."""
+    is_gcs = massive_storage.root_uri.startswith("gs://")
+    sym_dates: dict[str, set[str]] = defaultdict(set)
+
+    with tempfile.TemporaryDirectory(prefix="mm_val_day_aggs_") as tmpdir:
+        local_paths: list[str] = []
+        if is_gcs:
+            jobs: list[tuple[str, Path]] = []
+            for day, rel in day_files:
+                dest = (
+                    Path(tmpdir)
+                    / f"year={day:%Y}"
+                    / f"month={day:%m}"
+                    / f"date={day:%Y-%m-%d}"
+                    / "data.parquet"
+                )
+                jobs.append((rel, dest))
+                local_paths.append(str(dest))
+            with ThreadPoolExecutor(max_workers=min(24, max(1, len(jobs)))) as pool:
+                futures = [
+                    pool.submit(massive_storage.download_file, rel, dest)
+                    for rel, dest in jobs
+                ]
+                for fut in futures:
+                    fut.result()
+        else:
+            local_paths = [massive_storage.uri_for(rel) for _day, rel in day_files]
+
+        con = duckdb.connect(database=":memory:")
+        try:
+            con.execute("CREATE TEMP TABLE scope_syms (ticker VARCHAR)")
+            con.executemany(
+                "INSERT INTO scope_syms VALUES (?)",
+                [(s.upper(),) for s in unique_symbols],
+            )
+            rows = con.execute(
+                """
+                SELECT DISTINCT upper(d.ticker) AS ticker,
+                       CAST(d.date AS VARCHAR) AS trading_date
+                FROM read_parquet(?, hive_partitioning=true) AS d
+                SEMI JOIN scope_syms AS s ON upper(d.ticker) = s.ticker
+                """,
+                [local_paths],
+            ).fetchall()
+        finally:
+            con.close()
+
+    for ticker, t_date in rows:
+        sym_dates[str(ticker)].add(str(t_date)[:10])
+    return sym_dates
 
 
 def validate_universe(
     universe_id: str,
     *,
     storage_uri: str | Path | None = None,
-    api_key: str | None = None,
+    massive_uri: str | Path | None = None,
+    start_date: dt.date | None = None,
+    end_date: dt.date | None = None,
     calendar_symbol: str = DEFAULT_CALENDAR_SYMBOL,
-    max_workers: int = 10,
     max_halt_days: int = DEFAULT_MAX_HALT_DAYS,
     max_delist_lag_days: int = DEFAULT_MAX_DELIST_LAG_DAYS,
-    cache_file: Path | None = None,
     check_intraday: bool = True,
 ) -> ValidationReport:
-    """Validate every compiled interval of `universe_id` against Massive daily bars."""
+    """Validate compiled intervals of `universe_id` offline against `day_aggs_v1` Parquet."""
     uid = universe_id.upper()
     meta = MarketMetadata(storage_uri)
     cov_start, cov_end = meta.universe_coverage(uid)
+    eff_start = max(cov_start, start_date) if start_date is not None else cov_start
+    eff_end = min(cov_end, end_date) if end_date is not None else cov_end
+    if eff_end < eff_start:
+        raise ValueError(
+            f"Validation window [{eff_start.isoformat()} .. {eff_end.isoformat()}] is empty."
+        )
+
+    resolved_massive = (
+        str(massive_uri) if massive_uri is not None else default_massive_storage_uri()
+    )
+    massive_storage = create_storage_backend(resolved_massive)
+    day_files = _list_day_aggs_files(massive_storage, start_date=eff_start, end_date=eff_end)
+    if not day_files:
+        missing_uri = massive_storage.uri_for(DAY_AGGS_REL_PREFIX)
+        raise FileNotFoundError(
+            f"No Silver day_aggs_v1 Parquet files found under {missing_uri} "
+            f"for [{eff_start.isoformat()} .. {eff_end.isoformat()}]. "
+            "Run `massive-ingest ingest --datasets us_stocks_sip/day_aggs_v1` first."
+        )
 
     con = meta.connect()
     try:
@@ -329,61 +397,25 @@ def validate_universe(
     finally:
         con.close()
 
-    unique_symbols = sorted({str(row[0]) for row in rows} | {calendar_symbol})
+    cal_sym = calendar_symbol.upper()
+    unique_symbols = sorted({str(row[0]).upper() for row in rows} | {cal_sym})
+    sym_dates = _load_symbol_dates_from_lake(massive_storage, day_files, unique_symbols)
 
-    sym_dates: dict[str, list[str]] = {}
-    fetch_errors: dict[str, str] = {}
-    if cache_file is not None and cache_file.is_file():
-        cached = json.loads(cache_file.read_text(encoding="utf-8"))
-        if isinstance(cached, dict):
-            sym_dates.update({str(k): list(v) for k, v in cached.items()})
-
-    resolved_key = api_key if api_key is not None else os.environ.get("MASSIVE_API_KEY")
-    missing_syms = [s for s in unique_symbols if s not in sym_dates]
-    if missing_syms:
-        if not resolved_key:
-            raise RuntimeError(
-                "MASSIVE_API_KEY must be set to fetch uncached symbols for validation"
-            )
-        workers = max(1, int(max_workers))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [
-                pool.submit(fetch_massive_trading_dates, sym, cov_start, cov_end, resolved_key)
-                for sym in missing_syms
-            ]
-            for fut in as_completed(futs):
-                sym, ds, err = fut.result()
-                if err is not None:
-                    fetch_errors[sym] = err
-                else:
-                    sym_dates[sym] = ds
-
-        if cache_file is not None and not fetch_errors:
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(json.dumps(sym_dates), encoding="utf-8")
-
-    raw_cal = sorted(set(sym_dates.get(calendar_symbol, [])))
-    if not raw_cal:
-        raise RuntimeError(
-            f"No trading-calendar dates returned for {calendar_symbol} "
-            f"in [{cov_start.isoformat()} .. {cov_end.isoformat()}]"
-        )
-    cal_lo, cal_hi = cov_start.isoformat(), cov_end.isoformat()
-    trading_calendar = [d for d in raw_cal if cal_lo <= d <= cal_hi]
+    cal_lo, cal_hi = eff_start.isoformat(), eff_end.isoformat()
+    trading_calendar = sorted(d for d in sym_dates.get(cal_sym, set()) if cal_lo <= d <= cal_hi)
     if not trading_calendar:
         raise RuntimeError(
-            f"Reference calendar {calendar_symbol} has zero days in [{cal_lo} .. {cal_hi}]"
+            f"Reference calendar {cal_sym} has zero days in [{cal_lo} .. {cal_hi}]"
         )
 
     errors: list[IntervalFinding] = []
     exceptions: list[IntervalFinding] = []
     clean_intervals = 0
+    minute_cache: dict[tuple[str, str], int | None] = {}
 
     for sym, valid_from, valid_to, name in rows:
-        sym_str = str(sym)
-        if sym_str in fetch_errors:
-            continue
-        actual_dates = set(sym_dates.get(sym_str, []))
+        sym_str = str(sym).upper()
+        actual_dates = sym_dates.get(sym_str, set())
         findings = classify_interval_gaps(
             symbol=sym_str,
             valid_from=valid_from,
@@ -399,31 +431,34 @@ def validate_universe(
             continue
 
         for finding in findings:
-            if finding.kind == "short_halt" and check_intraday and resolved_key:
+            if finding.kind == "short_halt" and check_intraday:
                 halt_days = [
                     d
                     for d in trading_calendar
                     if finding.gap_start <= d <= finding.gap_end
                 ]
-                try:
-                    present_intraday = all(
-                        fetch_massive_minute_bar_count(sym_str, d, resolved_key) > 0
-                        for d in halt_days
-                    )
-                    if present_intraday:
-                        finding = replace(
-                            finding,
-                            detail=f"{finding.detail} Verified present in Massive minute bars.",
+                counts: list[int | None] = []
+                for halt_day in halt_days:
+                    ck = (sym_str, halt_day)
+                    if ck not in minute_cache:
+                        minute_cache[ck] = _count_minute_bars_in_lake(
+                            massive_storage, sym_str, halt_day
                         )
-                    else:
-                        finding = replace(
-                            finding,
-                            detail=f"{finding.detail} No Massive minute bars found on halt date.",
-                        )
-                except Exception as exc:
+                    counts.append(minute_cache[ck])
+                if any(c is None for c in counts):
                     finding = replace(
                         finding,
-                        detail=f"{finding.detail} Intraday check failed: {type(exc).__name__}.",
+                        detail=f"{finding.detail} Minute bars not ingested for halt date.",
+                    )
+                elif all((c or 0) > 0 for c in counts):
+                    finding = replace(
+                        finding,
+                        detail=f"{finding.detail} Verified present in Massive minute bars.",
+                    )
+                else:
+                    finding = replace(
+                        finding,
+                        detail=f"{finding.detail} No Massive minute bars found on halt date.",
                     )
 
             if finding.is_error:
@@ -433,7 +468,7 @@ def validate_universe(
 
     return ValidationReport(
         universe_id=uid,
-        calendar_symbol=calendar_symbol,
+        calendar_symbol=cal_sym,
         calendar_start=trading_calendar[0],
         calendar_end=trading_calendar[-1],
         trading_days=len(trading_calendar),
@@ -441,5 +476,5 @@ def validate_universe(
         clean_intervals=clean_intervals,
         errors=errors,
         exceptions=exceptions,
-        fetch_errors=fetch_errors,
+        fetch_errors={},
     )

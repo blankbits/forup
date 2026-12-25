@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from pathlib import Path
 
 from market_metadata.validate import classify_interval_gaps
 
@@ -137,3 +138,89 @@ def test_active_trailing_gap_is_hard_error() -> None:
     assert len(findings) == 1
     assert findings[0].kind == "trailing_gap"
     assert findings[0].is_error is True
+
+
+def test_validate_universe_offline_duckdb_with_minute_halt_check(tmp_path: Path) -> None:
+    import json
+
+    import duckdb
+
+    from market_metadata.build import build_refdata
+    from market_metadata.validate import validate_universe
+
+    seeds_root = tmp_path / "seeds"
+    u_dir = seeds_root / "testu"
+    u_dir.mkdir(parents=True)
+    (u_dir / "coverage.json").write_text(
+        json.dumps(
+            {
+                "universe_id": "TESTU",
+                "coverage_start": "2024-01-02",
+                "coverage_end": "2024-01-05",
+                "count_bounds": [1, 5],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (u_dir / "memberships.csv").write_text(
+        "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+        "AAPL,2024-01-02,,BBG000B9XRY4,,,Apple Inc.\n"
+        "BIIB,2024-01-02,,BBG000BJHV11,,,Biogen Inc.\n"
+        "MISS,2024-01-02,,BBG000MISS01,,,Missing Corp.\n",
+        encoding="utf-8",
+    )
+    refdata_dir = tmp_path / "refdata"
+    build_refdata(seeds_root=seeds_root, storage_uri=refdata_dir)
+
+    massive_dir = tmp_path / "massive"
+
+    def _write_bar_file(prefix: str, day_iso: str, tickers: list[str]) -> None:
+        d = dt.date.fromisoformat(day_iso)
+        dest = (
+            massive_dir
+            / "silver"
+            / "us_stocks_sip"
+            / prefix
+            / f"year={d:%Y}"
+            / f"month={d:%m}"
+            / f"date={d:%Y-%m-%d}"
+            / "data.parquet"
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE TABLE t (ticker VARCHAR)")
+            con.executemany("INSERT INTO t VALUES (?)", [(t,) for t in tickers])
+            con.execute(f"COPY t TO '{dest}' (FORMAT PARQUET)")
+        finally:
+            con.close()
+
+    # SPY present all 4 days; AAPL clean; BIIB halted 2024-01-04 (present in minute_aggs_v1);
+    # MISS absent on 2024-01-05 (trailing gap hard error).
+    _write_bar_file("day_aggs_v1", "2024-01-02", ["SPY", "AAPL", "BIIB", "MISS"])
+    _write_bar_file("day_aggs_v1", "2024-01-03", ["SPY", "AAPL", "BIIB", "MISS"])
+    _write_bar_file("day_aggs_v1", "2024-01-04", ["SPY", "AAPL", "MISS"])
+    _write_bar_file("day_aggs_v1", "2024-01-05", ["SPY", "AAPL", "BIIB"])
+    _write_bar_file("minute_aggs_v1", "2024-01-04", ["BIIB"])
+
+    report = validate_universe("TESTU", storage_uri=refdata_dir, massive_uri=massive_dir)
+    assert report.ok is False
+    assert report.clean_intervals == 1
+    assert len(report.exceptions) == 1
+    assert report.exceptions[0].symbol == "BIIB"
+    assert report.exceptions[0].kind == "short_halt"
+    assert "Verified present in Massive minute bars." in report.exceptions[0].detail
+    assert len(report.errors) == 1
+    assert report.errors[0].symbol == "MISS"
+    assert report.errors[0].kind == "trailing_gap"
+
+
+def test_no_massive_api_references_in_market_metadata_src() -> None:
+    src_root = Path(__file__).resolve().parents[1] / "src"
+    hits: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        for forbidden in ("api.massive.com", "MASSIVE_API_KEY"):
+            if forbidden in text:
+                hits.append(f"{py_file}: contains {forbidden!r}")
+    assert hits == []

@@ -27,6 +27,12 @@ from zoneinfo import ZoneInfo
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.datasets import get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
+from massive_ingest.reference import (
+    SPLITS_DATASET,
+    TICKERS_DATASET,
+    is_reference_dataset,
+    list_reference_receipts,
+)
 from massive_ingest.runs import RunManager, validate_run_id
 from massive_ingest.storage import create_storage_backend, silver_relative_path
 from massive_ingest.universe import parse_dates_spec
@@ -77,6 +83,28 @@ DATASET_CATALOG: list[dict[str, Any]] = [
         "short": "day_aggs_v1",
         "description": "Daily OHLCV aggregates with transaction counts",
         "default": True,
+    },
+    {
+        "id": SPLITS_DATASET,
+        "label": "Stock Splits (REST)",
+        "short": "splits_v1",
+        "kind": "reference",
+        "description": (
+            "Full-market corporate stock splits from Massive /stocks/v1/splits "
+            "-> bronze/reference/splits.json"
+        ),
+        "default": False,
+    },
+    {
+        "id": TICKERS_DATASET,
+        "label": "Tickers Reference (REST)",
+        "short": "tickers_v3",
+        "kind": "reference",
+        "description": (
+            "Active + delisted US stock tickers & FIGIs from Massive /v3/reference/tickers "
+            "-> bronze/reference/tickers.json"
+        ),
+        "default": False,
     },
 ]
 
@@ -219,10 +247,22 @@ def _invoke_cli_runs(
 
 
 def _build_storage_tree(files: list[dict[str, Any]]) -> dict[str, Any]:
-    """Build a nested folder tree mirroring `silver/<group>/<dataset>/year=/month=/date=`."""
+    """Build a nested folder tree mirroring lake paths (`silver/...` and `bronze/reference/...`)."""
+    has_non_silver = any(
+        not str(rec["storage_path"]).startswith("silver/") for rec in files
+    )
+    if has_non_silver:
+        root_name = "massive"
+        root_path = ""
+        base_acc: list[str] = []
+    else:
+        root_name = "silver"
+        root_path = "silver/"
+        base_acc = ["silver"]
+
     root: dict[str, Any] = {
-        "name": "silver",
-        "path": "silver/",
+        "name": root_name,
+        "path": root_path,
         "file_count": 0,
         "total_rows": 0,
         "total_bytes": 0,
@@ -233,9 +273,9 @@ def _build_storage_tree(files: list[dict[str, Any]]) -> dict[str, Any]:
     for rec in files:
         storage_path = str(rec["storage_path"])
         parts = storage_path.split("/")
-        # Exclude filename (`data.parquet`) from folder nodes.
+        # Exclude filename (`data.parquet`, `splits.json`) from folder nodes.
         folder_parts = parts[:-1] if len(parts) > 1 else parts
-        if folder_parts and folder_parts[0] == "silver":
+        if not has_non_silver and folder_parts and folder_parts[0] == "silver":
             folder_parts = folder_parts[1:]
 
         node = root
@@ -246,7 +286,7 @@ def _build_storage_tree(files: list[dict[str, Any]]) -> dict[str, Any]:
         if ing_ts > node["latest_ingested_at_utc"]:
             node["latest_ingested_at_utc"] = ing_ts
 
-        acc = ["silver"]
+        acc = list(base_acc)
         for segment in folder_parts:
             acc.append(segment)
             cmap = node["children_map"]
@@ -357,28 +397,32 @@ def _make_handler(
             ):
                 return index_cache["data"]
 
-        known_dataset_ids = [item["id"] for item in DATASET_CATALOG]
+        known_s3_ids = [
+            item["id"] for item in DATASET_CATALOG if not is_reference_dataset(item["id"])
+        ]
         for ds in config.sync.datasets:
-            if ds not in known_dataset_ids:
-                known_dataset_ids.append(ds)
+            if not is_reference_dataset(ds) and ds not in known_s3_ids:
+                known_s3_ids.append(ds)
 
         manifests: dict[str, DatasetManifest] = {}
         silver_sizes_by_ds: dict[str, dict[str, int]] = {}
         records: list[dict[str, Any]] = []
         lake_summary: list[dict[str, Any]] = []
+        ref_receipts: list[dict[str, Any]] = []
         total_rows = 0
         total_silver_bytes = 0
 
-        # Fetch all dataset receipt metadata and Silver object sizes concurrently in parallel.
+        # Fetch all dataset receipt metadata, Silver sizes, and reference receipts concurrently.
         futures_by_ds: dict[str, tuple[Any, Any]] = {}
-        max_pool = max(2, min(8, len(known_dataset_ids) * 2))
+        max_pool = max(3, min(10, len(known_s3_ids) * 2 + 1))
         with ThreadPoolExecutor(max_workers=max_pool) as pool:
-            for ds_id in known_dataset_ids:
+            f_ref = pool.submit(list_reference_receipts, storage)
+            for ds_id in known_s3_ids:
                 f_manifest = pool.submit(DatasetManifest.load, ds_id, storage)
                 f_sizes = pool.submit(storage.list_files_with_sizes, f"silver/{ds_id}/")
                 futures_by_ds[ds_id] = (f_manifest, f_sizes)
 
-            for ds_id in known_dataset_ids:
+            for ds_id in known_s3_ids:
                 f_manifest, f_sizes = futures_by_ds[ds_id]
                 try:
                     manifest = f_manifest.result()
@@ -469,12 +513,54 @@ def _make_handler(
                     }
                 )
 
+            try:
+                ref_receipts = f_ref.result()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed loading reference receipts: %s", exc)
+                ref_receipts = []
+
+        for rec in ref_receipts:
+            bronze_rel = str(rec.get("bronze_rel_path") or "")
+            ing_ts = str(rec.get("ingested_at_utc") or "")
+            rec_count = int(rec.get("record_count") or 0)
+            b_size = int(rec.get("bronze_size_bytes") or 0)
+            total_rows += rec_count
+            total_silver_bytes += b_size
+            records.append(
+                {
+                    "storage_path": bronze_rel,
+                    "silver_uri": storage.uri_for(bronze_rel),
+                    "dataset": str(rec["dataset"]),
+                    "trading_date": ing_ts[:10] if ing_ts else "reference",
+                    "ingested_at_utc": ing_ts,
+                    "full_market": True,
+                    "row_count": rec_count,
+                    "distinct_tickers": None,
+                    "silver_size_bytes": b_size,
+                    "source_size_bytes": b_size,
+                    "source_etag": str(rec.get("bronze_sha256") or ""),
+                    "verified": bool(rec.get("verified", True)),
+                }
+            )
+            lake_summary.append(
+                {
+                    "dataset": str(rec["dataset"]),
+                    "days": 1,
+                    "start_date": ing_ts[:10] if ing_ts else None,
+                    "end_date": ing_ts[:10] if ing_ts else None,
+                    "rows": rec_count,
+                    "silver_bytes": b_size,
+                    "kind": "reference",
+                }
+            )
+
         records.sort(key=lambda r: (r["trading_date"], r["dataset"]), reverse=True)
         index_data = {
             "manifests": manifests,
             "silver_sizes": silver_sizes_by_ds,
             "records": records,
             "lake_summary": lake_summary,
+            "reference_snapshots": ref_receipts,
             "totals": {"rows": total_rows, "silver_bytes": total_silver_bytes},
         }
         with index_lock:
@@ -503,6 +589,7 @@ def _make_handler(
             "total_files": len(matched),
             "total_rows": sum(int(r["row_count"]) for r in matched),
             "total_silver_bytes": sum(int(r["silver_size_bytes"]) for r in matched),
+            "reference_snapshots": idx.get("reference_snapshots", []),
             "tree": _build_storage_tree(matched),
             "files": matched,
         }
@@ -524,12 +611,17 @@ def _make_handler(
 
         start_raw = str(body.get("start_date") or "").strip()
         end_raw = str(body.get("end_date") or "").strip()
-        try:
-            start_d = dt.date.fromisoformat(start_raw) if start_raw else None
-            end_d = dt.date.fromisoformat(end_raw) if end_raw else None
-            min_d, max_d, explicit = parse_dates_spec(date_tokens, start=start_d, end=end_d)
-        except ValueError as exc:
-            return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
+        all_reference = all(is_reference_dataset(d) for d in datasets)
+        if all_reference and not date_tokens and not start_raw and not end_raw:
+            min_d = max_d = dt.datetime.now(dt.UTC).date()
+            explicit = None
+        else:
+            try:
+                start_d = dt.date.fromisoformat(start_raw) if start_raw else None
+                end_d = dt.date.fromisoformat(end_raw) if end_raw else None
+                min_d, max_d, explicit = parse_dates_spec(date_tokens, start=start_d, end=end_d)
+            except ValueError as exc:
+                return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
 
         force = bool(body.get("force", False))
         force_refresh = bool(body.get("refresh", False))
@@ -538,14 +630,19 @@ def _make_handler(
         manifests: dict[str, DatasetManifest] = idx["manifests"]
         silver_sizes_by_ds: dict[str, dict[str, int]] = idx["silver_sizes"]
 
-        from massive_ingest.massive_s3 import iter_year_months
+        has_s3 = any(not is_reference_dataset(d) for d in datasets)
+        months: list[tuple[int, int]] = []
+        use_s3_calendar = False
+        calendar_source = "reference_snapshot" if all_reference else "nyse_estimate"
+        fallback_dates: list[dt.date] = []
+        if has_s3:
+            from massive_ingest.massive_s3 import iter_year_months
 
-        months = iter_year_months(min_d, max_d)
-        use_s3_calendar = len(months) <= _MAX_S3_ESTIMATE_MONTHS
-        calendar_source = "nyse_estimate"
-
-        # Precompute fallback NYSE trading dates once for multi-year ranges.
-        fallback_dates = _estimate_trading_dates(min_d, max_d, explicit)
+            months = iter_year_months(min_d, max_d)
+            use_s3_calendar = len(months) <= _MAX_S3_ESTIMATE_MONTHS
+            calendar_source = "nyse_estimate"
+            # Precompute fallback NYSE trading dates once for multi-year ranges.
+            fallback_dates = _estimate_trading_dates(min_d, max_d, explicit)
 
         total_files = 0
         skipped_files = 0
@@ -555,6 +652,20 @@ def _make_handler(
         all_dates_seen: set[dt.date] = set()
 
         for ds_id in datasets:
+            if is_reference_dataset(ds_id):
+                total_files += 1
+                to_ingest_files += 1
+                by_dataset.append(
+                    {
+                        "dataset": ds_id,
+                        "total": 1,
+                        "skipped": 0,
+                        "to_ingest": 1,
+                        "legacy_upgrade": 0,
+                    }
+                )
+                continue
+
             spec = get_dataset_spec(ds_id)
             manifest = manifests.get(ds_id)
             silver_sizes = silver_sizes_by_ds.get(ds_id, {})

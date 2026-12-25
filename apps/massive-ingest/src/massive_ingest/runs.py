@@ -129,19 +129,27 @@ class RunSpec:
 
 
 def validate_and_normalize_spec(spec: RunSpec) -> RunSpec:
+    from massive_ingest.reference import is_reference_dataset
+
     datasets = tuple(dict.fromkeys(d.strip("/") for d in spec.datasets if d.strip()))
     if not datasets:
         raise ValueError("Select at least one dataset to ingest.")
 
-    start_d = dt.date.fromisoformat(spec.start_date) if spec.start_date else None
-    end_d = dt.date.fromisoformat(spec.end_date) if spec.end_date else None
-    min_d, max_d, explicit = parse_dates_spec(spec.dates or None, start=start_d, end=end_d)
+    all_reference = all(is_reference_dataset(d) for d in datasets)
+    if all_reference and not spec.dates and not spec.start_date and not spec.end_date:
+        today = dt.datetime.now(dt.UTC).date()
+        min_d = max_d = today
+        explicit = None
+    else:
+        start_d = dt.date.fromisoformat(spec.start_date) if spec.start_date else None
+        end_d = dt.date.fromisoformat(spec.end_date) if spec.end_date else None
+        min_d, max_d, explicit = parse_dates_spec(spec.dates or None, start=start_d, end=end_d)
 
     explicit_iso = tuple(d.isoformat() for d in sorted(explicit)) if explicit is not None else ()
     start_iso = min_d.isoformat()
     end_iso = max_d.isoformat()
 
-    tasks = max(1, min(int(spec.tasks), 100))
+    tasks = 1 if all_reference else max(1, min(int(spec.tasks), 100))
     workers = max(1, min(int(spec.workers), 16))
     name = spec.name.strip()[:120]
 

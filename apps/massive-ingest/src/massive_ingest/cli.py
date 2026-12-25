@@ -37,6 +37,12 @@ from typing import TYPE_CHECKING
 
 from massive_ingest.config import PipelineConfig, RunControlConfig, load_config
 from massive_ingest.manifest import DatasetManifest
+from massive_ingest.reference import (
+    REFERENCE_DATASETS,
+    is_reference_dataset,
+    list_reference_receipts,
+    sync_reference_dataset,
+)
 from massive_ingest.runs import RunManager, RunShardTracker, RunSpec, build_batch_plan
 from massive_ingest.storage import create_storage_backend
 from massive_ingest.universe import parse_dates_spec
@@ -152,11 +158,17 @@ def _resolve_config_with_cli(config: PipelineConfig, args: argparse.Namespace) -
 def _build_pipeline(
     config: PipelineConfig,
     args: argparse.Namespace,
+    *,
+    datasets: list[str] | None = None,
 ) -> tuple[IngestionPipeline, RunShardTracker | None]:
-    from massive_ingest.massive_s3 import MassiveS3Client
     from massive_ingest.pipeline import IngestionPipeline
 
-    source = MassiveS3Client(config.massive)
+    target_datasets = datasets or getattr(args, "datasets", None) or config.sync.datasets
+    source: MassiveSource | None = None
+    if any(not is_reference_dataset(d) for d in target_datasets):
+        from massive_ingest.massive_s3 import MassiveS3Client
+
+        source = MassiveS3Client(config.massive)
     storage = create_storage_backend(config.storage.root_uri)
 
     run_tracker: RunShardTracker | None = None
@@ -224,14 +236,20 @@ def _cmd_sync(args: argparse.Namespace, config: PipelineConfig) -> int:
 
 
 def _cmd_ingest(args: argparse.Namespace, config: PipelineConfig) -> int:
+    target_datasets = args.datasets or config.sync.datasets
     date_tokens = list(getattr(args, "dates", None) or ())
     date_tokens.extend(_read_tokens_file(getattr(args, "dates_file", None)))
-    start_date, end_date, explicit_dates = parse_dates_spec(
-        date_tokens or None,
-        start=args.start,
-        end=args.end,
-    )
-    pipeline, run_tracker = _build_pipeline(config, args)
+    all_reference = all(is_reference_dataset(d) for d in target_datasets)
+    if all_reference and not date_tokens and args.start is None and args.end is None:
+        start_date = end_date = dt.datetime.now(dt.UTC).date()
+        explicit_dates = None
+    else:
+        start_date, end_date, explicit_dates = parse_dates_spec(
+            date_tokens or None,
+            start=args.start,
+            end=args.end,
+        )
+    pipeline, run_tracker = _build_pipeline(config, args, datasets=list(target_datasets))
     keep_bronze = True if getattr(args, "keep_bronze", False) else None
     summary = _run_with_signal_cancel(
         lambda cancel_event: pipeline.sync_range(
@@ -253,11 +271,67 @@ def _cmd_ingest(args: argparse.Namespace, config: PipelineConfig) -> int:
     return 1 if summary.failed > 0 else 0
 
 
+def _cmd_sync_reference(args: argparse.Namespace, config: PipelineConfig) -> int:
+    storage = create_storage_backend(config.storage.root_uri)
+    datasets = list(args.datasets or REFERENCE_DATASETS)
+    as_json = bool(getattr(args, "json", False))
+    results: list[dict[str, object]] = []
+    failed = 0
+
+    def _run(cancel_event: threading.Event) -> None:
+        nonlocal failed
+        for ds in datasets:
+            try:
+                res = sync_reference_dataset(
+                    ds,
+                    storage,
+                    dry_run=bool(args.dry_run),
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                results.append({"dataset": ds, "ok": False, "error": str(exc)})
+                if not as_json:
+                    print(f"  ERROR [{ds}]: {exc}", file=sys.stderr)
+                continue
+            results.append(
+                {
+                    "dataset": res.dataset,
+                    "ok": True,
+                    "dry_run": res.dry_run,
+                    "bronze_uri": res.bronze_uri,
+                    "receipt_uri": res.receipt_uri,
+                    "bronze_sha256": res.bronze_sha256,
+                    "bronze_size_bytes": res.bronze_size_bytes,
+                    "record_count": res.record_count,
+                    "page_count": res.page_count,
+                    "ingested_at_utc": res.ingested_at_utc,
+                    "endpoint": res.endpoint,
+                }
+            )
+            if not as_json:
+                if res.dry_run:
+                    print(f"[DRY RUN] Would sync {res.dataset} -> {res.bronze_uri}")
+                else:
+                    print(
+                        f"Synced {res.dataset}: {res.record_count:,} records "
+                        f"({res.page_count} pages, {_format_bytes(res.bronze_size_bytes)}) "
+                        f"-> {res.bronze_uri}"
+                    )
+
+    _run_with_signal_cancel(_run)
+    if as_json:
+        _emit_json({"storage_uri": storage.root_uri, "results": results, "failed": failed})
+    return 1 if failed > 0 else 0
+
+
 def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
     storage = create_storage_backend(config.storage.root_uri)
     datasets = args.datasets or config.sync.datasets
     print(f"Storage root: {storage.root_uri}")
     for dataset in datasets:
+        if is_reference_dataset(dataset):
+            continue
         manifest = DatasetManifest.load(dataset, storage)
         if not manifest.fingerprints:
             print(f"  {dataset}: 0 trading days ingested")
@@ -271,6 +345,16 @@ def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
             f"  {dataset}: {len(dates)} days ({dates[0]} .. {dates[-1]}){legacy_note}, "
             f"{total_rows:,} rows, {_format_bytes(total_silver)} silver"
         )
+    ref_receipts = list_reference_receipts(storage)
+    if ref_receipts:
+        print("Reference datasets:")
+        for rec in ref_receipts:
+            v_flag = "verified" if rec.get("verified") else "unverified"
+            print(
+                f"  {rec['dataset']}: {int(rec['record_count']):,} records, "
+                f"{_format_bytes(int(rec['bronze_size_bytes']))} bronze, "
+                f"ingested={rec['ingested_at_utc']} ({v_flag})"
+            )
     return 0
 
 
@@ -582,6 +666,24 @@ def build_parser() -> argparse.ArgumentParser:
         _add_scope_flags(p)
         _add_exec_flags(p)
 
+    sync_ref_parser = subparsers.add_parser(
+        "sync-reference",
+        help="Sync Massive REST reference snapshots (splits_v1, tickers_v3) into bronze/.",
+    )
+    _add_global_flags(sync_ref_parser, is_subparser=True)
+    sync_ref_parser.add_argument(
+        "--datasets",
+        nargs="+",
+        default=None,
+        help="Reference datasets to sync (default: reference/splits_v1 reference/tickers_v3).",
+    )
+    sync_ref_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print target Bronze URIs without calling the Massive REST API.",
+    )
+    sync_ref_parser.add_argument("--json", action="store_true")
+
     status_parser = subparsers.add_parser(
         "status",
         help="Summarize ingested dates, row counts, and Parquet sizes from receipts.",
@@ -676,6 +778,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "sync":
             return _cmd_sync(args, config)
+        if args.command == "sync-reference":
+            return _cmd_sync_reference(args, config)
         if args.command in {"ingest", "backfill"}:
             return _cmd_ingest(args, config)
         if args.command == "status":

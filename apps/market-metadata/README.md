@@ -17,7 +17,7 @@ Built artifacts default to `./data/refdata` (overridable via `FORUP_REFDATA_URI`
     └── manifest.json                  # Coverage bounds, splits stats, row/FIGI counts, source SHA-256 hashes
 ```
 
-Vendor-raw Massive splits are cached untouched at `<FORUP_STORAGE_URI>/massive/bronze/reference/splits.json` before normalization and validation into `refdata/silver/splits.parquet`.
+All **Massive API interactions** (`MASSIVE_API_KEY`, `api.massive.com`, S3 flat files) are strictly centralized in [`apps/massive-ingest`](../massive-ingest). `market-metadata` consumes `<FORUP_STORAGE_URI>/massive/bronze/reference/{splits,tickers}.json` and `silver/us_stocks_sip/{day_aggs_v1,minute_aggs_v1}` **100% offline**.
 
 Git-versioned canonical seed files live under `seeds/<universe>/` (auto-discovered on `build`):
 
@@ -33,9 +33,9 @@ seeds/sp500/
 - Active constituent count stays within `count_bounds` (`[498, 508]` for `SP500`) across every boundary date.
 
 ### Strict Availability Rules Enforced on `validate`
-- Compares every interval against Massive's `SPY` NYSE trading calendar (`max_delist_lag_days=0`).
+- Compares every interval offline against `SPY` in `<massive_uri>/silver/us_stocks_sip/day_aggs_v1` (`max_delist_lag_days=0`).
 - Zero missing leading, trailing, or all-missing intervals allowed.
-- Short interior halts (`<= 2` trading days) are checked live against Massive 1-minute bars (`BIIB` on `2020-11-06` and `2023-06-09` are both present in Massive minute bars).
+- Short interior halts (`<= 2` trading days) are checked offline against `silver/us_stocks_sip/minute_aggs_v1` when available.
 
 ## Quickstart
 
@@ -47,9 +47,10 @@ uv pip install -e ".[dev]"
 # Compile canonical seed CSVs -> Silver ZSTD Parquet + manifest (100% offline)
 market-metadata build
 
-# Cache Massive Splits Bronze JSON, resolve composite_figi, validate against day_aggs_v1, publish Silver Parquet
-MASSIVE_API_KEY=... market-metadata sync-splits
-market-metadata validate-splits SP500
+# Compile Silver splits.parquet strictly offline from massive/bronze/reference/splits.json
+# (run `massive-ingest sync-reference` first to refresh Bronze JSONs)
+market-metadata sync-splits --massive-uri gs://blankbits-forup-market-data/massive
+market-metadata validate-splits SP500 --massive-uri gs://blankbits-forup-market-data/massive
 
 # Query constituents on any covered date (tickers, FIGIs, or TSV)
 market-metadata members SP500 --date 2026-12-22
@@ -66,12 +67,12 @@ market-metadata serve
 # Inspect coverage bounds and FIGI coverage
 market-metadata status
 
-# Validate every interval strictly against Massive daily + minute bars
-MASSIVE_API_KEY=... market-metadata validate SP500
+# Validate every interval strictly offline against Silver day_aggs_v1 + minute_aggs_v1 Parquet
+market-metadata validate SP500 --massive-uri gs://blankbits-forup-market-data/massive
 
-# Resolve missing FIGIs / CIKs directly into memberships.csv (optional; requires network)
+# Resolve missing FIGIs / CIKs directly into memberships.csv
 market-metadata resolve-figi --source openfigi
-MASSIVE_API_KEY=... market-metadata resolve-figi --source massive
+market-metadata resolve-figi --source massive --massive-uri gs://blankbits-forup-market-data/massive
 ```
 
 ## Web Viewer & HTTP API

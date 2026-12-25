@@ -41,6 +41,7 @@ from massive_ingest.convert import (
 from massive_ingest.datasets import DatasetSpec, get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.massive_s3 import MassiveS3Client, MassiveSource, RemoteFlatFile
+from massive_ingest.reference import is_reference_dataset, sync_reference_dataset
 from massive_ingest.storage import (
     StorageBackend,
     bronze_relative_path,
@@ -125,7 +126,7 @@ class IngestionPipeline:
     def __init__(
         self,
         config: PipelineConfig,
-        source: MassiveSource,
+        source: MassiveSource | None,
         storage: StorageBackend,
     ) -> None:
         self._config = config
@@ -208,11 +209,18 @@ class IngestionPipeline:
             shard_count=shard_count,
         )
 
+        ref_datasets = [d for d in target_datasets if is_reference_dataset(d)]
+        s3_datasets = [d for d in target_datasets if not is_reference_dataset(d)]
+
+        if s3_datasets and self._source is None:
+            raise RuntimeError("MassiveS3Client source is required for flat-file datasets.")
+
         discovered_items: list[
             tuple[DatasetSpec, RemoteFlatFile, DatasetManifest, dict[str, int]]
         ] = []
 
-        for dataset_name in target_datasets:
+        for dataset_name in s3_datasets:
+            assert self._source is not None
             spec = get_dataset_spec(dataset_name)
             manifest = DatasetManifest.load(spec.prefix, self._storage)
             silver_sizes = self._storage.list_files_with_sizes(f"silver/{spec.prefix}/")
@@ -232,7 +240,9 @@ class IngestionPipeline:
         # Shard on the immutable discovered set so staggered task starts never skip
         # or duplicate files when an earlier shard commits receipts before a later shard boots.
         discovered_items.sort(key=lambda entry: (entry[1].trading_date, entry[0].prefix))
-        summary.discovered = len(discovered_items)
+        ref_planned = len(ref_datasets) if shard_index == 0 else 0
+        summary.discovered = len(discovered_items) + len(ref_datasets)
+        summary.pending_total += len(ref_datasets)
 
         shard_items: list[_WorkItem] = []
         for idx, (spec, remote, manifest, silver_sizes) in enumerate(discovered_items):
@@ -287,16 +297,17 @@ class IngestionPipeline:
                 )
             )
 
-        summary.shard_planned = len(shard_items)
+        summary.shard_planned = len(shard_items) + ref_planned
 
         logger.info(
             "Planned ingestion work | shard=%d/%d discovered=%d pending_total=%d "
-            "shard_items=%d skipped=%d workers=%d",
+            "shard_items=%d ref_items=%d skipped=%d workers=%d",
             shard_index,
             shard_count,
             summary.discovered,
             summary.pending_total,
             summary.shard_planned,
+            ref_planned,
             summary.skipped,
             effective_workers,
         )
@@ -309,6 +320,10 @@ class IngestionPipeline:
             )
 
         if dry_run:
+            if shard_index == 0:
+                for ref_ds in ref_datasets:
+                    logger.info("[DRY RUN] Would sync reference dataset | dataset=%s", ref_ds)
+                    summary.ingested += 1
             for item in shard_items:
                 logger.info(
                     "[DRY RUN] Would ingest | dataset=%s date=%s reason=%s size=%d",
@@ -321,6 +336,53 @@ class IngestionPipeline:
             if run_tracker is not None:
                 run_tracker.finish(status="completed")
             return summary
+
+        if shard_index == 0 and ref_datasets:
+            for ref_ds in ref_datasets:
+                if cancel_event is not None and cancel_event.is_set():
+                    summary.cancelled = True
+                    break
+                if run_tracker is not None:
+                    ctrl = run_tracker.check_control()
+                    if ctrl == "pause":
+                        summary.paused = True
+                        break
+                    if ctrl == "cancel":
+                        summary.cancelled = True
+                        break
+                    run_tracker.set_phase(ref_ds, "reference", "syncing_reference")
+                try:
+                    res = sync_reference_dataset(
+                        ref_ds,
+                        self._storage,
+                        cancel_event=cancel_event,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if should_cancel():
+                        summary.cancelled = True
+                        break
+                    msg = f"{ref_ds}: {exc}"
+                    logger.exception("Failed syncing reference dataset %s", msg)
+                    summary.failed += 1
+                    summary.failures.append(msg)
+                    if run_tracker is not None:
+                        run_tracker.record_failed(
+                            dataset=ref_ds,
+                            trading_date="reference",
+                            error=str(exc),
+                        )
+                    continue
+                summary.ingested += 1
+                summary.total_rows += res.record_count
+                summary.total_silver_bytes += res.bronze_size_bytes
+                if run_tracker is not None:
+                    run_tracker.record_ingested(
+                        dataset=ref_ds,
+                        trading_date="reference",
+                        reason="reference_sync",
+                        rows=res.record_count,
+                        silver_bytes=res.bronze_size_bytes,
+                    )
 
         duckdb_threads_per_worker = max(1, self._config.parquet.duckdb_threads // effective_workers)
         manifest_lock = threading.Lock()

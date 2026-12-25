@@ -1,13 +1,12 @@
-"""Stock splits ingestion, normalization, FIGI resolution, and daily-bar validation.
+"""Stock splits normalization, offline FIGI resolution, and daily-bar validation.
 
-Strict vendor-raw lineage:
-1. Fetch full-market stock splits from Massive's `/stocks/v1/splits` REST endpoint
-   and persist the untouched JSON response envelope at:
+Strict vendor-raw lineage (all Massive API access lives exclusively in `apps/massive-ingest`):
+1. Read untouched Bronze stock splits JSON fetched by `massive-ingest sync-reference`:
        <massive_uri>/bronze/reference/splits.json
 2. Normalize, resolve each split to a canonical `composite_figi` (using
    `universe_memberships.parquet` point-in-time intervals first, then unambiguous
-   warm-up ticker lookup, and optional Massive reference ticker lookup), validate
-   against unadjusted `day_aggs_v1` overnight price jumps, and publish:
+   warm-up ticker lookup, and optional offline `bronze/reference/tickers.json` fallback),
+   validate against unadjusted `day_aggs_v1` overnight price jumps, and publish:
        <refdata_uri>/silver/splits.parquet
 3. Update `<refdata_uri>/_meta/manifest.json` with `tables.splits` and summary stats.
 
@@ -25,14 +24,10 @@ import datetime as dt
 import hashlib
 import json
 import math
-import os
 import re
 import tempfile
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -40,7 +35,11 @@ from typing import Any
 import duckdb
 
 from market_metadata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
-from market_metadata.figi import resolve_massive_ticker
+from market_metadata.figi import (
+    TICKERS_BRONZE_REL_PATH,
+    load_bronze_tickers_index,
+    match_bronze_ticker,
+)
 from market_metadata.storage import (
     StorageBackend,
     create_storage_backend,
@@ -51,7 +50,6 @@ from market_metadata.storage import (
 SPLITS_BRONZE_REL_PATH = "bronze/reference/splits.json"
 SPLITS_SILVER_REL_PATH = "silver/splits.parquet"
 SPLITS_SCHEMA_VERSION = 1
-MASSIVE_SPLITS_ENDPOINT = "https://api.massive.com/stocks/v1/splits"
 DAY_AGGS_REL_PREFIX = "silver/us_stocks_sip/day_aggs_v1"
 
 DEFAULT_JUMP_TOLERANCE = 1.25  # +/-25% overnight move tolerance on split execution_date
@@ -163,87 +161,6 @@ def _parse_optional_float(value: object) -> float | None:
     return val
 
 
-def fetch_massive_splits(
-    api_key: str,
-    *,
-    base_url: str = "https://api.massive.com",
-    limit: int = 5000,
-    sort: str = "execution_date.asc",
-    execution_date_gte: dt.date | None = None,
-    execution_date_lte: dt.date | None = None,
-    timeout: float = 30.0,
-    max_retries: int = 5,
-) -> dict[str, Any]:
-    """Fetch full-market splits from Massive `/stocks/v1/splits` with pagination."""
-    if not api_key:
-        raise RuntimeError("MASSIVE_API_KEY must be set to fetch Massive splits")
-
-    params: dict[str, str] = {
-        "limit": str(int(limit)),
-        "sort": sort,
-    }
-    if execution_date_gte is not None:
-        params["execution_date.gte"] = execution_date_gte.isoformat()
-    if execution_date_lte is not None:
-        params["execution_date.lte"] = execution_date_lte.isoformat()
-
-    endpoint = f"{base_url.rstrip('/')}/stocks/v1/splits"
-    next_url: str | None = f"{endpoint}?{urllib.parse.urlencode(params)}"
-    headers = {"Authorization": f"Bearer {api_key}"}
-
-    all_results: list[dict[str, Any]] = []
-    page_count = 0
-
-    while next_url:
-        payload: dict[str, Any] | None = None
-        for attempt in range(max_retries + 1):
-            req = urllib.request.Request(next_url, headers=headers, method="GET")
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code == 429 and attempt < max_retries:
-                    retry_after = exc.headers.get("Retry-After")
-                    try:
-                        sleep_s = (
-                            float(retry_after)
-                            if retry_after
-                            else min(60.0, 2.0 * (2**attempt))
-                        )
-                    except ValueError:
-                        sleep_s = min(60.0, 2.0 * (2**attempt))
-                    time.sleep(max(1.0, sleep_s))
-                    continue
-                body = exc.read().decode("utf-8", errors="replace")[:300]
-                raise RuntimeError(f"Massive splits HTTP {exc.code}: {body}") from exc
-            except Exception as exc:
-                if attempt < max_retries:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise RuntimeError(
-                    f"Massive splits fetch failed after {max_retries + 1} attempts: {exc}"
-                ) from exc
-
-        assert payload is not None
-        page_count += 1
-        batch = payload.get("results") or []
-        if not isinstance(batch, list):
-            raise ValueError(f"Unexpected Massive splits results type: {type(batch).__name__}")
-        all_results.extend(batch)
-        raw_next = payload.get("next_url")
-        next_url = str(raw_next).strip() if raw_next else None
-
-    return {
-        "fetched_at_utc": dt.datetime.now(dt.UTC).isoformat(),
-        "endpoint": endpoint,
-        "params": params,
-        "page_count": page_count,
-        "record_count": len(all_results),
-        "results": all_results,
-    }
-
-
 def _load_memberships_for_resolution(
     refdata_storage: StorageBackend,
 ) -> list[tuple[str, str, dt.date, dt.date | None, str | None, str | None]]:
@@ -345,8 +262,7 @@ class _MembershipResolver:
         ticker: str,
         execution_date: dt.date,
         *,
-        remote_api_key: str | None = None,
-        remote_cache: dict[tuple[str, str], str | None] | None = None,
+        bronze_tickers_index: dict[str, list[dict[str, Any]]] | None = None,
     ) -> tuple[str | None, str]:
         """Return `(composite_figi, resolution_source)`."""
         # 1. Exact PIT interval match across universe memberships.
@@ -366,22 +282,20 @@ class _MembershipResolver:
         if ticker in self._unambiguous:
             return self._unambiguous[ticker], "universe_memberships_ticker"
 
-        # 3. Optional remote Massive ticker lookup (only for in-scope symbols or if requested).
-        if remote_api_key and self.is_in_scope(ticker, execution_date):
-            cache_key = (ticker, execution_date.isoformat())
-            if remote_cache is not None and cache_key in remote_cache:
-                cached = remote_cache[cache_key]
-                return (cached, "massive_tickers") if cached else (None, "unresolved")
-            match = resolve_massive_ticker(ticker, execution_date, api_key=remote_api_key)
-            figi = None
+        # 3. Offline Bronze Massive tickers reference fallback (for in-scope symbols only).
+        if bronze_tickers_index is not None and self.is_in_scope(ticker, execution_date):
+            match = match_bronze_ticker(
+                ticker,
+                execution_date.isoformat(),
+                "",
+                bronze_tickers_index,
+            )
             if match:
                 figi = match.get("composite_figi") or (
                     f"CIK:{match['cik']}" if match.get("cik") else None
                 )
-            if remote_cache is not None:
-                remote_cache[cache_key] = figi
-            if figi:
-                return figi, "massive_tickers"
+                if figi:
+                    return figi, "massive_bronze_tickers"
 
         return None, "unresolved"
 
@@ -391,12 +305,11 @@ def normalize_and_resolve_splits(
     membership_rows: list[tuple[str, str, dt.date, dt.date | None, str | None, str | None]],
     *,
     universe_id: str = "SP500",
-    remote_api_key: str | None = None,
+    bronze_tickers_index: dict[str, list[dict[str, Any]]] | None = None,
     strict_in_scope_figi: bool = True,
 ) -> tuple[list[NormalizedSplit], list[SplitValidationFinding]]:
     """Normalize raw Massive split records, resolve `composite_figi`, and enforce invariants."""
     resolver = _MembershipResolver(membership_rows, universe_id=universe_id)
-    remote_cache: dict[tuple[str, str], str | None] = {}
 
     seen_ids: set[str] = set()
     records: list[NormalizedSplit] = []
@@ -442,8 +355,7 @@ def normalize_and_resolve_splits(
         figi, res_source = resolver.resolve(
             raw_ticker,
             exec_date,
-            remote_api_key=remote_api_key,
-            remote_cache=remote_cache,
+            bronze_tickers_index=bronze_tickers_index,
         )
         in_scope = resolver.is_in_scope(raw_ticker, exec_date)
         if in_scope and figi is None:
@@ -569,6 +481,7 @@ def validate_splits_against_day_aggs(
     with tempfile.TemporaryDirectory(prefix="mm_day_aggs_") as tmpdir:
         local_paths: list[str] = []
         if is_gcs:
+            download_jobs: list[tuple[str, Path]] = []
             for day, rel in day_files:
                 dest = (
                     Path(tmpdir)
@@ -577,8 +490,15 @@ def validate_splits_against_day_aggs(
                     / f"date={day:%Y-%m-%d}"
                     / "data.parquet"
                 )
-                massive_storage.download_file(rel, dest)
+                download_jobs.append((rel, dest))
                 local_paths.append(str(dest))
+            with ThreadPoolExecutor(max_workers=min(24, max(1, len(download_jobs)))) as pool:
+                futures = [
+                    pool.submit(massive_storage.download_file, rel, dest)
+                    for rel, dest in download_jobs
+                ]
+                for fut in futures:
+                    fut.result()
         else:
             local_paths = [massive_storage.uri_for(rel) for _day, rel in day_files]
 
@@ -902,14 +822,13 @@ def sync_splits(
     storage_uri: str | Path | None = None,
     massive_uri: str | Path | None = None,
     universe_id: str = "SP500",
-    api_key: str | None = None,
-    use_cached_bronze: bool = False,
+    use_cached_bronze: bool = True,
     validate_bars: bool = True,
-    resolve_remote_figi: bool = False,
     start_date: dt.date | None = None,
     end_date: dt.date | None = None,
 ) -> SplitsSyncResult:
-    """Fetch/cache Bronze `splits.json`, build Silver `splits.parquet`, and validate."""
+    """Compile Silver `splits.parquet` strictly offline from `massive/bronze/reference/`."""
+    del use_cached_bronze  # Retained as harmless backward-compatible parameter; always offline.
     resolved_refdata = str(storage_uri) if storage_uri is not None else default_storage_uri()
     resolved_massive = (
         str(massive_uri) if massive_uri is not None else default_massive_storage_uri()
@@ -917,24 +836,19 @@ def sync_splits(
     refdata_storage = create_storage_backend(resolved_refdata)
     massive_storage = create_storage_backend(resolved_massive)
 
-    resolved_key = api_key if api_key is not None else os.environ.get("MASSIVE_API_KEY")
+    bronze_text = massive_storage.read_text(SPLITS_BRONZE_REL_PATH)
+    if bronze_text is None:
+        bronze_target = massive_storage.uri_for(SPLITS_BRONZE_REL_PATH)
+        raise FileNotFoundError(
+            f"Bronze splits not found at {bronze_target}. "
+            "Run `massive-ingest sync-reference --datasets reference/splits_v1` first."
+        )
+    bronze_uri = massive_storage.uri_for(SPLITS_BRONZE_REL_PATH)
+    bronze_payload = json.loads(bronze_text)
 
-    if use_cached_bronze:
-        bronze_text = massive_storage.read_text(SPLITS_BRONZE_REL_PATH)
-        if bronze_text is None:
-            bronze_target = massive_storage.uri_for(SPLITS_BRONZE_REL_PATH)
-            raise FileNotFoundError(f"Cached Bronze splits not found at {bronze_target}")
-        bronze_uri = massive_storage.uri_for(SPLITS_BRONZE_REL_PATH)
-        bronze_payload = json.loads(bronze_text)
-    else:
-        if not resolved_key:
-            raise RuntimeError(
-                "MASSIVE_API_KEY must be set to fetch Massive splits "
-                "(or pass use_cached_bronze=True to rebuild from cached splits.json)."
-            )
-        bronze_payload = fetch_massive_splits(resolved_key)
-        bronze_text = json.dumps(bronze_payload, indent=2, sort_keys=False) + "\n"
-        bronze_uri = massive_storage.write_text(SPLITS_BRONZE_REL_PATH, bronze_text)
+    bronze_tickers_index: dict[str, list[dict[str, Any]]] | None = None
+    if massive_storage.exists(TICKERS_BRONZE_REL_PATH):
+        bronze_tickers_index = load_bronze_tickers_index(massive_storage)
 
     bronze_sha256 = _sha256_text(bronze_text)
     raw_results = bronze_payload.get("results") or []
@@ -944,7 +858,7 @@ def sync_splits(
         raw_results,
         membership_rows,
         universe_id=universe_id,
-        remote_api_key=resolved_key if resolve_remote_figi else None,
+        bronze_tickers_index=bronze_tickers_index,
         strict_in_scope_figi=True,
     )
 
