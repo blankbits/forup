@@ -9,7 +9,9 @@ AI-powered quantitative finance exploration.
 ```text
 forup/
 ├── apps/
-│   ├── market-metadata/            # Point-in-time market metadata (DuckDB + ZSTD Parquet + FIGIs)
+│   ├── candidate-pipeline/         # Causal 1s bars, PIT baselines, level-touch candidates & NBBO features
+│   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
+│   ├── market-metadata/            # Point-in-time market metadata + splits (DuckDB + ZSTD Parquet + FIGIs)
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── massive-ingest/             # Daily Massive S3 flat-files -> Bronze/Silver Parquet pipeline
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
@@ -24,11 +26,22 @@ forup/
 
 | App | Runtime / Stack | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
-| [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) stored as SCD Type 2 ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validator, TSV export, and web viewer (`forup-mm.cloud.run`) | [README](apps/market-metadata/README.md) |
+| [`apps/candidate-pipeline`](apps/candidate-pipeline) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Strictly-causal (`<= signal_ts_ns`) 1s trade bars (`trades_1s`), PIT split-adjusted `session_levels` & uniform 10s `tod_volume_profiles`, `level_touches/v=1` candidates with dense clock-second volume z-scores, and optional causal NBBO enrichment | [README](apps/candidate-pipeline/README.md) |
+| [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) and validated splits (`refdata/silver/splits.parquet`) stored as ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validators, TSV export, and web viewer (`forup-mm.cloud.run`) | [README](apps/market-metadata/README.md) |
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |
 | [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
 
 ## Quickstart
+
+### Candidate Pipeline (`apps/candidate-pipeline`)
+
+```bash
+cd apps/candidate-pipeline
+uv venv .venv && source .venv/bin/activate
+uv pip install -e ".[gcs,dev]"
+candidate-pipeline run --start 2025-01-02 --end 2025-01-31 --stages bars,baselines,candidates
+candidate-pipeline validate --start 2025-01-02 --end 2025-01-31
+```
 
 ### Market Metadata (`apps/market-metadata`)
 
@@ -37,6 +50,7 @@ cd apps/market-metadata
 uv venv .venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
 market-metadata build
+market-metadata sync-splits
 market-metadata members SP500 --date 2026-12-22
 market-metadata export SP500 --date 2026-12-22
 market-metadata serve
@@ -66,7 +80,7 @@ MASSIVE_API_KEY=your_key npm start
 - **Scoped package names:** Keep Python package names scoped to the app (e.g., `massive_ingest`, not top-level `forup`) so multiple Python apps can coexist without import collisions.
 - **Extract shared code only when reused:** Keep vendor-agnostic helpers cleanly decoupled inside an app (for example, `storage.py`, `manifest.py`, `convert.py`, and `query.py` in `apps/massive-ingest`) and promote them into `packages/<pkg-name>/` only once a second app needs them.
 - **Shared cloud data & secret conventions:**
-  - Market-data lake on GCS: `gs://<bucket>/massive/{bronze,silver,_meta}/`
+  - Market-data lake on GCS: `gs://<bucket>/{massive,refdata,derived}/`
   - GCP Secret Manager names: `massive-api-key`, `massive-s3-access-key-id`, `massive-s3-secret-access-key`
   - Environment overrides: `FORUP_*` (e.g. `FORUP_STORAGE_URI`, `FORUP_LOG_LEVEL`)
 - **Cloud Run scale-to-zero standard:** All web services share consistent infrastructure defaults (`min-instances=0`, request-based CPU billing, `startup-cpu-boost`) and offload batch work to Cloud Run Jobs. Apps follow a unified lifecycle:

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "forup-candidate-pipeline"
+version = "0.1.0"
+description = "Causal 1-second candidate trading opportunity pipeline (DuckDB + ZSTD Parquet)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1.0",
+    "exchange-calendars>=4.5.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.optional-dependencies]
+gcs = [
+    "google-cloud-storage>=2.18.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+candidate-pipeline = "candidate_pipeline.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/candidate_pipeline"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]

@@ -1,0 +1,33 @@
+# Cloud Build CI config for apps/candidate-pipeline.
+# Triggered on changes to `apps/candidate-pipeline/**`, or run manually from repo root:
+#   gcloud builds submit . \
+#     --config=apps/candidate-pipeline/cloudbuild.yaml \
+#     --region=us-east1 \
+#     --default-buckets-behavior=regional-user-owned-bucket \
+#     --project=blankbits
+
+steps:
+  - id: install
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/candidate-pipeline
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv venv .venv
+        uv pip install --python .venv/bin/python -e ".[dev]"
+
+  - id: lint
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/candidate-pipeline
+    entrypoint: .venv/bin/ruff
+    args: ["check", "src", "tests"]
+
+  - id: test
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/candidate-pipeline
+    entrypoint: .venv/bin/pytest
+    args: ["-v"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

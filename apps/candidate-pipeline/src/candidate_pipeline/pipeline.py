@@ -1,0 +1,473 @@
+"""Stage orchestration, date parsing, Cloud Run Job sharding, and idempotent execution."""
+
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from candidate_pipeline.bars import (
+    RAW_TRADES_DATASET,
+    TRADES_1S_SCHEMA_VERSION,
+    TRADES_1S_STAGE,
+    build_trades_1s_for_date,
+)
+from candidate_pipeline.baselines import (
+    SESSION_LEVELS_SCHEMA_VERSION,
+    SESSION_LEVELS_STAGE,
+    TOD_PROFILES_SCHEMA_VERSION,
+    TOD_PROFILES_STAGE,
+    build_session_levels_for_date,
+    build_tod_volume_profiles_for_date,
+)
+from candidate_pipeline.calendar import is_trading_day, prior_trading_days, trading_days_in_range
+from candidate_pipeline.candidates import (
+    LEVEL_TOUCHES_SCHEMA_VERSION,
+    LEVEL_TOUCHES_STAGE,
+    detect_level_touches_for_date,
+)
+from candidate_pipeline.config import PipelineConfig
+from candidate_pipeline.features import (
+    NBBO_FEATURES_SCHEMA_VERSION,
+    NBBO_FEATURES_STAGE,
+    RAW_QUOTES_DATASET,
+    enrich_level_touches_nbbo_for_date,
+)
+from candidate_pipeline.manifest import StageManifest, hash_input_fingerprints
+from candidate_pipeline.storage import (
+    StorageBackend,
+    create_storage_backend,
+    level_touches_rel_path,
+    massive_dataset_rel_path,
+    nbbo_features_rel_path,
+    session_levels_rel_path,
+    tod_profiles_rel_path,
+    trades_1s_rel_path,
+)
+from candidate_pipeline.universe import RefdataSnapshot
+
+LOGGER = logging.getLogger(__name__)
+
+# Canonical topological stage order.
+ALL_STAGE_IDS: tuple[str, ...] = (
+    TRADES_1S_STAGE,
+    SESSION_LEVELS_STAGE,
+    TOD_PROFILES_STAGE,
+    LEVEL_TOUCHES_STAGE,
+    NBBO_FEATURES_STAGE,
+)
+
+STAGE_ALIASES: dict[str, tuple[str, ...]] = {
+    "bars": (TRADES_1S_STAGE,),
+    "trades_1s": (TRADES_1S_STAGE,),
+    "baselines": (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE),
+    "session_levels": (SESSION_LEVELS_STAGE,),
+    "tod_volume_profiles": (TOD_PROFILES_STAGE,),
+    "tod": (TOD_PROFILES_STAGE,),
+    "candidates": (LEVEL_TOUCHES_STAGE,),
+    "level_touches": (LEVEL_TOUCHES_STAGE,),
+    "features": (NBBO_FEATURES_STAGE,),
+    "level_touches_nbbo": (NBBO_FEATURES_STAGE,),
+    "nbbo": (NBBO_FEATURES_STAGE,),
+}
+
+
+@dataclass(frozen=True)
+class StageRunSummary:
+    stage: str
+    shard_index: int
+    shard_count: int
+    total_dates: int
+    shard_planned: int
+    built: int
+    skipped: int
+    failed: int
+    total_rows: int
+    total_bytes: int
+    cancelled: bool = False
+    failures: list[str] = field(default_factory=list)
+
+
+def expand_stage_names(stage_tokens: list[str] | tuple[str, ...]) -> list[str]:
+    """Expand CLI stage aliases (e.g. `bars,baselines,candidates`) in topological order."""
+    selected: set[str] = set()
+    for raw in stage_tokens:
+        for part in str(raw).split(","):
+            key = part.strip().lower()
+            if not key:
+                continue
+            if key not in STAGE_ALIASES:
+                valid = ", ".join(sorted(STAGE_ALIASES))
+                raise ValueError(f"Unknown stage {key!r}; valid stages: {valid}")
+            selected.update(STAGE_ALIASES[key])
+    return [s for s in ALL_STAGE_IDS if s in selected]
+
+
+def parse_trading_dates(
+    *,
+    dates: list[str] | None = None,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+) -> list[dt.date]:
+    """Resolve date tokens/ranges (`YYYY-MM-DD` or `A..B`) into sorted NYSE trading days."""
+    resolved: set[dt.date] = set()
+    if dates:
+        for token in dates:
+            for part in str(token).split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                if ".." in item:
+                    lo_s, hi_s = item.split("..", 1)
+                    lo = dt.date.fromisoformat(lo_s.strip())
+                    hi = dt.date.fromisoformat(hi_s.strip())
+                    resolved.update(trading_days_in_range(lo, hi))
+                else:
+                    d = dt.date.fromisoformat(item)
+                    if is_trading_day(d):
+                        resolved.add(d)
+
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise ValueError("Both --start and --end must be specified together.")
+        resolved.update(trading_days_in_range(start, end))
+
+    if not resolved:
+        raise ValueError("No valid NYSE trading dates resolved from arguments.")
+    return sorted(resolved)
+
+
+class CandidatePipeline:
+    """Coordinator for idempotent, shardable derived pipeline stages."""
+
+    def __init__(
+        self,
+        config: PipelineConfig,
+        *,
+        massive_storage: StorageBackend | None = None,
+        refdata_storage: StorageBackend | None = None,
+        derived_storage: StorageBackend | None = None,
+    ) -> None:
+        self.config = config
+        self.massive_storage = massive_storage or create_storage_backend(
+            config.storage.resolved_massive_uri()
+        )
+        self.refdata_storage = refdata_storage or create_storage_backend(
+            config.storage.resolved_refdata_uri()
+        )
+        self.derived_storage = derived_storage or create_storage_backend(
+            config.storage.resolved_derived_uri()
+        )
+        self._refdata_cache: RefdataSnapshot | None = None
+
+    def refdata(self, *, require_splits: bool = False) -> RefdataSnapshot:
+        if self._refdata_cache is None or (require_splits and not self._refdata_cache.splits):
+            self._refdata_cache = RefdataSnapshot.load(
+                self.refdata_storage,
+                universe_id=self.config.universe.universe_id,
+                require_splits=require_splits,
+            )
+        return self._refdata_cache
+
+    def _stage_schema_version(self, stage: str) -> int:
+        return {
+            TRADES_1S_STAGE: TRADES_1S_SCHEMA_VERSION,
+            SESSION_LEVELS_STAGE: SESSION_LEVELS_SCHEMA_VERSION,
+            TOD_PROFILES_STAGE: TOD_PROFILES_SCHEMA_VERSION,
+            LEVEL_TOUCHES_STAGE: LEVEL_TOUCHES_SCHEMA_VERSION,
+            NBBO_FEATURES_STAGE: NBBO_FEATURES_SCHEMA_VERSION,
+        }[stage]
+
+    def _stage_output_rel_path(self, stage: str, day: dt.date) -> str:
+        ver = self.config.candidates.version
+        if stage == TRADES_1S_STAGE:
+            return trades_1s_rel_path(day)
+        if stage == SESSION_LEVELS_STAGE:
+            return session_levels_rel_path(day)
+        if stage == TOD_PROFILES_STAGE:
+            return tod_profiles_rel_path(day)
+        if stage == LEVEL_TOUCHES_STAGE:
+            return level_touches_rel_path(day, version=ver)
+        if stage == NBBO_FEATURES_STAGE:
+            return nbbo_features_rel_path(day, version=ver)
+        raise ValueError(f"Unknown stage: {stage}")
+
+    def _stage_output_prefix(self, stage: str) -> str:
+        ver = self.config.candidates.version
+        return {
+            TRADES_1S_STAGE: "bars_1s/trades_1s/",
+            SESSION_LEVELS_STAGE: "baselines/session_levels/",
+            TOD_PROFILES_STAGE: "baselines/tod_volume_profiles/",
+            LEVEL_TOUCHES_STAGE: f"candidates/level_touches/v={ver}/",
+            NBBO_FEATURES_STAGE: f"features/level_touches_nbbo/v={ver}/",
+        }[stage]
+
+    def _inputs_hash_for_date(self, stage: str, day: dt.date) -> str:
+        """Compute lightweight upstream fingerprint hash for skip detection."""
+        ver = self.config.candidates.version
+        if stage == TRADES_1S_STAGE:
+            ref = self.refdata(require_splits=False)
+            raw_size = self.massive_storage.file_size(
+                massive_dataset_rel_path(RAW_TRADES_DATASET, day)
+            )
+            return hash_input_fingerprints(
+                {
+                    "trades_v1_size": str(raw_size or 0),
+                    "memberships_sha256": ref.memberships_sha256[:16],
+                }
+            )
+        if stage == SESSION_LEVELS_STAGE:
+            ref = self.refdata(require_splits=False)
+            max_w = max(self.config.baselines.level_windows_td)
+            prior_days = prior_trading_days(day, max_w, exclude_early_close=False)
+            sizes: dict[str, str] = {}
+            for d in prior_days:
+                sz = self.derived_storage.file_size(trades_1s_rel_path(d))
+                if sz and sz > 0:
+                    sizes[d.isoformat()] = str(sz)
+            return hash_input_fingerprints(
+                {
+                    "memberships_sha256": ref.memberships_sha256[:16],
+                    "splits_sha256": ref.splits_sha256[:16],
+                    "prior_days_count": str(len(sizes)),
+                    "prior_days_sig": hash_input_fingerprints(sizes),
+                }
+            )
+        if stage == TOD_PROFILES_STAGE:
+            ref = self.refdata(require_splits=False)
+            max_w = max(self.config.baselines.tod_windows_td)
+            prior_days = prior_trading_days(day, max_w, exclude_early_close=True)
+            sizes = {}
+            for d in prior_days:
+                sz = self.derived_storage.file_size(trades_1s_rel_path(d))
+                if sz and sz > 0:
+                    sizes[d.isoformat()] = str(sz)
+            return hash_input_fingerprints(
+                {
+                    "memberships_sha256": ref.memberships_sha256[:16],
+                    "splits_sha256": ref.splits_sha256[:16],
+                    "prior_full_days_count": str(len(sizes)),
+                    "prior_full_days_sig": hash_input_fingerprints(sizes),
+                }
+            )
+        if stage == LEVEL_TOUCHES_STAGE:
+            return hash_input_fingerprints(
+                {
+                    "trades_1s_size": str(
+                        self.derived_storage.file_size(trades_1s_rel_path(day)) or 0
+                    ),
+                    "session_levels_size": str(
+                        self.derived_storage.file_size(session_levels_rel_path(day)) or 0
+                    ),
+                    "tod_profiles_size": str(
+                        self.derived_storage.file_size(tod_profiles_rel_path(day)) or 0
+                    ),
+                }
+            )
+        if stage == NBBO_FEATURES_STAGE:
+            return hash_input_fingerprints(
+                {
+                    "level_touches_size": str(
+                        self.derived_storage.file_size(
+                            level_touches_rel_path(day, version=ver)
+                        )
+                        or 0
+                    ),
+                    "quotes_v1_size": str(
+                        self.massive_storage.file_size(
+                            massive_dataset_rel_path(RAW_QUOTES_DATASET, day)
+                        )
+                        or 0
+                    ),
+                }
+            )
+        return ""
+
+    def run_stage(
+        self,
+        stage: str,
+        dates: list[dt.date],
+        *,
+        shard_index: int = 0,
+        shard_count: int = 1,
+        force: bool = False,
+        dry_run: bool = False,
+        cancel_event: threading.Event | None = None,
+        scratch_root: Path | None = None,
+    ) -> StageRunSummary:
+        """Execute one stage across `dates` with Cloud Run Job modulo sharding."""
+        if shard_count < 1 or not (0 <= shard_index < shard_count):
+            raise ValueError(
+                f"Invalid shard ({shard_index}/{shard_count}); expected 0 <= index < count"
+            )
+
+        ordered_dates = sorted(set(dates))
+        shard_dates = [
+            d for idx, d in enumerate(ordered_dates) if idx % shard_count == shard_index
+        ]
+
+        manifest = StageManifest.load(stage, self.derived_storage)
+        output_sizes = self.derived_storage.list_files_with_sizes(
+            self._stage_output_prefix(stage)
+        )
+        schema_ver = self._stage_schema_version(stage)
+        config_hash = self.config.stage_config_hash(stage)
+
+        built = 0
+        skipped = 0
+        failed = 0
+        total_rows = 0
+        total_bytes = 0
+        failures: list[str] = []
+        cancelled = False
+
+        for day in shard_dates:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+
+            out_rel = self._stage_output_rel_path(stage, day)
+            inputs_hash = self._inputs_hash_for_date(stage, day)
+            should_build, reason = manifest.check_existing(
+                day,
+                schema_version=schema_ver,
+                config_hash=config_hash,
+                inputs_hash=inputs_hash,
+                output_rel_path=out_rel,
+                output_sizes=output_sizes,
+                force=force,
+            )
+            if not should_build:
+                skipped += 1
+                LOGGER.debug("Skipping %s %s (%s)", stage, day.isoformat(), reason)
+                continue
+
+            if dry_run:
+                LOGGER.info("[dry-run] Would build %s %s (%s)", stage, day.isoformat(), reason)
+                built += 1
+                continue
+
+            try:
+                if stage == TRADES_1S_STAGE:
+                    res = build_trades_1s_for_date(
+                        day,
+                        config=self.config,
+                        massive_storage=self.massive_storage,
+                        derived_storage=self.derived_storage,
+                        refdata=self.refdata(require_splits=False),
+                        scratch_root=scratch_root,
+                    )
+                elif stage == SESSION_LEVELS_STAGE:
+                    res = build_session_levels_for_date(
+                        day,
+                        config=self.config,
+                        derived_storage=self.derived_storage,
+                        refdata=self.refdata(require_splits=False),
+                        scratch_root=scratch_root,
+                    )
+                elif stage == TOD_PROFILES_STAGE:
+                    res = build_tod_volume_profiles_for_date(
+                        day,
+                        config=self.config,
+                        derived_storage=self.derived_storage,
+                        refdata=self.refdata(require_splits=False),
+                        scratch_root=scratch_root,
+                    )
+                elif stage == LEVEL_TOUCHES_STAGE:
+                    res = detect_level_touches_for_date(
+                        day,
+                        config=self.config,
+                        derived_storage=self.derived_storage,
+                        scratch_root=scratch_root,
+                    )
+                elif stage == NBBO_FEATURES_STAGE:
+                    res = enrich_level_touches_nbbo_for_date(
+                        day,
+                        config=self.config,
+                        massive_storage=self.massive_storage,
+                        derived_storage=self.derived_storage,
+                        scratch_root=scratch_root,
+                    )
+                else:
+                    raise ValueError(f"Unsupported stage: {stage}")
+
+                manifest.save_receipt(res.receipt)
+                output_sizes[out_rel] = res.output_size_bytes
+                built += 1
+                total_rows += res.row_count
+                total_bytes += res.output_size_bytes
+                LOGGER.info(
+                    "Built %s %s: rows=%d instruments=%d size=%dB",
+                    stage,
+                    day.isoformat(),
+                    res.row_count,
+                    res.distinct_instruments,
+                    res.output_size_bytes,
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                msg = f"{stage} {day.isoformat()}: {type(exc).__name__}: {exc}"
+                failures.append(msg)
+                LOGGER.error("Failed %s", msg)
+
+        return StageRunSummary(
+            stage=stage,
+            shard_index=shard_index,
+            shard_count=shard_count,
+            total_dates=len(ordered_dates),
+            shard_planned=len(shard_dates),
+            built=built,
+            skipped=skipped,
+            failed=failed,
+            total_rows=total_rows,
+            total_bytes=total_bytes,
+            cancelled=cancelled,
+            failures=failures,
+        )
+
+    def run_stages(
+        self,
+        stages: list[str],
+        dates: list[dt.date],
+        *,
+        include_warmup: bool = False,
+        shard_index: int = 0,
+        shard_count: int = 1,
+        force: bool = False,
+        dry_run: bool = False,
+        cancel_event: threading.Event | None = None,
+        scratch_root: Path | None = None,
+    ) -> list[StageRunSummary]:
+        """Execute stages sequentially in topological dependency order."""
+        ordered_stages = expand_stage_names(stages)
+        summaries: list[StageRunSummary] = []
+
+        for stage in ordered_stages:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            stage_dates = list(dates)
+            if stage == TRADES_1S_STAGE and include_warmup and dates:
+                warmup_days = prior_trading_days(
+                    min(dates),
+                    self.config.universe.warmup_td,
+                    exclude_early_close=False,
+                )
+                stage_dates = sorted(set(stage_dates) | set(warmup_days))
+
+            summary = self.run_stage(
+                stage,
+                stage_dates,
+                shard_index=shard_index,
+                shard_count=shard_count,
+                force=force,
+                dry_run=dry_run,
+                cancel_event=cancel_event,
+                scratch_root=scratch_root,
+            )
+            summaries.append(summary)
+            if summary.failed > 0 or summary.cancelled:
+                break
+
+        return summaries

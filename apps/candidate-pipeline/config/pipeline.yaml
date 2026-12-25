@@ -1,0 +1,48 @@
+# Candidate Trading Opportunity Pipeline configuration.
+# All GCS/local prefixes can be overridden via FORUP_* environment variables.
+
+storage:
+  # Lake root containing massive/, refdata/, and derived/ (e.g. gs://blankbits-forup-market-data).
+  # Overridable via FORUP_STORAGE_URI (or per-prefix FORUP_MASSIVE_URI / FORUP_REFDATA_URI / FORUP_DERIVED_URI).
+  root_uri: "./data"
+  massive_uri: null
+  refdata_uri: null
+  derived_uri: null
+  scratch_dir: null
+
+universe:
+  # Canonical PIT universe ID from refdata/silver/universe_memberships.parquet.
+  universe_id: "SP500"
+  # Trading-day warm-up buffer included in trades_1s so newly added constituents have full 60td lookback.
+  warmup_td: 60
+
+parquet:
+  parquet_version: "V2"
+  compression: "ZSTD"
+  compression_level: 9
+  row_group_size: 500000
+  duckdb_memory_limit: "8GB"
+  duckdb_threads: 4
+
+baselines:
+  # Trading-day session lookback windows (strictly < trading_date).
+  level_windows_td: [1, 5, 20, 60]
+  # Time-of-day volume profile lookback windows (strictly < trading_date, excluding early closes).
+  tod_windows_td: [5, 20, 60]
+  # Uniform 10-second TOD bin width across the full RTH session (bin_end_s = 10, 20, ..., 23400).
+  tod_bin_width_s: 10
+  # Local neighborhood radius (in 10s bins) pooled for v10s dispersion (clipped at open auction bin_end_s=10).
+  tod_v10s_pool_radius_bins: 2
+
+candidates:
+  # Schema/version partition for level_touches output (derived/candidates/level_touches/v=1/).
+  version: 1
+  # Optional touch tolerance in basis points (0.0 = exact price touch/cross).
+  touch_epsilon_bps: 0.0
+  # Default v1 policy: first touch only per (level_side, window_td) per day.
+  retouch_mode: "none"
+  # Re-touch reset parameters (used only if retouch_mode == "cooldown").
+  retouch_excursion_bps: 25.0
+  retouch_cooldown_s: 60
+  # Minimum denominator floor in log-space z-score computations.
+  z_eps: 0.05
