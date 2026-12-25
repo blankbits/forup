@@ -288,10 +288,10 @@ def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unp
     finally:
         con.close()
 
-    # Statistical summary columns persist as FLOAT (float32) to cut GCS footprint ~2x.
-    assert desc["v10s_mean_5td"] == "FLOAT"
-    assert desc["v60s_log_std_20td"] == "FLOAT"
-    assert desc["vcum_log_mad_60td"] == "FLOAT"
+    # Statistical summary columns persist as lossless DOUBLE (`float64`).
+    assert desc["v10s_mean_5td"] == "DOUBLE"
+    assert desc["v60s_log_std_20td"] == "DOUBLE"
+    assert desc["vcum_log_mad_60td"] == "DOUBLE"
 
     by_bin = {int(r[0]): r for r in rows}
     # bin_end_s = 10 (opening auction): unpooled mean = 102,000; early-close 9,999,999 excluded!
@@ -307,8 +307,11 @@ def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unp
     assert by_bin[40][3] == pytest.approx(102_300.0)
 
 
-def test_baselines_from_daily_rollups_match_trades_1s_fallback(tmp_path: Path) -> None:
+def test_baselines_from_daily_rollups_and_on_demand_tod_match_full_grid_losslessly(
+    tmp_path: Path,
+) -> None:
     from candidate_pipeline.bars import RAW_TRADES_DATASET, build_trades_1s_for_date
+    from candidate_pipeline.baselines import compute_tod_baselines_for_points
     from candidate_pipeline.storage import (
         massive_dataset_rel_path,
         rth_daily_summary_rel_path,
@@ -351,8 +354,15 @@ def test_baselines_from_daily_rollups_match_trades_1s_fallback(tmp_path: Path) -
                 "INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     ("NVDA", t0 + 1 * NS_PER_SECOND + 100, 1, "a", 0, px, 1000 + idx * 100, ""),
-                    ("NVDA", t0 + 15 * NS_PER_SECOND + 100, 2, "b", 0, px + 5.0, 250, ""),
-                    ("NVDA", t0 + 25 * NS_PER_SECOND + 100, 3, "c", 8, 9999.0, 500, ""),
+                    (
+                        "NVDA", t0 + 15 * NS_PER_SECOND + 100, 2, "b", 0,
+                        px + 5.0, 250 + idx * 10, "",
+                    ),
+                    (
+                        "NVDA", t0 + 75 * NS_PER_SECOND + 100, 3, "d", 0,
+                        px + 3.0, 400 + idx * 50, "",
+                    ),
+                    ("NVDA", t0 + 25 * NS_PER_SECOND + 100, 4, "c", 8, 9999.0, 500, ""),
                 ],
             )
             con.execute(f"COPY t TO '{dest}' (FORMAT PARQUET)")
@@ -387,6 +397,17 @@ def test_baselines_from_daily_rollups_match_trades_1s_fallback(tmp_path: Path) -
         target_day, config=cfg, derived_storage=derived_fallback, refdata=refdata
     )
 
+    # On-demand point scorer must match full-grid DOUBLE TOD profiles to 1e-12 across edge bins!
+    probe_bins = [10, 20, 40, 60, 80, 300, 23400]
+    on_demand_lookup, hist_days = compute_tod_baselines_for_points(
+        target_day,
+        {("BBG_NVDA", b) for b in probe_bins},
+        config=cfg,
+        derived_storage=derived_rollup,
+        refdata=refdata,
+    )
+    assert hist_days == 5
+
     con = duckdb.connect(":memory:")
     try:
         lv_r = con.execute(
@@ -399,20 +420,35 @@ def test_baselines_from_daily_rollups_match_trades_1s_fallback(tmp_path: Path) -
             f"avg_rth_dollar_vol_5td FROM read_parquet("
             f"'{derived_fallback.uri_for(session_levels_rel_path(target_day))}')"
         ).fetchone()
-        assert lv_r == pytest.approx(lv_f, rel=1e-9)
+        assert lv_r == pytest.approx(lv_f, rel=1e-12)
 
+        stat_cols = [
+            "v10s_mean_5td", "v10s_log_mean_5td", "v10s_log_std_5td",
+            "v10s_log_med_5td", "v10s_log_mad_5td",
+            "v60s_mean_5td", "v60s_log_mean_5td", "v60s_log_std_5td",
+            "v60s_log_med_5td", "v60s_log_mad_5td",
+            "v300s_mean_5td", "v300s_log_mean_5td", "v300s_log_std_5td",
+            "v300s_log_med_5td", "v300s_log_mad_5td",
+            "vcum_mean_5td", "vcum_log_mean_5td", "vcum_log_std_5td",
+            "vcum_log_med_5td", "vcum_log_mad_5td",
+        ]
+        sel = ", ".join(["bin_end_s", *stat_cols])
+        bins_in = ", ".join(str(b) for b in probe_bins)
         tod_r = con.execute(
-            f"SELECT bin_end_s, v10s_mean_5td, v10s_log_std_5td, v60s_mean_5td, vcum_mean_5td "
-            f"FROM read_parquet('{derived_rollup.uri_for(tod_profiles_rel_path(target_day))}') "
-            f"WHERE bin_end_s IN (10, 20, 60, 23400) ORDER BY bin_end_s"
+            f"SELECT {sel} FROM read_parquet("
+            f"'{derived_rollup.uri_for(tod_profiles_rel_path(target_day))}') "
+            f"WHERE bin_end_s IN ({bins_in}) ORDER BY bin_end_s"
         ).fetchall()
         tod_f = con.execute(
-            f"SELECT bin_end_s, v10s_mean_5td, v10s_log_std_5td, v60s_mean_5td, vcum_mean_5td "
-            f"FROM read_parquet('{derived_fallback.uri_for(tod_profiles_rel_path(target_day))}') "
-            f"WHERE bin_end_s IN (10, 20, 60, 23400) ORDER BY bin_end_s"
+            f"SELECT {sel} FROM read_parquet("
+            f"'{derived_fallback.uri_for(tod_profiles_rel_path(target_day))}') "
+            f"WHERE bin_end_s IN ({bins_in}) ORDER BY bin_end_s"
         ).fetchall()
         for r_row, f_row in zip(tod_r, tod_f, strict=True):
             assert r_row[0] == f_row[0]
-            assert r_row[1:] == pytest.approx(f_row[1:], rel=1e-6)
+            assert r_row[1:] == pytest.approx(f_row[1:], rel=1e-12)
+            od_stats = on_demand_lookup[("BBG_NVDA", int(r_row[0]))]
+            for c_idx, c_name in enumerate(stat_cols, start=1):
+                assert od_stats[c_name] == pytest.approx(r_row[c_idx], rel=1e-12)
     finally:
         con.close()

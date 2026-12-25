@@ -35,6 +35,11 @@ from typing import Any
 
 import duckdb
 
+from candidate_pipeline.bars import TOD_10S_ROLLUP_BIN_WIDTH_S
+from candidate_pipeline.baselines import (
+    compute_tod_baselines_for_points,
+    discover_prior_baseline_inputs,
+)
 from candidate_pipeline.calendar import trading_days_between
 from candidate_pipeline.config import PipelineConfig
 from candidate_pipeline.manifest import StageReceipt, hash_input_fingerprints
@@ -43,13 +48,15 @@ from candidate_pipeline.storage import (
     level_touches_rel_path,
     session_levels_rel_path,
     stage_local_input,
+    tod_10s_daily_rel_path,
     tod_profiles_rel_path,
     trades_1s_rel_path,
     verify_local_parquet,
 )
+from candidate_pipeline.universe import RefdataSnapshot
 
 LEVEL_TOUCHES_STAGE = "level_touches"
-LEVEL_TOUCHES_SCHEMA_VERSION = 1
+LEVEL_TOUCHES_SCHEMA_VERSION = 2
 
 _LEVEL_WINDOWS = (1, 5, 20, 60)
 _TOD_WINDOWS = (5, 20, 60)
@@ -243,22 +250,79 @@ def _build_tod_lookup(
     return lookup
 
 
+def candidate_input_fingerprints(
+    trading_date: dt.date,
+    *,
+    config: PipelineConfig,
+    derived_storage: StorageBackend,
+    refdata: RefdataSnapshot | None = None,
+    known_bars_sizes: dict[str, int] | None = None,
+) -> dict[str, str]:
+    """Compute consistent upstream input fingerprints for `level_touches`."""
+    bars_rel = trades_1s_rel_path(trading_date)
+    levels_rel = session_levels_rel_path(trading_date)
+    bars_sz = (
+        known_bars_sizes.get(bars_rel)
+        if known_bars_sizes is not None
+        else derived_storage.file_size(bars_rel)
+    ) or 0
+    levels_sz = derived_storage.file_size(levels_rel) or 0
+
+    fps = {
+        "trades_1s_size": str(bars_sz),
+        "session_levels_size": str(levels_sz),
+    }
+    if refdata is not None:
+        bin_width_s = int(config.baselines.tod_bin_width_s)
+        use_10s = bin_width_s % TOD_10S_ROLLUP_BIN_WIDTH_S == 0
+        prior_tod = discover_prior_baseline_inputs(
+            trading_date,
+            max(config.baselines.tod_windows_td),
+            derived_storage,
+            exclude_early_close=True,
+            preferred_rel_fn=tod_10s_daily_rel_path if use_10s else None,
+            known_file_sizes=known_bars_sizes,
+        )
+        fps["tod_mode"] = "on_demand"
+        fps["splits_sha256"] = refdata.splits_sha256[:16]
+        fps["tod_prior_sig"] = hash_input_fingerprints(
+            {d.isoformat(): f"{'r' if is_r else 'b'}:{sz}" for d, _r, sz, is_r in prior_tod}
+        )
+    else:
+        tod_rel = tod_profiles_rel_path(trading_date)
+        fps["tod_mode"] = "materialized"
+        fps["tod_profiles_size"] = str(derived_storage.file_size(tod_rel) or 0)
+    return fps
+
+
 def detect_level_touches_for_date(
     trading_date: dt.date,
     *,
     config: PipelineConfig,
     derived_storage: StorageBackend,
+    refdata: RefdataSnapshot | None = None,
+    known_bars_sizes: dict[str, int] | None = None,
+    rollup_cache_dir: Path | None = None,
     scratch_root: Path | None = None,
 ) -> CandidatesBuildResult:
-    """Detect structural level-touch candidates + attach causal volume z-scores for one date."""
+    """Detect structural level-touch candidates + attach causal volume z-scores for one date.
+
+    When `refdata` is provided, computes lossless `DOUBLE` TOD baselines on-demand from
+    `tod_10s_daily` ONLY for the `(composite_figi, bin_end_s)` points actually touched on
+    `trading_date` (avoiding materialized daily `tod_volume_profiles`). Falls back to a
+    pre-built `tod_volume_profiles` file when `refdata` is omitted.
+    """
     bars_rel = trades_1s_rel_path(trading_date)
     levels_rel = session_levels_rel_path(trading_date)
     tod_rel = tod_profiles_rel_path(trading_date)
-    for label, rel in (
+
+    required: list[tuple[str, str]] = [
         ("trades_1s", bars_rel),
         ("session_levels", levels_rel),
-        ("tod_volume_profiles", tod_rel),
-    ):
+    ]
+    if refdata is None:
+        required.append(("tod_volume_profiles", tod_rel))
+    for label, rel in required:
         if not derived_storage.exists(rel):
             raise FileNotFoundError(
                 f"Missing required {label} for {trading_date.isoformat()}: "
@@ -267,11 +331,13 @@ def detect_level_touches_for_date(
 
     version = int(config.candidates.version)
     out_rel = level_touches_rel_path(trading_date, version=version)
-    input_fps = {
-        "trades_1s_size": str(derived_storage.file_size(bars_rel) or 0),
-        "session_levels_size": str(derived_storage.file_size(levels_rel) or 0),
-        "tod_profiles_size": str(derived_storage.file_size(tod_rel) or 0),
-    }
+    input_fps = candidate_input_fingerprints(
+        trading_date,
+        config=config,
+        derived_storage=derived_storage,
+        refdata=refdata,
+        known_bars_sizes=known_bars_sizes,
+    )
     inputs_hash = hash_input_fingerprints(input_fps)
     config_hash = config.stage_config_hash(LEVEL_TOUCHES_STAGE)
 
@@ -289,7 +355,11 @@ def detect_level_touches_for_date(
         tmp = Path(tmpdir)
         bars_local = stage_local_input(derived_storage, bars_rel, tmp / "in")
         levels_local = stage_local_input(derived_storage, levels_rel, tmp / "in")
-        tod_local = stage_local_input(derived_storage, tod_rel, tmp / "in")
+        tod_local = (
+            stage_local_input(derived_storage, tod_rel, tmp / "in")
+            if refdata is None
+            else None
+        )
         out_local = tmp / "level_touches.parquet"
         duck_tmp = tmp / "ducktmp"
         duck_tmp.mkdir(parents=True, exist_ok=True)
@@ -323,7 +393,10 @@ def detect_level_touches_for_date(
                         b.high,
                         b.low,
                         b.close,
-                        b.vwap,
+                        CASE WHEN b.volume > 0
+                            THEN b.dollar_volume::DOUBLE / b.volume
+                            ELSE NULL
+                        END AS vwap,
                         b.volume,
                         b.dollar_volume,
                         b.trade_count,
@@ -642,7 +715,30 @@ def detect_level_touches_for_date(
 
             # 4. Attach TOD-matched z-scores and exact clock-second same-session burst z-scores.
             cand_figis = {c["composite_figi"] for c in raw_candidates}
-            tod_lookup = _build_tod_lookup(con, tod_local, cand_figis)
+            if refdata is not None:
+                needed_tod_bins: set[tuple[str, int]] = set()
+                for cand in raw_candidates:
+                    f_id = str(cand["composite_figi"])
+                    sec = int(cand["sec_since_open"])
+                    bin_lo = ((sec - 1) // bin_width_s) * bin_width_s
+                    bin_hi = min(23_400, bin_lo + bin_width_s)
+                    if bin_hi >= bin_width_s:
+                        needed_tod_bins.add((f_id, bin_hi))
+                    if bin_lo >= bin_width_s:
+                        needed_tod_bins.add((f_id, bin_lo))
+                tod_lookup, _tod_hist_days = compute_tod_baselines_for_points(
+                    trading_date,
+                    needed_tod_bins,
+                    config=config,
+                    derived_storage=derived_storage,
+                    refdata=refdata,
+                    known_file_sizes=known_bars_sizes,
+                    rollup_cache_dir=rollup_cache_dir,
+                    scratch_root=scratch_root,
+                )
+            else:
+                assert tod_local is not None
+                tod_lookup = _build_tod_lookup(con, tod_local, cand_figis)
 
             # Build dense clock-second volume prefix sums ONLY for instruments with candidates.
             prefix_by_figi: dict[str, list[int]] = {}

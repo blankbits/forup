@@ -40,6 +40,7 @@ from candidate_pipeline.config import PipelineConfig
 from candidate_pipeline.manifest import StageReceipt, hash_input_fingerprints
 from candidate_pipeline.storage import (
     StorageBackend,
+    prune_staging_cache,
     rth_daily_summary_rel_path,
     session_levels_rel_path,
     stage_local_inputs_parallel,
@@ -54,7 +55,7 @@ SESSION_LEVELS_STAGE = "session_levels"
 SESSION_LEVELS_SCHEMA_VERSION = 1
 
 TOD_PROFILES_STAGE = "tod_volume_profiles"
-TOD_PROFILES_SCHEMA_VERSION = 2
+TOD_PROFILES_SCHEMA_VERSION = 3
 
 _TOD_INSTRUMENT_BATCH_SIZE = 50
 _MAD_SCALE = 1.4826
@@ -89,7 +90,9 @@ def _configure_duckdb(
     con.execute("SET preserve_insertion_order = false")
 
 
-def _parquet_copy_options(config: PipelineConfig) -> str:
+def _parquet_copy_options(
+    config: PipelineConfig, *, compression_level_override: int | None = None
+) -> str:
     opts = [
         "FORMAT PARQUET",
         f"PARQUET_VERSION {config.parquet.parquet_version.upper()}",
@@ -97,8 +100,77 @@ def _parquet_copy_options(config: PipelineConfig) -> str:
         f"ROW_GROUP_SIZE {int(config.parquet.row_group_size)}",
     ]
     if config.parquet.compression.upper() == "ZSTD":
-        opts.append(f"COMPRESSION_LEVEL {int(config.parquet.compression_level)}")
+        level = (
+            int(compression_level_override)
+            if compression_level_override is not None
+            else int(config.parquet.compression_level)
+        )
+        opts.append(f"COMPRESSION_LEVEL {level}")
     return ", ".join(opts)
+
+
+def _settled_bar_exprs(
+    con: duckdb.DuckDBPyConnection, bar_sql: str
+) -> tuple[str, str, str, str]:
+    """Return `(settled_high, settled_low, settled_close, settled_volume)` SQL expressions.
+
+    Supports both v3 lossless sparse override columns (`settled_*_override`) and legacy
+    v1/v2 dense `settled_*` columns seamlessly.
+    """
+    cols = {
+        str(r[0])
+        for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({bar_sql})").fetchall()
+    }
+    if "settled_high_override" in cols:
+        return (
+            "CASE WHEN b.has_later_corrected_trade THEN b.settled_high_override ELSE b.high END",
+            "CASE WHEN b.has_later_corrected_trade THEN b.settled_low_override ELSE b.low END",
+            "CASE WHEN b.has_later_corrected_trade THEN b.settled_close_override ELSE b.close END",
+            "CASE WHEN b.has_later_corrected_trade "
+            "THEN COALESCE(b.settled_volume_override, 0) ELSE b.volume END",
+        )
+    return ("b.settled_high", "b.settled_low", "b.settled_close", "b.settled_volume")
+
+
+def _build_v10s_pool_pairs(num_bins: int, pool_radius: int) -> list[tuple[int, int]]:
+    """Build `(target_bin, src_bin)` pooling map clipped strictly at the opening auction bin."""
+    pool_pairs: list[tuple[int, int]] = [(0, 0)]
+    for b in range(1, num_bins):
+        if b <= 5:
+            r = min(1, pool_radius)
+            lo, hi = max(1, b - r), min(5, b + r)
+        else:
+            lo, hi = max(1, b - pool_radius), min(num_bins - 1, b + pool_radius)
+        for src_b in range(lo, hi + 1):
+            pool_pairs.append((b, src_b))
+    return pool_pairs
+
+
+def _tod_metric_stats_sql(col: str, log_col: str, prefix: str) -> str:
+    """Lossless `DOUBLE` aggregation expressions for 5td/20td/60td TOD baseline metrics."""
+    parts: list[str] = []
+    for w in (5, 20, 60):
+        parts.append(
+            f"""
+            CASE WHEN max_rank >= {w}
+                THEN avg({col}) FILTER (WHERE day_rank <= {w})
+                END AS {prefix}_mean_{w}td,
+            CASE WHEN max_rank >= {w}
+                THEN avg({log_col}) FILTER (WHERE day_rank <= {w})
+                END AS {prefix}_log_mean_{w}td,
+            CASE WHEN max_rank >= {w}
+                THEN stddev_samp({log_col}) FILTER (WHERE day_rank <= {w})
+                END AS {prefix}_log_std_{w}td,
+            CASE WHEN max_rank >= {w}
+                THEN CAST(median({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
+                END AS {prefix}_log_med_{w}td,
+            CASE WHEN max_rank >= {w}
+                THEN {_MAD_SCALE}
+                     * CAST(mad({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
+                END AS {prefix}_log_mad_{w}td
+            """
+        )
+    return ",\n".join(parts)
 
 
 def _lookup_size(
@@ -167,6 +239,7 @@ def build_session_levels_for_date(
     derived_storage: StorageBackend,
     refdata: RefdataSnapshot,
     known_file_sizes: dict[str, int] | None = None,
+    rollup_cache_dir: Path | None = None,
     scratch_root: Path | None = None,
 ) -> BaselineBuildResult:
     """Build strictly-causal `derived/baselines/session_levels/` for `trading_date`."""
@@ -257,16 +330,19 @@ def build_session_levels_for_date(
                     factor_rows,
                 )
 
-                staged = stage_local_inputs_parallel(
-                    derived_storage,
-                    [rel for _d, rel, _sz, _is_r in prior_available],
-                    tmp / "in",
+                rollup_rels = [rel for _d, rel, _sz, is_r in prior_available if is_r]
+                fallback_rels = [rel for _d, rel, _sz, is_r in prior_available if not is_r]
+                rollup_stage_dir = rollup_cache_dir or (tmp / "in")
+
+                staged_rollups = stage_local_inputs_parallel(
+                    derived_storage, rollup_rels, rollup_stage_dir
                 )
-                rollup_paths = [
-                    staged[rel] for _d, rel, _sz, is_r in prior_available if is_r
-                ]
+                staged_fallbacks = stage_local_inputs_parallel(
+                    derived_storage, fallback_rels, tmp / "in"
+                )
+                rollup_paths = [staged_rollups[rel] for rel in rollup_rels]
                 fallback_entries = [
-                    (h_day, staged[rel])
+                    (h_day, staged_fallbacks[rel])
                     for h_day, rel, _sz, is_r in prior_available
                     if not is_r
                 ]
@@ -293,11 +369,16 @@ def build_session_levels_for_date(
                         WHERE r.settled_high IS NOT NULL AND r.settled_low IS NOT NULL
                         """
                     )
+                    if rollup_cache_dir is not None:
+                        prune_staging_cache(
+                            rollup_cache_dir, keep_paths=set(rollup_paths), max_files=160
+                        )
 
                 # Fallback for any prior date built without rth_daily_summary rollups.
                 for h_day, local_bar in fallback_entries:
                     h_sess = session_info(h_day)
                     bar_sql = _quote_sql_str(str(local_bar))
+                    sh_expr, sl_expr, sc_expr, sv_expr = _settled_bar_exprs(con, bar_sql)
                     con.execute(
                         f"""
                         INSERT INTO daily_rth
@@ -305,17 +386,17 @@ def build_session_levels_for_date(
                             b.composite_figi,
                             DATE '{h_day.isoformat()}' AS hist_date,
                             {str(h_sess.is_early_close).upper()} AS is_early_close,
-                            max(b.settled_high) * sf.price_adj AS adj_high,
-                            min(b.settled_low) * sf.price_adj AS adj_low,
-                            arg_max(b.settled_close, b.bucket_end_ts) FILTER (
-                                WHERE b.settled_close IS NOT NULL
+                            max({sh_expr}) * sf.price_adj AS adj_high,
+                            min({sl_expr}) * sf.price_adj AS adj_low,
+                            arg_max({sc_expr}, b.bucket_end_ts) FILTER (
+                                WHERE ({sc_expr}) IS NOT NULL
                             ) * sf.price_adj AS adj_close,
-                            COALESCE(SUM(b.settled_volume), 0)::DOUBLE * sf.vol_adj AS adj_vol,
+                            COALESCE(SUM({sv_expr}), 0)::DOUBLE * sf.vol_adj AS adj_vol,
                             COALESCE(
                                 SUM(
                                     CASE
                                         WHEN b.volume > 0
-                                        THEN b.dollar_volume * (b.settled_volume::DOUBLE / b.volume)
+                                        THEN b.dollar_volume * (({sv_expr})::DOUBLE / b.volume)
                                         ELSE 0.0
                                     END
                                 ),
@@ -328,7 +409,7 @@ def build_session_levels_for_date(
                          AND sf.hist_date = DATE '{h_day.isoformat()}'
                         WHERE b.is_rth
                         GROUP BY b.composite_figi, sf.price_adj, sf.vol_adj, sf.split_adjusted
-                        HAVING max(b.settled_high) IS NOT NULL AND min(b.settled_low) IS NOT NULL
+                        HAVING max({sh_expr}) IS NOT NULL AND min({sl_expr}) IS NOT NULL
                         """
                     )
 
@@ -556,14 +637,14 @@ def build_tod_volume_profiles_for_date(
     derived_storage: StorageBackend,
     refdata: RefdataSnapshot,
     known_file_sizes: dict[str, int] | None = None,
+    rollup_cache_dir: Path | None = None,
     scratch_root: Path | None = None,
 ) -> BaselineBuildResult:
     """Build causal uniform 10s `derived/baselines/tod_volume_profiles/` for `trading_date`.
 
     Computes `5td`/`20td`/`60td` baselines across prior full-session trading days
-    (excluding early closes) using split-adjusted `settled_volume`, batched over instruments
-    so peak DuckDB memory stays bounded even at 60td x 500 stocks x 2,340 bins.
-    Intermediate aggregations execute in `DOUBLE` precision and persist as `FLOAT` (`float32`).
+    (excluding early closes) using split-adjusted `settled_volume` in full `DOUBLE` precision,
+    batched over instruments so peak DuckDB memory stays bounded.
     """
     active_members = refdata.active_members(trading_date)
     if not active_members:
@@ -659,16 +740,19 @@ def build_tod_volume_profiles_for_date(
                     factor_rows,
                 )
 
-                staged = stage_local_inputs_parallel(
-                    derived_storage,
-                    [rel for _d, rel, _sz, _is_r in prior_available],
-                    tmp / "in",
+                rollup_rels = [rel for _d, rel, _sz, is_r in prior_available if is_r]
+                fallback_rels = [rel for _d, rel, _sz, is_r in prior_available if not is_r]
+                rollup_stage_dir = rollup_cache_dir or (tmp / "in")
+
+                staged_rollups = stage_local_inputs_parallel(
+                    derived_storage, rollup_rels, rollup_stage_dir
                 )
-                rollup_paths = [
-                    staged[rel] for _d, rel, _sz, is_r in prior_available if is_r
-                ]
+                staged_fallbacks = stage_local_inputs_parallel(
+                    derived_storage, fallback_rels, tmp / "in"
+                )
+                rollup_paths = [staged_rollups[rel] for rel in rollup_rels]
                 fallback_entries = [
-                    (h_day, staged[rel])
+                    (h_day, staged_fallbacks[rel])
                     for h_day, rel, _sz, is_r in prior_available
                     if not is_r
                 ]
@@ -706,10 +790,15 @@ def build_tod_volume_profiles_for_date(
                             GROUP BY r.composite_figi, hist_date, bin_idx, sf.vol_adj
                             """
                         )
+                    if rollup_cache_dir is not None:
+                        prune_staging_cache(
+                            rollup_cache_dir, keep_paths=set(rollup_paths), max_files=160
+                        )
 
                 # Fallback for any prior date built without tod_10s_daily rollups.
                 for h_day, local_bar in fallback_entries:
                     bar_sql = _quote_sql_str(str(local_bar))
+                    _sh, _sl, _sc, sv_expr = _settled_bar_exprs(con, bar_sql)
                     con.execute(
                         f"""
                         INSERT INTO sparse_bins
@@ -717,7 +806,7 @@ def build_tod_volume_profiles_for_date(
                             b.composite_figi,
                             DATE '{h_day.isoformat()}' AS hist_date,
                             CAST((b.sec_since_open - 1) // {bin_width_s} AS SMALLINT) AS bin_idx,
-                            COALESCE(SUM(b.settled_volume), 0)::DOUBLE * sf.vol_adj AS adj_vol
+                            COALESCE(SUM({sv_expr}), 0)::DOUBLE * sf.vol_adj AS adj_vol
                         FROM read_parquet({bar_sql}) AS b
                         INNER JOIN split_factors AS sf
                           ON b.composite_figi = sf.composite_figi
@@ -746,10 +835,6 @@ def build_tod_volume_profiles_for_date(
                     """
                 )
 
-            # Create bin grid & neighborhood pooling map:
-            # - bin_idx = 0 (09:30:01-09:30:10 opening auction): unpooled (only itself)
-            # - bin_idx in 1..5 (rest of opening minute): radius <= 1 within [1..5]
-            # - bin_idx >= 6 (09:31:01+): radius = pool_radius within [1..num_bins-1]
             con.execute(
                 f"""
                 CREATE TEMP TABLE bin_grid AS
@@ -757,21 +842,13 @@ def build_tod_volume_profiles_for_date(
                 FROM range(0, {num_bins}) t(i)
                 """
             )
-            pool_pairs: list[tuple[int, int]] = [(0, 0)]
-            for b in range(1, num_bins):
-                if b <= 5:
-                    r = min(1, pool_radius)
-                    lo, hi = max(1, b - r), min(5, b + r)
-                else:
-                    lo, hi = max(1, b - pool_radius), min(num_bins - 1, b + pool_radius)
-                for src_b in range(lo, hi + 1):
-                    pool_pairs.append((b, src_b))
+            pool_pairs = _build_v10s_pool_pairs(num_bins, pool_radius)
             con.execute(
                 "CREATE TEMP TABLE v10s_pool_map (target_bin SMALLINT, src_bin SMALLINT)"
             )
             con.executemany("INSERT INTO v10s_pool_map VALUES (?, ?)", pool_pairs)
 
-            # Output accumulator table populated in bounded instrument batches (`FLOAT` stats).
+            # Output accumulator table populated in bounded instrument batches (lossless DOUBLE).
             con.execute(
                 """
                 CREATE TEMP TABLE tod_out (
@@ -782,73 +859,43 @@ def build_tod_volume_profiles_for_date(
                     sample_days_5td TINYINT NOT NULL,
                     sample_days_20td TINYINT NOT NULL,
                     sample_days_60td TINYINT NOT NULL,
-                    v10s_zero_frac_20td FLOAT,
+                    v10s_zero_frac_20td DOUBLE,
 
-                    v10s_mean_5td FLOAT, v10s_log_mean_5td FLOAT, v10s_log_std_5td FLOAT,
-                    v10s_log_med_5td FLOAT, v10s_log_mad_5td FLOAT,
-                    v10s_mean_20td FLOAT, v10s_log_mean_20td FLOAT, v10s_log_std_20td FLOAT,
-                    v10s_log_med_20td FLOAT, v10s_log_mad_20td FLOAT,
-                    v10s_mean_60td FLOAT, v10s_log_mean_60td FLOAT, v10s_log_std_60td FLOAT,
-                    v10s_log_med_60td FLOAT, v10s_log_mad_60td FLOAT,
+                    v10s_mean_5td DOUBLE, v10s_log_mean_5td DOUBLE, v10s_log_std_5td DOUBLE,
+                    v10s_log_med_5td DOUBLE, v10s_log_mad_5td DOUBLE,
+                    v10s_mean_20td DOUBLE, v10s_log_mean_20td DOUBLE, v10s_log_std_20td DOUBLE,
+                    v10s_log_med_20td DOUBLE, v10s_log_mad_20td DOUBLE,
+                    v10s_mean_60td DOUBLE, v10s_log_mean_60td DOUBLE, v10s_log_std_60td DOUBLE,
+                    v10s_log_med_60td DOUBLE, v10s_log_mad_60td DOUBLE,
 
-                    v60s_mean_5td FLOAT, v60s_log_mean_5td FLOAT, v60s_log_std_5td FLOAT,
-                    v60s_log_med_5td FLOAT, v60s_log_mad_5td FLOAT,
-                    v60s_mean_20td FLOAT, v60s_log_mean_20td FLOAT, v60s_log_std_20td FLOAT,
-                    v60s_log_med_20td FLOAT, v60s_log_mad_20td FLOAT,
-                    v60s_mean_60td FLOAT, v60s_log_mean_60td FLOAT, v60s_log_std_60td FLOAT,
-                    v60s_log_med_60td FLOAT, v60s_log_mad_60td FLOAT,
+                    v60s_mean_5td DOUBLE, v60s_log_mean_5td DOUBLE, v60s_log_std_5td DOUBLE,
+                    v60s_log_med_5td DOUBLE, v60s_log_mad_5td DOUBLE,
+                    v60s_mean_20td DOUBLE, v60s_log_mean_20td DOUBLE, v60s_log_std_20td DOUBLE,
+                    v60s_log_med_20td DOUBLE, v60s_log_mad_20td DOUBLE,
+                    v60s_mean_60td DOUBLE, v60s_log_mean_60td DOUBLE, v60s_log_std_60td DOUBLE,
+                    v60s_log_med_60td DOUBLE, v60s_log_mad_60td DOUBLE,
 
-                    v300s_mean_5td FLOAT, v300s_log_mean_5td FLOAT, v300s_log_std_5td FLOAT,
-                    v300s_log_med_5td FLOAT, v300s_log_mad_5td FLOAT,
-                    v300s_mean_20td FLOAT, v300s_log_mean_20td FLOAT, v300s_log_std_20td FLOAT,
-                    v300s_log_med_20td FLOAT, v300s_log_mad_20td FLOAT,
-                    v300s_mean_60td FLOAT, v300s_log_mean_60td FLOAT, v300s_log_std_60td FLOAT,
-                    v300s_log_med_60td FLOAT, v300s_log_mad_60td FLOAT,
+                    v300s_mean_5td DOUBLE, v300s_log_mean_5td DOUBLE, v300s_log_std_5td DOUBLE,
+                    v300s_log_med_5td DOUBLE, v300s_log_mad_5td DOUBLE,
+                    v300s_mean_20td DOUBLE, v300s_log_mean_20td DOUBLE, v300s_log_std_20td DOUBLE,
+                    v300s_log_med_20td DOUBLE, v300s_log_mad_20td DOUBLE,
+                    v300s_mean_60td DOUBLE, v300s_log_mean_60td DOUBLE, v300s_log_std_60td DOUBLE,
+                    v300s_log_med_60td DOUBLE, v300s_log_mad_60td DOUBLE,
 
-                    vcum_mean_5td FLOAT, vcum_log_mean_5td FLOAT, vcum_log_std_5td FLOAT,
-                    vcum_log_med_5td FLOAT, vcum_log_mad_5td FLOAT,
-                    vcum_mean_20td FLOAT, vcum_log_mean_20td FLOAT, vcum_log_std_20td FLOAT,
-                    vcum_log_med_20td FLOAT, vcum_log_mad_20td FLOAT,
-                    vcum_mean_60td FLOAT, vcum_log_mean_60td FLOAT, vcum_log_std_60td FLOAT,
-                    vcum_log_med_60td FLOAT, vcum_log_mad_60td FLOAT
+                    vcum_mean_5td DOUBLE, vcum_log_mean_5td DOUBLE, vcum_log_std_5td DOUBLE,
+                    vcum_log_med_5td DOUBLE, vcum_log_mad_5td DOUBLE,
+                    vcum_mean_20td DOUBLE, vcum_log_mean_20td DOUBLE, vcum_log_std_20td DOUBLE,
+                    vcum_log_med_20td DOUBLE, vcum_log_mad_20td DOUBLE,
+                    vcum_mean_60td DOUBLE, vcum_log_mean_60td DOUBLE, vcum_log_std_60td DOUBLE,
+                    vcum_log_med_60td DOUBLE, vcum_log_mad_60td DOUBLE
                 )
                 """
             )
 
-            def _metric_stats_sql(col: str, log_col: str, prefix: str) -> str:
-                parts: list[str] = []
-                for w in (5, 20, 60):
-                    parts.append(
-                        f"""
-                        CASE WHEN max_rank >= {w}
-                            THEN CAST(avg({col}) FILTER (WHERE day_rank <= {w}) AS FLOAT)
-                            END AS {prefix}_mean_{w}td,
-                        CASE WHEN max_rank >= {w}
-                            THEN CAST(avg({log_col}) FILTER (WHERE day_rank <= {w}) AS FLOAT)
-                            END AS {prefix}_log_mean_{w}td,
-                        CASE WHEN max_rank >= {w}
-                            THEN CAST(
-                                stddev_samp({log_col}) FILTER (WHERE day_rank <= {w}) AS FLOAT
-                            )
-                            END AS {prefix}_log_std_{w}td,
-                        CASE WHEN max_rank >= {w}
-                            THEN CAST(median({log_col}) FILTER (WHERE day_rank <= {w}) AS FLOAT)
-                            END AS {prefix}_log_med_{w}td,
-                        CASE WHEN max_rank >= {w}
-                            THEN CAST(
-                                {_MAD_SCALE}
-                                * CAST(mad({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
-                                AS FLOAT
-                            )
-                            END AS {prefix}_log_mad_{w}td
-                        """
-                    )
-                return ",\n".join(parts)
-
-            v60_stats = _metric_stats_sql("v60s", "lv60s", "v60s")
-            v300_stats = _metric_stats_sql("v300s", "lv300s", "v300s")
-            vcum_stats = _metric_stats_sql("vcum", "lvcum", "vcum")
-            v10_stats = _metric_stats_sql("v10s", "lv10s", "v10s")
+            v60_stats = _tod_metric_stats_sql("v60s", "lv60s", "v60s")
+            v300_stats = _tod_metric_stats_sql("v300s", "lv300s", "v300s")
+            vcum_stats = _tod_metric_stats_sql("vcum", "lvcum", "vcum")
+            v10_stats = _tod_metric_stats_sql("v10s", "lv10s", "v10s")
 
             for batch_start in range(0, len(active_figis), _TOD_INSTRUMENT_BATCH_SIZE):
                 batch = active_figis[batch_start : batch_start + _TOD_INSTRUMENT_BATCH_SIZE]
@@ -929,11 +976,8 @@ def build_tod_volume_profiles_for_date(
                             CAST(LEAST(max(max_rank), 20) AS TINYINT) AS sample_days_20td,
                             CAST(LEAST(max(max_rank), 60) AS TINYINT) AS sample_days_60td,
                             CASE WHEN max(max_rank) >= 20
-                                THEN CAST(
-                                    avg(CASE WHEN v10s <= 0.0 THEN 1.0 ELSE 0.0 END)
-                                        FILTER (WHERE day_rank <= 20)
-                                    AS FLOAT
-                                )
+                                THEN avg(CASE WHEN v10s <= 0.0 THEN 1.0 ELSE 0.0 END)
+                                    FILTER (WHERE day_rank <= 20)
                             END AS v10s_zero_frac_20td,
                             {v60_stats},
                             {v300_stats},
@@ -994,7 +1038,8 @@ def build_tod_volume_profiles_for_date(
                     """
                 )
 
-            copy_opts = _parquet_copy_options(config)
+            # Use lossless ZSTD-3 for ad-hoc full-grid TOD files to reduce CPU compression time.
+            copy_opts = _parquet_copy_options(config, compression_level_override=3)
             con.execute(
                 f"""
                 COPY (
@@ -1046,3 +1091,408 @@ def build_tod_volume_profiles_for_date(
         history_days_used=len(prior_available),
         receipt=receipt,
     )
+
+
+def compute_tod_baselines_for_points(
+    trading_date: dt.date,
+    needed_bins: set[tuple[str, int]],
+    *,
+    config: PipelineConfig,
+    derived_storage: StorageBackend,
+    refdata: RefdataSnapshot,
+    known_file_sizes: dict[str, int] | None = None,
+    rollup_cache_dir: Path | None = None,
+    scratch_root: Path | None = None,
+) -> tuple[dict[tuple[str, int], dict[str, float]], int]:
+    """Compute lossless `DOUBLE` TOD baselines on-demand ONLY for requested `(figi, bin_end_s)`.
+
+    Mathematically identical (to IEEE-754 `float64` machine precision) to
+    `build_tod_volume_profiles_for_date`, but evaluates sparse cumulative `ASOF LEFT JOIN`
+    only on the ~600-1,200 `(composite_figi, bin_end_s)` coordinates touched on `trading_date`,
+    avoiding materializing 1.18M dense rows/day.
+
+    Returns `(lookup, history_days_used)` where `lookup[(figi, bin_end_s)]` maps stat name -> float.
+    """
+    if not needed_bins:
+        return {}, 0
+
+    bin_width_s = int(config.baselines.tod_bin_width_s)
+    if STANDARD_RTH_DURATION_S % bin_width_s != 0:
+        raise ValueError(f"tod_bin_width_s ({bin_width_s}) must divide {STANDARD_RTH_DURATION_S}")
+    num_bins = STANDARD_RTH_DURATION_S // bin_width_s
+    bins_per_60s = max(1, 60 // bin_width_s)
+    bins_per_300s = max(1, 300 // bin_width_s)
+    pool_radius = max(0, int(config.baselines.tod_v10s_pool_radius_bins))
+
+    use_10s_rollup = bin_width_s % TOD_10S_ROLLUP_BIN_WIDTH_S == 0
+    rollup_bin_factor = bin_width_s // TOD_10S_ROLLUP_BIN_WIDTH_S if use_10s_rollup else 1
+
+    max_window = max(config.baselines.tod_windows_td)
+    prior_available = discover_prior_baseline_inputs(
+        trading_date,
+        max_window,
+        derived_storage,
+        exclude_early_close=True,
+        preferred_rel_fn=tod_10s_daily_rel_path if use_10s_rollup else None,
+        known_file_sizes=known_file_sizes,
+    )
+    if not prior_available:
+        return {}, 0
+
+    hist_days = [d for d, _rel, _sz, _is_rollup in prior_available]
+    needed_idx_pairs: list[tuple[str, int]] = sorted(
+        {
+            (figi, (bin_end_s // bin_width_s) - 1)
+            for figi, bin_end_s in needed_bins
+            if bin_width_s <= bin_end_s <= STANDARD_RTH_DURATION_S
+        }
+    )
+    if not needed_idx_pairs:
+        return {}, len(prior_available)
+    needed_figis = sorted({figi for figi, _b in needed_idx_pairs})
+
+    base_scratch = scratch_root or (
+        Path(config.storage.scratch_dir) if config.storage.scratch_dir else None
+    )
+    with tempfile.TemporaryDirectory(prefix="cp_tod_pt_", dir=base_scratch) as tmpdir:
+        tmp = Path(tmpdir)
+        duck_tmp = tmp / "ducktmp"
+        duck_tmp.mkdir(parents=True, exist_ok=True)
+
+        con = duckdb.connect(database=":memory:")
+        try:
+            _configure_duckdb(con, config, duck_tmp)
+            con.execute(
+                "CREATE TEMP TABLE needed_bins (composite_figi VARCHAR, target_bin SMALLINT)"
+            )
+            con.executemany("INSERT INTO needed_bins VALUES (?, ?)", needed_idx_pairs)
+
+            factor_rows = _build_split_factors_rows(
+                needed_figis, hist_days, trading_date, refdata
+            )
+            con.execute(
+                """
+                CREATE TEMP TABLE split_factors (
+                    composite_figi VARCHAR,
+                    hist_date DATE,
+                    price_adj DOUBLE,
+                    vol_adj DOUBLE,
+                    split_adjusted BOOLEAN
+                )
+                """
+            )
+            con.executemany("INSERT INTO split_factors VALUES (?, ?, ?, ?, ?)", factor_rows)
+
+            con.execute(
+                """
+                CREATE TEMP TABLE sparse_bins (
+                    composite_figi VARCHAR,
+                    hist_date DATE,
+                    bin_idx SMALLINT,
+                    adj_vol DOUBLE
+                )
+                """
+            )
+
+            rollup_rels = [rel for _d, rel, _sz, is_r in prior_available if is_r]
+            fallback_rels = [rel for _d, rel, _sz, is_r in prior_available if not is_r]
+            rollup_stage_dir = rollup_cache_dir if rollup_cache_dir is not None else (tmp / "in")
+
+            staged_rollups = stage_local_inputs_parallel(
+                derived_storage, rollup_rels, rollup_stage_dir
+            )
+            staged_fallbacks = stage_local_inputs_parallel(
+                derived_storage, fallback_rels, tmp / "in"
+            )
+            rollup_paths = [staged_rollups[rel] for rel in rollup_rels]
+            fallback_entries = [
+                (h_day, staged_fallbacks[rel])
+                for h_day, rel, _sz, is_r in prior_available
+                if not is_r
+            ]
+
+            if rollup_paths:
+                paths_sql = _sql_path_list(rollup_paths)
+                if rollup_bin_factor == 1:
+                    con.execute(
+                        f"""
+                        INSERT INTO sparse_bins
+                        SELECT
+                            r.composite_figi,
+                            CAST(r.trading_date AS DATE) AS hist_date,
+                            r.bin_idx,
+                            COALESCE(r.settled_volume, 0)::DOUBLE * sf.vol_adj AS adj_vol
+                        FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
+                        INNER JOIN split_factors AS sf
+                          ON r.composite_figi = sf.composite_figi
+                         AND CAST(r.trading_date AS DATE) = sf.hist_date
+                        """
+                    )
+                else:
+                    con.execute(
+                        f"""
+                        INSERT INTO sparse_bins
+                        SELECT
+                            r.composite_figi,
+                            CAST(r.trading_date AS DATE) AS hist_date,
+                            CAST(r.bin_idx // {rollup_bin_factor} AS SMALLINT) AS bin_idx,
+                            COALESCE(SUM(r.settled_volume), 0)::DOUBLE * sf.vol_adj AS adj_vol
+                        FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
+                        INNER JOIN split_factors AS sf
+                          ON r.composite_figi = sf.composite_figi
+                         AND CAST(r.trading_date AS DATE) = sf.hist_date
+                        GROUP BY r.composite_figi, hist_date, bin_idx, sf.vol_adj
+                        """
+                    )
+                if rollup_cache_dir is not None:
+                    prune_staging_cache(
+                        rollup_cache_dir, keep_paths=set(rollup_paths), max_files=160
+                    )
+
+            for h_day, local_bar in fallback_entries:
+                bar_sql = _quote_sql_str(str(local_bar))
+                _sh, _sl, _sc, sv_expr = _settled_bar_exprs(con, bar_sql)
+                con.execute(
+                    f"""
+                    INSERT INTO sparse_bins
+                    SELECT
+                        b.composite_figi,
+                        DATE '{h_day.isoformat()}' AS hist_date,
+                        CAST((b.sec_since_open - 1) // {bin_width_s} AS SMALLINT) AS bin_idx,
+                        COALESCE(SUM({sv_expr}), 0)::DOUBLE * sf.vol_adj AS adj_vol
+                    FROM read_parquet({bar_sql}) AS b
+                    INNER JOIN split_factors AS sf
+                      ON b.composite_figi = sf.composite_figi
+                     AND sf.hist_date = DATE '{h_day.isoformat()}'
+                    WHERE b.is_rth
+                      AND b.sec_since_open >= 1
+                      AND b.sec_since_open <= {STANDARD_RTH_DURATION_S}
+                    GROUP BY b.composite_figi, bin_idx, sf.vol_adj
+                    """
+                )
+
+            # Build full pool map restricted to needed target bins.
+            needed_targets = {b for _f, b in needed_idx_pairs}
+            pool_pairs = [
+                (tb, sb)
+                for tb, sb in _build_v10s_pool_pairs(num_bins, pool_radius)
+                if tb in needed_targets
+            ]
+            con.execute(
+                "CREATE TEMP TABLE v10s_pool_map (target_bin SMALLINT, src_bin SMALLINT)"
+            )
+            con.executemany("INSERT INTO v10s_pool_map VALUES (?, ?)", pool_pairs)
+
+            v60_stats = _tod_metric_stats_sql("v60s", "lv60s", "v60s")
+            v300_stats = _tod_metric_stats_sql("v300s", "lv300s", "v300s")
+            vcum_stats = _tod_metric_stats_sql("vcum", "lvcum", "vcum")
+            v10_stats = _tod_metric_stats_sql("v10s", "lv10s", "v10s")
+
+            rel = con.sql(
+                f"""
+                WITH figi_days AS (
+                    SELECT
+                        composite_figi,
+                        hist_date,
+                        CAST(
+                            row_number() OVER (
+                                PARTITION BY composite_figi
+                                ORDER BY hist_date DESC
+                            ) AS TINYINT
+                        ) AS day_rank
+                    FROM (SELECT DISTINCT composite_figi, hist_date FROM sparse_bins)
+                ),
+                ranked_days AS (
+                    SELECT
+                        composite_figi,
+                        hist_date,
+                        day_rank,
+                        max(day_rank) OVER (PARTITION BY composite_figi) AS max_rank
+                    FROM figi_days
+                ),
+                sparse_ranked AS (
+                    SELECT
+                        sb.composite_figi,
+                        rd.day_rank,
+                        sb.bin_idx,
+                        sb.adj_vol
+                    FROM sparse_bins AS sb
+                    INNER JOIN ranked_days AS rd
+                      ON sb.composite_figi = rd.composite_figi
+                     AND sb.hist_date = rd.hist_date
+                ),
+                sparse_cum AS (
+                    SELECT
+                        composite_figi,
+                        day_rank,
+                        bin_idx,
+                        SUM(adj_vol) OVER (
+                            PARTITION BY composite_figi, day_rank
+                            ORDER BY bin_idx
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                        ) AS cum_vol
+                    FROM sparse_ranked
+                ),
+                target_day_grid AS (
+                    SELECT
+                        nb.composite_figi,
+                        rd.day_rank,
+                        rd.max_rank,
+                        nb.target_bin,
+                        CAST(nb.target_bin - {bins_per_60s} AS SMALLINT) AS m60_bin,
+                        CAST(nb.target_bin - {bins_per_300s} AS SMALLINT) AS m300_bin
+                    FROM needed_bins AS nb
+                    INNER JOIN ranked_days AS rd
+                      ON nb.composite_figi = rd.composite_figi
+                ),
+                target_cum_a AS (
+                    SELECT
+                        g.composite_figi,
+                        g.day_rank,
+                        g.max_rank,
+                        g.target_bin,
+                        g.m60_bin,
+                        g.m300_bin,
+                        COALESCE(s0.cum_vol, 0.0) AS vcum
+                    FROM target_day_grid AS g
+                    ASOF LEFT JOIN sparse_cum AS s0
+                      ON g.composite_figi = s0.composite_figi
+                     AND g.day_rank = s0.day_rank
+                     AND g.target_bin >= s0.bin_idx
+                ),
+                target_cum_b AS (
+                    SELECT
+                        a.composite_figi,
+                        a.day_rank,
+                        a.max_rank,
+                        a.target_bin,
+                        a.m300_bin,
+                        a.vcum,
+                        GREATEST(0.0, a.vcum - COALESCE(s60.cum_vol, 0.0)) AS v60s
+                    FROM target_cum_a AS a
+                    ASOF LEFT JOIN sparse_cum AS s60
+                      ON a.composite_figi = s60.composite_figi
+                     AND a.day_rank = s60.day_rank
+                     AND a.m60_bin >= s60.bin_idx
+                ),
+                target_vals AS (
+                    SELECT
+                        b.composite_figi,
+                        b.day_rank,
+                        b.max_rank,
+                        b.target_bin,
+                        COALESCE(sb0.adj_vol, 0.0) AS v10s,
+                        b.v60s,
+                        ln(1.0 + b.v60s) AS lv60s,
+                        GREATEST(0.0, b.vcum - COALESCE(s300.cum_vol, 0.0)) AS v300s,
+                        ln(1.0 + GREATEST(0.0, b.vcum - COALESCE(s300.cum_vol, 0.0))) AS lv300s,
+                        b.vcum,
+                        ln(1.0 + b.vcum) AS lvcum
+                    FROM target_cum_b AS b
+                    ASOF LEFT JOIN sparse_cum AS s300
+                      ON b.composite_figi = s300.composite_figi
+                     AND b.day_rank = s300.day_rank
+                     AND b.m300_bin >= s300.bin_idx
+                    LEFT JOIN sparse_ranked AS sb0
+                      ON b.composite_figi = sb0.composite_figi
+                     AND b.day_rank = sb0.day_rank
+                     AND b.target_bin = sb0.bin_idx
+                ),
+                direct_agg AS (
+                    SELECT
+                        composite_figi,
+                        target_bin AS bin_idx,
+                        CAST(LEAST(max(max_rank), 5) AS TINYINT) AS sample_days_5td,
+                        CAST(LEAST(max(max_rank), 20) AS TINYINT) AS sample_days_20td,
+                        CAST(LEAST(max(max_rank), 60) AS TINYINT) AS sample_days_60td,
+                        CASE WHEN max(max_rank) >= 20
+                            THEN avg(CASE WHEN v10s <= 0.0 THEN 1.0 ELSE 0.0 END)
+                                FILTER (WHERE day_rank <= 20)
+                        END AS v10s_zero_frac_20td,
+                        {v60_stats},
+                        {v300_stats},
+                        {vcum_stats}
+                    FROM target_vals
+                    GROUP BY composite_figi, target_bin, max_rank
+                ),
+                pooled_samples AS (
+                    SELECT
+                        nb.composite_figi,
+                        nb.target_bin,
+                        rd.day_rank,
+                        rd.max_rank,
+                        COALESCE(sr.adj_vol, 0.0) AS v10s,
+                        ln(1.0 + COALESCE(sr.adj_vol, 0.0)) AS lv10s
+                    FROM needed_bins AS nb
+                    INNER JOIN v10s_pool_map AS pm ON nb.target_bin = pm.target_bin
+                    INNER JOIN ranked_days AS rd ON nb.composite_figi = rd.composite_figi
+                    LEFT JOIN sparse_ranked AS sr
+                      ON nb.composite_figi = sr.composite_figi
+                     AND rd.day_rank = sr.day_rank
+                     AND pm.src_bin = sr.bin_idx
+                ),
+                pooled_v10s AS (
+                    SELECT
+                        composite_figi,
+                        target_bin AS bin_idx,
+                        {v10_stats}
+                    FROM pooled_samples
+                    GROUP BY composite_figi, target_bin, max_rank
+                )
+                SELECT
+                    d.composite_figi,
+                    CAST((d.bin_idx + 1) * {bin_width_s} AS INTEGER) AS bin_end_s,
+                    d.sample_days_5td,
+                    d.sample_days_20td,
+                    d.sample_days_60td,
+                    d.v10s_zero_frac_20td,
+
+                    p.v10s_mean_5td, p.v10s_log_mean_5td, p.v10s_log_std_5td,
+                    p.v10s_log_med_5td, p.v10s_log_mad_5td,
+                    p.v10s_mean_20td, p.v10s_log_mean_20td, p.v10s_log_std_20td,
+                    p.v10s_log_med_20td, p.v10s_log_mad_20td,
+                    p.v10s_mean_60td, p.v10s_log_mean_60td, p.v10s_log_std_60td,
+                    p.v10s_log_med_60td, p.v10s_log_mad_60td,
+
+                    d.v60s_mean_5td, d.v60s_log_mean_5td, d.v60s_log_std_5td,
+                    d.v60s_log_med_5td, d.v60s_log_mad_5td,
+                    d.v60s_mean_20td, d.v60s_log_mean_20td, d.v60s_log_std_20td,
+                    d.v60s_log_med_20td, d.v60s_log_mad_20td,
+                    d.v60s_mean_60td, d.v60s_log_mean_60td, d.v60s_log_std_60td,
+                    d.v60s_log_med_60td, d.v60s_log_mad_60td,
+
+                    d.v300s_mean_5td, d.v300s_log_mean_5td, d.v300s_log_std_5td,
+                    d.v300s_log_med_5td, d.v300s_log_mad_5td,
+                    d.v300s_mean_20td, d.v300s_log_mean_20td, d.v300s_log_std_20td,
+                    d.v300s_log_med_20td, d.v300s_log_mad_20td,
+                    d.v300s_mean_60td, d.v300s_log_mean_60td, d.v300s_log_std_60td,
+                    d.v300s_log_med_60td, d.v300s_log_mad_60td,
+
+                    d.vcum_mean_5td, d.vcum_log_mean_5td, d.vcum_log_std_5td,
+                    d.vcum_log_med_5td, d.vcum_log_mad_5td,
+                    d.vcum_mean_20td, d.vcum_log_mean_20td, d.vcum_log_std_20td,
+                    d.vcum_log_med_20td, d.vcum_log_mad_20td,
+                    d.vcum_mean_60td, d.vcum_log_mean_60td, d.vcum_log_std_60td,
+                    d.vcum_log_med_60td, d.vcum_log_mad_60td
+                FROM direct_agg AS d
+                INNER JOIN pooled_v10s AS p
+                  ON d.composite_figi = p.composite_figi
+                 AND d.bin_idx = p.bin_idx
+                """
+            )
+            cols = list(rel.columns)
+            rows = rel.fetchall()
+        finally:
+            con.close()
+
+    lookup: dict[tuple[str, int], dict[str, float]] = {}
+    for row in rows:
+        figi = str(row[0])
+        bin_end_s = int(row[1])
+        stats: dict[str, float] = {}
+        for i in range(2, len(cols)):
+            val = row[i]
+            if val is not None and isinstance(val, (int, float)):
+                stats[cols[i]] = float(val)
+        lookup[(figi, bin_end_s)] = stats
+    return lookup, len(prior_available)

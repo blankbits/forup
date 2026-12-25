@@ -273,15 +273,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_base = sub.add_parser(
         "build-baselines",
-        help="Stage 1B: Build derived/baselines/{session_levels,tod_volume_profiles}/.",
+        help="Stage 1B: Build derived/baselines/session_levels/ (+ optional tod_volume_profiles).",
     )
     _add_global_flags(p_base, is_subparser=True)
     _add_date_and_exec_flags(p_base)
     p_base.add_argument(
         "--only",
-        choices=("both", "session_levels", "tod_volume_profiles"),
-        default="both",
-        help="Build both baseline tables or a single table.",
+        choices=("session_levels", "tod_volume_profiles", "both"),
+        default="session_levels",
+        help="Baseline table(s) to build (default: session_levels; TOD is scored on demand).",
     )
 
     p_cand = sub.add_parser(

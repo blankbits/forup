@@ -43,7 +43,7 @@ from candidate_pipeline.storage import (
 from candidate_pipeline.universe import RefdataSnapshot
 
 TRADES_1S_STAGE = "trades_1s"
-TRADES_1S_SCHEMA_VERSION = 2
+TRADES_1S_SCHEMA_VERSION = 3
 TOD_10S_ROLLUP_BIN_WIDTH_S = 10
 RAW_TRADES_DATASET = "us_stocks_sip/trades_v1"
 
@@ -475,26 +475,33 @@ def build_trades_1s_for_date(
                     bucket_end_ts,
                     sec_since_open,
                     is_rth,
-                    first_sip_ts,
-                    last_sip_ts,
+                    CAST(
+                        first_sip_ts - (bucket_end_ts - {NS_PER_SECOND}) AS UINTEGER
+                    ) AS first_sip_offset_ns,
+                    CAST(
+                        last_sip_ts - (bucket_end_ts - {NS_PER_SECOND}) AS UINTEGER
+                    ) AS last_sip_offset_ns,
                     open,
                     high,
                     low,
                     close,
-                    CASE WHEN volume > 0 THEN dollar_volume / volume ELSE NULL END AS vwap,
                     volume,
                     dollar_volume,
-                    total_volume,
+                    (total_volume - volume)::BIGINT AS stale_volume,
                     trade_count,
                     price_eligible_count,
                     odd_lot_volume,
                     iso_volume,
                     has_opening_print,
                     has_closing_print,
-                    settled_high,
-                    settled_low,
-                    settled_close,
-                    settled_volume,
+                    CASE WHEN has_later_corrected_trade THEN settled_high END
+                        AS settled_high_override,
+                    CASE WHEN has_later_corrected_trade THEN settled_low END
+                        AS settled_low_override,
+                    CASE WHEN has_later_corrected_trade THEN settled_close END
+                        AS settled_close_override,
+                    CASE WHEN has_later_corrected_trade THEN settled_volume END
+                        AS settled_volume_override,
                     has_later_corrected_trade
                 FROM agg
                 ORDER BY composite_figi, bucket_end_ts
@@ -514,9 +521,23 @@ def build_trades_1s_for_date(
                 f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) FROM read_parquet({out_sql})"
             ).fetchone()
 
-            # Build lightweight settled daily rollups so Stage 1B baselines avoid reading 60d of 1s.
+            # Build lightweight settled daily rollups so Stage 1B/1C avoid reading 60d of 1s.
             rth_summary_local = tmp / "rth_daily_summary.parquet"
             tod_10s_local = tmp / "tod_10s_daily.parquet"
+
+            sh_expr = (
+                "CASE WHEN has_later_corrected_trade THEN settled_high_override ELSE high END"
+            )
+            sl_expr = (
+                "CASE WHEN has_later_corrected_trade THEN settled_low_override ELSE low END"
+            )
+            sc_expr = (
+                "CASE WHEN has_later_corrected_trade THEN settled_close_override ELSE close END"
+            )
+            sv_expr = (
+                "CASE WHEN has_later_corrected_trade "
+                "THEN COALESCE(settled_volume_override, 0) ELSE volume END"
+            )
 
             rth_summary_sql = f"""
                 SELECT
@@ -524,17 +545,17 @@ def build_trades_1s_for_date(
                     composite_figi,
                     arg_max(ticker, bucket_end_ts) AS ticker,
                     {str(sess.is_early_close).upper()} AS is_early_close,
-                    max(settled_high) AS settled_high,
-                    min(settled_low) AS settled_low,
-                    arg_max(settled_close, bucket_end_ts) FILTER (
-                        WHERE settled_close IS NOT NULL
+                    max({sh_expr}) AS settled_high,
+                    min({sl_expr}) AS settled_low,
+                    arg_max({sc_expr}, bucket_end_ts) FILTER (
+                        WHERE ({sc_expr}) IS NOT NULL
                     ) AS settled_close,
-                    COALESCE(SUM(settled_volume), 0)::BIGINT AS settled_rth_volume,
+                    COALESCE(SUM({sv_expr}), 0)::BIGINT AS settled_rth_volume,
                     COALESCE(
                         SUM(
                             CASE
                                 WHEN volume > 0
-                                THEN dollar_volume * (settled_volume::DOUBLE / volume)
+                                THEN dollar_volume * (({sv_expr})::DOUBLE / volume)
                                 ELSE 0.0
                             END
                         ),
@@ -543,7 +564,7 @@ def build_trades_1s_for_date(
                 FROM read_parquet({out_sql})
                 WHERE is_rth
                 GROUP BY composite_figi
-                HAVING max(settled_high) IS NOT NULL AND min(settled_low) IS NOT NULL
+                HAVING max({sh_expr}) IS NOT NULL AND min({sl_expr}) IS NOT NULL
                 ORDER BY composite_figi
             """
             con.execute(
@@ -563,7 +584,7 @@ def build_trades_1s_for_date(
                     composite_figi,
                     CAST((sec_since_open - 1) // {TOD_10S_ROLLUP_BIN_WIDTH_S} AS SMALLINT)
                         AS bin_idx,
-                    COALESCE(SUM(settled_volume), 0)::BIGINT AS settled_volume
+                    COALESCE(SUM({sv_expr}), 0)::BIGINT AS settled_volume
                 FROM read_parquet({out_sql})
                 WHERE is_rth
                   AND sec_since_open >= 1

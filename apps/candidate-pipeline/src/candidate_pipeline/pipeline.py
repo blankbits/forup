@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,7 @@ from candidate_pipeline.calendar import is_trading_day, prior_trading_days, trad
 from candidate_pipeline.candidates import (
     LEVEL_TOUCHES_SCHEMA_VERSION,
     LEVEL_TOUCHES_STAGE,
+    candidate_input_fingerprints,
     detect_level_touches_for_date,
 )
 from candidate_pipeline.config import PipelineConfig
@@ -66,7 +68,8 @@ ALL_STAGE_IDS: tuple[str, ...] = (
 STAGE_ALIASES: dict[str, tuple[str, ...]] = {
     "bars": (TRADES_1S_STAGE,),
     "trades_1s": (TRADES_1S_STAGE,),
-    "baselines": (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE),
+    "baselines": (SESSION_LEVELS_STAGE,),
+    "all_baselines": (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE),
     "session_levels": (SESSION_LEVELS_STAGE,),
     "tod_volume_profiles": (TOD_PROFILES_STAGE,),
     "tod": (TOD_PROFILES_STAGE,),
@@ -278,18 +281,15 @@ class CandidatePipeline:
                 }
             )
         if stage == LEVEL_TOUCHES_STAGE:
+            ref = self.refdata(require_splits=False)
             return hash_input_fingerprints(
-                {
-                    "trades_1s_size": str(
-                        self.derived_storage.file_size(trades_1s_rel_path(day)) or 0
-                    ),
-                    "session_levels_size": str(
-                        self.derived_storage.file_size(session_levels_rel_path(day)) or 0
-                    ),
-                    "tod_profiles_size": str(
-                        self.derived_storage.file_size(tod_profiles_rel_path(day)) or 0
-                    ),
-                }
+                candidate_input_fingerprints(
+                    day,
+                    config=self.config,
+                    derived_storage=self.derived_storage,
+                    refdata=ref,
+                    known_bars_sizes=bars_file_sizes,
+                )
             )
         if stage == NBBO_FEATURES_STAGE:
             return hash_input_fingerprints(
@@ -321,24 +321,27 @@ class CandidatePipeline:
         dry_run: bool = False,
         cancel_event: threading.Event | None = None,
         scratch_root: Path | None = None,
+        rollup_cache_dir: Path | None = None,
     ) -> StageRunSummary:
-        """Execute one stage across `dates` with Cloud Run Job modulo sharding."""
+        """Execute one stage across `dates` with contiguous Cloud Run Job date-block sharding."""
         if shard_count < 1 or not (0 <= shard_index < shard_count):
             raise ValueError(
                 f"Invalid shard ({shard_index}/{shard_count}); expected 0 <= index < count"
             )
 
         ordered_dates = sorted(set(dates))
-        shard_dates = [
-            d for idx, d in enumerate(ordered_dates) if idx % shard_count == shard_index
-        ]
+        # Balanced contiguous date slice maximizes rolling 60td rollup cache hits across days.
+        q, rem = divmod(len(ordered_dates), shard_count)
+        start_idx = shard_index * q + min(shard_index, rem)
+        end_idx = start_idx + q + (1 if shard_index < rem else 0)
+        shard_dates = ordered_dates[start_idx:end_idx]
 
         manifest = StageManifest.load(stage, self.derived_storage)
         output_sizes = self.derived_storage.list_files_with_sizes(
             self._stage_output_prefix(stage)
         )
         bars_file_sizes: dict[str, int] | None = None
-        if stage in (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE):
+        if stage in (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE, LEVEL_TOUCHES_STAGE):
             bars_file_sizes = self.derived_storage.list_files_with_sizes("bars_1s/")
 
         schema_ver = self._stage_schema_version(stage)
@@ -352,98 +355,124 @@ class CandidatePipeline:
         failures: list[str] = []
         cancelled = False
 
-        for day in shard_dates:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                break
+        base_scratch = scratch_root or (
+            Path(self.config.storage.scratch_dir) if self.config.storage.scratch_dir else None
+        )
+        owns_cache = rollup_cache_dir is None and stage in (
+            SESSION_LEVELS_STAGE,
+            TOD_PROFILES_STAGE,
+            LEVEL_TOUCHES_STAGE,
+        )
+        temp_cache_ctx = (
+            tempfile.TemporaryDirectory(prefix="cp_rollup_cache_", dir=base_scratch)
+            if owns_cache
+            else None
+        )
+        active_cache_dir = (
+            Path(temp_cache_ctx.name) if temp_cache_ctx is not None else rollup_cache_dir
+        )
 
-            out_rel = self._stage_output_rel_path(stage, day)
-            inputs_hash = self._inputs_hash_for_date(
-                stage, day, bars_file_sizes=bars_file_sizes
-            )
-            should_build, reason = manifest.check_existing(
-                day,
-                schema_version=schema_ver,
-                config_hash=config_hash,
-                inputs_hash=inputs_hash,
-                output_rel_path=out_rel,
-                output_sizes=output_sizes,
-                force=force,
-            )
-            if not should_build:
-                skipped += 1
-                LOGGER.debug("Skipping %s %s (%s)", stage, day.isoformat(), reason)
-                continue
+        try:
+            for day in shard_dates:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
 
-            if dry_run:
-                LOGGER.info("[dry-run] Would build %s %s (%s)", stage, day.isoformat(), reason)
-                built += 1
-                continue
-
-            try:
-                if stage == TRADES_1S_STAGE:
-                    res = build_trades_1s_for_date(
-                        day,
-                        config=self.config,
-                        massive_storage=self.massive_storage,
-                        derived_storage=self.derived_storage,
-                        refdata=self.refdata(require_splits=False),
-                        scratch_root=scratch_root,
-                    )
-                elif stage == SESSION_LEVELS_STAGE:
-                    res = build_session_levels_for_date(
-                        day,
-                        config=self.config,
-                        derived_storage=self.derived_storage,
-                        refdata=self.refdata(require_splits=False),
-                        known_file_sizes=bars_file_sizes,
-                        scratch_root=scratch_root,
-                    )
-                elif stage == TOD_PROFILES_STAGE:
-                    res = build_tod_volume_profiles_for_date(
-                        day,
-                        config=self.config,
-                        derived_storage=self.derived_storage,
-                        refdata=self.refdata(require_splits=False),
-                        known_file_sizes=bars_file_sizes,
-                        scratch_root=scratch_root,
-                    )
-                elif stage == LEVEL_TOUCHES_STAGE:
-                    res = detect_level_touches_for_date(
-                        day,
-                        config=self.config,
-                        derived_storage=self.derived_storage,
-                        scratch_root=scratch_root,
-                    )
-                elif stage == NBBO_FEATURES_STAGE:
-                    res = enrich_level_touches_nbbo_for_date(
-                        day,
-                        config=self.config,
-                        massive_storage=self.massive_storage,
-                        derived_storage=self.derived_storage,
-                        scratch_root=scratch_root,
-                    )
-                else:
-                    raise ValueError(f"Unsupported stage: {stage}")
-
-                manifest.save_receipt(res.receipt)
-                output_sizes[out_rel] = res.output_size_bytes
-                built += 1
-                total_rows += res.row_count
-                total_bytes += res.output_size_bytes
-                LOGGER.info(
-                    "Built %s %s: rows=%d instruments=%d size=%dB",
-                    stage,
-                    day.isoformat(),
-                    res.row_count,
-                    res.distinct_instruments,
-                    res.output_size_bytes,
+                out_rel = self._stage_output_rel_path(stage, day)
+                inputs_hash = self._inputs_hash_for_date(
+                    stage, day, bars_file_sizes=bars_file_sizes
                 )
-            except Exception as exc:  # noqa: BLE001
-                failed += 1
-                msg = f"{stage} {day.isoformat()}: {type(exc).__name__}: {exc}"
-                failures.append(msg)
-                LOGGER.error("Failed %s", msg)
+                should_build, reason = manifest.check_existing(
+                    day,
+                    schema_version=schema_ver,
+                    config_hash=config_hash,
+                    inputs_hash=inputs_hash,
+                    output_rel_path=out_rel,
+                    output_sizes=output_sizes,
+                    force=force,
+                )
+                if not should_build:
+                    skipped += 1
+                    LOGGER.debug("Skipping %s %s (%s)", stage, day.isoformat(), reason)
+                    continue
+
+                if dry_run:
+                    LOGGER.info("[dry-run] Would build %s %s (%s)", stage, day.isoformat(), reason)
+                    built += 1
+                    continue
+
+                try:
+                    if stage == TRADES_1S_STAGE:
+                        res = build_trades_1s_for_date(
+                            day,
+                            config=self.config,
+                            massive_storage=self.massive_storage,
+                            derived_storage=self.derived_storage,
+                            refdata=self.refdata(require_splits=False),
+                            scratch_root=scratch_root,
+                        )
+                    elif stage == SESSION_LEVELS_STAGE:
+                        res = build_session_levels_for_date(
+                            day,
+                            config=self.config,
+                            derived_storage=self.derived_storage,
+                            refdata=self.refdata(require_splits=False),
+                            known_file_sizes=bars_file_sizes,
+                            rollup_cache_dir=active_cache_dir,
+                            scratch_root=scratch_root,
+                        )
+                    elif stage == TOD_PROFILES_STAGE:
+                        res = build_tod_volume_profiles_for_date(
+                            day,
+                            config=self.config,
+                            derived_storage=self.derived_storage,
+                            refdata=self.refdata(require_splits=False),
+                            known_file_sizes=bars_file_sizes,
+                            rollup_cache_dir=active_cache_dir,
+                            scratch_root=scratch_root,
+                        )
+                    elif stage == LEVEL_TOUCHES_STAGE:
+                        res = detect_level_touches_for_date(
+                            day,
+                            config=self.config,
+                            derived_storage=self.derived_storage,
+                            refdata=self.refdata(require_splits=False),
+                            known_bars_sizes=bars_file_sizes,
+                            rollup_cache_dir=active_cache_dir,
+                            scratch_root=scratch_root,
+                        )
+                    elif stage == NBBO_FEATURES_STAGE:
+                        res = enrich_level_touches_nbbo_for_date(
+                            day,
+                            config=self.config,
+                            massive_storage=self.massive_storage,
+                            derived_storage=self.derived_storage,
+                            scratch_root=scratch_root,
+                        )
+                    else:
+                        raise ValueError(f"Unsupported stage: {stage}")
+
+                    manifest.save_receipt(res.receipt)
+                    output_sizes[out_rel] = res.output_size_bytes
+                    built += 1
+                    total_rows += res.row_count
+                    total_bytes += res.output_size_bytes
+                    LOGGER.info(
+                        "Built %s %s: rows=%d instruments=%d size=%dB",
+                        stage,
+                        day.isoformat(),
+                        res.row_count,
+                        res.distinct_instruments,
+                        res.output_size_bytes,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    msg = f"{stage} {day.isoformat()}: {type(exc).__name__}: {exc}"
+                    failures.append(msg)
+                    LOGGER.error("Failed %s", msg)
+        finally:
+            if temp_cache_ctx is not None:
+                temp_cache_ctx.cleanup()
 
         return StageRunSummary(
             stage=stage,
@@ -477,30 +506,36 @@ class CandidatePipeline:
         ordered_stages = expand_stage_names(stages)
         summaries: list[StageRunSummary] = []
 
-        for stage in ordered_stages:
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            stage_dates = list(dates)
-            if stage == TRADES_1S_STAGE and include_warmup and dates:
-                warmup_days = prior_trading_days(
-                    min(dates),
-                    self.config.universe.warmup_td,
-                    exclude_early_close=False,
-                )
-                stage_dates = sorted(set(stage_dates) | set(warmup_days))
+        base_scratch = scratch_root or (
+            Path(self.config.storage.scratch_dir) if self.config.storage.scratch_dir else None
+        )
+        with tempfile.TemporaryDirectory(prefix="cp_run_cache_", dir=base_scratch) as cache_tmp:
+            shared_cache = Path(cache_tmp)
+            for stage in ordered_stages:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                stage_dates = list(dates)
+                if stage == TRADES_1S_STAGE and include_warmup and dates:
+                    warmup_days = prior_trading_days(
+                        min(dates),
+                        self.config.universe.warmup_td,
+                        exclude_early_close=False,
+                    )
+                    stage_dates = sorted(set(stage_dates) | set(warmup_days))
 
-            summary = self.run_stage(
-                stage,
-                stage_dates,
-                shard_index=shard_index,
-                shard_count=shard_count,
-                force=force,
-                dry_run=dry_run,
-                cancel_event=cancel_event,
-                scratch_root=scratch_root,
-            )
-            summaries.append(summary)
-            if summary.failed > 0 or summary.cancelled:
-                break
+                summary = self.run_stage(
+                    stage,
+                    stage_dates,
+                    shard_index=shard_index,
+                    shard_count=shard_count,
+                    force=force,
+                    dry_run=dry_run,
+                    cancel_event=cancel_event,
+                    scratch_root=scratch_root,
+                    rollup_cache_dir=shared_cache,
+                )
+                summaries.append(summary)
+                if summary.failed > 0 or summary.cancelled:
+                    break
 
         return summaries

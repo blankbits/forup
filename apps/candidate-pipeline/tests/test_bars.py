@@ -139,7 +139,7 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     assert pm["high"] is None
     assert pm["volume"] == 50
 
-    # Second 1 checks:
+    # Second 1 checks (lossless compact v3 schema):
     b1 = by_sec[1]
     assert b1["is_rth"] is True
     assert b1["open"] == pytest.approx(200.0)
@@ -147,27 +147,31 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     assert b1["low"] == pytest.approx(200.0)   # Avg price 195 & Form T 190 did NOT set low!
     assert b1["close"] == pytest.approx(200.5)  # SSR 60 trade passed!
     assert b1["volume"] == 525                 # 100 + 300 (ISO) + 25 (odd lot) + 100 (SSR)
-    assert b1["total_volume"] == 1925          # + 1000 (avg px) + 400 (Form T); drops 50k (16)
+    assert b1["volume"] + b1["stale_volume"] == 1925  # + 1000 (avg px) + 400 (Form T); drops 50k
     assert b1["odd_lot_volume"] == 25
     assert b1["iso_volume"] == 300
-    assert b1["settled_high"] == pytest.approx(201.0)
-    assert b1["settled_volume"] == 525
+    # Nanosecond-exact lossless offset reconstruction:
+    assert (b1["bucket_end_ts"] - NS_PER_SECOND) + b1["first_sip_offset_ns"] == t0 + 100
+    assert (b1["bucket_end_ts"] - NS_PER_SECOND) + b1["last_sip_offset_ns"] == t0 + 700
+    # Uncorrected second -> sparse settled_*_override columns are NULL (reconstruct from live).
     assert b1["has_later_corrected_trade"] is False
+    assert b1["settled_high_override"] is None
+    assert b1["settled_volume_override"] is None
 
     # Second 2 checks (hybrid correction=8):
     b2 = by_sec[2]
-    assert b2["high"] == pytest.approx(250.0)          # Live tape saw 250.0!
-    assert b2["volume"] == 600                         # Live tape saw 100 + 500!
-    assert b2["settled_high"] == pytest.approx(201.0)  # Settled baseline ignores cancelled 250.0!
-    assert b2["settled_volume"] == 100
+    assert b2["high"] == pytest.approx(250.0)                   # Live tape saw 250.0!
+    assert b2["volume"] == 600                                  # Live tape saw 100 + 500!
+    assert b2["settled_high_override"] == pytest.approx(201.0)  # Settled ignores cancelled 250.0!
+    assert b2["settled_volume_override"] == 100
     assert b2["has_later_corrected_trade"] is True
 
     # Second 3 checks (hybrid correction=1 restored from correction=12):
     b3 = by_sec[3]
     assert b3["high"] == pytest.approx(202.0)  # Restored original 202.0, NOT future 210.0!
     assert b3["volume"] == 150                 # Restored original size 150, NOT future 900!
-    assert b3["settled_high"] is None          # Excluded from settled baseline!
-    assert b3["settled_volume"] == 0
+    assert b3["settled_high_override"] is None  # Excluded from settled baseline!
+    assert b3["settled_volume_override"] == 0
     assert b3["has_later_corrected_trade"] is True
 
     # Companion settled daily rollups for fast Stage 1B baselines:

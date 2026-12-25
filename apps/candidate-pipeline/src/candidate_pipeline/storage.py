@@ -283,6 +283,16 @@ class GCSStorage:
             client = storage.Client()
 
         self._client = client
+        # Raise urllib3 pool size so parallel rollup staging does not discard pooled connections.
+        http_session = getattr(self._client, "_http", None)
+        if http_session is not None and hasattr(http_session, "mount"):
+            try:
+                from requests.adapters import HTTPAdapter  # type: ignore[import-untyped]
+
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+                http_session.mount("https://", adapter)
+            except Exception:  # noqa: BLE001
+                pass
         self._bucket = self._client.bucket(self._bucket_name)
 
     @property
@@ -437,7 +447,7 @@ def stage_local_inputs_parallel(
     relative_paths: list[str],
     staging_dir: Path,
     *,
-    max_workers: int = 12,
+    max_workers: int = 8,
 ) -> dict[str, Path]:
     """Stage multiple objects locally in parallel (zero-copy on LocalStorage)."""
     unique_paths = list(dict.fromkeys(relative_paths))
@@ -456,3 +466,32 @@ def stage_local_inputs_parallel(
         for rel, fut in futures.items():
             out[rel] = fut.result()
     return out
+
+
+def prune_staging_cache(
+    staging_dir: Path,
+    *,
+    keep_paths: set[Path] | None = None,
+    max_files: int = 160,
+) -> None:
+    """Evict oldest cached files from a worker staging directory once `max_files` is exceeded."""
+    if not staging_dir.exists():
+        return
+    keep = {p.resolve() for p in (keep_paths or set())}
+    files = [p for p in staging_dir.rglob("*") if p.is_file()]
+    if len(files) <= max_files:
+        return
+    # Sort oldest mtime first; keep active set and the newest `max_files` entries.
+    files.sort(key=lambda p: p.stat().st_mtime)
+    excess = len(files) - max_files
+    removed = 0
+    for path in files:
+        if removed >= excess:
+            break
+        if path.resolve() in keep:
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass

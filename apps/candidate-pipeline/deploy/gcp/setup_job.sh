@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy `forup-candidate-pipeline` Cloud Run Job (8 vCPU / 32Gi, `--parallelism=20`).
+# Deploy `forup-candidate-pipeline` Cloud Run Job (8 vCPU / 16Gi, `--parallelism=20`).
 # Reads `massive/` and `refdata/` read-only from GCS and writes `derived/` idempotently.
 
 set -euo pipefail
@@ -16,11 +16,11 @@ SA_NAME="${SA_NAME:-forup-massive-ingest}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/candidate-pipeline:latest"
 
-JOB_MEMORY="${JOB_MEMORY:-32Gi}"
+JOB_MEMORY="${JOB_MEMORY:-16Gi}"
 JOB_CPU="${JOB_CPU:-8}"
 JOB_TIMEOUT="${JOB_TIMEOUT:-3600s}"
 JOB_PARALLELISM="${JOB_PARALLELISM:-20}"
-DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-20GB}"
+DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-10GB}"
 
 echo "==> 1. Build and push container image via Cloud Build: ${IMAGE}"
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit \
