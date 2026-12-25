@@ -1,0 +1,29 @@
+# Cloud Build CI config for apps/forup-hub.
+# Triggered on changes to `apps/forup-hub/**`, or run manually from repo root:
+#   gcloud builds submit --project=blankbits --config=apps/forup-hub/cloudbuild.yaml .
+
+steps:
+  - id: install
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/forup-hub
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv venv .venv
+        uv pip install --python .venv/bin/python -e ".[dev]"
+
+  - id: lint
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/forup-hub
+    entrypoint: .venv/bin/ruff
+    args: ["check", "src", "tests"]
+
+  - id: test
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/forup-hub
+    entrypoint: .venv/bin/pytest
+    args: ["-v"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

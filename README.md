@@ -11,6 +11,8 @@ forup/
 ├── apps/
 │   ├── candidate-pipeline/         # Causal 1s bars, PIT baselines, level-touch candidates & NBBO features
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
+│   ├── forup-hub/                  # Lightweight app index Web UX (forup-hub.cloud.run)
+│   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── market-metadata/            # Point-in-time market metadata + splits (DuckDB + ZSTD Parquet + FIGIs)
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── massive-ingest/             # Daily Massive S3 flat-files -> Bronze/Silver Parquet pipeline
@@ -27,11 +29,21 @@ forup/
 | App | Runtime / Stack | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
 | [`apps/candidate-pipeline`](apps/candidate-pipeline) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Strictly-causal (`<= signal_ts_ns`) 1s trade bars (`trades_1s`), PIT split-adjusted `session_levels` & uniform 10s `tod_volume_profiles`, `level_touches/v=1` candidates with dense clock-second volume z-scores, and optional causal NBBO enrichment | [README](apps/candidate-pipeline/README.md) |
+| [`apps/forup-hub`](apps/forup-hub) | Python 3.11+ (stdlib) | Lightweight two-column app index Web UX linking to all deployed `forup` web services (`https://forup-hub.cloud.run`) | [README](apps/forup-hub/README.md) |
 | [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) and validated splits (`refdata/silver/splits.parquet`) stored as ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validators, TSV export, and web viewer (`forup-mm.cloud.run`) | [README](apps/market-metadata/README.md) |
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |
 | [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
 
 ## Quickstart
+
+### forup Hub (`apps/forup-hub`)
+
+```bash
+cd apps/forup-hub
+uv venv .venv && source .venv/bin/activate
+uv pip install -e ".[dev]"
+forup-hub
+```
 
 ### Candidate Pipeline (`apps/candidate-pipeline`)
 

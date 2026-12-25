@@ -1,0 +1,17 @@
+[
+  {
+    "name": "Market Metadata",
+    "url": "https://forup-mm.cloud.run",
+    "description": "Point-in-time S&P 500 universe constituents, corporate splits, membership changes, and FIGI/CIK identifiers with TSV export."
+  },
+  {
+    "name": "Massive Ingest",
+    "url": "https://forup-mi.cloud.run",
+    "description": "Run control plane and storage browser for ingesting Massive S3 US equities trades, 1s NBBO quotes, and bars into GCS ZSTD Parquet."
+  },
+  {
+    "name": "Price Ladder Viewer",
+    "url": "https://forup-plv.cloud.run",
+    "description": "Low-latency MD Trader-style cross-asset static price ladder with live feeds, historical GCS Parquet replay, and Time & Sales tape."
+  }
+]
