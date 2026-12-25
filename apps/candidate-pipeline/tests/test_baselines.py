@@ -276,13 +276,22 @@ def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unp
     tod_path = derived.uri_for(tod_profiles_rel_path(target_day))
     con = duckdb.connect(":memory:")
     try:
-        rows = con.sql(
+        desc = {
+            r[0]: r[1]
+            for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{tod_path}')").fetchall()
+        }
+        rows = con.execute(
             f"SELECT bin_end_s, v10s_mean_5td, v60s_mean_5td, vcum_mean_5td, sample_days_5td "
             f"FROM read_parquet('{tod_path}') WHERE bin_end_s IN (10, 20, 40, 23400) "
             f"ORDER BY bin_end_s"
         ).fetchall()
     finally:
         con.close()
+
+    # Statistical summary columns persist as FLOAT (float32) to cut GCS footprint ~2x.
+    assert desc["v10s_mean_5td"] == "FLOAT"
+    assert desc["v60s_log_std_20td"] == "FLOAT"
+    assert desc["vcum_log_mad_60td"] == "FLOAT"
 
     by_bin = {int(r[0]): r for r in rows}
     # bin_end_s = 10 (opening auction): unpooled mean = 102,000; early-close 9,999,999 excluded!
@@ -296,3 +305,114 @@ def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unp
     # v60s_mean_5td & vcum_mean_5td both reflect exact 0..40s cumulative volume = 102,000 + 300!
     assert by_bin[40][2] == pytest.approx(102_300.0)
     assert by_bin[40][3] == pytest.approx(102_300.0)
+
+
+def test_baselines_from_daily_rollups_match_trades_1s_fallback(tmp_path: Path) -> None:
+    from candidate_pipeline.bars import RAW_TRADES_DATASET, build_trades_1s_for_date
+    from candidate_pipeline.storage import (
+        massive_dataset_rel_path,
+        rth_daily_summary_rel_path,
+        tod_10s_daily_rel_path,
+    )
+
+    massive = LocalStorage(tmp_path / "massive")
+    derived_rollup = LocalStorage(tmp_path / "derived_rollup")
+    derived_fallback = LocalStorage(tmp_path / "derived_fallback")
+
+    target_day = dt.date(2024, 6, 10)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=True)
+    refdata = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[MembershipInterval("SP500", "NVDA", dt.date(2015, 12, 29), None, "BBG_NVDA")],
+        splits=[SplitEvent("nvda-10-1", "BBG_NVDA", "NVDA", target_day, 0.1, 10.0)],
+        memberships_sha256="m1",
+        splits_sha256="s1",
+    )
+
+    for idx, d in enumerate(prior5):
+        sess = session_info(d)
+        t0 = sess.rth_open_ts_ns
+        px = 1000.0 + idx * 25.0
+        raw_rel = massive_dataset_rel_path(RAW_TRADES_DATASET, d)
+        dest = Path(massive.uri_for(raw_rel))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute(
+                """
+                CREATE TABLE t (
+                    ticker VARCHAR, sip_timestamp BIGINT, sequence_number BIGINT,
+                    id VARCHAR, correction SMALLINT, price DOUBLE,
+                    size UINTEGER, conditions VARCHAR
+                )
+                """
+            )
+            con.executemany(
+                "INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("NVDA", t0 + 1 * NS_PER_SECOND + 100, 1, "a", 0, px, 1000 + idx * 100, ""),
+                    ("NVDA", t0 + 15 * NS_PER_SECOND + 100, 2, "b", 0, px + 5.0, 250, ""),
+                    ("NVDA", t0 + 25 * NS_PER_SECOND + 100, 3, "c", 8, 9999.0, 500, ""),
+                ],
+            )
+            con.execute(f"COPY t TO '{dest}' (FORMAT PARQUET)")
+        finally:
+            con.close()
+
+        build_trades_1s_for_date(
+            d,
+            config=PipelineConfig(),
+            massive_storage=massive,
+            derived_storage=derived_rollup,
+            refdata=refdata,
+        )
+        assert derived_rollup.exists(rth_daily_summary_rel_path(d))
+        assert derived_rollup.exists(tod_10s_daily_rel_path(d))
+
+        # Copy ONLY trades_1s (no rollups) into derived_fallback to force fallback path.
+        t1s_rel = trades_1s_rel_path(d)
+        derived_fallback.upload_file(Path(derived_rollup.uri_for(t1s_rel)), t1s_rel)
+
+    cfg = PipelineConfig()
+    build_session_levels_for_date(
+        target_day, config=cfg, derived_storage=derived_rollup, refdata=refdata
+    )
+    build_session_levels_for_date(
+        target_day, config=cfg, derived_storage=derived_fallback, refdata=refdata
+    )
+    build_tod_volume_profiles_for_date(
+        target_day, config=cfg, derived_storage=derived_rollup, refdata=refdata
+    )
+    build_tod_volume_profiles_for_date(
+        target_day, config=cfg, derived_storage=derived_fallback, refdata=refdata
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        lv_r = con.execute(
+            f"SELECT high_1td, high_5td, low_5td, prev_close, avg_rth_vol_5td, "
+            f"avg_rth_dollar_vol_5td FROM read_parquet("
+            f"'{derived_rollup.uri_for(session_levels_rel_path(target_day))}')"
+        ).fetchone()
+        lv_f = con.execute(
+            f"SELECT high_1td, high_5td, low_5td, prev_close, avg_rth_vol_5td, "
+            f"avg_rth_dollar_vol_5td FROM read_parquet("
+            f"'{derived_fallback.uri_for(session_levels_rel_path(target_day))}')"
+        ).fetchone()
+        assert lv_r == pytest.approx(lv_f, rel=1e-9)
+
+        tod_r = con.execute(
+            f"SELECT bin_end_s, v10s_mean_5td, v10s_log_std_5td, v60s_mean_5td, vcum_mean_5td "
+            f"FROM read_parquet('{derived_rollup.uri_for(tod_profiles_rel_path(target_day))}') "
+            f"WHERE bin_end_s IN (10, 20, 60, 23400) ORDER BY bin_end_s"
+        ).fetchall()
+        tod_f = con.execute(
+            f"SELECT bin_end_s, v10s_mean_5td, v10s_log_std_5td, v60s_mean_5td, vcum_mean_5td "
+            f"FROM read_parquet('{derived_fallback.uri_for(tod_profiles_rel_path(target_day))}') "
+            f"WHERE bin_end_s IN (10, 20, 60, 23400) ORDER BY bin_end_s"
+        ).fetchall()
+        for r_row, f_row in zip(tod_r, tod_f, strict=True):
+            assert r_row[0] == f_row[0]
+            assert r_row[1:] == pytest.approx(f_row[1:], rel=1e-6)
+    finally:
+        con.close()

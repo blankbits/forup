@@ -28,20 +28,23 @@ from pathlib import Path
 
 import duckdb
 
-from candidate_pipeline.calendar import NS_PER_SECOND, session_info
+from candidate_pipeline.calendar import NS_PER_SECOND, STANDARD_RTH_DURATION_S, session_info
 from candidate_pipeline.config import PipelineConfig
 from candidate_pipeline.manifest import StageReceipt, hash_input_fingerprints
 from candidate_pipeline.storage import (
     StorageBackend,
     massive_dataset_rel_path,
+    rth_daily_summary_rel_path,
     stage_local_input,
+    tod_10s_daily_rel_path,
     trades_1s_rel_path,
     verify_local_parquet,
 )
 from candidate_pipeline.universe import RefdataSnapshot
 
 TRADES_1S_STAGE = "trades_1s"
-TRADES_1S_SCHEMA_VERSION = 1
+TRADES_1S_SCHEMA_VERSION = 2
+TOD_10S_ROLLUP_BIN_WIDTH_S = 10
 RAW_TRADES_DATASET = "us_stocks_sip/trades_v1"
 
 # Hard-excluded from BOTH price AND volume (non-volume duplicate auction summaries,
@@ -506,14 +509,85 @@ def build_trades_1s_for_date(
             if not ok:
                 raise OSError(f"Generated trades_1s failed verification ({reason}): {out_local}")
 
+            out_sql = _quote_sql_str(str(out_local))
             row_count, distinct_inst = con.execute(
-                f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) "
-                f"FROM read_parquet({_quote_sql_str(str(out_local))})"
+                f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) FROM read_parquet({out_sql})"
             ).fetchone()
+
+            # Build lightweight settled daily rollups so Stage 1B baselines avoid reading 60d of 1s.
+            rth_summary_local = tmp / "rth_daily_summary.parquet"
+            tod_10s_local = tmp / "tod_10s_daily.parquet"
+
+            rth_summary_sql = f"""
+                SELECT
+                    DATE '{trading_date.isoformat()}' AS trading_date,
+                    composite_figi,
+                    arg_max(ticker, bucket_end_ts) AS ticker,
+                    {str(sess.is_early_close).upper()} AS is_early_close,
+                    max(settled_high) AS settled_high,
+                    min(settled_low) AS settled_low,
+                    arg_max(settled_close, bucket_end_ts) FILTER (
+                        WHERE settled_close IS NOT NULL
+                    ) AS settled_close,
+                    COALESCE(SUM(settled_volume), 0)::BIGINT AS settled_rth_volume,
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN volume > 0
+                                THEN dollar_volume * (settled_volume::DOUBLE / volume)
+                                ELSE 0.0
+                            END
+                        ),
+                        0.0
+                    )::DOUBLE AS settled_rth_dollar_volume
+                FROM read_parquet({out_sql})
+                WHERE is_rth
+                GROUP BY composite_figi
+                HAVING max(settled_high) IS NOT NULL AND min(settled_low) IS NOT NULL
+                ORDER BY composite_figi
+            """
+            con.execute(
+                f"COPY ({rth_summary_sql}) TO {_quote_sql_str(str(rth_summary_local))} "
+                f"({copy_opts})"
+            )
+            ok_sum, reason_sum = verify_local_parquet(rth_summary_local)
+            if not ok_sum:
+                raise OSError(
+                    f"Generated rth_daily_summary failed verification ({reason_sum}): "
+                    f"{rth_summary_local}"
+                )
+
+            tod_10s_sql = f"""
+                SELECT
+                    DATE '{trading_date.isoformat()}' AS trading_date,
+                    composite_figi,
+                    CAST((sec_since_open - 1) // {TOD_10S_ROLLUP_BIN_WIDTH_S} AS SMALLINT)
+                        AS bin_idx,
+                    COALESCE(SUM(settled_volume), 0)::BIGINT AS settled_volume
+                FROM read_parquet({out_sql})
+                WHERE is_rth
+                  AND sec_since_open >= 1
+                  AND sec_since_open <= {STANDARD_RTH_DURATION_S}
+                GROUP BY composite_figi, bin_idx
+                ORDER BY composite_figi, bin_idx
+            """
+            con.execute(
+                f"COPY ({tod_10s_sql}) TO {_quote_sql_str(str(tod_10s_local))} ({copy_opts})"
+            )
+            ok_tod, reason_tod = verify_local_parquet(tod_10s_local)
+            if not ok_tod:
+                raise OSError(
+                    f"Generated tod_10s_daily failed verification ({reason_tod}): {tod_10s_local}"
+                )
         finally:
             con.close()
 
         out_size = os.path.getsize(out_local)
+        rth_summary_size = os.path.getsize(rth_summary_local)
+        tod_10s_size = os.path.getsize(tod_10s_local)
+        # Upload companion rollups first so `trades_1s` + receipt only commit once all 3 exist.
+        derived_storage.upload_file(rth_summary_local, rth_daily_summary_rel_path(trading_date))
+        derived_storage.upload_file(tod_10s_local, tod_10s_daily_rel_path(trading_date))
         output_uri = derived_storage.upload_file(out_local, out_rel)
 
     receipt = StageReceipt(
@@ -533,6 +607,8 @@ def build_trades_1s_for_date(
             "scoped_symbols": len(scope_members),
             "is_early_close": sess.is_early_close,
             "session_duration_s": sess.session_duration_s,
+            "rth_daily_summary_size_bytes": int(rth_summary_size),
+            "tod_10s_daily_size_bytes": int(tod_10s_size),
         },
     )
     return Trades1sBuildResult(

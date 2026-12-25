@@ -11,7 +11,13 @@ import pytest
 from candidate_pipeline.bars import RAW_TRADES_DATASET, build_trades_1s_for_date
 from candidate_pipeline.calendar import NS_PER_SECOND, session_info
 from candidate_pipeline.config import PipelineConfig
-from candidate_pipeline.storage import LocalStorage, massive_dataset_rel_path, trades_1s_rel_path
+from candidate_pipeline.storage import (
+    LocalStorage,
+    massive_dataset_rel_path,
+    rth_daily_summary_rel_path,
+    tod_10s_daily_rel_path,
+    trades_1s_rel_path,
+)
 from candidate_pipeline.universe import MembershipInterval, RefdataSnapshot
 
 
@@ -163,3 +169,29 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     assert b3["settled_high"] is None          # Excluded from settled baseline!
     assert b3["settled_volume"] == 0
     assert b3["has_later_corrected_trade"] is True
+
+    # Companion settled daily rollups for fast Stage 1B baselines:
+    summary_rel = rth_daily_summary_rel_path(day)
+    tod10_rel = tod_10s_daily_rel_path(day)
+    assert derived_storage.exists(summary_rel)
+    assert derived_storage.exists(tod10_rel)
+
+    con = duckdb.connect(":memory:")
+    try:
+        s_row = con.execute(
+            f"SELECT composite_figi, settled_high, settled_low, settled_close, "
+            f"settled_rth_volume FROM read_parquet('{derived_storage.uri_for(summary_rel)}')"
+        ).fetchone()
+        t_rows = con.execute(
+            f"SELECT composite_figi, bin_idx, settled_volume "
+            f"FROM read_parquet('{derived_storage.uri_for(tod10_rel)}')"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert s_row[0] == "BBG_AAPL"
+    assert s_row[1] == pytest.approx(201.0)
+    assert s_row[2] == pytest.approx(200.0)
+    assert s_row[3] == pytest.approx(201.0)
+    assert s_row[4] == 625  # 525 (sec 1) + 100 (sec 2); excludes pre-market & cancelled/corrected
+    assert t_rows == [("BBG_AAPL", 0, 625)]

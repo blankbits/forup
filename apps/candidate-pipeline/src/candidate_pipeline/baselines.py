@@ -24,11 +24,13 @@ from __future__ import annotations
 import datetime as dt
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
 
+from candidate_pipeline.bars import TOD_10S_ROLLUP_BIN_WIDTH_S
 from candidate_pipeline.calendar import (
     STANDARD_RTH_DURATION_S,
     prior_trading_days,
@@ -38,8 +40,10 @@ from candidate_pipeline.config import PipelineConfig
 from candidate_pipeline.manifest import StageReceipt, hash_input_fingerprints
 from candidate_pipeline.storage import (
     StorageBackend,
+    rth_daily_summary_rel_path,
     session_levels_rel_path,
-    stage_local_input,
+    stage_local_inputs_parallel,
+    tod_10s_daily_rel_path,
     tod_profiles_rel_path,
     trades_1s_rel_path,
     verify_local_parquet,
@@ -50,7 +54,7 @@ SESSION_LEVELS_STAGE = "session_levels"
 SESSION_LEVELS_SCHEMA_VERSION = 1
 
 TOD_PROFILES_STAGE = "tod_volume_profiles"
-TOD_PROFILES_SCHEMA_VERSION = 1
+TOD_PROFILES_SCHEMA_VERSION = 2
 
 _TOD_INSTRUMENT_BATCH_SIZE = 50
 _MAD_SCALE = 1.4826
@@ -70,6 +74,10 @@ class BaselineBuildResult:
 
 def _quote_sql_str(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_path_list(paths: list[Path]) -> str:
+    return "[" + ", ".join(_quote_sql_str(str(p)) for p in paths) + "]"
 
 
 def _configure_duckdb(
@@ -93,26 +101,47 @@ def _parquet_copy_options(config: PipelineConfig) -> str:
     return ", ".join(opts)
 
 
-def _discover_available_prior_days(
+def _lookup_size(
+    derived_storage: StorageBackend,
+    rel_path: str,
+    known_file_sizes: dict[str, int] | None,
+) -> int | None:
+    if known_file_sizes is not None:
+        return known_file_sizes.get(rel_path)
+    return derived_storage.file_size(rel_path)
+
+
+def discover_prior_baseline_inputs(
     trading_date: dt.date,
     max_window_td: int,
     derived_storage: StorageBackend,
     *,
     exclude_early_close: bool = False,
-) -> list[tuple[dt.date, str, int]]:
-    """Return `(hist_date, trades_1s_rel_path, size_bytes)` strictly `< trading_date`."""
-    # Probe extra trading days in case early closes are excluded or occasional dates are absent.
+    preferred_rel_fn: Callable[[dt.date], str] | None = None,
+    known_file_sizes: dict[str, int] | None = None,
+) -> list[tuple[dt.date, str, int, bool]]:
+    """Return `(hist_date, rel_path, size_bytes, is_rollup)` strictly `< trading_date`.
+
+    Prefers the lightweight daily rollup (`rth_daily_summary` or `tod_10s_daily`) when present
+    and falls back cleanly to `trades_1s` if a date was built without rollups.
+    """
     candidates = prior_trading_days(
         trading_date,
         max_window_td,
         exclude_early_close=exclude_early_close,
     )
-    available: list[tuple[dt.date, str, int]] = []
+    available: list[tuple[dt.date, str, int, bool]] = []
     for day in candidates:
-        rel = trades_1s_rel_path(day)
-        size = derived_storage.file_size(rel)
-        if size is not None and size > 0:
-            available.append((day, rel, size))
+        if preferred_rel_fn is not None:
+            pref_rel = preferred_rel_fn(day)
+            pref_sz = _lookup_size(derived_storage, pref_rel, known_file_sizes)
+            if pref_sz is not None and pref_sz > 0:
+                available.append((day, pref_rel, pref_sz, True))
+                continue
+        fb_rel = trades_1s_rel_path(day)
+        fb_sz = _lookup_size(derived_storage, fb_rel, known_file_sizes)
+        if fb_sz is not None and fb_sz > 0:
+            available.append((day, fb_rel, fb_sz, False))
     return available
 
 
@@ -137,6 +166,7 @@ def build_session_levels_for_date(
     config: PipelineConfig,
     derived_storage: StorageBackend,
     refdata: RefdataSnapshot,
+    known_file_sizes: dict[str, int] | None = None,
     scratch_root: Path | None = None,
 ) -> BaselineBuildResult:
     """Build strictly-causal `derived/baselines/session_levels/` for `trading_date`."""
@@ -148,20 +178,22 @@ def build_session_levels_for_date(
         )
 
     max_window = max(config.baselines.level_windows_td)
-    prior_available = _discover_available_prior_days(
+    prior_available = discover_prior_baseline_inputs(
         trading_date,
         max_window,
         derived_storage,
         exclude_early_close=False,
+        preferred_rel_fn=rth_daily_summary_rel_path,
+        known_file_sizes=known_file_sizes,
     )
-    hist_days = [d for d, _rel, _sz in prior_available]
+    hist_days = [d for d, _rel, _sz, _is_rollup in prior_available]
 
     input_fps = {
         "memberships_sha256": refdata.memberships_sha256[:16],
         "splits_sha256": refdata.splits_sha256[:16],
         "prior_days_count": str(len(prior_available)),
         "prior_days_sig": hash_input_fingerprints(
-            {d.isoformat(): str(sz) for d, _rel, sz in prior_available}
+            {d.isoformat(): f"{'r' if is_r else 'b'}:{sz}" for d, _rel, sz, is_r in prior_available}
         ),
     }
     inputs_hash = hash_input_fingerprints(input_fps)
@@ -225,9 +257,45 @@ def build_session_levels_for_date(
                     factor_rows,
                 )
 
-                # Summarize each prior day's settled RTH bars into `daily_rth`.
-                for h_day, rel, _sz in prior_available:
-                    local_bar = stage_local_input(derived_storage, rel, tmp / "in")
+                staged = stage_local_inputs_parallel(
+                    derived_storage,
+                    [rel for _d, rel, _sz, _is_r in prior_available],
+                    tmp / "in",
+                )
+                rollup_paths = [
+                    staged[rel] for _d, rel, _sz, is_r in prior_available if is_r
+                ]
+                fallback_entries = [
+                    (h_day, staged[rel])
+                    for h_day, rel, _sz, is_r in prior_available
+                    if not is_r
+                ]
+
+                if rollup_paths:
+                    paths_sql = _sql_path_list(rollup_paths)
+                    con.execute(
+                        f"""
+                        INSERT INTO daily_rth
+                        SELECT
+                            r.composite_figi,
+                            CAST(r.trading_date AS DATE) AS hist_date,
+                            r.is_early_close,
+                            r.settled_high * sf.price_adj AS adj_high,
+                            r.settled_low * sf.price_adj AS adj_low,
+                            r.settled_close * sf.price_adj AS adj_close,
+                            COALESCE(r.settled_rth_volume, 0)::DOUBLE * sf.vol_adj AS adj_vol,
+                            COALESCE(r.settled_rth_dollar_volume, 0.0)::DOUBLE AS dollar_vol,
+                            sf.split_adjusted
+                        FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
+                        INNER JOIN split_factors AS sf
+                          ON r.composite_figi = sf.composite_figi
+                         AND CAST(r.trading_date AS DATE) = sf.hist_date
+                        WHERE r.settled_high IS NOT NULL AND r.settled_low IS NOT NULL
+                        """
+                    )
+
+                # Fallback for any prior date built without rth_daily_summary rollups.
+                for h_day, local_bar in fallback_entries:
                     h_sess = session_info(h_day)
                     bar_sql = _quote_sql_str(str(local_bar))
                     con.execute(
@@ -487,6 +555,7 @@ def build_tod_volume_profiles_for_date(
     config: PipelineConfig,
     derived_storage: StorageBackend,
     refdata: RefdataSnapshot,
+    known_file_sizes: dict[str, int] | None = None,
     scratch_root: Path | None = None,
 ) -> BaselineBuildResult:
     """Build causal uniform 10s `derived/baselines/tod_volume_profiles/` for `trading_date`.
@@ -494,6 +563,7 @@ def build_tod_volume_profiles_for_date(
     Computes `5td`/`20td`/`60td` baselines across prior full-session trading days
     (excluding early closes) using split-adjusted `settled_volume`, batched over instruments
     so peak DuckDB memory stays bounded even at 60td x 500 stocks x 2,340 bins.
+    Intermediate aggregations execute in `DOUBLE` precision and persist as `FLOAT` (`float32`).
     """
     active_members = refdata.active_members(trading_date)
     if not active_members:
@@ -509,21 +579,26 @@ def build_tod_volume_profiles_for_date(
     bins_per_300s = max(1, 300 // bin_width_s)         # 30
     pool_radius = max(0, int(config.baselines.tod_v10s_pool_radius_bins))
 
+    use_10s_rollup = bin_width_s % TOD_10S_ROLLUP_BIN_WIDTH_S == 0
+    rollup_bin_factor = bin_width_s // TOD_10S_ROLLUP_BIN_WIDTH_S if use_10s_rollup else 1
+
     max_window = max(config.baselines.tod_windows_td)
-    prior_available = _discover_available_prior_days(
+    prior_available = discover_prior_baseline_inputs(
         trading_date,
         max_window,
         derived_storage,
         exclude_early_close=True,
+        preferred_rel_fn=tod_10s_daily_rel_path if use_10s_rollup else None,
+        known_file_sizes=known_file_sizes,
     )
-    hist_days = [d for d, _rel, _sz in prior_available]
+    hist_days = [d for d, _rel, _sz, _is_rollup in prior_available]
 
     input_fps = {
         "memberships_sha256": refdata.memberships_sha256[:16],
         "splits_sha256": refdata.splits_sha256[:16],
         "prior_full_days_count": str(len(prior_available)),
         "prior_full_days_sig": hash_input_fingerprints(
-            {d.isoformat(): str(sz) for d, _rel, sz in prior_available}
+            {d.isoformat(): f"{'r' if is_r else 'b'}:{sz}" for d, _rel, sz, is_r in prior_available}
         ),
     }
     inputs_hash = hash_input_fingerprints(input_fps)
@@ -584,8 +659,56 @@ def build_tod_volume_profiles_for_date(
                     factor_rows,
                 )
 
-                for h_day, rel, _sz in prior_available:
-                    local_bar = stage_local_input(derived_storage, rel, tmp / "in")
+                staged = stage_local_inputs_parallel(
+                    derived_storage,
+                    [rel for _d, rel, _sz, _is_r in prior_available],
+                    tmp / "in",
+                )
+                rollup_paths = [
+                    staged[rel] for _d, rel, _sz, is_r in prior_available if is_r
+                ]
+                fallback_entries = [
+                    (h_day, staged[rel])
+                    for h_day, rel, _sz, is_r in prior_available
+                    if not is_r
+                ]
+
+                if rollup_paths:
+                    paths_sql = _sql_path_list(rollup_paths)
+                    if rollup_bin_factor == 1:
+                        con.execute(
+                            f"""
+                            INSERT INTO sparse_bins
+                            SELECT
+                                r.composite_figi,
+                                CAST(r.trading_date AS DATE) AS hist_date,
+                                r.bin_idx,
+                                COALESCE(r.settled_volume, 0)::DOUBLE * sf.vol_adj AS adj_vol
+                            FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
+                            INNER JOIN split_factors AS sf
+                              ON r.composite_figi = sf.composite_figi
+                             AND CAST(r.trading_date AS DATE) = sf.hist_date
+                            """
+                        )
+                    else:
+                        con.execute(
+                            f"""
+                            INSERT INTO sparse_bins
+                            SELECT
+                                r.composite_figi,
+                                CAST(r.trading_date AS DATE) AS hist_date,
+                                CAST(r.bin_idx // {rollup_bin_factor} AS SMALLINT) AS bin_idx,
+                                COALESCE(SUM(r.settled_volume), 0)::DOUBLE * sf.vol_adj AS adj_vol
+                            FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
+                            INNER JOIN split_factors AS sf
+                              ON r.composite_figi = sf.composite_figi
+                             AND CAST(r.trading_date AS DATE) = sf.hist_date
+                            GROUP BY r.composite_figi, hist_date, bin_idx, sf.vol_adj
+                            """
+                        )
+
+                # Fallback for any prior date built without tod_10s_daily rollups.
+                for h_day, local_bar in fallback_entries:
                     bar_sql = _quote_sql_str(str(local_bar))
                     con.execute(
                         f"""
@@ -648,7 +771,7 @@ def build_tod_volume_profiles_for_date(
             )
             con.executemany("INSERT INTO v10s_pool_map VALUES (?, ?)", pool_pairs)
 
-            # Output accumulator table populated in bounded instrument batches.
+            # Output accumulator table populated in bounded instrument batches (`FLOAT` stats).
             con.execute(
                 """
                 CREATE TEMP TABLE tod_out (
@@ -661,33 +784,33 @@ def build_tod_volume_profiles_for_date(
                     sample_days_60td TINYINT NOT NULL,
                     v10s_zero_frac_20td FLOAT,
 
-                    v10s_mean_5td DOUBLE, v10s_log_mean_5td DOUBLE, v10s_log_std_5td DOUBLE,
-                    v10s_log_med_5td DOUBLE, v10s_log_mad_5td DOUBLE,
-                    v10s_mean_20td DOUBLE, v10s_log_mean_20td DOUBLE, v10s_log_std_20td DOUBLE,
-                    v10s_log_med_20td DOUBLE, v10s_log_mad_20td DOUBLE,
-                    v10s_mean_60td DOUBLE, v10s_log_mean_60td DOUBLE, v10s_log_std_60td DOUBLE,
-                    v10s_log_med_60td DOUBLE, v10s_log_mad_60td DOUBLE,
+                    v10s_mean_5td FLOAT, v10s_log_mean_5td FLOAT, v10s_log_std_5td FLOAT,
+                    v10s_log_med_5td FLOAT, v10s_log_mad_5td FLOAT,
+                    v10s_mean_20td FLOAT, v10s_log_mean_20td FLOAT, v10s_log_std_20td FLOAT,
+                    v10s_log_med_20td FLOAT, v10s_log_mad_20td FLOAT,
+                    v10s_mean_60td FLOAT, v10s_log_mean_60td FLOAT, v10s_log_std_60td FLOAT,
+                    v10s_log_med_60td FLOAT, v10s_log_mad_60td FLOAT,
 
-                    v60s_mean_5td DOUBLE, v60s_log_mean_5td DOUBLE, v60s_log_std_5td DOUBLE,
-                    v60s_log_med_5td DOUBLE, v60s_log_mad_5td DOUBLE,
-                    v60s_mean_20td DOUBLE, v60s_log_mean_20td DOUBLE, v60s_log_std_20td DOUBLE,
-                    v60s_log_med_20td DOUBLE, v60s_log_mad_20td DOUBLE,
-                    v60s_mean_60td DOUBLE, v60s_log_mean_60td DOUBLE, v60s_log_std_60td DOUBLE,
-                    v60s_log_med_60td DOUBLE, v60s_log_mad_60td DOUBLE,
+                    v60s_mean_5td FLOAT, v60s_log_mean_5td FLOAT, v60s_log_std_5td FLOAT,
+                    v60s_log_med_5td FLOAT, v60s_log_mad_5td FLOAT,
+                    v60s_mean_20td FLOAT, v60s_log_mean_20td FLOAT, v60s_log_std_20td FLOAT,
+                    v60s_log_med_20td FLOAT, v60s_log_mad_20td FLOAT,
+                    v60s_mean_60td FLOAT, v60s_log_mean_60td FLOAT, v60s_log_std_60td FLOAT,
+                    v60s_log_med_60td FLOAT, v60s_log_mad_60td FLOAT,
 
-                    v300s_mean_5td DOUBLE, v300s_log_mean_5td DOUBLE, v300s_log_std_5td DOUBLE,
-                    v300s_log_med_5td DOUBLE, v300s_log_mad_5td DOUBLE,
-                    v300s_mean_20td DOUBLE, v300s_log_mean_20td DOUBLE, v300s_log_std_20td DOUBLE,
-                    v300s_log_med_20td DOUBLE, v300s_log_mad_20td DOUBLE,
-                    v300s_mean_60td DOUBLE, v300s_log_mean_60td DOUBLE, v300s_log_std_60td DOUBLE,
-                    v300s_log_med_60td DOUBLE, v300s_log_mad_60td DOUBLE,
+                    v300s_mean_5td FLOAT, v300s_log_mean_5td FLOAT, v300s_log_std_5td FLOAT,
+                    v300s_log_med_5td FLOAT, v300s_log_mad_5td FLOAT,
+                    v300s_mean_20td FLOAT, v300s_log_mean_20td FLOAT, v300s_log_std_20td FLOAT,
+                    v300s_log_med_20td FLOAT, v300s_log_mad_20td FLOAT,
+                    v300s_mean_60td FLOAT, v300s_log_mean_60td FLOAT, v300s_log_std_60td FLOAT,
+                    v300s_log_med_60td FLOAT, v300s_log_mad_60td FLOAT,
 
-                    vcum_mean_5td DOUBLE, vcum_log_mean_5td DOUBLE, vcum_log_std_5td DOUBLE,
-                    vcum_log_med_5td DOUBLE, vcum_log_mad_5td DOUBLE,
-                    vcum_mean_20td DOUBLE, vcum_log_mean_20td DOUBLE, vcum_log_std_20td DOUBLE,
-                    vcum_log_med_20td DOUBLE, vcum_log_mad_20td DOUBLE,
-                    vcum_mean_60td DOUBLE, vcum_log_mean_60td DOUBLE, vcum_log_std_60td DOUBLE,
-                    vcum_log_med_60td DOUBLE, vcum_log_mad_60td DOUBLE
+                    vcum_mean_5td FLOAT, vcum_log_mean_5td FLOAT, vcum_log_std_5td FLOAT,
+                    vcum_log_med_5td FLOAT, vcum_log_mad_5td FLOAT,
+                    vcum_mean_20td FLOAT, vcum_log_mean_20td FLOAT, vcum_log_std_20td FLOAT,
+                    vcum_log_med_20td FLOAT, vcum_log_mad_20td FLOAT,
+                    vcum_mean_60td FLOAT, vcum_log_mean_60td FLOAT, vcum_log_std_60td FLOAT,
+                    vcum_log_med_60td FLOAT, vcum_log_mad_60td FLOAT
                 )
                 """
             )
@@ -698,20 +821,25 @@ def build_tod_volume_profiles_for_date(
                     parts.append(
                         f"""
                         CASE WHEN max_rank >= {w}
-                            THEN avg({col}) FILTER (WHERE day_rank <= {w})
+                            THEN CAST(avg({col}) FILTER (WHERE day_rank <= {w}) AS FLOAT)
                             END AS {prefix}_mean_{w}td,
                         CASE WHEN max_rank >= {w}
-                            THEN avg({log_col}) FILTER (WHERE day_rank <= {w})
+                            THEN CAST(avg({log_col}) FILTER (WHERE day_rank <= {w}) AS FLOAT)
                             END AS {prefix}_log_mean_{w}td,
                         CASE WHEN max_rank >= {w}
-                            THEN stddev_samp({log_col}) FILTER (WHERE day_rank <= {w})
+                            THEN CAST(
+                                stddev_samp({log_col}) FILTER (WHERE day_rank <= {w}) AS FLOAT
+                            )
                             END AS {prefix}_log_std_{w}td,
                         CASE WHEN max_rank >= {w}
-                            THEN CAST(median({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
+                            THEN CAST(median({log_col}) FILTER (WHERE day_rank <= {w}) AS FLOAT)
                             END AS {prefix}_log_med_{w}td,
                         CASE WHEN max_rank >= {w}
-                            THEN {_MAD_SCALE}
-                                 * CAST(mad({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
+                            THEN CAST(
+                                {_MAD_SCALE}
+                                * CAST(mad({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
+                                AS FLOAT
+                            )
                             END AS {prefix}_log_mad_{w}td
                         """
                     )

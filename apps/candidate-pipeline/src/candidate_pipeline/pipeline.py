@@ -10,6 +10,7 @@ from pathlib import Path
 
 from candidate_pipeline.bars import (
     RAW_TRADES_DATASET,
+    TOD_10S_ROLLUP_BIN_WIDTH_S,
     TRADES_1S_SCHEMA_VERSION,
     TRADES_1S_STAGE,
     build_trades_1s_for_date,
@@ -21,6 +22,7 @@ from candidate_pipeline.baselines import (
     TOD_PROFILES_STAGE,
     build_session_levels_for_date,
     build_tod_volume_profiles_for_date,
+    discover_prior_baseline_inputs,
 )
 from candidate_pipeline.calendar import is_trading_day, prior_trading_days, trading_days_in_range
 from candidate_pipeline.candidates import (
@@ -42,7 +44,9 @@ from candidate_pipeline.storage import (
     level_touches_rel_path,
     massive_dataset_rel_path,
     nbbo_features_rel_path,
+    rth_daily_summary_rel_path,
     session_levels_rel_path,
+    tod_10s_daily_rel_path,
     tod_profiles_rel_path,
     trades_1s_rel_path,
 )
@@ -204,7 +208,13 @@ class CandidatePipeline:
             NBBO_FEATURES_STAGE: f"features/level_touches_nbbo/v={ver}/",
         }[stage]
 
-    def _inputs_hash_for_date(self, stage: str, day: dt.date) -> str:
+    def _inputs_hash_for_date(
+        self,
+        stage: str,
+        day: dt.date,
+        *,
+        bars_file_sizes: dict[str, int] | None = None,
+    ) -> str:
         """Compute lightweight upstream fingerprint hash for skip detection."""
         ver = self.config.candidates.version
         if stage == TRADES_1S_STAGE:
@@ -221,35 +231,50 @@ class CandidatePipeline:
         if stage == SESSION_LEVELS_STAGE:
             ref = self.refdata(require_splits=False)
             max_w = max(self.config.baselines.level_windows_td)
-            prior_days = prior_trading_days(day, max_w, exclude_early_close=False)
-            sizes: dict[str, str] = {}
-            for d in prior_days:
-                sz = self.derived_storage.file_size(trades_1s_rel_path(d))
-                if sz and sz > 0:
-                    sizes[d.isoformat()] = str(sz)
+            prior_available = discover_prior_baseline_inputs(
+                day,
+                max_w,
+                self.derived_storage,
+                exclude_early_close=False,
+                preferred_rel_fn=rth_daily_summary_rel_path,
+                known_file_sizes=bars_file_sizes,
+            )
             return hash_input_fingerprints(
                 {
                     "memberships_sha256": ref.memberships_sha256[:16],
                     "splits_sha256": ref.splits_sha256[:16],
-                    "prior_days_count": str(len(sizes)),
-                    "prior_days_sig": hash_input_fingerprints(sizes),
+                    "prior_days_count": str(len(prior_available)),
+                    "prior_days_sig": hash_input_fingerprints(
+                        {
+                            d.isoformat(): f"{'r' if is_r else 'b'}:{sz}"
+                            for d, _rel, sz, is_r in prior_available
+                        }
+                    ),
                 }
             )
         if stage == TOD_PROFILES_STAGE:
             ref = self.refdata(require_splits=False)
             max_w = max(self.config.baselines.tod_windows_td)
-            prior_days = prior_trading_days(day, max_w, exclude_early_close=True)
-            sizes = {}
-            for d in prior_days:
-                sz = self.derived_storage.file_size(trades_1s_rel_path(d))
-                if sz and sz > 0:
-                    sizes[d.isoformat()] = str(sz)
+            use_10s = int(self.config.baselines.tod_bin_width_s) % TOD_10S_ROLLUP_BIN_WIDTH_S == 0
+            prior_available = discover_prior_baseline_inputs(
+                day,
+                max_w,
+                self.derived_storage,
+                exclude_early_close=True,
+                preferred_rel_fn=tod_10s_daily_rel_path if use_10s else None,
+                known_file_sizes=bars_file_sizes,
+            )
             return hash_input_fingerprints(
                 {
                     "memberships_sha256": ref.memberships_sha256[:16],
                     "splits_sha256": ref.splits_sha256[:16],
-                    "prior_full_days_count": str(len(sizes)),
-                    "prior_full_days_sig": hash_input_fingerprints(sizes),
+                    "prior_full_days_count": str(len(prior_available)),
+                    "prior_full_days_sig": hash_input_fingerprints(
+                        {
+                            d.isoformat(): f"{'r' if is_r else 'b'}:{sz}"
+                            for d, _rel, sz, is_r in prior_available
+                        }
+                    ),
                 }
             )
         if stage == LEVEL_TOUCHES_STAGE:
@@ -312,6 +337,10 @@ class CandidatePipeline:
         output_sizes = self.derived_storage.list_files_with_sizes(
             self._stage_output_prefix(stage)
         )
+        bars_file_sizes: dict[str, int] | None = None
+        if stage in (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE):
+            bars_file_sizes = self.derived_storage.list_files_with_sizes("bars_1s/")
+
         schema_ver = self._stage_schema_version(stage)
         config_hash = self.config.stage_config_hash(stage)
 
@@ -329,7 +358,9 @@ class CandidatePipeline:
                 break
 
             out_rel = self._stage_output_rel_path(stage, day)
-            inputs_hash = self._inputs_hash_for_date(stage, day)
+            inputs_hash = self._inputs_hash_for_date(
+                stage, day, bars_file_sizes=bars_file_sizes
+            )
             should_build, reason = manifest.check_existing(
                 day,
                 schema_version=schema_ver,
@@ -365,6 +396,7 @@ class CandidatePipeline:
                         config=self.config,
                         derived_storage=self.derived_storage,
                         refdata=self.refdata(require_splits=False),
+                        known_file_sizes=bars_file_sizes,
                         scratch_root=scratch_root,
                     )
                 elif stage == TOD_PROFILES_STAGE:
@@ -373,6 +405,7 @@ class CandidatePipeline:
                         config=self.config,
                         derived_storage=self.derived_storage,
                         refdata=self.refdata(require_splits=False),
+                        known_file_sizes=bars_file_sizes,
                         scratch_root=scratch_root,
                     )
                 elif stage == LEVEL_TOUCHES_STAGE:

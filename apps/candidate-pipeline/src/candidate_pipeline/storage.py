@@ -12,6 +12,7 @@ import datetime as dt
 import os
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol
 
@@ -31,6 +32,20 @@ def massive_dataset_rel_path(dataset: str, trading_date: dt.date) -> str:
 def trades_1s_rel_path(trading_date: dt.date) -> str:
     return (
         f"bars_1s/trades_1s/year={trading_date:%Y}/month={trading_date:%m}/"
+        f"date={trading_date:%Y-%m-%d}/data.parquet"
+    )
+
+
+def rth_daily_summary_rel_path(trading_date: dt.date) -> str:
+    return (
+        f"bars_1s/rth_daily_summary/year={trading_date:%Y}/month={trading_date:%m}/"
+        f"date={trading_date:%Y-%m-%d}/data.parquet"
+    )
+
+
+def tod_10s_daily_rel_path(trading_date: dt.date) -> str:
+    return (
+        f"bars_1s/tod_10s_daily/year={trading_date:%Y}/month={trading_date:%m}/"
         f"date={trading_date:%Y-%m-%d}/data.parquet"
     )
 
@@ -415,3 +430,29 @@ def stage_local_input(
     if dest.is_file() and dest.stat().st_size > 0:
         return dest
     return storage.download_file(relative_path, dest)
+
+
+def stage_local_inputs_parallel(
+    storage: StorageBackend,
+    relative_paths: list[str],
+    staging_dir: Path,
+    *,
+    max_workers: int = 12,
+) -> dict[str, Path]:
+    """Stage multiple objects locally in parallel (zero-copy on LocalStorage)."""
+    unique_paths = list(dict.fromkeys(relative_paths))
+    if not unique_paths:
+        return {}
+    if not storage.root_uri.startswith("gs://") or len(unique_paths) == 1 or max_workers <= 1:
+        return {rel: stage_local_input(storage, rel, staging_dir) for rel in unique_paths}
+
+    workers = min(max_workers, len(unique_paths))
+    out: dict[str, Path] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            rel: pool.submit(stage_local_input, storage, rel, staging_dir)
+            for rel in unique_paths
+        }
+        for rel, fut in futures.items():
+            out[rel] = fut.result()
+    return out

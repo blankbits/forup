@@ -14,6 +14,8 @@ Reads vendor-raw Massive Silver tick tables (`massive/silver/us_stocks_sip/`) an
 │   └── silver/{universe_memberships,splits}.parquet
 └── derived/                                                   # Owned by apps/candidate-pipeline
     ├── bars_1s/trades_1s/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+    ├── bars_1s/rth_daily_summary/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+    ├── bars_1s/tod_10s_daily/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── baselines/session_levels/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── baselines/tod_volume_profiles/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── candidates/level_touches/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
@@ -25,11 +27,11 @@ Reads vendor-raw Massive Silver tick tables (`massive/silver/us_stocks_sip/`) an
 
 - **Naming:** `td` for trading-day lookbacks (`1td`, `5td`, `20td`, `60td`), `s` for intraday second windows (`10s`, `60s`, `300s`).
 - **Scope boundary:** Strictly causal (`<= signal_ts_ns`). Forward returns / `labels/` live in a separate downstream modeling step.
-- **Hybrid `trades_1s` correction replay:**
+- **Hybrid `trades_1s` correction replay & daily rollups:**
   - Primary OHLCV (`open`, `high`, `low`, `close`, `volume`, `vwap`) performs true real-time tape replay: keeps `correction IN (0, 7, 8)`, restores `correction = 1`'s original real-time print from its paired `correction = 12` row, and drops late administrative records (`10, 11, 12`). Used for current-session candidate detection so backtests have zero intraday look-ahead.
-  - Settled columns (`settled_high`, `settled_low`, `settled_close`, `settled_volume` from `correction IS NULL OR correction = 0`) feed prior-day `session_levels` and `tod_volume_profiles` so cancelled fat-finger prints never corrupt multi-month reference levels.
+  - Settled columns (`settled_high`, `settled_low`, `settled_close`, `settled_volume` from `correction IS NULL OR correction = 0`) feed prior-day `session_levels` and `tod_volume_profiles` via lightweight settled daily rollups (`rth_daily_summary` and `tod_10s_daily`) emitted alongside `trades_1s`, cutting baseline I/O by ~60x while keeping cancelled fat-finger prints out of multi-month levels.
   - `has_later_corrected_trade` is propagated onto triggered candidates for sensitivity auditing.
-- **Uniform 10s TOD volume profiles:** `bin_end_s = 10, 20, ..., 23400` across prior `5td`/`20td`/`60td` full-session trading days (excluding early closes), storing linear mean, `ln(1+V)` Gaussian mean/std, and `ln(1+V)` robust median/`1.4826*MAD` with local-neighborhood pooling on `v10s` (clipped at the opening auction bin `bin_end_s = 10`).
+- **Uniform 10s TOD volume profiles:** `bin_end_s = 10, 20, ..., 23400` across prior `5td`/`20td`/`60td` full-session trading days (excluding early closes), computed in `float64` and persisted as `float32` (`FLOAT`) with linear mean, `ln(1+V)` Gaussian mean/std, and `ln(1+V)` robust median/`1.4826*MAD` plus local-neighborhood pooling on `v10s` (clipped at the opening auction bin `bin_end_s = 10`).
 - **Structural touches decoupled from volume cutoffs:** Collapses simultaneous multi-window touches at the same `(composite_figi, bucket_end_ts, level_side)` into one canonical row (`levels_touched`, `max_window_td`, `approach_side` in `{from_below, from_above, gapped_beyond}`), attaching dense clock-second `RANGE` rolling volumes, TOD-matched z-scores, and same-session local burst z-scores.
 
 ## Quickstart
