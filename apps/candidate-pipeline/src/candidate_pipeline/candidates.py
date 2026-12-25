@@ -25,6 +25,7 @@ Key guarantees:
 from __future__ import annotations
 
 import datetime as dt
+import gc
 import math
 import os
 import tempfile
@@ -713,34 +714,12 @@ def detect_level_touches_for_date(
                             }
                         )
 
-            # 4. Attach TOD-matched z-scores and exact clock-second same-session burst z-scores.
-            cand_figis = {c["composite_figi"] for c in raw_candidates}
-            if refdata is not None:
-                needed_tod_bins: set[tuple[str, int]] = set()
-                for cand in raw_candidates:
-                    f_id = str(cand["composite_figi"])
-                    sec = int(cand["sec_since_open"])
-                    bin_lo = ((sec - 1) // bin_width_s) * bin_width_s
-                    bin_hi = min(23_400, bin_lo + bin_width_s)
-                    if bin_hi >= bin_width_s:
-                        needed_tod_bins.add((f_id, bin_hi))
-                    if bin_lo >= bin_width_s:
-                        needed_tod_bins.add((f_id, bin_lo))
-                tod_lookup, _tod_hist_days = compute_tod_baselines_for_points(
-                    trading_date,
-                    needed_tod_bins,
-                    config=config,
-                    derived_storage=derived_storage,
-                    refdata=refdata,
-                    known_file_sizes=known_bars_sizes,
-                    rollup_cache_dir=rollup_cache_dir,
-                    scratch_root=scratch_root,
-                )
-            else:
-                assert tod_local is not None
-                tod_lookup = _build_tod_lookup(con, tod_local, cand_figis)
+            # Release large per-second bar buffers before secondary queries / TOD scoring.
+            del bar_rows, bars_by_figi, bars_rel_q
 
-            # Build dense clock-second volume prefix sums ONLY for instruments with candidates.
+            # 4a. Compute exact clock-second same-session burst z-scores (and legacy TOD
+            #     lookup when refdata is absent) while the initial DuckDB connection is open.
+            cand_figis = {c["composite_figi"] for c in raw_candidates}
             prefix_by_figi: dict[str, list[int]] = {}
             if cand_figis:
                 con.execute("CREATE OR REPLACE TEMP TABLE burst_figis (composite_figi VARCHAR)")
@@ -764,6 +743,7 @@ def detect_level_touches_for_date(
                 per_figi_sec: dict[str, list[tuple[int, int]]] = defaultdict(list)
                 for f_id, sec_s, vol in vol_rows:
                     per_figi_sec[str(f_id)].append((int(sec_s), int(vol)))
+                del vol_rows
 
                 for f_id in cand_figis:
                     arr = [0] * (sess_dur + 1)
@@ -775,99 +755,11 @@ def detect_level_touches_for_date(
                         running += arr[s_idx]
                         arr[s_idx] = running
                     prefix_by_figi[f_id] = arr
+                del per_figi_sec
 
             for cand in raw_candidates:
                 figi = cand["composite_figi"]
                 sec = int(cand["sec_since_open"])
-                bin_lo = ((sec - 1) // bin_width_s) * bin_width_s
-                bin_hi = min(23_400, bin_lo + bin_width_s)
-                alpha = (sec - bin_lo) / float(bin_width_s) if bin_width_s > 0 else 1.0
-
-                tod_hi = tod_lookup.get((figi, bin_hi)) or {}
-                tod_lo = tod_lookup.get((figi, bin_lo)) if bin_lo >= bin_width_s else None
-
-                # Fixed windows (10s, 60s, 300s) directly from exact matching 10s TOD bin.
-                for w in _TOD_WINDOWS:
-                    for win_label, prof_key, obs_key in (
-                        ("10s", "v10s", "vol_10s"),
-                        ("60s", "v60s", "vol_60s"),
-                        ("300s", "v300s", "vol_300s"),
-                    ):
-                        obs_v = float(cand[obs_key])
-                        cand[f"vol_z_{win_label}_{w}td"] = _safe_z(
-                            obs_v,
-                            tod_hi.get(f"{prof_key}_log_mean_{w}td"),
-                            tod_hi.get(f"{prof_key}_log_std_{w}td"),
-                            z_eps,
-                        )
-                        cand[f"vol_rz_{win_label}_{w}td"] = _safe_z(
-                            obs_v,
-                            tod_hi.get(f"{prof_key}_log_med_{w}td"),
-                            tod_hi.get(f"{prof_key}_log_mad_{w}td"),
-                            z_eps,
-                        )
-
-                    # Cumulative volume interpolated smoothly inside the 10s bin.
-                    cum_v = float(cand["cum_vol"])
-                    c_lmean = (
-                        _lerp(
-                            tod_lo.get(f"vcum_log_mean_{w}td"),
-                            tod_hi.get(f"vcum_log_mean_{w}td"),
-                            alpha,
-                        )
-                        if tod_lo is not None
-                        else tod_hi.get(f"vcum_log_mean_{w}td")
-                    )
-                    c_lstd = (
-                        _lerp(
-                            tod_lo.get(f"vcum_log_std_{w}td"),
-                            tod_hi.get(f"vcum_log_std_{w}td"),
-                            alpha,
-                        )
-                        if tod_lo is not None
-                        else tod_hi.get(f"vcum_log_std_{w}td")
-                    )
-                    c_lmed = (
-                        _lerp(
-                            tod_lo.get(f"vcum_log_med_{w}td"),
-                            tod_hi.get(f"vcum_log_med_{w}td"),
-                            alpha,
-                        )
-                        if tod_lo is not None
-                        else tod_hi.get(f"vcum_log_med_{w}td")
-                    )
-                    c_lmad = (
-                        _lerp(
-                            tod_lo.get(f"vcum_log_mad_{w}td"),
-                            tod_hi.get(f"vcum_log_mad_{w}td"),
-                            alpha,
-                        )
-                        if tod_lo is not None
-                        else tod_hi.get(f"vcum_log_mad_{w}td")
-                    )
-                    cand[f"cum_vol_z_{w}td"] = _safe_z(cum_v, c_lmean, c_lstd, z_eps)
-                    cand[f"cum_vol_rz_{w}td"] = _safe_z(cum_v, c_lmed, c_lmad, z_eps)
-
-                # Linear relative volume ratios (20td primary).
-                cand["rvol_60s_20td"] = _safe_ratio(
-                    float(cand["vol_60s"]), tod_hi.get("v60s_mean_20td")
-                )
-                c_mean_20 = (
-                    _lerp(
-                        tod_lo.get("vcum_mean_20td"),
-                        tod_hi.get("vcum_mean_20td"),
-                        alpha,
-                    )
-                    if tod_lo is not None
-                    else (
-                        (tod_hi.get("vcum_mean_20td") or 0.0) * alpha
-                        if tod_hi.get("vcum_mean_20td") is not None
-                        else None
-                    )
-                )
-                cand["cum_rvol_20td"] = _safe_ratio(float(cand["cum_vol"]), c_mean_20)
-
-                # Same-session local burst z-scores (strictly excluding current window).
                 prefix = prefix_by_figi[figi]
                 burst10_z, _burst10_r = _local_burst_z(
                     float(cand["vol_10s"]),
@@ -891,97 +783,230 @@ def detect_level_touches_for_date(
                 cand["local_burst_60s_vs_1800s_z"] = burst60_z
                 cand["local_burst_60s_ratio"] = burst60_r
 
-            # 5. Materialize typed DuckDB table & write Parquet V2 ZSTD-9.
-            schema_cols: list[tuple[str, str]] = [
-                ("event_id", "VARCHAR NOT NULL"),
-                ("trading_date", "DATE NOT NULL"),
-                ("composite_figi", "VARCHAR NOT NULL"),
-                ("ticker", "VARCHAR NOT NULL"),
-                ("signal_ts_ns", "BIGINT NOT NULL"),
-                ("sec_since_open", "INTEGER NOT NULL"),
-                ("level_side", "VARCHAR NOT NULL"),
-                ("approach_side", "VARCHAR NOT NULL"),
-                ("levels_touched", "VARCHAR[] NOT NULL"),
-                ("level_count_touched", "TINYINT NOT NULL"),
-                ("min_window_td", "SMALLINT NOT NULL"),
-                ("max_window_td", "SMALLINT NOT NULL"),
-                ("primary_level_price", "DOUBLE NOT NULL"),
-                ("primary_level_date", "DATE NOT NULL"),
-                ("primary_level_age_td", "SMALLINT NOT NULL"),
-                ("touch_rank", "SMALLINT NOT NULL"),
-                ("episode_id", "VARCHAR NOT NULL"),
-                ("is_first_touch_max_window", "BOOLEAN NOT NULL"),
-                ("trigger_open", "DOUBLE NOT NULL"),
-                ("trigger_high", "DOUBLE NOT NULL"),
-                ("trigger_low", "DOUBLE NOT NULL"),
-                ("trigger_close", "DOUBLE NOT NULL"),
-                ("trigger_vwap", "DOUBLE"),
-                ("overshoot_bps", "DOUBLE NOT NULL"),
-                ("rth_open_price", "DOUBLE"),
-                ("prev_close", "DOUBLE"),
-                ("overnight_gap_bps", "DOUBLE"),
-                ("intraday_high_so_far", "DOUBLE NOT NULL"),
-                ("intraday_low_so_far", "DOUBLE NOT NULL"),
-                ("session_vwap_so_far", "DOUBLE"),
-                ("dist_from_vwap_bps", "DOUBLE"),
-                ("avg_range_pct_20td", "DOUBLE"),
-                ("vol_10s", "BIGINT NOT NULL"),
-                ("vol_60s", "BIGINT NOT NULL"),
-                ("vol_300s", "BIGINT NOT NULL"),
-                ("cum_vol", "BIGINT NOT NULL"),
-                ("dollar_vol_60s", "DOUBLE NOT NULL"),
-                ("cum_dollar_vol", "DOUBLE NOT NULL"),
-                ("trade_count_10s", "UINTEGER NOT NULL"),
-                ("trade_count_60s", "UINTEGER NOT NULL"),
-                ("iso_vol_frac_60s", "DOUBLE"),
-                ("odd_lot_vol_frac_60s", "DOUBLE"),
-                ("vol_z_10s_5td", "DOUBLE"),
-                ("vol_rz_10s_5td", "DOUBLE"),
-                ("vol_z_60s_5td", "DOUBLE"),
-                ("vol_rz_60s_5td", "DOUBLE"),
-                ("vol_z_300s_5td", "DOUBLE"),
-                ("vol_rz_300s_5td", "DOUBLE"),
-                ("cum_vol_z_5td", "DOUBLE"),
-                ("cum_vol_rz_5td", "DOUBLE"),
-                ("vol_z_10s_20td", "DOUBLE"),
-                ("vol_rz_10s_20td", "DOUBLE"),
-                ("vol_z_60s_20td", "DOUBLE"),
-                ("vol_rz_60s_20td", "DOUBLE"),
-                ("vol_z_300s_20td", "DOUBLE"),
-                ("vol_rz_300s_20td", "DOUBLE"),
-                ("cum_vol_z_20td", "DOUBLE"),
-                ("cum_vol_rz_20td", "DOUBLE"),
-                ("vol_z_10s_60td", "DOUBLE"),
-                ("vol_rz_10s_60td", "DOUBLE"),
-                ("vol_z_60s_60td", "DOUBLE"),
-                ("vol_rz_60s_60td", "DOUBLE"),
-                ("vol_z_300s_60td", "DOUBLE"),
-                ("vol_rz_300s_60td", "DOUBLE"),
-                ("cum_vol_z_60td", "DOUBLE"),
-                ("cum_vol_rz_60td", "DOUBLE"),
-                ("rvol_60s_20td", "DOUBLE"),
-                ("cum_rvol_20td", "DOUBLE"),
-                ("local_burst_10s_vs_300s_z", "DOUBLE"),
-                ("local_burst_60s_vs_1800s_z", "DOUBLE"),
-                ("local_burst_60s_ratio", "DOUBLE"),
-                ("has_later_corrected_trade", "BOOLEAN NOT NULL"),
-                ("history_td_count", "SMALLINT NOT NULL"),
-                ("split_adjusted_any", "BOOLEAN NOT NULL"),
-            ]
+            del prefix_by_figi
 
+            tod_lookup: dict[tuple[str, int], dict[str, float | None]]
+            if refdata is None:
+                assert tod_local is not None
+                tod_lookup = _build_tod_lookup(con, tod_local, cand_figis)
+            else:
+                tod_lookup = {}
+        finally:
+            con.close()
+
+        # Reclaim Python/DuckDB memory and staged bars tmpfs (only when staged under tmp).
+        if bars_local.is_relative_to(tmp) and bars_local.exists():
+            bars_local.unlink(missing_ok=True)
+        gc.collect()
+
+        # 4b. Attach TOD-matched z-scores (computed on demand in bounded DuckDB batches).
+        if refdata is not None:
+            needed_tod_bins: set[tuple[str, int]] = set()
+            for cand in raw_candidates:
+                f_id = str(cand["composite_figi"])
+                sec = int(cand["sec_since_open"])
+                bin_lo = ((sec - 1) // bin_width_s) * bin_width_s
+                bin_hi = min(23_400, bin_lo + bin_width_s)
+                if bin_hi >= bin_width_s:
+                    needed_tod_bins.add((f_id, bin_hi))
+                if bin_lo >= bin_width_s:
+                    needed_tod_bins.add((f_id, bin_lo))
+            tod_lookup, _tod_hist_days = compute_tod_baselines_for_points(
+                trading_date,
+                needed_tod_bins,
+                config=config,
+                derived_storage=derived_storage,
+                refdata=refdata,
+                known_file_sizes=known_bars_sizes,
+                rollup_cache_dir=rollup_cache_dir,
+                scratch_root=scratch_root,
+            )
+
+        for cand in raw_candidates:
+            figi = cand["composite_figi"]
+            sec = int(cand["sec_since_open"])
+            bin_lo = ((sec - 1) // bin_width_s) * bin_width_s
+            bin_hi = min(23_400, bin_lo + bin_width_s)
+            alpha = (sec - bin_lo) / float(bin_width_s) if bin_width_s > 0 else 1.0
+
+            tod_hi = tod_lookup.get((figi, bin_hi)) or {}
+            tod_lo = tod_lookup.get((figi, bin_lo)) if bin_lo >= bin_width_s else None
+
+            # Fixed windows (10s, 60s, 300s) directly from exact matching 10s TOD bin.
+            for w in _TOD_WINDOWS:
+                for win_label, prof_key, obs_key in (
+                    ("10s", "v10s", "vol_10s"),
+                    ("60s", "v60s", "vol_60s"),
+                    ("300s", "v300s", "vol_300s"),
+                ):
+                    obs_v = float(cand[obs_key])
+                    cand[f"vol_z_{win_label}_{w}td"] = _safe_z(
+                        obs_v,
+                        tod_hi.get(f"{prof_key}_log_mean_{w}td"),
+                        tod_hi.get(f"{prof_key}_log_std_{w}td"),
+                        z_eps,
+                    )
+                    cand[f"vol_rz_{win_label}_{w}td"] = _safe_z(
+                        obs_v,
+                        tod_hi.get(f"{prof_key}_log_med_{w}td"),
+                        tod_hi.get(f"{prof_key}_log_mad_{w}td"),
+                        z_eps,
+                    )
+
+                # Cumulative volume interpolated smoothly inside the 10s bin.
+                cum_v = float(cand["cum_vol"])
+                c_lmean = (
+                    _lerp(
+                        tod_lo.get(f"vcum_log_mean_{w}td"),
+                        tod_hi.get(f"vcum_log_mean_{w}td"),
+                        alpha,
+                    )
+                    if tod_lo is not None
+                    else tod_hi.get(f"vcum_log_mean_{w}td")
+                )
+                c_lstd = (
+                    _lerp(
+                        tod_lo.get(f"vcum_log_std_{w}td"),
+                        tod_hi.get(f"vcum_log_std_{w}td"),
+                        alpha,
+                    )
+                    if tod_lo is not None
+                    else tod_hi.get(f"vcum_log_std_{w}td")
+                )
+                c_lmed = (
+                    _lerp(
+                        tod_lo.get(f"vcum_log_med_{w}td"),
+                        tod_hi.get(f"vcum_log_med_{w}td"),
+                        alpha,
+                    )
+                    if tod_lo is not None
+                    else tod_hi.get(f"vcum_log_med_{w}td")
+                )
+                c_lmad = (
+                    _lerp(
+                        tod_lo.get(f"vcum_log_mad_{w}td"),
+                        tod_hi.get(f"vcum_log_mad_{w}td"),
+                        alpha,
+                    )
+                    if tod_lo is not None
+                    else tod_hi.get(f"vcum_log_mad_{w}td")
+                )
+                cand[f"cum_vol_z_{w}td"] = _safe_z(cum_v, c_lmean, c_lstd, z_eps)
+                cand[f"cum_vol_rz_{w}td"] = _safe_z(cum_v, c_lmed, c_lmad, z_eps)
+
+            # Linear relative volume ratios (20td primary).
+            cand["rvol_60s_20td"] = _safe_ratio(
+                float(cand["vol_60s"]), tod_hi.get("v60s_mean_20td")
+            )
+            c_mean_20 = (
+                _lerp(
+                    tod_lo.get("vcum_mean_20td"),
+                    tod_hi.get("vcum_mean_20td"),
+                    alpha,
+                )
+                if tod_lo is not None
+                else (
+                    (tod_hi.get("vcum_mean_20td") or 0.0) * alpha
+                    if tod_hi.get("vcum_mean_20td") is not None
+                    else None
+                )
+            )
+            cand["cum_rvol_20td"] = _safe_ratio(float(cand["cum_vol"]), c_mean_20)
+
+        # 5. Materialize typed DuckDB table & write Parquet V2 ZSTD-9.
+        schema_cols: list[tuple[str, str]] = [
+            ("event_id", "VARCHAR NOT NULL"),
+            ("trading_date", "DATE NOT NULL"),
+            ("composite_figi", "VARCHAR NOT NULL"),
+            ("ticker", "VARCHAR NOT NULL"),
+            ("signal_ts_ns", "BIGINT NOT NULL"),
+            ("sec_since_open", "INTEGER NOT NULL"),
+            ("level_side", "VARCHAR NOT NULL"),
+            ("approach_side", "VARCHAR NOT NULL"),
+            ("levels_touched", "VARCHAR[] NOT NULL"),
+            ("level_count_touched", "TINYINT NOT NULL"),
+            ("min_window_td", "SMALLINT NOT NULL"),
+            ("max_window_td", "SMALLINT NOT NULL"),
+            ("primary_level_price", "DOUBLE NOT NULL"),
+            ("primary_level_date", "DATE NOT NULL"),
+            ("primary_level_age_td", "SMALLINT NOT NULL"),
+            ("touch_rank", "SMALLINT NOT NULL"),
+            ("episode_id", "VARCHAR NOT NULL"),
+            ("is_first_touch_max_window", "BOOLEAN NOT NULL"),
+            ("trigger_open", "DOUBLE NOT NULL"),
+            ("trigger_high", "DOUBLE NOT NULL"),
+            ("trigger_low", "DOUBLE NOT NULL"),
+            ("trigger_close", "DOUBLE NOT NULL"),
+            ("trigger_vwap", "DOUBLE"),
+            ("overshoot_bps", "DOUBLE NOT NULL"),
+            ("rth_open_price", "DOUBLE"),
+            ("prev_close", "DOUBLE"),
+            ("overnight_gap_bps", "DOUBLE"),
+            ("intraday_high_so_far", "DOUBLE NOT NULL"),
+            ("intraday_low_so_far", "DOUBLE NOT NULL"),
+            ("session_vwap_so_far", "DOUBLE"),
+            ("dist_from_vwap_bps", "DOUBLE"),
+            ("avg_range_pct_20td", "DOUBLE"),
+            ("vol_10s", "BIGINT NOT NULL"),
+            ("vol_60s", "BIGINT NOT NULL"),
+            ("vol_300s", "BIGINT NOT NULL"),
+            ("cum_vol", "BIGINT NOT NULL"),
+            ("dollar_vol_60s", "DOUBLE NOT NULL"),
+            ("cum_dollar_vol", "DOUBLE NOT NULL"),
+            ("trade_count_10s", "UINTEGER NOT NULL"),
+            ("trade_count_60s", "UINTEGER NOT NULL"),
+            ("iso_vol_frac_60s", "DOUBLE"),
+            ("odd_lot_vol_frac_60s", "DOUBLE"),
+            ("vol_z_10s_5td", "DOUBLE"),
+            ("vol_rz_10s_5td", "DOUBLE"),
+            ("vol_z_60s_5td", "DOUBLE"),
+            ("vol_rz_60s_5td", "DOUBLE"),
+            ("vol_z_300s_5td", "DOUBLE"),
+            ("vol_rz_300s_5td", "DOUBLE"),
+            ("cum_vol_z_5td", "DOUBLE"),
+            ("cum_vol_rz_5td", "DOUBLE"),
+            ("vol_z_10s_20td", "DOUBLE"),
+            ("vol_rz_10s_20td", "DOUBLE"),
+            ("vol_z_60s_20td", "DOUBLE"),
+            ("vol_rz_60s_20td", "DOUBLE"),
+            ("vol_z_300s_20td", "DOUBLE"),
+            ("vol_rz_300s_20td", "DOUBLE"),
+            ("cum_vol_z_20td", "DOUBLE"),
+            ("cum_vol_rz_20td", "DOUBLE"),
+            ("vol_z_10s_60td", "DOUBLE"),
+            ("vol_rz_10s_60td", "DOUBLE"),
+            ("vol_z_60s_60td", "DOUBLE"),
+            ("vol_rz_60s_60td", "DOUBLE"),
+            ("vol_z_300s_60td", "DOUBLE"),
+            ("vol_rz_300s_60td", "DOUBLE"),
+            ("cum_vol_z_60td", "DOUBLE"),
+            ("cum_vol_rz_60td", "DOUBLE"),
+            ("rvol_60s_20td", "DOUBLE"),
+            ("cum_rvol_20td", "DOUBLE"),
+            ("local_burst_10s_vs_300s_z", "DOUBLE"),
+            ("local_burst_60s_vs_1800s_z", "DOUBLE"),
+            ("local_burst_60s_ratio", "DOUBLE"),
+            ("has_later_corrected_trade", "BOOLEAN NOT NULL"),
+            ("history_td_count", "SMALLINT NOT NULL"),
+            ("split_adjusted_any", "BOOLEAN NOT NULL"),
+        ]
+
+        out_con = duckdb.connect(database=":memory:")
+        try:
+            _configure_duckdb(out_con, config, duck_tmp)
             cols_ddl = ", ".join(f"{name} {dtype}" for name, dtype in schema_cols)
-            con.execute(f"CREATE TEMP TABLE level_touches ({cols_ddl})")
+            out_con.execute(f"CREATE TEMP TABLE level_touches ({cols_ddl})")
             if raw_candidates:
                 col_names = [name for name, _ in schema_cols]
                 placeholders = ", ".join("?" for _ in col_names)
                 insert_rows = [tuple(c[name] for name in col_names) for c in raw_candidates]
-                con.executemany(
+                out_con.executemany(
                     f"INSERT INTO level_touches VALUES ({placeholders})",
                     insert_rows,
                 )
 
             copy_opts = _parquet_copy_options(config)
-            con.execute(
+            out_con.execute(
                 f"""
                 COPY (
                     SELECT * FROM level_touches
@@ -994,12 +1019,12 @@ def detect_level_touches_for_date(
             if not ok:
                 raise OSError(f"level_touches verification failed ({reason}): {out_local}")
 
-            row_count, distinct_inst = con.execute(
+            row_count, distinct_inst = out_con.execute(
                 f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) "
                 f"FROM read_parquet({_quote_sql_str(str(out_local))})"
             ).fetchone()
         finally:
-            con.close()
+            out_con.close()
 
         out_size = os.path.getsize(out_local)
         output_uri = derived_storage.upload_file(out_local, out_rel)
