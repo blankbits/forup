@@ -84,11 +84,14 @@ Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-mm.cloud
 | :--- | :--- |
 | `GET /` | Web viewer UI (`index.html`) |
 | `GET /assets/<file>` | Static CSS/JS assets (`app.css`, `app.js`) |
-| `GET /api/health` | Service health check and built universe count |
-| `GET /api/universes` | List all defined universes with coverage bounds, descriptions, and FIGI stats |
+| `GET /api/health` | Service health check, universe count, splits availability, and storage backend |
+| `GET /api/universes` | List all defined universes plus public splits validation summary |
 | `GET /api/universes/<universe_id>/members[?date=YYYY-MM-DD]` | Point-in-time constituent rows (defaults to `coverage_end`) |
 | `GET /api/universes/<universe_id>/export.tsv[?date=YYYY-MM-DD&columns=...]` | Downloadable canonical TSV matching `export_universe_tsv` |
-| `GET /api/universes/<universe_id>/history?symbol=<SYMBOL>` | All historical `[valid_from, valid_to)` intervals for a symbol |
+| `GET /api/universes/<universe_id>/history?symbol=<SYMBOL>[&as_of=YYYY-MM-DD]` | Membership intervals, FIGI-linked corporate splits, and cumulative PIT factors |
+| `GET /api/splits[?scope=<UNIVERSE\|ALL>&start=...&end=...&q=...&limit=...&offset=...]` | Filterable, paginated corporate splits table |
+| `GET /api/splits/export.tsv[?scope=...&start=...&end=...&q=...&columns=...]` | Downloadable canonical TSV of all matching splits |
+| `GET /api/splits/instrument?composite_figi=<FIGI>[&ticker=<SYM>]` | Splits and membership intervals linked to one instrument |
 
 ## Python API
 

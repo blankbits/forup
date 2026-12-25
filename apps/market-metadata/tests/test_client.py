@@ -254,3 +254,153 @@ def test_list_universes_rows_and_symbol_history(built_refdata: Path) -> None:
     with pytest.raises(ValueError, match="non-empty"):
         meta.symbol_history_rows("SP500", "   ")
 
+
+def _write_synthetic_splits(refdata_dir: Path) -> None:
+    splits_path = refdata_dir / "silver" / "splits.parquet"
+    splits_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE splits (
+            split_id VARCHAR,
+            composite_figi VARCHAR,
+            ticker VARCHAR,
+            execution_date DATE,
+            split_from DOUBLE,
+            split_to DOUBLE,
+            split_ratio DOUBLE,
+            price_factor DOUBLE,
+            volume_factor DOUBLE,
+            adjustment_type VARCHAR,
+            vendor_historical_adjustment_factor DOUBLE,
+            figi_resolution_source VARCHAR,
+            validation_status VARCHAR,
+            observed_price_jump_ratio DOUBLE,
+            source VARCHAR
+        );
+        INSERT INTO splits VALUES
+            (
+                's1', 'BBG000B9XRY4', 'AAPL', DATE '2020-08-31',
+                1.0, 4.0, 4.0, 0.25, 4.0, 'forward_split',
+                0.25, 'universe_memberships', 'verified', 0.251, 'massive'
+            ),
+            (
+                's2', 'BBG000B9XRY4', 'AAPL', DATE '2014-06-09',
+                1.0, 7.0, 7.0, 0.142857142857, 7.0, 'forward_split',
+                0.142857142857, 'universe_memberships_ticker', 'unverified_no_bars', NULL, 'massive'
+            ),
+            (
+                's3', NULL, 'XYZQ', DATE '2023-05-01',
+                10.0, 1.0, 0.1, 10.0, 0.1, 'reverse_split',
+                10.0, 'unresolved', 'out_of_scope', NULL, 'massive'
+            );
+        """
+    )
+    con.execute(f"COPY splits TO '{splits_path}' (FORMAT PARQUET)")
+    con.close()
+
+    import json
+
+    manifest_path = refdata_dir / "_meta" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"]["splits"] = "silver/splits.parquet"
+    manifest["splits"] = {
+        "schema_version": 1,
+        "synced_at_utc": "2026-12-25T00:00:00+00:00",
+        "bronze_uri": "/secret/local/path/splits.json",
+        "bronze_sha256": "abc123",
+        "row_count": 3,
+        "figi_resolved_rows": 2,
+        "in_scope_rows": 1,
+        "min_execution_date": "2014-06-09",
+        "max_execution_date": "2023-05-01",
+        "validation": {
+            "ok": True,
+            "universe_id": "SP500",
+            "bar_start_date": "2020-01-01",
+            "bar_end_date": "2025-12-31",
+            "splits_checked": 1,
+            "verified_count": 1,
+            "verified_small_ratio_count": 0,
+            "mismatch_count": 0,
+            "unexplained_jump_count": 0,
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def test_splits_queries_and_export_tsv(built_refdata: Path) -> None:
+    meta = MarketMetadata(built_refdata)
+    assert meta.has_splits() is False
+    assert meta.splits_summary()["available"] is False
+    assert meta.splits_rows() == ([], 0)
+
+    _write_synthetic_splits(built_refdata)
+    meta.refresh()
+    assert meta.has_splits() is True
+
+    summary = meta.splits_summary()
+    assert summary["available"] is True
+    assert summary["row_count"] == 3
+    assert "bronze_uri" not in summary
+
+    # In-scope SP500 excludes 2014 pre-coverage AAPL split and XYZQ.
+    sp500_rows, sp500_total = meta.splits_rows(universe_id="SP500")
+    assert sp500_total == 1
+    assert sp500_rows[0]["ticker"] == "AAPL"
+    assert sp500_rows[0]["execution_date"] == "2020-08-31"
+
+    # Full market with pagination + search filter.
+    all_page, all_total = meta.splits_rows(limit=2, offset=0)
+    assert all_total == 3
+    assert len(all_page) == 2
+    assert all_page[0]["execution_date"] == "2023-05-01"
+
+    rev_rows, rev_total = meta.splits_rows(query="reverse")
+    assert rev_total == 1
+    assert rev_rows[0]["ticker"] == "XYZQ"
+
+    # Linked by composite_figi returns both 2020 and 2014 AAPL splits.
+    aapl_splits = meta.instrument_splits_rows(composite_figis=["BBG000B9XRY4"])
+    assert [s["execution_date"] for s in aapl_splits] == ["2020-08-31", "2014-06-09"]
+
+    tsv = meta.export_splits_tsv(universe_id="SP500")
+    lines = tsv.strip().split("\n")
+    assert len(lines) == 2
+    assert lines[0].startswith("execution_date\tticker\tcomposite_figi\t")
+    assert "2020-08-31\tAAPL\tBBG000B9XRY4" in lines[1]
+
+
+def test_gcs_storage_uses_local_parquet_cache(built_refdata: Path) -> None:
+    downloads: list[str] = []
+
+    class FakeGCSStorage:
+        root_uri = "gs://fake-bucket/refdata"
+
+        def uri_for(self, rel: str) -> str:
+            return f"{self.root_uri}/{rel.lstrip('/')}"
+
+        def exists(self, rel: str) -> bool:
+            return (built_refdata / rel).is_file()
+
+        def read_text(self, rel: str) -> str | None:
+            p = built_refdata / rel
+            return p.read_text(encoding="utf-8") if p.is_file() else None
+
+        def download_file(self, rel: str, local_path: Path) -> Path:
+            downloads.append(rel)
+            local_path.write_bytes((built_refdata / rel).read_bytes())
+            return local_path
+
+    meta = MarketMetadata(built_refdata, cache_ttl_seconds=60.0)
+    meta._storage = FakeGCSStorage()  # type: ignore[assignment]
+    meta._is_gcs = True
+
+    first = meta.universe_members("SP500", as_of="2026-12-22")
+    second = meta.universe_members("SP500", as_of="2020-01-01")
+    assert len(first) == 503
+    assert len(second) == 505
+    # Downloaded once and reused from local cache on second query.
+    assert downloads == ["silver/universe_memberships.parquet"]
+
+

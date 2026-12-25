@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import duckdb
 import pytest
 
 from market_metadata import MarketMetadata, build_refdata, create_server
@@ -15,9 +16,97 @@ from market_metadata import MarketMetadata, build_refdata, create_server
 SEEDS_ROOT = Path(__file__).resolve().parents[1] / "seeds"
 
 
+def _add_synthetic_splits(refdata_dir: Path) -> None:
+    splits_path = refdata_dir / "silver" / "splits.parquet"
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE splits (
+            split_id VARCHAR,
+            composite_figi VARCHAR,
+            ticker VARCHAR,
+            execution_date DATE,
+            split_from DOUBLE,
+            split_to DOUBLE,
+            split_ratio DOUBLE,
+            price_factor DOUBLE,
+            volume_factor DOUBLE,
+            adjustment_type VARCHAR,
+            vendor_historical_adjustment_factor DOUBLE,
+            figi_resolution_source VARCHAR,
+            validation_status VARCHAR,
+            observed_price_jump_ratio DOUBLE,
+            source VARCHAR
+        );
+        INSERT INTO splits VALUES
+            (
+                's1', 'BBG000B9XRY4', 'AAPL', DATE '2020-08-31',
+                1.0, 4.0, 4.0, 0.25, 4.0, 'forward_split',
+                0.25, 'universe_memberships', 'verified', 0.251, 'massive'
+            ),
+            (
+                's2', 'BBG000B9XRY4', 'AAPL', DATE '2014-06-09',
+                1.0, 7.0, 7.0, 0.142857142857, 7.0, 'forward_split',
+                0.142857142857, 'universe_memberships_ticker', 'unverified_no_bars', NULL, 'massive'
+            ),
+            (
+                's3', NULL, 'XYZQ', DATE '2023-05-01',
+                10.0, 1.0, 0.1, 10.0, 0.1, 'reverse_split',
+                10.0, 'unresolved', 'out_of_scope', NULL, 'massive'
+            );
+        """
+    )
+    con.execute(f"COPY splits TO '{splits_path}' (FORMAT PARQUET)")
+    con.close()
+
+    manifest_path = refdata_dir / "_meta" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tables"]["splits"] = "silver/splits.parquet"
+    manifest["splits"] = {
+        "schema_version": 1,
+        "synced_at_utc": "2026-12-25T00:00:00+00:00",
+        "bronze_uri": "/local/secret/splits.json",
+        "bronze_sha256": "abc123",
+        "row_count": 3,
+        "figi_resolved_rows": 2,
+        "in_scope_rows": 1,
+        "min_execution_date": "2014-06-09",
+        "max_execution_date": "2023-05-01",
+        "validation": {
+            "ok": True,
+            "universe_id": "SP500",
+            "bar_start_date": "2020-01-01",
+            "bar_end_date": "2025-12-31",
+            "splits_checked": 1,
+            "verified_count": 1,
+            "verified_small_ratio_count": 0,
+            "mismatch_count": 0,
+            "unexplained_jump_count": 0,
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
 @pytest.fixture()
 def web_server(tmp_path: Path):
     refdata_dir = tmp_path / "refdata"
+    build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
+    _add_synthetic_splits(refdata_dir)
+    server = create_server(storage_uri=refdata_dir, host="127.0.0.1", port=0, auto_build=False)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    try:
+        yield f"http://{host}:{port}", refdata_dir
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture()
+def web_server_no_splits(tmp_path: Path):
+    refdata_dir = tmp_path / "refdata_no_splits"
     build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
     server = create_server(storage_uri=refdata_dir, host="127.0.0.1", port=0, auto_build=False)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -48,6 +137,8 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert status == 200
     assert "text/html" in headers["content-type"]
     assert b"MARKET METADATA" in body
+    assert b'data-view="universes"' in body
+    assert b'data-view="splits"' in body
     assert b'id="universe-select"' in body
     assert b'id="date-input"' in body
     assert b"brand-dot" not in body
@@ -55,6 +146,7 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert b"footer-status" not in body
     assert b"DEFINED UNIVERSES" not in body
     assert b"telemetry-strip" not in body
+    assert b"massive" not in body.lower()
 
     status, headers, body = _http_get(f"{base_url}/assets/app.css")
     assert status == 200
@@ -64,7 +156,8 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     status, headers, body = _http_get(f"{base_url}/assets/app.js")
     assert status == 200
     assert "javascript" in headers["content-type"]
-    assert b"/api/universes" in body
+    assert b"/api/splits" in body
+    assert b"massive" not in body.lower()
 
     status, _headers, _body = _http_get(f"{base_url}/assets/../__init__.py")
     assert status == 404
@@ -82,6 +175,8 @@ def test_health_and_universes_endpoints(web_server: tuple[str, Path]) -> None:
     health = json.loads(body)
     assert health["ok"] is True
     assert health["universe_count"] == 1
+    assert health["has_splits"] is True
+    assert health["storage_backend"] == "local"
 
     status, _headers, body = _http_get(f"{base_url}/api/universes")
     assert status == 200
@@ -96,6 +191,10 @@ def test_health_and_universes_endpoints(web_server: tuple[str, Path]) -> None:
     assert "S&P 500" in sp500["description"]
     assert "massive" not in sp500["description"].lower()
     assert len(sp500["reference_sources"]) >= 1
+
+    assert payload["splits"]["available"] is True
+    assert payload["splits"]["row_count"] == 3
+    assert "bronze_uri" not in payload["splits"]
 
 
 def test_members_validation_and_defaults(web_server: tuple[str, Path]) -> None:
@@ -141,7 +240,7 @@ def test_export_tsv_matches_python_api_exactly(web_server: tuple[str, Path]) -> 
     assert body == expected
 
 
-def test_symbol_history_endpoint(web_server: tuple[str, Path]) -> None:
+def test_symbol_history_and_pit_splits_summary(web_server: tuple[str, Path]) -> None:
     base_url, _refdata = web_server
 
     status, _headers, body = _http_get(f"{base_url}/api/universes/SP500/history?symbol=FISV")
@@ -154,6 +253,74 @@ def test_symbol_history_endpoint(web_server: tuple[str, Path]) -> None:
     assert data["intervals"][0]["valid_to"] == "2023-06-07"
     assert data["intervals"][1]["valid_from"] == "2025-11-11"
     assert data["intervals"][1]["valid_to"] is None
+    assert data["splits"] == []
+
+    # AAPL with as_of before 2020 split excludes future split from PIT factor.
+    status, _headers, body = _http_get(
+        f"{base_url}/api/universes/SP500/history?symbol=AAPL&as_of=2020-01-01"
+    )
+    assert status == 200
+    aapl = json.loads(body)
+    assert len(aapl["splits"]) == 2
+    pit = aapl["pit_summary"]
+    assert pit["applied_count"] == 1
+    assert pit["future_count"] == 1
+    assert pit["cumulative_volume_factor"] == pytest.approx(7.0)
 
     status, _headers, _body = _http_get(f"{base_url}/api/universes/SP500/history")
     assert status == 400
+
+
+def test_splits_endpoints_and_export(web_server: tuple[str, Path]) -> None:
+    base_url, refdata_dir = web_server
+    meta = MarketMetadata(refdata_dir)
+
+    status, _headers, body = _http_get(f"{base_url}/api/splits?scope=SP500")
+    assert status == 200
+    data = json.loads(body)
+    assert data["available"] is True
+    assert data["total_matched"] == 1
+    assert data["rows"][0]["ticker"] == "AAPL"
+    assert data["rows"][0]["execution_date"] == "2020-08-31"
+
+    status, _headers, body = _http_get(f"{base_url}/api/splits?scope=ALL&limit=1&offset=0")
+    assert status == 200
+    paged = json.loads(body)
+    assert paged["total_matched"] == 3
+    assert paged["returned"] == 1
+    assert paged["truncated"] is True
+
+    expected_tsv = meta.export_splits_tsv(universe_id="SP500").encode("utf-8")
+    status, headers, body = _http_get(f"{base_url}/api/splits/export.tsv?scope=SP500")
+    assert status == 200
+    assert headers["content-type"] == "text/tab-separated-values; charset=utf-8"
+    assert 'filename="splits_sp500.tsv"' in headers["content-disposition"]
+    assert body == expected_tsv
+
+    status, _headers, body = _http_get(
+        f"{base_url}/api/splits/instrument?composite_figi=BBG000B9XRY4&ticker=AAPL"
+    )
+    assert status == 200
+    inst = json.loads(body)
+    assert len(inst["intervals"]) == 1
+    assert len(inst["splits"]) == 2
+
+    status, _headers, _body = _http_get(f"{base_url}/api/splits?scope=UNKNOWN")
+    assert status == 404
+
+
+def test_graceful_behavior_without_splits_table(web_server_no_splits: tuple[str, Path]) -> None:
+    base_url, _refdata = web_server_no_splits
+
+    status, _headers, body = _http_get(f"{base_url}/api/health")
+    assert status == 200
+    assert json.loads(body)["has_splits"] is False
+
+    status, _headers, body = _http_get(f"{base_url}/api/splits?scope=ALL")
+    assert status == 200
+    data = json.loads(body)
+    assert data["available"] is False
+    assert data["rows"] == []
+
+    status, _headers, _body = _http_get(f"{base_url}/api/splits/export.tsv?scope=ALL")
+    assert status == 404

@@ -13,7 +13,17 @@
           <div class="brand-mark">
             <span>MARKET METADATA</span>
           </div>
-          <div class="selectors-group">
+
+          <div class="tab-group" role="tablist" aria-label="Workspace view">
+            <button type="button" id="tab-universes" class="view-tab-btn active" data-view="universes">
+              UNIVERSES
+            </button>
+            <button type="button" id="tab-splits" class="view-tab-btn" data-view="splits">
+              SPLITS
+            </button>
+          </div>
+
+          <div id="universes-controls" class="selectors-group">
             <select
               id="universe-select"
               class="toolbar-select"
@@ -24,6 +34,28 @@
               id="date-input"
               class="toolbar-date"
               aria-label="As-of date"
+            />
+          </div>
+
+          <div id="splits-controls" class="selectors-group hidden">
+            <select
+              id="splits-scope-select"
+              class="toolbar-select"
+              aria-label="Splits scope"
+            ></select>
+            <input
+              type="date"
+              id="splits-start-input"
+              class="toolbar-date"
+              aria-label="Start execution date"
+              title="From execution date (inclusive)"
+            />
+            <input
+              type="date"
+              id="splits-end-input"
+              class="toolbar-date"
+              aria-label="End execution date"
+              title="To execution date (inclusive)"
             />
           </div>
         </div>
@@ -37,7 +69,7 @@
               placeholder="Filter symbol, name, FIGI, CIK…"
               autocomplete="off"
               spellcheck="false"
-              aria-label="Filter constituents"
+              aria-label="Filter rows"
             />
             <span id="filter-count" class="filter-count">0 / 0</span>
             <button
@@ -56,7 +88,7 @@
               type="button"
               id="btn-copy-tsv"
               class="btn"
-              title="Copy exact canonical TSV to clipboard"
+              title="Copy full canonical TSV to clipboard"
             >
               Copy TSV
             </button>
@@ -65,7 +97,7 @@
               class="btn btn-primary"
               href="#"
               download
-              title="Download canonical TSV file"
+              title="Download full canonical TSV file"
             >
               Download TSV
             </a>
@@ -75,7 +107,7 @@
             type="button"
             id="btn-help"
             class="btn btn-help"
-            title="Schema, interval semantics, and TSV export details"
+            title="Schema, split adjustment factors, and TSV export details"
             aria-label="Help"
           >
             ?
@@ -84,7 +116,7 @@
       </header>
 
       <main class="workspace-main">
-        <section class="table-panel" aria-label="Universe constituents">
+        <section id="universes-view" class="table-panel" aria-label="Universe constituents">
           <div id="error-banner" class="alert-banner hidden" role="alert"></div>
 
           <div id="table-scroll" class="table-scroll">
@@ -122,6 +154,48 @@
             <div id="table-empty" class="empty-state hidden"></div>
           </div>
         </section>
+
+        <section id="splits-view" class="table-panel hidden" aria-label="Corporate stock splits">
+          <div id="splits-error-banner" class="alert-banner hidden" role="alert"></div>
+
+          <div id="splits-table-scroll" class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr id="splits-head-row">
+                  <th class="col-date sortable" data-sort="execution_date">
+                    EXEC DATE <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-sym sortable" data-sort="ticker">
+                    TICKER <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-figi sortable" data-sort="composite_figi">
+                    COMPOSITE FIGI <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-num sortable" data-sort="split_ratio">
+                    RATIO <span class="sort-indicator"></span>
+                  </th>
+                  <th class="sortable" data-sort="adjustment_type">
+                    TYPE <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-num sortable" data-sort="price_factor">
+                    PRICE FACTOR <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-num sortable" data-sort="volume_factor">
+                    VOL FACTOR <span class="sort-indicator"></span>
+                  </th>
+                  <th class="col-num sortable" data-sort="observed_price_jump_ratio">
+                    OBS JUMP <span class="sort-indicator"></span>
+                  </th>
+                  <th class="sortable" data-sort="validation_status">
+                    STATUS <span class="sort-indicator"></span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody id="splits-table-body"></tbody>
+            </table>
+            <div id="splits-table-empty" class="empty-state hidden"></div>
+          </div>
+        </section>
       </main>
     </div>
 
@@ -129,7 +203,7 @@
       <div class="modal-card history-modal-card">
         <div class="modal-header">
           <div class="modal-title-group">
-            <span id="history-modal-title" class="modal-title">Symbol History</span>
+            <span id="history-modal-title" class="modal-title">Instrument History</span>
             <span id="history-modal-subtitle" class="coverage-pill"></span>
           </div>
           <button
@@ -197,19 +271,34 @@
               </div>
             </div>
             <div class="help-row">
+              <span class="help-badge">SPLIT</span>
+              <div class="help-content">
+                <span class="help-item-title">Corporate Splits &amp; PIT Adjustment</span>
+                <span class="help-item-desc">
+                  <code>PRICE FACTOR</code> is <code>split_from / split_to</code> and
+                  <code>VOL FACTOR</code> is <code>split_to / split_from</code>. To adjust prior
+                  date <code>d</code> to target date <code>T</code>, multiply factors where
+                  <code>d &lt; execution_date &le; T</code>. Status badges reflect overnight bar
+                  jump checks: <code>verified</code>, <code>small_ratio</code>,
+                  <code>mismatch</code>, <code>unverified_no_bars</code>, and
+                  <code>out_of_scope</code>.
+                </span>
+              </div>
+            </div>
+            <div class="help-row">
               <span class="help-badge">TSV</span>
               <div class="help-content">
                 <span class="help-item-title">Canonical TSV Export</span>
                 <span class="help-item-desc">
-                  Download or copy produces the exact same tab-separated output as
-                  <code>market-metadata export &lt;UNIVERSE&gt; --date YYYY-MM-DD</code> with
-                  columns: <code>as_of_date</code>, <code>universe_id</code>, <code>symbol</code>,
-                  <code>instrument_id</code>, <code>share_class_figi</code>, <code>cik</code>,
-                  <code>name</code>, <code>valid_from</code>, <code>valid_to</code>.
+                  In <strong>UNIVERSES</strong>, export downloads the full point-in-time constituent
+                  list matching <code>market-metadata export &lt;UNIVERSE&gt; --date YYYY-MM-DD</code>.
+                  In <strong>SPLITS</strong>, export downloads all matching split rows for the
+                  selected scope, date range, and search query.
                 </span>
               </div>
             </div>
           </div>
+          <div id="help-splits-validation" class="help-validation-box hidden"></div>
         </div>
         <div class="modal-footer">
           <button type="button" id="btn-close-help-footer" class="btn btn-primary">Done</button>

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import signal
 import tempfile
 import threading
@@ -14,9 +15,16 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from market_metadata.build import MANIFEST_REL_PATH, build_refdata
-from market_metadata.client import DEFAULT_EXPORT_COLUMNS, CoverageError, MarketMetadata
+from market_metadata.client import (
+    DEFAULT_EXPORT_COLUMNS,
+    DEFAULT_SPLITS_EXPORT_COLUMNS,
+    CoverageError,
+    MarketMetadata,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_SPLITS_LIMIT = 2000
+DEFAULT_SPLITS_LIMIT = 500
 
 _MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -60,6 +68,15 @@ def _parse_as_of_param(raw_date: str | None, default_date: dt.date) -> dt.date:
         raise ValueError(f"Invalid date {raw_date!r}; expected YYYY-MM-DD") from exc
 
 
+def _parse_optional_date(raw_date: str | None, *, name: str) -> dt.date | None:
+    if raw_date is None or not raw_date.strip():
+        return None
+    try:
+        return dt.date.fromisoformat(raw_date.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid {name} date {raw_date!r}; expected YYYY-MM-DD") from exc
+
+
 def _parse_columns_param(raw_columns: str | None) -> list[str] | None:
     if raw_columns is None or not raw_columns.strip():
         return None
@@ -67,6 +84,47 @@ def _parse_columns_param(raw_columns: str | None) -> list[str] | None:
     if not cols:
         raise ValueError("columns query parameter must list at least one column")
     return cols
+
+
+def _parse_int_param(raw_value: str | None, *, default: int, minimum: int, maximum: int) -> int:
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        value = int(raw_value.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer parameter: {raw_value!r}") from exc
+    return max(minimum, min(maximum, value))
+
+
+def _canonical_keys_from_intervals(intervals: list[dict[str, str | None]]) -> list[str]:
+    keys: set[str] = set()
+    for iv in intervals:
+        iid = iv.get("instrument_id")
+        cik = iv.get("cik")
+        if iid:
+            keys.add(iid)
+        if cik:
+            keys.add(f"CIK:{cik}")
+    return sorted(keys)
+
+
+def _compute_pit_summary(
+    splits: list[dict[str, object]],
+    as_of_date: dt.date | None,
+) -> dict[str, object] | None:
+    if as_of_date is None or not splits:
+        return None
+    as_of_iso = as_of_date.isoformat()
+    applied = [s for s in splits if str(s["execution_date"]) <= as_of_iso]
+    price_factors = [float(s["price_factor"]) for s in applied]
+    volume_factors = [float(s["volume_factor"]) for s in applied]
+    return {
+        "as_of_date": as_of_iso,
+        "applied_count": len(applied),
+        "future_count": len(splits) - len(applied),
+        "cumulative_price_factor": math.prod(price_factors) if price_factors else 1.0,
+        "cumulative_volume_factor": math.prod(volume_factors) if volume_factors else 1.0,
+    }
 
 
 def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
@@ -132,6 +190,31 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                 extra_headers={"Cache-Control": cache},
             )
 
+        def _parse_splits_filters(
+            self,
+            query: dict[str, list[str]],
+        ) -> tuple[str, str | None, dt.date | None, dt.date | None, str | None, str | None] | None:
+            raw_scope = (query.get("scope", ["ALL"])[0] or "ALL").strip().upper()
+            universe_id: str | None = None
+            if raw_scope != "ALL":
+                try:
+                    meta.universe_coverage(raw_scope)
+                except KeyError as exc:
+                    self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+                    return None
+                universe_id = raw_scope
+
+            try:
+                start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
+                end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return None
+
+            raw_status = (query.get("status", [""])[0] or "").strip() or None
+            raw_q = (query.get("q", [""])[0] or "").strip() or None
+            return raw_scope, universe_id, start_date, end_date, raw_status, raw_q
+
         def _handle_health(self) -> None:
             manifest = meta.manifest()
             universes = manifest.get("universes", {})
@@ -142,6 +225,8 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                     "service": "market-metadata",
                     "built_at_utc": manifest.get("built_at_utc"),
                     "universe_count": len(universes),
+                    "has_splits": meta.has_splits(),
+                    "storage_backend": "gcs" if meta.storage_uri.startswith("gs://") else "local",
                     "manifest_path": MANIFEST_REL_PATH,
                 },
             )
@@ -154,6 +239,7 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                     "built_at_utc": manifest.get("built_at_utc"),
                     "default_export_columns": list(DEFAULT_EXPORT_COLUMNS),
                     "universes": meta.list_universes(),
+                    "splits": meta.splits_summary(),
                 },
             )
 
@@ -267,6 +353,12 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            try:
+                as_of_date = _parse_optional_date(query.get("as_of", [None])[0], name="as_of")
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
             sym = raw_symbol.strip().upper()
             try:
                 intervals = meta.symbol_history_rows(uid, sym)
@@ -274,12 +366,146 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
                 return
 
+            keys = _canonical_keys_from_intervals(intervals)
+            splits = meta.instrument_splits_rows(
+                composite_figis=keys,
+                ticker=sym if not keys else None,
+            )
+            pit_summary = _compute_pit_summary(splits, as_of_date)
+
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "universe_id": uid,
                     "symbol": sym,
+                    "as_of_date": as_of_date.isoformat() if as_of_date else None,
                     "intervals": intervals,
+                    "splits": splits,
+                    "pit_summary": pit_summary,
+                },
+            )
+
+        def _handle_splits(self, query: dict[str, list[str]]) -> None:
+            parsed = self._parse_splits_filters(query)
+            if parsed is None:
+                return
+            scope, universe_id, start_date, end_date, status, q = parsed
+
+            try:
+                limit = _parse_int_param(
+                    query.get("limit", [None])[0],
+                    default=DEFAULT_SPLITS_LIMIT,
+                    minimum=1,
+                    maximum=MAX_SPLITS_LIMIT,
+                )
+                offset = _parse_int_param(
+                    query.get("offset", [None])[0],
+                    default=0,
+                    minimum=0,
+                    maximum=1_000_000,
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+            if not meta.has_splits():
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "available": False,
+                        "scope": scope,
+                        "total_matched": 0,
+                        "returned": 0,
+                        "offset": offset,
+                        "truncated": False,
+                        "columns": list(DEFAULT_SPLITS_EXPORT_COLUMNS),
+                        "rows": [],
+                        "summary": meta.splits_summary(),
+                    },
+                )
+                return
+
+            rows, total_matched = meta.splits_rows(
+                universe_id=universe_id,
+                start=start_date,
+                end=end_date,
+                status=status,
+                query=q,
+                limit=limit,
+                offset=offset,
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "available": True,
+                    "scope": scope,
+                    "total_matched": total_matched,
+                    "returned": len(rows),
+                    "offset": offset,
+                    "truncated": (offset + len(rows)) < total_matched,
+                    "columns": list(DEFAULT_SPLITS_EXPORT_COLUMNS),
+                    "rows": rows,
+                    "summary": meta.splits_summary(),
+                },
+            )
+
+        def _handle_splits_export_tsv(self, query: dict[str, list[str]]) -> None:
+            if not meta.has_splits():
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Splits table is not available")
+                return
+
+            parsed = self._parse_splits_filters(query)
+            if parsed is None:
+                return
+            scope, universe_id, start_date, end_date, status, q = parsed
+
+            try:
+                columns = _parse_columns_param(query.get("columns", [None])[0])
+                tsv_text = meta.export_splits_tsv(
+                    universe_id=universe_id,
+                    start=start_date,
+                    end=end_date,
+                    status=status,
+                    query=q,
+                    columns=columns,
+                )
+            except ValueError as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+            filename = f"splits_{scope.lower()}.tsv"
+            self._send_bytes(
+                HTTPStatus.OK,
+                tsv_text.encode("utf-8"),
+                "text/tab-separated-values; charset=utf-8",
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        def _handle_splits_instrument(self, query: dict[str, list[str]]) -> None:
+            raw_figi = (query.get("composite_figi", [""])[0] or "").strip()
+            raw_ticker = (query.get("ticker", [""])[0] or "").strip().upper()
+            if not raw_figi and not raw_ticker:
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST,
+                    "Provide composite_figi or ticker query parameter",
+                )
+                return
+
+            intervals = meta.instrument_history_by_figi(raw_figi) if raw_figi else []
+            splits = meta.instrument_splits_rows(
+                composite_figis=[raw_figi] if raw_figi else (),
+                ticker=raw_ticker or None,
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "composite_figi": raw_figi or None,
+                    "ticker": raw_ticker or None,
+                    "intervals": intervals,
+                    "splits": splits,
                 },
             )
 
@@ -306,6 +532,18 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/universes":
                 self._handle_list_universes()
+                return
+
+            if path == "/api/splits":
+                self._handle_splits(query)
+                return
+
+            if path == "/api/splits/export.tsv":
+                self._handle_splits_export_tsv(query)
+                return
+
+            if path == "/api/splits/instrument":
+                self._handle_splits_instrument(query)
                 return
 
             if path.startswith("/api/universes/"):
@@ -372,6 +610,7 @@ def serve(
     print(f"Market Metadata Viewer listening at http://{bound_host}:{bound_port}", flush=True)
 
     if threading.current_thread() is threading.main_thread():
+
         def _handle_sigterm(signum: int, _frame: object) -> None:
             print(f"Received signal {signum}; shutting down gracefully", flush=True)
             threading.Thread(target=server.shutdown, daemon=True).start()

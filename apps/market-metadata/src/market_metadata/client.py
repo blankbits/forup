@@ -7,6 +7,9 @@ import datetime as dt
 import io
 import json
 import os
+import tempfile
+import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -16,6 +19,8 @@ import duckdb
 from market_metadata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
 from market_metadata.splits import SPLITS_SILVER_REL_PATH
 from market_metadata.storage import create_storage_backend, default_storage_uri
+
+DEFAULT_GCS_CACHE_TTL_SECONDS = 300.0
 
 _TABLE_PATHS: dict[str, str] = {
     "universe_memberships": MEMBERSHIPS_REL_PATH,
@@ -32,6 +37,21 @@ DEFAULT_EXPORT_COLUMNS: tuple[str, ...] = (
     "name",
     "valid_from",
     "valid_to",
+)
+
+DEFAULT_SPLITS_EXPORT_COLUMNS: tuple[str, ...] = (
+    "execution_date",
+    "ticker",
+    "composite_figi",
+    "split_from",
+    "split_to",
+    "split_ratio",
+    "price_factor",
+    "volume_factor",
+    "adjustment_type",
+    "validation_status",
+    "observed_price_jump_ratio",
+    "split_id",
 )
 
 
@@ -55,17 +75,70 @@ def _format_cell(value: object) -> str:
     return str(value)
 
 
+def _row_to_split_dict(row: tuple[object, ...]) -> dict[str, object]:
+    exec_date = row[0]
+    return {
+        "execution_date": (
+            exec_date.isoformat() if isinstance(exec_date, dt.date) else str(exec_date)
+        ),
+        "ticker": str(row[1]),
+        "composite_figi": str(row[2]) if row[2] is not None else None,
+        "split_from": float(row[3]),
+        "split_to": float(row[4]),
+        "split_ratio": float(row[5]),
+        "price_factor": float(row[6]),
+        "volume_factor": float(row[7]),
+        "adjustment_type": str(row[8]),
+        "validation_status": str(row[9]),
+        "observed_price_jump_ratio": float(row[10]) if row[10] is not None else None,
+        "split_id": str(row[11]),
+    }
+
+
+def _row_to_interval_dict(row: tuple[object, ...]) -> dict[str, str | None]:
+    return {
+        "universe_id": str(row[0]),
+        "symbol": str(row[1]),
+        "instrument_id": str(row[2]) if row[2] is not None else None,
+        "share_class_figi": str(row[3]) if row[3] is not None else None,
+        "cik": str(row[4]) if row[4] is not None else None,
+        "name": str(row[5]),
+        "valid_from": row[6].isoformat() if isinstance(row[6], dt.date) else str(row[6]),
+        "valid_to": (
+            row[7].isoformat()
+            if isinstance(row[7], dt.date)
+            else (str(row[7]) if row[7] is not None else None)
+        ),
+    }
+
+
 class MarketMetadata:
     """Read-only client for Silver Parquet market metadata tables.
 
     Works identically against local disk (`./data/refdata`) or GCS
-    (`gs://<bucket>/refdata`).
+    (`gs://<bucket>/refdata`). On GCS, Parquet tables are cached on local disk
+    per manifest version with automatic TTL refresh so DuckDB queries run fast
+    without requiring the `httpfs` extension.
     """
 
-    def __init__(self, storage_uri: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        storage_uri: str | Path | None = None,
+        *,
+        cache_ttl_seconds: float | None = None,
+    ) -> None:
         resolved = str(storage_uri) if storage_uri is not None else default_storage_uri()
         self._storage = create_storage_backend(resolved)
+        self._is_gcs = self._storage.root_uri.startswith("gs://")
+        if cache_ttl_seconds is not None:
+            self._cache_ttl: float | None = cache_ttl_seconds
+        else:
+            self._cache_ttl = DEFAULT_GCS_CACHE_TTL_SECONDS if self._is_gcs else None
+        self._lock = threading.Lock()
         self._manifest_cache: dict | None = None
+        self._manifest_loaded_at = 0.0
+        self._local_cache_dir: Path | None = None
+        self._cached_tables: dict[str, tuple[str, Path]] = {}
 
     @property
     def storage_uri(self) -> str:
@@ -78,17 +151,115 @@ class MarketMetadata:
             raise KeyError(f"Unknown metadata table {table!r}; known tables: {known}")
         return self._storage.uri_for(_TABLE_PATHS[table])
 
+    def refresh(self) -> None:
+        """Clear cached manifest and downloaded local table references."""
+        with self._lock:
+            self._manifest_cache = None
+            self._manifest_loaded_at = 0.0
+            self._cached_tables.clear()
+
     def manifest(self) -> dict:
-        """Load and cache `_meta/manifest.json`."""
-        if self._manifest_cache is None:
-            raw = self._storage.read_text(MANIFEST_REL_PATH)
-            if raw is None:
-                raise FileNotFoundError(
-                    f"Manifest not found at {self._storage.uri_for(MANIFEST_REL_PATH)}. "
-                    "Run `market-metadata build` first."
-                )
-            self._manifest_cache = json.loads(raw)
-        return self._manifest_cache
+        """Load and cache `_meta/manifest.json` (with TTL refresh on GCS)."""
+        with self._lock:
+            stale = (
+                self._cache_ttl is not None
+                and (time.monotonic() - self._manifest_loaded_at) >= self._cache_ttl
+            )
+            if self._manifest_cache is None or stale:
+                raw = self._storage.read_text(MANIFEST_REL_PATH)
+                if raw is None:
+                    raise FileNotFoundError(
+                        f"Manifest not found at {self._storage.uri_for(MANIFEST_REL_PATH)}. "
+                        "Run `market-metadata build` first."
+                    )
+                self._manifest_cache = json.loads(raw)
+                self._manifest_loaded_at = time.monotonic()
+            return self._manifest_cache
+
+    def _table_version_key(self, table: str) -> str:
+        manifest = self.manifest()
+        if table == "splits":
+            splits_info = manifest.get("splits") or {}
+            return (
+                f"{splits_info.get('synced_at_utc') or ''}:"
+                f"{splits_info.get('bronze_sha256') or ''}"
+            )
+        return str(manifest.get("built_at_utc") or "")
+
+    def _local_table_path(self, table: str) -> str:
+        """Return a local filesystem path for DuckDB `read_parquet(...)`."""
+        if table not in _TABLE_PATHS:
+            known = ", ".join(sorted(_TABLE_PATHS))
+            raise KeyError(f"Unknown metadata table {table!r}; known tables: {known}")
+        if not self._is_gcs:
+            return self.table_uri(table)
+
+        version_key = self._table_version_key(table)
+        with self._lock:
+            cached = self._cached_tables.get(table)
+            if cached is not None and cached[0] == version_key and cached[1].is_file():
+                return str(cached[1])
+            if self._local_cache_dir is None:
+                self._local_cache_dir = Path(tempfile.mkdtemp(prefix="market_metadata_cache_"))
+            dest = self._local_cache_dir / f"{table}.parquet"
+            tmp = self._local_cache_dir / f".{table}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+            try:
+                self._storage.download_file(_TABLE_PATHS[table], tmp)
+                os.replace(tmp, dest)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+            self._cached_tables[table] = (version_key, dest)
+            return str(dest)
+
+    def has_splits(self) -> bool:
+        """Return True if `silver/splits.parquet` is published in the manifest or storage."""
+        manifest_tables = self.manifest().get("tables") or {}
+        if "splits" in manifest_tables:
+            return True
+        return self._storage.exists(SPLITS_SILVER_REL_PATH)
+
+    def splits_summary(self) -> dict[str, object]:
+        """Return public summary metadata for the published splits table."""
+        available = self.has_splits()
+        info = self.manifest().get("splits")
+        if not available or not isinstance(info, dict):
+            return {
+                "available": available,
+                "row_count": 0,
+                "figi_resolved_rows": 0,
+                "in_scope_rows": 0,
+                "min_execution_date": None,
+                "max_execution_date": None,
+                "synced_at_utc": None,
+                "validation": None,
+            }
+        raw_val = info.get("validation")
+        validation = (
+            {
+                "ok": bool(raw_val.get("ok")),
+                "universe_id": raw_val.get("universe_id"),
+                "bar_start_date": raw_val.get("bar_start_date"),
+                "bar_end_date": raw_val.get("bar_end_date"),
+                "splits_checked": int(raw_val.get("splits_checked") or 0),
+                "verified_count": int(raw_val.get("verified_count") or 0),
+                "verified_small_ratio_count": int(raw_val.get("verified_small_ratio_count") or 0),
+                "mismatch_count": int(raw_val.get("mismatch_count") or 0),
+                "unexplained_jump_count": int(raw_val.get("unexplained_jump_count") or 0),
+            }
+            if isinstance(raw_val, dict)
+            else None
+        )
+        return {
+            "available": True,
+            "row_count": int(info.get("row_count") or 0),
+            "figi_resolved_rows": int(info.get("figi_resolved_rows") or 0),
+            "in_scope_rows": int(info.get("in_scope_rows") or 0),
+            "min_execution_date": info.get("min_execution_date"),
+            "max_execution_date": info.get("max_execution_date"),
+            "synced_at_utc": info.get("synced_at_utc"),
+            "validation": validation,
+        }
 
     def universe_coverage(self, universe_id: str) -> tuple[dt.date, dt.date]:
         """Return `(coverage_start, coverage_end)` for `universe_id`."""
@@ -121,13 +292,13 @@ class MarketMetadata:
 
     def register_views(self, con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
         """Register Silver metadata Parquet tables as DuckDB views on `con`."""
-        parquet_sql = self.table_uri("universe_memberships").replace("'", "''")
+        parquet_sql = self._local_table_path("universe_memberships").replace("'", "''")
         con.execute(
             f"CREATE OR REPLACE VIEW universe_memberships AS "
             f"SELECT * FROM read_parquet('{parquet_sql}')"
         )
-        if self._storage.exists(SPLITS_SILVER_REL_PATH):
-            splits_sql = self.table_uri("splits").replace("'", "''")
+        if self.has_splits():
+            splits_sql = self._local_table_path("splits").replace("'", "''")
             con.execute(
                 f"CREATE OR REPLACE VIEW splits AS "
                 f"SELECT * FROM read_parquet('{splits_sql}')"
@@ -150,13 +321,13 @@ class MarketMetadata:
         con: duckdb.DuckDBPyConnection | None = None,
     ) -> duckdb.DuckDBPyRelation:
         """Return a DuckDB relation over `refdata/silver/splits.parquet`."""
-        if not self._storage.exists(SPLITS_SILVER_REL_PATH):
+        if not self.has_splits():
             raise FileNotFoundError(
                 f"Splits table not found at {self.table_uri('splits')}. "
                 "Run `market-metadata sync-splits` first."
             )
         clauses: list[str] = []
-        params: dict[str, object] = {"parquet_path": self.table_uri("splits")}
+        params: dict[str, object] = {"parquet_path": self._local_table_path("splits")}
         if start is not None:
             clauses.append("execution_date >= $start_date")
             params["start_date"] = _coerce_date(start)
@@ -177,6 +348,211 @@ class MarketMetadata:
             """,
             params=params,
         )
+
+    def splits_rows(
+        self,
+        *,
+        universe_id: str | None = None,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        composite_figi: str | None = None,
+        status: str | None = None,
+        query: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, object]], int]:
+        """Return `(rows, total_matched)` from `silver/splits.parquet` with filters."""
+        if not self.has_splits():
+            return [], 0
+
+        clauses: list[str] = []
+        params: dict[str, object] = {
+            "splits_path": self._local_table_path("splits"),
+        }
+        if universe_id is not None:
+            uid = universe_id.strip().upper()
+            self.universe_coverage(uid)
+            params["memberships_path"] = self._local_table_path("universe_memberships")
+            params["universe_id"] = uid
+            clauses.append(
+                """
+                EXISTS (
+                    SELECT 1
+                    FROM read_parquet($memberships_path) m
+                    WHERE m.universe_id = $universe_id
+                      AND upper(m.symbol) = upper(s.ticker)
+                      AND s.execution_date >= (m.valid_from - INTERVAL 120 DAY)
+                      AND (m.valid_to IS NULL OR s.execution_date < m.valid_to)
+                )
+                """
+            )
+        if start is not None:
+            clauses.append("s.execution_date >= $start_date")
+            params["start_date"] = _coerce_date(start)
+        if end is not None:
+            clauses.append("s.execution_date <= $end_date")
+            params["end_date"] = _coerce_date(end)
+        if composite_figi is not None and composite_figi.strip():
+            clauses.append("s.composite_figi = $composite_figi")
+            params["composite_figi"] = composite_figi.strip()
+        if status is not None and status.strip():
+            clauses.append("s.validation_status = $status")
+            params["status"] = status.strip()
+        if query is not None and query.strip():
+            clauses.append(
+                """
+                (
+                    lower(s.ticker) LIKE $q
+                    OR lower(coalesce(s.composite_figi, '')) LIKE $q
+                    OR lower(s.adjustment_type) LIKE $q
+                    OR lower(s.validation_status) LIKE $q
+                )
+                """
+            )
+            params["q"] = f"%{query.strip().lower()}%"
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = "LIMIT $limit OFFSET $offset"
+            params["limit"] = int(limit)
+            params["offset"] = max(0, int(offset))
+
+        con = duckdb.connect(database=":memory:")
+        try:
+            count_params = {k: v for k, v in params.items() if k not in {"limit", "offset"}}
+            total_row = con.execute(
+                f"SELECT COUNT(*) FROM read_parquet($splits_path) s {where_sql}",
+                count_params,
+            ).fetchone()
+            total_matched = int(total_row[0]) if total_row is not None else 0
+            fetched = con.execute(
+                f"""
+                SELECT s.execution_date, s.ticker, s.composite_figi, s.split_from,
+                       s.split_to, s.split_ratio, s.price_factor, s.volume_factor,
+                       s.adjustment_type, s.validation_status,
+                       s.observed_price_jump_ratio, s.split_id
+                FROM read_parquet($splits_path) s
+                {where_sql}
+                ORDER BY s.execution_date DESC, s.ticker ASC, s.split_id ASC
+                {limit_sql}
+                """,
+                params,
+            ).fetchall()
+        finally:
+            con.close()
+
+        return [_row_to_split_dict(row) for row in fetched], total_matched
+
+    def export_splits_tsv(
+        self,
+        *,
+        universe_id: str | None = None,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        composite_figi: str | None = None,
+        status: str | None = None,
+        query: str | None = None,
+        columns: Sequence[str] | None = None,
+    ) -> str:
+        """Export all matching rows from `silver/splits.parquet` as a clean TSV."""
+        selected = tuple(columns) if columns is not None else DEFAULT_SPLITS_EXPORT_COLUMNS
+        if not selected:
+            raise ValueError("columns must contain at least one column name")
+        unknown = [col for col in selected if col not in DEFAULT_SPLITS_EXPORT_COLUMNS]
+        if unknown:
+            known = ", ".join(DEFAULT_SPLITS_EXPORT_COLUMNS)
+            raise ValueError(
+                f"Unknown export column(s): {', '.join(unknown)}; valid columns: {known}"
+            )
+        rows, _total = self.splits_rows(
+            universe_id=universe_id,
+            start=start,
+            end=end,
+            composite_figi=composite_figi,
+            status=status,
+            query=query,
+            limit=None,
+        )
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter="\t", lineterminator="\n")
+        writer.writerow(selected)
+        for row in rows:
+            writer.writerow([_format_cell(row.get(col)) for col in selected])
+        return buf.getvalue()
+
+    def instrument_splits_rows(
+        self,
+        *,
+        composite_figis: Sequence[str] = (),
+        ticker: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Return corporate splits linked by `composite_figis` (or fallback `ticker`)."""
+        if not self.has_splits():
+            return []
+
+        figis = sorted({str(f).strip() for f in composite_figis if f and str(f).strip()})
+        splits_path = self._local_table_path("splits")
+        con = duckdb.connect(database=":memory:")
+        try:
+            if figis:
+                placeholders = ", ".join("?" for _ in figis)
+                fetched = con.execute(
+                    f"""
+                    SELECT execution_date, ticker, composite_figi, split_from,
+                           split_to, split_ratio, price_factor, volume_factor,
+                           adjustment_type, validation_status,
+                           observed_price_jump_ratio, split_id
+                    FROM read_parquet(?)
+                    WHERE composite_figi IN ({placeholders})
+                    ORDER BY execution_date DESC, split_id ASC
+                    """,
+                    [splits_path, *figis],
+                ).fetchall()
+            elif ticker and ticker.strip():
+                fetched = con.execute(
+                    """
+                    SELECT execution_date, ticker, composite_figi, split_from,
+                           split_to, split_ratio, price_factor, volume_factor,
+                           adjustment_type, validation_status,
+                           observed_price_jump_ratio, split_id
+                    FROM read_parquet(?)
+                    WHERE upper(ticker) = upper(?)
+                    ORDER BY execution_date DESC, split_id ASC
+                    """,
+                    [splits_path, ticker.strip()],
+                ).fetchall()
+            else:
+                fetched = []
+        finally:
+            con.close()
+
+        return [_row_to_split_dict(row) for row in fetched]
+
+    def instrument_history_by_figi(self, composite_figi: str) -> list[dict[str, str | None]]:
+        """Return membership intervals matching `composite_figi` (or `CIK:<cik>`)."""
+        key = composite_figi.strip()
+        if not key:
+            return []
+
+        memberships_path = self._local_table_path("universe_memberships")
+        con = duckdb.connect(database=":memory:")
+        try:
+            fetched = con.execute(
+                """
+                SELECT universe_id, symbol, instrument_id, share_class_figi, cik, name,
+                       valid_from, valid_to
+                FROM read_parquet(?)
+                WHERE instrument_id = ?
+                   OR ('CIK:' || coalesce(cik, '')) = ?
+                ORDER BY universe_id, valid_from
+                """,
+                [memberships_path, key, key],
+            ).fetchall()
+        finally:
+            con.close()
+
+        return [_row_to_interval_dict(row) for row in fetched]
 
     def universe_members_relation(
         self,
@@ -202,7 +578,7 @@ class MarketMetadata:
             ORDER BY symbol
             """,
             params={
-                "parquet_path": self.table_uri("universe_memberships"),
+                "parquet_path": self._local_table_path("universe_memberships"),
                 "universe_id": uid,
                 "as_of": as_of_date,
             },
@@ -336,7 +712,7 @@ class MarketMetadata:
 
         clauses = ["universe_id = $universe_id"]
         params: dict[str, object] = {
-            "parquet_path": self.table_uri("universe_memberships"),
+            "parquet_path": self._local_table_path("universe_memberships"),
             "universe_id": uid,
         }
         if start_date is not None:
@@ -451,7 +827,7 @@ class MarketMetadata:
                 ORDER BY valid_from
                 """,
                 params={
-                    "parquet_path": self.table_uri("universe_memberships"),
+                    "parquet_path": self._local_table_path("universe_memberships"),
                     "universe_id": uid,
                     "symbol": sym,
                 },
@@ -459,21 +835,4 @@ class MarketMetadata:
         finally:
             con.close()
 
-        return [
-            {
-                "universe_id": str(row[0]),
-                "symbol": str(row[1]),
-                "instrument_id": str(row[2]) if row[2] is not None else None,
-                "share_class_figi": str(row[3]) if row[3] is not None else None,
-                "cik": str(row[4]) if row[4] is not None else None,
-                "name": str(row[5]),
-                "valid_from": row[6].isoformat() if isinstance(row[6], dt.date) else str(row[6]),
-                "valid_to": (
-                    row[7].isoformat()
-                    if isinstance(row[7], dt.date)
-                    else (str(row[7]) if row[7] is not None else None)
-                ),
-            }
-            for row in fetched
-        ]
-
+        return [_row_to_interval_dict(row) for row in fetched]
