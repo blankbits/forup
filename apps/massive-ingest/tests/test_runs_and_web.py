@@ -288,6 +288,7 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     assert "text/html" in headers["content-type"]
     assert headers["cache-control"] == "no-store"
     assert b"MASSIVE INGEST" in body
+    assert b'href="/favicon.svg"' in body
     assert b"live-dot" not in body
     assert b"btn-auto-refresh" not in body
     assert b"LIVE 2s" not in body
@@ -307,6 +308,11 @@ def test_web_ux_full_market_ingested_browser_and_estimator(web_env: str) -> None
     assert b'data-view="ingested"' in body
     assert b"ingested-view" in body
     assert b"skip-estimate-box" in body
+
+    status, headers, body = _http_req(f"{base_url}/favicon.svg")
+    assert status == 200
+    assert "image/svg+xml" in headers["content-type"]
+    assert b"<svg" in body
 
     status, headers, body = _http_req(f"{base_url}/assets/app.css")
     assert status == 200

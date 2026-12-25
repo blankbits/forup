@@ -898,6 +898,10 @@ def _make_handler(
                 self._serve_static("index.html")
                 return
 
+            if path == "/favicon.svg":
+                self._serve_static("favicon.svg")
+                return
+
             if path.startswith("/assets/"):
                 rel = unquote(path[len("/assets/") :])
                 if "/" in rel or "\\" in rel or not rel:

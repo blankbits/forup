@@ -137,6 +137,7 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert status == 200
     assert "text/html" in headers["content-type"]
     assert b"MARKET METADATA" in body
+    assert b'href="/favicon.svg"' in body
     assert b'data-view="universes"' in body
     assert b'data-view="splits"' in body
     assert b'data-view="changes"' in body
@@ -149,6 +150,11 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert b"DEFINED UNIVERSES" not in body
     assert b"telemetry-strip" not in body
     assert b"massive" not in body.lower()
+
+    status, headers, body = _http_get(f"{base_url}/favicon.svg")
+    assert status == 200
+    assert "image/svg+xml" in headers["content-type"]
+    assert b"<svg" in body
 
     status, headers, body = _http_get(f"{base_url}/assets/app.css")
     assert status == 200

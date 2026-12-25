@@ -57,6 +57,7 @@ def render_index_html(apps: list[dict[str, str]]) -> str:
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>forup</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body>
@@ -90,7 +91,11 @@ def render_index_html(apps: list[dict[str, str]]) -> str:
 """
 
 
-def _make_handler(apps: list[dict[str, str]], css_bytes: bytes) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    apps: list[dict[str, str]],
+    css_bytes: bytes,
+    favicon_bytes: bytes,
+) -> type[BaseHTTPRequestHandler]:
     index_bytes = render_index_html(apps).encode("utf-8")
     apps_payload = json.dumps({"apps": apps}).encode("utf-8")
     health_payload = json.dumps(
@@ -131,6 +136,13 @@ def _make_handler(apps: list[dict[str, str]], css_bytes: bytes) -> type[BaseHTTP
                     index_bytes,
                     "text/html; charset=utf-8",
                     cache_control="no-store",
+                )
+            elif path in ("/favicon.svg", "/assets/favicon.svg"):
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    favicon_bytes,
+                    "image/svg+xml",
+                    cache_control="public, max-age=86400",
                 )
             elif path == "/assets/app.css":
                 self._send_bytes(
@@ -182,7 +194,8 @@ def create_server(
     """Create a `ThreadingHTTPServer` serving the `forup` app index."""
     apps = load_apps(catalog_path)
     css_bytes = (STATIC_DIR / "app.css").read_bytes()
-    handler = _make_handler(apps, css_bytes)
+    favicon_bytes = (STATIC_DIR / "favicon.svg").read_bytes()
+    handler = _make_handler(apps, css_bytes, favicon_bytes)
     return ThreadingHTTPServer((host, port), handler)
 
 

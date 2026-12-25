@@ -90,6 +90,7 @@ def test_index_serves_two_columns_and_clickable_links(live_server) -> None:
     assert headers["content-type"].startswith("text/html")
 
     text = body.decode("utf-8")
+    assert '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />' in text
     th_matches = re.findall(r"<th[^>]*>(.*?)</th>", text)
     assert th_matches == ["APP", "DESCRIPTION"]
 
@@ -103,6 +104,12 @@ def test_index_serves_two_columns_and_clickable_links(live_server) -> None:
 
 def test_assets_and_api_endpoints(live_server) -> None:
     host, port = live_server
+
+    status, headers, body = _request(host, port, "GET", "/favicon.svg")
+    assert status == 200
+    assert headers["content-type"].startswith("image/svg+xml")
+    assert b"<svg" in body
+    assert b"#38bdf8" in body
 
     status, headers, body = _request(host, port, "GET", "/assets/app.css")
     assert status == 200
