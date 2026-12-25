@@ -475,6 +475,31 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(frame.recentPrints[1]).toMatchObject({ price: 601.18, size: 50, cumAtPrice: 50 });
     expect(frame.recentPrints[2]).toMatchObject({ price: 601.19, size: 100, cumAtPrice: 100 });
   });
+
+  it('retains the 100 most recent prints in packFrame and drops older ones', () => {
+    const spec = inferInstrumentSpec('SPY');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+
+    for (let i = 1; i <= 120; i++) {
+      engine.applyTrade({
+        kind: 'trade',
+        symbol: 'SPY',
+        price: 600 + i * 0.01,
+        size: i,
+        exchange: 12,
+        sideHint: 1,
+        timestampMs: now + i,
+        exchangeTimestampMs: now + i,
+        receivedAtMs: now + i,
+      });
+    }
+
+    const frame = engine.packFrame('spy', priceToTick(601, 0.01), 9, 1, false, now + 200, 10, 5);
+    expect(frame.recentPrints).toHaveLength(100);
+    expect(frame.recentPrints[0].size).toBe(120);
+    expect(frame.recentPrints[99].size).toBe(21);
+  });
 });
 
 describe('idlePolicy', () => {

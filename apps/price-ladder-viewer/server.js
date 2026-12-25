@@ -437,7 +437,7 @@ async function handleBootstrap(req, res, url) {
           apiKey
         ),
         fetchMassiveJson(
-          `https://api.massive.com/v3/trades/${encSym}?limit=25&order=desc`,
+          `https://api.massive.com/v3/trades/${encSym}?limit=100&order=desc`,
           apiKey
         ),
       ]);
@@ -556,7 +556,7 @@ async function handleBootstrap(req, res, url) {
           apiKey
         ),
         fetchMassiveJson(
-          `https://api.massive.com/futures/v1/trades/${encSym}?limit=25&order=desc`,
+          `https://api.massive.com/futures/v1/trades/${encSym}?limit=100&order=desc`,
           apiKey
         ),
       ]);

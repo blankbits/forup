@@ -798,6 +798,7 @@ select {
 }
 
 .ladder-panel-no-data .canvas-host,
+.ladder-panel-no-data .tape-resize-handle,
 .ladder-panel-no-data .tape-panel {
   filter: grayscale(1);
   opacity: 0.25;
@@ -946,13 +947,49 @@ select {
   touch-action: none;
 }
 
-/* Time & Sales Drawer (bottom-docked on desktop & mobile) */
+/* Drag-resize handle between price ladder canvas and Time & Sales */
+.tape-resize-handle {
+  height: 7px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  touch-action: none;
+  background: #0b1017;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid #151e2c;
+  transition: background 100ms;
+}
+
+.tape-resize-handle::before {
+  content: '';
+  width: 32px;
+  height: 2px;
+  border-radius: 999px;
+  background: #33455f;
+  transition: background 100ms, width 100ms;
+}
+
+.tape-resize-handle:hover,
+.tape-resize-handle.dragging {
+  background: #101826;
+}
+
+.tape-resize-handle:hover::before,
+.tape-resize-handle.dragging::before {
+  background: #38bdf8;
+  width: 44px;
+}
+
+/* Time & Sales Drawer (bottom-docked on desktop & mobile: 24px header + 8 * 18px rows = 168px) */
 .tape-panel {
   width: 100%;
-  height: 148px;
+  height: 168px;
+  max-height: calc(100% - 120px);
   flex-shrink: 0;
   border-left: none;
-  border-top: 1px solid var(--border-subtle);
+  border-top: none;
   background: #080c12;
   display: flex;
   flex-direction: column;
@@ -984,11 +1021,13 @@ select {
 }
 
 .tape-row {
+  height: 18px;
+  line-height: 18px;
   display: grid;
   grid-template-columns: minmax(70px, auto) minmax(0, 1fr) minmax(38px, auto) minmax(44px, auto) minmax(34px, auto);
   align-items: center;
   gap: 6px;
-  padding: 2px 7px;
+  padding: 0 7px;
   border-bottom: 1px solid #121822;
 }
 
@@ -1471,9 +1510,9 @@ select {
 
   .tape-panel {
     width: 100%;
-    height: 120px;
+    height: 114px;
     border-left: none;
-    border-top: 1px solid var(--border-subtle);
+    border-top: none;
   }
 
   .ladder-footer {
@@ -1483,6 +1522,15 @@ select {
 }
 
 @media (pointer: coarse) {
+  .tape-resize-handle {
+    height: 12px;
+  }
+
+  .tape-resize-handle::before {
+    width: 36px;
+    height: 3px;
+  }
+
   .btn-xs {
     min-height: 30px;
     padding: 0 8px;

@@ -65,6 +65,8 @@ interface PriceLadderPanelProps {
 }
 
 const DEFAULT_SHOW_TAPE = true;
+const MIN_TAPE_HEIGHT_PX = 60; // 24px header + 2 * 18px rows
+const MIN_CANVAS_HEIGHT_PX = 120;
 
 const DEFAULT_DISPLAY: LadderDisplayConfig = {
   showTradeCols: true,
@@ -110,11 +112,18 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   onTelemetrySample,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const tapePanelRef = useRef<HTMLElement | null>(null);
+  const tapeDragRef = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(
+    null
+  );
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<LadderCanvasRenderer | null>(null);
 
   const [display, setDisplay] = useState<LadderDisplayConfig>(DEFAULT_DISPLAY);
   const [showTape, setShowTape] = useState(DEFAULT_SHOW_TAPE);
+  const [tapeHeightPx, setTapeHeightPx] = useState<number | null>(null);
+  const [isResizingTape, setIsResizingTape] = useState(false);
   const [symbolInput, setSymbolInput] = useState(spec.symbol);
   const [assetClassInput, setAssetClassInput] = useState<AssetClass>(spec.assetClass);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
@@ -823,6 +832,51 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     rendererRef.current?.setHoverY(null);
   };
 
+  const handleTapeResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onFocus();
+    const startHeight = tapePanelRef.current?.getBoundingClientRect().height ?? 168;
+    tapeDragRef.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startHeight,
+    };
+    setIsResizingTape(true);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture failures on synthetic events
+    }
+  };
+
+  const handleTapeResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = tapeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const deltaY = drag.startY - e.clientY;
+    const bodyHeight = bodyRef.current?.getBoundingClientRect().height ?? 480;
+    const maxHeight = Math.max(MIN_TAPE_HEIGHT_PX, Math.floor(bodyHeight - MIN_CANVAS_HEIGHT_PX));
+    const nextHeight = Math.round(
+      Math.min(maxHeight, Math.max(MIN_TAPE_HEIGHT_PX, drag.startHeight + deltaY))
+    );
+    setTapeHeightPx(nextHeight);
+  };
+
+  const handleTapeResizePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = tapeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    tapeDragRef.current = null;
+    setIsResizingTape(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore release failures
+    }
+  };
+
   const handleSymbolSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = symbolInput.trim().toUpperCase();
@@ -1115,6 +1169,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             onClick={() => {
               setDisplay({ ...DEFAULT_DISPLAY });
               setShowTape(DEFAULT_SHOW_TAPE);
+              setTapeHeightPx(null);
               if (appMode === 'live') {
                 feedHub.resetSession(ladderId);
                 setLiveBootstrapSeq((n) => n + 1);
@@ -1132,7 +1187,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       </div>
 
       {/* Main High-Frequency Canvas + Optional Bottom Time & Sales */}
-      <div className="ladder-body">
+      <div ref={bodyRef} className="ladder-body">
         <div
           ref={hostRef}
           className="canvas-host"
@@ -1148,45 +1203,64 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         </div>
 
         {showTape && (
-          <aside className="tape-panel" aria-label="Time and Sales">
-            <div className="tape-header">
-              <span title={`Execution time (${timeZone})`}>TIME</span>
-              <span>PRICE</span>
-              <span className="tape-col-right">QTY</span>
-              <span className="tape-col-right" title="Running total volume traded at this price">
-                VAP
-              </span>
-              <span className="tape-col-right">VENUE</span>
-            </div>
-            <div className="tape-list">
-              {prints.map((p) => {
-                const timeLabel = formatTimestampMs(p.timestampMs, timeZone);
-                const priceLabel = formatPrice(p.price, spec.decimals, spec.priceFormat);
-                const venueLabel = getExchangeLabel(p.exchange, spec.assetClass);
-                return (
-                  <div
-                    key={p.id}
-                    className={`tape-row ${p.side >= 0 ? 'buy' : 'sell'}`}
-                  >
-                    <span className="tape-time" title={timeLabel}>
-                      {timeLabel}
-                    </span>
-                    <span title={priceLabel}>{priceLabel}</span>
-                    <span className="tape-col-right">{formatSize(p.size, spec.assetClass)}</span>
-                    <span
-                      className="tape-vap tape-col-right"
-                      title="Running total traded at this price"
+          <>
+            <div
+              className={`tape-resize-handle ${isResizingTape ? 'dragging' : ''}`}
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="Resize Time and Sales panel"
+              title="Drag to resize Time & Sales (double-click to reset)"
+              onPointerDown={handleTapeResizePointerDown}
+              onPointerMove={handleTapeResizePointerMove}
+              onPointerUp={handleTapeResizePointerEnd}
+              onPointerCancel={handleTapeResizePointerEnd}
+              onDoubleClick={() => setTapeHeightPx(null)}
+            />
+            <aside
+              ref={tapePanelRef}
+              className="tape-panel"
+              aria-label="Time and Sales"
+              style={tapeHeightPx !== null ? { height: `${tapeHeightPx}px` } : undefined}
+            >
+              <div className="tape-header">
+                <span title={`Execution time (${timeZone})`}>TIME</span>
+                <span>PRICE</span>
+                <span className="tape-col-right">QTY</span>
+                <span className="tape-col-right" title="Running total volume traded at this price">
+                  VAP
+                </span>
+                <span className="tape-col-right">VENUE</span>
+              </div>
+              <div className="tape-list">
+                {prints.map((p) => {
+                  const timeLabel = formatTimestampMs(p.timestampMs, timeZone);
+                  const priceLabel = formatPrice(p.price, spec.decimals, spec.priceFormat);
+                  const venueLabel = getExchangeLabel(p.exchange, spec.assetClass);
+                  return (
+                    <div
+                      key={p.id}
+                      className={`tape-row ${p.side >= 0 ? 'buy' : 'sell'}`}
                     >
-                      {formatSize(p.cumAtPrice, spec.assetClass)}
-                    </span>
-                    <span className="tape-venue tape-col-right" title={venueLabel}>
-                      {venueLabel}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          </aside>
+                      <span className="tape-time" title={timeLabel}>
+                        {timeLabel}
+                      </span>
+                      <span title={priceLabel}>{priceLabel}</span>
+                      <span className="tape-col-right">{formatSize(p.size, spec.assetClass)}</span>
+                      <span
+                        className="tape-vap tape-col-right"
+                        title="Running total traded at this price"
+                      >
+                        {formatSize(p.cumAtPrice, spec.assetClass)}
+                      </span>
+                      <span className="tape-venue tape-col-right" title={venueLabel}>
+                        {venueLabel}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </aside>
+          </>
         )}
 
         {isHistNoData && (

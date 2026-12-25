@@ -46,7 +46,7 @@ interface FlashEntry {
 
 const GHOST_TTL_MS = 18_000;
 const FLASH_HALF_LIFE_MS = 260;
-const MAX_PRINTS = 60;
+const MAX_PRINTS = 100;
 
 /**
  * Asset-class-agnostic high-frequency Order Book & Volume Profile Engine.
@@ -693,6 +693,6 @@ export class OrderBookEngine {
       workerProcessUs,
     };
 
-    return { header, rows, recentPrints: this.prints.slice(0, 24) };
+    return { header, rows, recentPrints: this.prints.slice(0, MAX_PRINTS) };
   }
 }
