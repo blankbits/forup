@@ -364,15 +364,23 @@ def build_refdata(
         _write_memberships_parquet(all_intervals, local_parquet)
         parquet_uri = storage.upload_file(local_parquet, MEMBERSHIPS_REL_PATH)
 
-    manifest_payload = {
+    existing_manifest_raw = storage.read_text(MANIFEST_REL_PATH)
+    existing_manifest = json.loads(existing_manifest_raw) if existing_manifest_raw else {}
+    tables = {"universe_memberships": MEMBERSHIPS_REL_PATH}
+    existing_tables = existing_manifest.get("tables")
+    if isinstance(existing_tables, dict) and "splits" in existing_tables:
+        tables["splits"] = existing_tables["splits"]
+
+    manifest_payload: dict[str, object] = {
         "format_version": FORMAT_VERSION,
         "schema_version": SCHEMA_VERSION,
         "built_at_utc": dt.datetime.now(dt.UTC).isoformat(),
-        "tables": {
-            "universe_memberships": MEMBERSHIPS_REL_PATH,
-        },
+        "tables": tables,
         "universes": universe_manifests,
     }
+    if "splits" in existing_manifest:
+        manifest_payload["splits"] = existing_manifest["splits"]
+
     manifest_uri = storage.write_text(
         MANIFEST_REL_PATH,
         json.dumps(manifest_payload, indent=2, sort_keys=False) + "\n",

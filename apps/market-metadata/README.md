@@ -11,10 +11,13 @@ Built artifacts default to `./data/refdata` (overridable via `FORUP_REFDATA_URI`
 ```text
 <storage_uri>/
 ├── silver/
-│   └── universe_memberships.parquet   # Half-open [valid_from, valid_to) ZSTD Parquet
+│   ├── universe_memberships.parquet   # Half-open [valid_from, valid_to) ZSTD Parquet
+│   └── splits.parquet                 # Composite-FIGI-resolved, validated corporate splits
 └── _meta/
-    └── manifest.json                  # Coverage bounds, descriptions, row/FIGI counts, source SHA-256 hashes
+    └── manifest.json                  # Coverage bounds, splits stats, row/FIGI counts, source SHA-256 hashes
 ```
+
+Vendor-raw Massive splits are cached untouched at `<FORUP_STORAGE_URI>/massive/bronze/reference/splits.json` before normalization and validation into `refdata/silver/splits.parquet`.
 
 Git-versioned canonical seed files live under `seeds/<universe>/` (auto-discovered on `build`):
 
@@ -43,6 +46,10 @@ uv pip install -e ".[dev]"
 
 # Compile canonical seed CSVs -> Silver ZSTD Parquet + manifest (100% offline)
 market-metadata build
+
+# Cache Massive Splits Bronze JSON, resolve composite_figi, validate against day_aggs_v1, publish Silver Parquet
+MASSIVE_API_KEY=... market-metadata sync-splits
+market-metadata validate-splits SP500
 
 # Query constituents on any covered date (tickers, FIGIs, or TSV)
 market-metadata members SP500 --date 2026-12-22

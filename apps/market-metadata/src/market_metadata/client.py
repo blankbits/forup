@@ -14,10 +14,12 @@ from typing import Literal
 import duckdb
 
 from market_metadata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
+from market_metadata.splits import SPLITS_SILVER_REL_PATH
 from market_metadata.storage import create_storage_backend, default_storage_uri
 
 _TABLE_PATHS: dict[str, str] = {
     "universe_memberships": MEMBERSHIPS_REL_PATH,
+    "splits": SPLITS_SILVER_REL_PATH,
 }
 
 DEFAULT_EXPORT_COLUMNS: tuple[str, ...] = (
@@ -124,6 +126,12 @@ class MarketMetadata:
             f"CREATE OR REPLACE VIEW universe_memberships AS "
             f"SELECT * FROM read_parquet('{parquet_sql}')"
         )
+        if self._storage.exists(SPLITS_SILVER_REL_PATH):
+            splits_sql = self.table_uri("splits").replace("'", "''")
+            con.execute(
+                f"CREATE OR REPLACE VIEW splits AS "
+                f"SELECT * FROM read_parquet('{splits_sql}')"
+            )
         return con
 
     def connect(self, threads: int | None = None) -> duckdb.DuckDBPyConnection:
@@ -132,6 +140,43 @@ class MarketMetadata:
         if threads is not None:
             con.execute(f"SET threads = {int(threads)}")
         return self.register_views(con)
+
+    def splits_relation(
+        self,
+        *,
+        start: dt.date | str | None = None,
+        end: dt.date | str | None = None,
+        composite_figi: str | None = None,
+        con: duckdb.DuckDBPyConnection | None = None,
+    ) -> duckdb.DuckDBPyRelation:
+        """Return a DuckDB relation over `refdata/silver/splits.parquet`."""
+        if not self._storage.exists(SPLITS_SILVER_REL_PATH):
+            raise FileNotFoundError(
+                f"Splits table not found at {self.table_uri('splits')}. "
+                "Run `market-metadata sync-splits` first."
+            )
+        clauses: list[str] = []
+        params: dict[str, object] = {"parquet_path": self.table_uri("splits")}
+        if start is not None:
+            clauses.append("execution_date >= $start_date")
+            params["start_date"] = _coerce_date(start)
+        if end is not None:
+            clauses.append("execution_date <= $end_date")
+            params["end_date"] = _coerce_date(end)
+        if composite_figi is not None:
+            clauses.append("composite_figi = $composite_figi")
+            params["composite_figi"] = composite_figi.strip()
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = con if con is not None else self.connect()
+        return conn.sql(
+            f"""
+            SELECT *
+            FROM read_parquet($parquet_path)
+            {where_sql}
+            ORDER BY composite_figi NULLS LAST, execution_date, split_id
+            """,
+            params=params,
+        )
 
     def universe_members_relation(
         self,

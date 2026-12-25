@@ -1,0 +1,273 @@
+"""Unit tests for Massive splits Bronze caching, Silver normalization, and validation."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from market_metadata.build import build_refdata
+from market_metadata.client import MarketMetadata
+from market_metadata.splits import (
+    SPLITS_BRONZE_REL_PATH,
+    SPLITS_SILVER_REL_PATH,
+    normalize_and_resolve_splits,
+    sync_splits,
+    validate_splits,
+)
+
+SEEDS_ROOT = Path(__file__).resolve().parents[1] / "seeds"
+
+
+def _write_day_agg(
+    massive_root: Path,
+    trading_date: dt.date,
+    rows: list[tuple[str, float, float]],
+) -> None:
+    dest = (
+        massive_root
+        / "silver"
+        / "us_stocks_sip"
+        / "day_aggs_v1"
+        / f"year={trading_date:%Y}"
+        / f"month={trading_date:%m}"
+        / f"date={trading_date:%Y-%m-%d}"
+        / "data.parquet"
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE t (ticker VARCHAR, open DOUBLE, close DOUBLE)")
+        con.executemany("INSERT INTO t VALUES (?, ?, ?)", rows)
+        con.execute(f"COPY t TO '{dest}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+
+def test_normalize_resolves_pit_figi_warmup_and_rejects_conflicts() -> None:
+    memberships = [
+        ("SP500", "NVDA", dt.date(2015, 12, 29), None, "BBG000BBJQV0", None),
+        ("SP500", "UA", dt.date(2015, 12, 29), dt.date(2016, 12, 7), "BBG000BXM6V2", None),
+        ("SP500", "UA", dt.date(2016, 12, 7), dt.date(2022, 6, 21), "BBG009DTD8H2", None),
+        ("SP500", "NEWC", dt.date(2024, 6, 1), None, "BBG000NEW001", None),
+    ]
+    raw = [
+        {
+            "id": "nvda-2024",
+            "ticker": "NVDA",
+            "execution_date": "2024-06-10",
+            "split_from": 1,
+            "split_to": 10,
+            "adjustment_type": "forward_split",
+            "historical_adjustment_factor": 0.1,
+        },
+        # Reused ticker UA resolved strictly by execution_date!
+        {
+            "id": "ua-class-a",
+            "ticker": "UA",
+            "execution_date": "2016-04-08",
+            "split_from": 1,
+            "split_to": 2,
+            "adjustment_type": "forward_split",
+        },
+        # Warm-up split 30 days before NEWC enters SP500.
+        {
+            "id": "newc-pre",
+            "ticker": "NEWC",
+            "execution_date": "2024-05-02",
+            "split_from": 5,
+            "split_to": 1,
+            "adjustment_type": "reverse_split",
+        },
+        # Out-of-universe ticker left unresolved without failing.
+        {
+            "id": "other-1",
+            "ticker": "ZZZZ",
+            "execution_date": "2024-05-02",
+            "split_from": 1,
+            "split_to": 2,
+        },
+    ]
+
+    records, unresolved = normalize_and_resolve_splits(raw, memberships)
+    assert not unresolved
+    by_id = {r.split_id: r for r in records}
+
+    assert by_id["nvda-2024"].composite_figi == "BBG000BBJQV0"
+    assert by_id["nvda-2024"].price_factor == pytest.approx(0.1)
+    assert by_id["nvda-2024"].volume_factor == pytest.approx(10.0)
+    assert by_id["nvda-2024"].figi_resolution_source == "universe_memberships"
+
+    assert by_id["ua-class-a"].composite_figi == "BBG000BXM6V2"
+
+    assert by_id["newc-pre"].composite_figi == "BBG000NEW001"
+    assert by_id["newc-pre"].price_factor == pytest.approx(5.0)
+    assert by_id["newc-pre"].volume_factor == pytest.approx(0.2)
+    assert by_id["newc-pre"].figi_resolution_source == "universe_memberships_warmup"
+
+    assert by_id["other-1"].composite_figi is None
+    assert by_id["other-1"].validation_status == "out_of_scope"
+
+    # Distinct same-day corporate actions (e.g. dual REIT stock dividends) are both retained,
+    # while identical split_id records are deduplicated cleanly.
+    compounding = raw + [
+        raw[0],  # duplicate split_id -> deduplicated
+        {
+            "id": "nvda-2024-div",
+            "ticker": "NVDA",
+            "execution_date": "2024-06-10",
+            "split_from": 100,
+            "split_to": 102,
+            "adjustment_type": "stock_dividend",
+        },
+    ]
+    comp_records, _ = normalize_and_resolve_splits(compounding, memberships)
+    assert len(comp_records) == len(records) + 1
+
+
+def test_sync_splits_from_bronze_and_two_way_day_aggs_validation(tmp_path: Path) -> None:
+    refdata_dir = tmp_path / "refdata"
+    massive_dir = tmp_path / "massive"
+    build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
+
+    # Seed Bronze JSON with a verified split (NVDA 10:1) and a small stock dividend.
+    bronze_path = massive_dir / SPLITS_BRONZE_REL_PATH
+    bronze_path.parent.mkdir(parents=True, exist_ok=True)
+    bronze_payload = {
+        "fetched_at_utc": "2026-12-24T00:00:00+00:00",
+        "endpoint": "https://api.massive.com/stocks/v1/splits",
+        "params": {"limit": 5000, "sort": "execution_date.asc"},
+        "page_count": 1,
+        "record_count": 2,
+        "results": [
+            {
+                "id": "nvda-10-1",
+                "ticker": "NVDA",
+                "execution_date": "2024-06-10",
+                "split_from": 1,
+                "split_to": 10,
+                "adjustment_type": "forward_split",
+                "historical_adjustment_factor": 0.1,
+            },
+            {
+                "id": "aapl-tiny-div",
+                "ticker": "AAPL",
+                "execution_date": "2024-06-10",
+                "split_from": 100,
+                "split_to": 102,
+                "adjustment_type": "stock_dividend",
+                "historical_adjustment_factor": 0.980392,
+            },
+        ],
+    }
+    bronze_path.write_text(json.dumps(bronze_payload), encoding="utf-8")
+
+    # Write unadjusted day_aggs_v1 for 2024-06-07 (prev_td) and 2024-06-10 (execution_date):
+    # - NVDA drops ~10x (1200 -> 120.5) => verified
+    # - AAPL moves 200 -> 197 => verified_small_ratio
+    # - MSFT drops 50% (400 -> 195) with NO split => flagged as unexplained_jump!
+    _write_day_agg(
+        massive_dir,
+        dt.date(2024, 6, 7),
+        [("NVDA", 1190.0, 1200.0), ("AAPL", 199.0, 200.0), ("MSFT", 398.0, 400.0)],
+    )
+    _write_day_agg(
+        massive_dir,
+        dt.date(2024, 6, 10),
+        [("NVDA", 120.5, 121.0), ("AAPL", 197.0, 198.0), ("MSFT", 195.0, 196.0)],
+    )
+
+    res = sync_splits(
+        storage_uri=refdata_dir,
+        massive_uri=massive_dir,
+        universe_id="SP500",
+        use_cached_bronze=True,
+        validate_bars=True,
+    )
+    assert (refdata_dir / SPLITS_SILVER_REL_PATH).is_file()
+    assert res.total_records == 2
+    assert res.figi_resolved_count == 2
+    assert res.validation is not None
+    assert res.validation.verified_count == 1
+    assert res.validation.verified_small_ratio_count == 1
+    assert res.validation.mismatch_count == 0
+    assert len(res.validation.unexplained_jumps) == 1
+    assert res.validation.unexplained_jumps[0].ticker == "MSFT"
+
+    # MarketMetadata client registers `splits` view automatically and exposes splits_relation.
+    meta = MarketMetadata(refdata_dir)
+    manifest = meta.manifest()
+    assert manifest["tables"]["splits"] == SPLITS_SILVER_REL_PATH
+    assert manifest["splits"]["row_count"] == 2
+
+    con = meta.connect()
+    try:
+        rows = con.sql(
+            "SELECT ticker, price_factor, volume_factor, validation_status "
+            "FROM splits ORDER BY ticker"
+        ).fetchall()
+    finally:
+        con.close()
+    assert rows[0][0] == "AAPL"
+    assert rows[0][3] == "verified_small_ratio"
+    assert rows[1][0] == "NVDA"
+    assert rows[1][1] == pytest.approx(0.1)
+    assert rows[1][2] == pytest.approx(10.0)
+    assert rows[1][3] == "verified"
+
+    # Rebuilding universe_memberships preserves splits metadata in manifest.json.
+    build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
+    manifest_after = MarketMetadata(refdata_dir).manifest()
+    assert manifest_after["tables"]["splits"] == SPLITS_SILVER_REL_PATH
+    assert manifest_after["splits"]["row_count"] == 2
+
+    # Standalone validate_splits matches sync_splits validation.
+    val_report = validate_splits("SP500", storage_uri=refdata_dir, massive_uri=massive_dir)
+    assert val_report.verified_count == 1
+    assert val_report.mismatch_count == 0
+    assert len(val_report.unexplained_jumps) == 1
+
+
+def test_validate_splits_catches_off_by_one_date_mismatch(tmp_path: Path) -> None:
+    refdata_dir = tmp_path / "refdata"
+    massive_dir = tmp_path / "massive"
+    build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
+
+    bronze_path = massive_dir / SPLITS_BRONZE_REL_PATH
+    bronze_path.parent.mkdir(parents=True, exist_ok=True)
+    # Wrong date: recorded on 2024-06-11 when actual jump happened on 2024-06-10.
+    bronze_path.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "id": "nvda-off-by-1",
+                        "ticker": "NVDA",
+                        "execution_date": "2024-06-11",
+                        "split_from": 1,
+                        "split_to": 10,
+                        "adjustment_type": "forward_split",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    _write_day_agg(massive_dir, dt.date(2024, 6, 7), [("NVDA", 1190.0, 1200.0)])
+    _write_day_agg(massive_dir, dt.date(2024, 6, 10), [("NVDA", 120.0, 121.0)])
+    _write_day_agg(massive_dir, dt.date(2024, 6, 11), [("NVDA", 121.5, 122.0)])
+
+    res = sync_splits(
+        storage_uri=refdata_dir,
+        massive_uri=massive_dir,
+        use_cached_bronze=True,
+        validate_bars=True,
+    )
+    assert res.validation is not None
+    assert res.validation.mismatch_count == 1
+    assert res.validation.mismatches[0].kind == "off_by_one_date"
+    assert "2024-06-10" in res.validation.mismatches[0].detail

@@ -23,6 +23,7 @@ from pathlib import Path
 from market_metadata.build import build_refdata, default_seeds_root
 from market_metadata.client import DEFAULT_EXPORT_COLUMNS, CoverageError, MarketMetadata
 from market_metadata.figi import resolve_universe_figis
+from market_metadata.splits import SplitsValidationReport, sync_splits, validate_splits
 from market_metadata.validate import validate_universe
 from market_metadata.web import serve
 
@@ -140,6 +141,15 @@ def _cmd_status(args: argparse.Namespace) -> int:
             f"distinct_symbols={info['distinct_symbols']} "
             f"figi={resolved}/{total} ({pct:.1f}%)"
         )
+    splits_info = manifest.get("splits")
+    if isinstance(splits_info, dict):
+        print(
+            f"  SPLITS: [{splits_info.get('min_execution_date')} .. "
+            f"{splits_info.get('max_execution_date')}] "
+            f"rows={splits_info.get('row_count', 0)} "
+            f"figi_resolved={splits_info.get('figi_resolved_rows', 0)} "
+            f"in_scope={splits_info.get('in_scope_rows', 0)}"
+        )
     return 0
 
 
@@ -225,6 +235,78 @@ def _cmd_validate(args: argparse.Namespace) -> int:
                     f"{item.detail} ({item.name})"
                 )
     return 0 if report.ok else 1
+
+
+def _print_splits_validation(report: SplitsValidationReport, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(report.to_dict(), indent=2))
+        return
+    print(
+        f"Splits validation {'PASSED' if report.ok else 'ISSUES FOUND'} for {report.universe_id}: "
+        f"bars=[{report.bar_start_date} .. {report.bar_end_date}] ({report.bar_days_scanned} days)"
+    )
+    print(
+        f"  checked={report.splits_checked} verified={report.verified_count} "
+        f"small_ratio={report.verified_small_ratio_count} "
+        f"unverified_no_bars={report.unverified_no_bars_count} "
+        f"mismatches={report.mismatch_count} "
+        f"unexplained_jumps={len(report.unexplained_jumps)}"
+    )
+    if report.mismatches:
+        print("Mismatches:")
+        for item in report.mismatches:
+            print(f"  [{item.kind}] {item.ticker:6s} {item.date} {item.detail}")
+    if report.unexplained_jumps:
+        print("Unexplained overnight jumps:")
+        for item in report.unexplained_jumps[:30]:
+            print(f"  [{item.kind}] {item.ticker:6s} {item.date} {item.detail}")
+
+
+def _cmd_sync_splits(args: argparse.Namespace) -> int:
+    try:
+        res = sync_splits(
+            storage_uri=args.storage_uri,
+            massive_uri=args.massive_uri,
+            universe_id=args.universe,
+            use_cached_bronze=args.from_bronze,
+            validate_bars=not args.skip_validate,
+            resolve_remote_figi=args.resolve_remote_figi,
+            start_date=args.start,
+            end_date=args.end,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Bronze splits JSON:   {res.bronze_uri}")
+    print(f"Silver splits table:  {res.silver_uri}")
+    print(f"Updated manifest:     {res.manifest_uri}")
+    print(
+        f"  records={res.total_records} figi_resolved={res.figi_resolved_count} "
+        f"in_scope={res.in_scope_count} sha256={res.bronze_sha256[:12]}"
+    )
+    if res.validation is not None:
+        _print_splits_validation(res.validation, as_json=False)
+        if res.validation.mismatch_count > 0:
+            return 1
+    return 0
+
+
+def _cmd_validate_splits(args: argparse.Namespace) -> int:
+    try:
+        report = validate_splits(
+            args.universe,
+            storage_uri=args.storage_uri,
+            massive_uri=args.massive_uri,
+            start_date=args.start,
+            end_date=args.end,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    _print_splits_validation(report, as_json=(args.format == "json"))
+    return 0 if report.mismatch_count == 0 else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -325,6 +407,71 @@ def build_parser() -> argparse.ArgumentParser:
         "--format", choices=["text", "json"], default="text", help="Output format."
     )
     p_val.set_defaults(func=_cmd_validate)
+
+    p_sync_splits = sub.add_parser(
+        "sync-splits",
+        help=(
+            "Cache Massive splits Bronze JSON, resolve FIGIs, validate, "
+            "and publish Silver Parquet."
+        ),
+    )
+    p_sync_splits.add_argument(
+        "--universe", default="SP500", help="Target universe (default SP500)."
+    )
+    p_sync_splits.add_argument(
+        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
+    )
+    p_sync_splits.add_argument(
+        "--massive-uri",
+        default=None,
+        help="Local path or gs:// URI for Massive root (bronze/reference & silver/day_aggs_v1).",
+    )
+    p_sync_splits.add_argument(
+        "--from-bronze",
+        action="store_true",
+        help="Rebuild Silver Parquet from cached massive/bronze/reference/splits.json offline.",
+    )
+    p_sync_splits.add_argument(
+        "--skip-validate", action="store_true", help="Skip daily-bar jump validation."
+    )
+    p_sync_splits.add_argument(
+        "--resolve-remote-figi",
+        action="store_true",
+        help="Query Massive /v3/reference/tickers for unresolved in-scope splits.",
+    )
+    p_sync_splits.add_argument(
+        "--start", type=_parse_date, default=None, help="Bar check start date."
+    )
+    p_sync_splits.add_argument(
+        "--end", type=_parse_date, default=None, help="Bar check end date."
+    )
+    p_sync_splits.set_defaults(func=_cmd_sync_splits)
+
+    p_val_splits = sub.add_parser(
+        "validate-splits",
+        help="Validate published Silver splits.parquet against unadjusted day_aggs_v1 bars.",
+    )
+    p_val_splits.add_argument(
+        "universe", nargs="?", default="SP500", help="Target universe (default SP500)."
+    )
+    p_val_splits.add_argument(
+        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
+    )
+    p_val_splits.add_argument(
+        "--massive-uri",
+        default=None,
+        help="Local path or gs:// URI for Massive root.",
+    )
+    p_val_splits.add_argument(
+        "--start", type=_parse_date, default=None, help="Bar check start date."
+    )
+    p_val_splits.add_argument(
+        "--end", type=_parse_date, default=None, help="Bar check end date."
+    )
+    p_val_splits.add_argument(
+        "--format", choices=["text", "json"], default="text", help="Output format."
+    )
+    p_val_splits.set_defaults(func=_cmd_validate_splits)
 
     return parser
 

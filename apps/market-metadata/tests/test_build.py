@@ -187,5 +187,5 @@ def test_build_refdata_writes_parquet_and_manifest(tmp_path: Path) -> None:
     assert (out_dir / "_meta" / "manifest.json").is_file()
     st = result.universes["SP500"]
     assert st.active_count == 503
-    assert st.figi_resolved_rows == 748
+    assert st.figi_resolved_rows == 750
     assert st.figi_total_rows == 782

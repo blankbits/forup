@@ -30,6 +30,26 @@ def default_storage_uri() -> str:
     return "./data/refdata"
 
 
+def default_massive_storage_uri() -> str:
+    """Resolve the default Massive storage URI from environment variables.
+
+    Precedence:
+    1. `FORUP_MASSIVE_URI`
+    2. `FORUP_STORAGE_URI` (if it already ends with `/massive`) or `<FORUP_STORAGE_URI>/massive`
+    3. `./data/massive`
+    """
+    massive_uri = os.environ.get("FORUP_MASSIVE_URI", "").strip()
+    if massive_uri:
+        return massive_uri.rstrip("/")
+    storage_uri = os.environ.get("FORUP_STORAGE_URI", "").strip()
+    if storage_uri:
+        clean = storage_uri.rstrip("/")
+        if clean.endswith("/massive"):
+            return clean
+        return f"{clean}/massive"
+    return "./data/massive"
+
+
 class StorageBackend(Protocol):
     """Minimal storage interface shared by local disk and GCS."""
 
@@ -40,11 +60,15 @@ class StorageBackend(Protocol):
 
     def exists(self, relative_path: str) -> bool: ...
 
+    def download_file(self, relative_path: str, local_path: Path) -> Path: ...
+
     def upload_file(self, local_path: Path, relative_path: str) -> str: ...
 
     def read_text(self, relative_path: str) -> str | None: ...
 
     def write_text(self, relative_path: str, content: str) -> str: ...
+
+    def list_files(self, relative_prefix: str) -> list[str]: ...
 
 
 class LocalStorage:
@@ -66,6 +90,14 @@ class LocalStorage:
 
     def exists(self, relative_path: str) -> bool:
         return self._resolve(relative_path).is_file()
+
+    def download_file(self, relative_path: str, local_path: Path) -> Path:
+        src = self._resolve(relative_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Object not found: {src}")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, local_path)
+        return local_path
 
     def upload_file(self, local_path: Path, relative_path: str) -> str:
         dest = self._resolve(relative_path)
@@ -96,6 +128,18 @@ class LocalStorage:
             if tmp.exists():
                 tmp.unlink()
         return str(dest)
+
+    def list_files(self, relative_prefix: str) -> list[str]:
+        base = self._resolve(relative_prefix)
+        if not base.exists():
+            return []
+        if base.is_file():
+            return [str(base.relative_to(self._root)).replace(os.sep, "/")]
+        out: list[str] = []
+        for path in sorted(base.rglob("*")):
+            if path.is_file():
+                out.append(str(path.relative_to(self._root)).replace(os.sep, "/"))
+        return out
 
 
 class GCSStorage:
@@ -133,11 +177,26 @@ class GCSStorage:
         clean = relative_path.lstrip("/")
         return f"{self._prefix}/{clean}" if self._prefix else clean
 
+    def _relative_from_blob(self, blob_name: str) -> str:
+        if self._prefix:
+            prefix = f"{self._prefix}/"
+            if blob_name.startswith(prefix):
+                return blob_name[len(prefix) :]
+        return blob_name
+
     def uri_for(self, relative_path: str) -> str:
         return f"gs://{self._bucket_name}/{self._blob_name(relative_path)}"
 
     def exists(self, relative_path: str) -> bool:
         return bool(self._bucket.blob(self._blob_name(relative_path)).exists())
+
+    def download_file(self, relative_path: str, local_path: Path) -> Path:
+        blob = self._bucket.blob(self._blob_name(relative_path))
+        if not blob.exists():
+            raise FileNotFoundError(f"Object not found: {self.uri_for(relative_path)}")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        blob.download_to_filename(str(local_path))
+        return local_path
 
     def upload_file(self, local_path: Path, relative_path: str) -> str:
         blob = self._bucket.blob(self._blob_name(relative_path))
@@ -155,6 +214,16 @@ class GCSStorage:
         content_type = "application/json" if relative_path.endswith(".json") else "text/plain"
         blob.upload_from_string(content, content_type=content_type)
         return self.uri_for(relative_path)
+
+    def list_files(self, relative_prefix: str) -> list[str]:
+        prefix = self._blob_name(relative_prefix)
+        out: list[str] = []
+        for blob in self._client.list_blobs(self._bucket_name, prefix=prefix):
+            if blob.name.endswith("/"):
+                continue
+            out.append(self._relative_from_blob(blob.name))
+        out.sort()
+        return out
 
 
 def create_storage_backend(root_uri: str | Path) -> StorageBackend:
