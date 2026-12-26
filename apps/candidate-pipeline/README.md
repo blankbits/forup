@@ -16,6 +16,7 @@ Reads vendor-raw Massive Silver tick tables (`massive/silver/us_stocks_sip/`) an
     ├── bars_1s/trades_1s/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── bars_1s/rth_daily_summary/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── bars_1s/tod_10s_daily/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+    ├── benchmarks/ew_sp500_1s/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── baselines/session_levels/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── baselines/tod_volume_profiles/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── candidates/level_touches/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
@@ -32,6 +33,7 @@ Reads vendor-raw Massive Silver tick tables (`massive/silver/us_stocks_sip/`) an
   - Settled values (`correction IS NULL OR correction = 0`) feed lightweight daily rollups (`rth_daily_summary` ~19 KB/day and `tod_10s_daily` ~2.3 MB/day) emitted alongside `trades_1s`.
   - `has_later_corrected_trade` is propagated onto triggered candidates for sensitivity auditing.
 - **Lossless on-demand uniform 10s TOD scoring:** `detect-candidates` computes exact `DOUBLE` (`float64`) `5td`/`20td`/`60td` TOD baselines (`v10s` with opening-auction-clipped local pooling, `v60s`, `v300s`, `vcum`, Gaussian mean/std and robust median/`1.4826*MAD`) on demand directly from `tod_10s_daily` via DuckDB sparse `ASOF LEFT JOIN` ONLY for touched `(composite_figi, bin_end_s)` points—eliminating ~212 GiB of materialized daily `tod_volume_profiles` while keeping `build-baselines --only tod_volume_profiles` available ad hoc.
+- **Causal 1s `EW-SP500` benchmark (`derived/benchmarks/ew_sp500_1s/`):** Dense RTH 1-second equal-weight return series built strictly from point-in-time active `SP500` members in `trades_1s` (excluding warmup-only tickers), with zero backward backfill (each stock enters `active_constituents` at its first RTH price-eligible print with `0.0` return) and carry-forward on quiet seconds. Supports constant-mean detrending and time-matched residual evaluation downstream without requiring `SPY`.
 - **Contiguous date-block sharding & worker rollup cache:** Cloud Run Job shards receive balanced contiguous date ranges and reuse a bounded `/tmp` rollup cache across consecutive dates (~98% fewer GCS reads on 60td lookbacks).
 - **Structural touches decoupled from volume cutoffs:** Collapses simultaneous multi-window touches at the same `(composite_figi, bucket_end_ts, level_side)` into one canonical row (`levels_touched`, `max_window_td`, `approach_side` in `{from_below, from_above, gapped_beyond}`), attaching dense clock-second `RANGE` rolling volumes, TOD-matched z-scores, and same-session local burst z-scores.
 
@@ -44,12 +46,13 @@ uv pip install -e ".[gcs,dev]"
 
 # Stage-by-stage execution (idempotent & Cloud Run Job shardable)
 candidate-pipeline build-bars --start 2025-01-02 --end 2025-01-31 --include-warmup
+candidate-pipeline build-benchmark --start 2025-01-02 --end 2025-01-31
 candidate-pipeline build-baselines --start 2025-01-02 --end 2025-01-31
 candidate-pipeline detect-candidates --start 2025-01-02 --end 2025-01-31
 candidate-pipeline enrich-features --start 2025-01-02 --end 2025-01-31
 
 # Or end-to-end orchestrated run
-candidate-pipeline run --start 2025-01-02 --end 2025-01-31 --stages bars,baselines,candidates
+candidate-pipeline run --start 2025-01-02 --end 2025-01-31 --stages bars,benchmark,baselines,candidates
 
 # Inspect receipts & validate invariants
 candidate-pipeline status

@@ -111,6 +111,11 @@ class PipelineConfig:
                 "universe": asdict(self.universe),
                 "candidates_version": self.candidates.version,
             }
+        elif stage == "ew_sp500_1s":
+            payload = {
+                "universe_id": self.universe.universe_id,
+                "schema_version": 1,
+            }
         else:
             payload = asdict(self)
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

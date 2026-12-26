@@ -25,6 +25,11 @@ from candidate_pipeline.baselines import (
     build_tod_volume_profiles_for_date,
     discover_prior_baseline_inputs,
 )
+from candidate_pipeline.benchmarks import (
+    EW_BENCHMARK_SCHEMA_VERSION,
+    EW_BENCHMARK_STAGE,
+    build_ew_benchmark_1s_for_date,
+)
 from candidate_pipeline.calendar import is_trading_day, prior_trading_days, trading_days_in_range
 from candidate_pipeline.candidates import (
     LEVEL_TOUCHES_SCHEMA_VERSION,
@@ -43,6 +48,7 @@ from candidate_pipeline.manifest import StageManifest, hash_input_fingerprints
 from candidate_pipeline.storage import (
     StorageBackend,
     create_storage_backend,
+    ew_benchmark_rel_path,
     level_touches_rel_path,
     massive_dataset_rel_path,
     nbbo_features_rel_path,
@@ -59,6 +65,7 @@ LOGGER = logging.getLogger(__name__)
 # Canonical topological stage order.
 ALL_STAGE_IDS: tuple[str, ...] = (
     TRADES_1S_STAGE,
+    EW_BENCHMARK_STAGE,
     SESSION_LEVELS_STAGE,
     TOD_PROFILES_STAGE,
     LEVEL_TOUCHES_STAGE,
@@ -68,6 +75,9 @@ ALL_STAGE_IDS: tuple[str, ...] = (
 STAGE_ALIASES: dict[str, tuple[str, ...]] = {
     "bars": (TRADES_1S_STAGE,),
     "trades_1s": (TRADES_1S_STAGE,),
+    "benchmark": (EW_BENCHMARK_STAGE,),
+    "benchmarks": (EW_BENCHMARK_STAGE,),
+    "ew_sp500_1s": (EW_BENCHMARK_STAGE,),
     "baselines": (SESSION_LEVELS_STAGE,),
     "all_baselines": (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE),
     "session_levels": (SESSION_LEVELS_STAGE,),
@@ -181,6 +191,7 @@ class CandidatePipeline:
     def _stage_schema_version(self, stage: str) -> int:
         return {
             TRADES_1S_STAGE: TRADES_1S_SCHEMA_VERSION,
+            EW_BENCHMARK_STAGE: EW_BENCHMARK_SCHEMA_VERSION,
             SESSION_LEVELS_STAGE: SESSION_LEVELS_SCHEMA_VERSION,
             TOD_PROFILES_STAGE: TOD_PROFILES_SCHEMA_VERSION,
             LEVEL_TOUCHES_STAGE: LEVEL_TOUCHES_SCHEMA_VERSION,
@@ -191,6 +202,8 @@ class CandidatePipeline:
         ver = self.config.candidates.version
         if stage == TRADES_1S_STAGE:
             return trades_1s_rel_path(day)
+        if stage == EW_BENCHMARK_STAGE:
+            return ew_benchmark_rel_path(day, universe_id=self.config.universe.universe_id)
         if stage == SESSION_LEVELS_STAGE:
             return session_levels_rel_path(day)
         if stage == TOD_PROFILES_STAGE:
@@ -203,8 +216,10 @@ class CandidatePipeline:
 
     def _stage_output_prefix(self, stage: str) -> str:
         ver = self.config.candidates.version
+        uid = self.config.universe.universe_id.strip().lower()
         return {
             TRADES_1S_STAGE: "bars_1s/trades_1s/",
+            EW_BENCHMARK_STAGE: f"benchmarks/ew_{uid}_1s/",
             SESSION_LEVELS_STAGE: "baselines/session_levels/",
             TOD_PROFILES_STAGE: "baselines/tod_volume_profiles/",
             LEVEL_TOUCHES_STAGE: f"candidates/level_touches/v={ver}/",
@@ -228,6 +243,19 @@ class CandidatePipeline:
             return hash_input_fingerprints(
                 {
                     "trades_v1_size": str(raw_size or 0),
+                    "memberships_sha256": ref.memberships_sha256[:16],
+                }
+            )
+        if stage == EW_BENCHMARK_STAGE:
+            ref = self.refdata(require_splits=False)
+            bars_rel = trades_1s_rel_path(day)
+            if bars_file_sizes is not None:
+                bars_size = bars_file_sizes.get(bars_rel, 0)
+            else:
+                bars_size = self.derived_storage.file_size(bars_rel) or 0
+            return hash_input_fingerprints(
+                {
+                    "trades_1s_size": str(bars_size),
                     "memberships_sha256": ref.memberships_sha256[:16],
                 }
             )
@@ -341,7 +369,12 @@ class CandidatePipeline:
             self._stage_output_prefix(stage)
         )
         bars_file_sizes: dict[str, int] | None = None
-        if stage in (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE, LEVEL_TOUCHES_STAGE):
+        if stage in (
+            EW_BENCHMARK_STAGE,
+            SESSION_LEVELS_STAGE,
+            TOD_PROFILES_STAGE,
+            LEVEL_TOUCHES_STAGE,
+        ):
             bars_file_sizes = self.derived_storage.list_files_with_sizes("bars_1s/")
 
         schema_ver = self._stage_schema_version(stage)
@@ -409,6 +442,15 @@ class CandidatePipeline:
                             massive_storage=self.massive_storage,
                             derived_storage=self.derived_storage,
                             refdata=self.refdata(require_splits=False),
+                            scratch_root=scratch_root,
+                        )
+                    elif stage == EW_BENCHMARK_STAGE:
+                        res = build_ew_benchmark_1s_for_date(
+                            day,
+                            config=self.config,
+                            derived_storage=self.derived_storage,
+                            refdata=self.refdata(require_splits=False),
+                            known_bars_sizes=bars_file_sizes,
                             scratch_root=scratch_root,
                         )
                     elif stage == SESSION_LEVELS_STAGE:

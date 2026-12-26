@@ -25,6 +25,7 @@ from pathlib import Path
 
 from candidate_pipeline.bars import TRADES_1S_STAGE
 from candidate_pipeline.baselines import SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE
+from candidate_pipeline.benchmarks import EW_BENCHMARK_STAGE
 from candidate_pipeline.candidates import LEVEL_TOUCHES_STAGE
 from candidate_pipeline.config import PipelineConfig, load_config
 from candidate_pipeline.features import NBBO_FEATURES_STAGE
@@ -271,6 +272,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also build trades_1s for the trailing warmup_td (60td) prior to start date.",
     )
 
+    p_bench = sub.add_parser(
+        "build-benchmark",
+        help="Build causal 1s equal-weight benchmark (derived/benchmarks/ew_sp500_1s/).",
+    )
+    _add_global_flags(p_bench, is_subparser=True)
+    _add_date_and_exec_flags(p_bench)
+
     p_base = sub.add_parser(
         "build-baselines",
         help="Stage 1B: Build derived/baselines/session_levels/ (+ optional tod_volume_profiles).",
@@ -311,7 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--stages",
         nargs="+",
         default=["bars", "baselines", "candidates"],
-        help="Stages to run (bars, baselines, candidates, features).",
+        help="Stages to run (bars, benchmark, baselines, candidates, features).",
     )
     p_run.add_argument(
         "--include-warmup",
@@ -350,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "build-bars":
             return _run_stages_cmd([TRADES_1S_STAGE], args, config)
+        if args.command == "build-benchmark":
+            return _run_stages_cmd([EW_BENCHMARK_STAGE], args, config)
         if args.command == "build-baselines":
             if args.only == "session_levels":
                 stages = [SESSION_LEVELS_STAGE]

@@ -9,9 +9,11 @@ from pathlib import Path
 
 import duckdb
 
+from candidate_pipeline.calendar import session_info
 from candidate_pipeline.config import PipelineConfig
 from candidate_pipeline.storage import (
     StorageBackend,
+    ew_benchmark_rel_path,
     level_touches_rel_path,
     nbbo_features_rel_path,
     session_levels_rel_path,
@@ -211,6 +213,75 @@ def validate_derived_dates(
                                 "strict_nbbo_causality",
                                 f"Found {bad_nbbo} rows with future quote timestamps "
                                 "or crossed quotes.",
+                            )
+                        )
+
+                # 4. ew_sp500_1s benchmark checks (optional causal benchmark)
+                bench_rel = ew_benchmark_rel_path(day, universe_id=config.universe.universe_id)
+                if derived_storage.exists(bench_rel):
+                    bench_local = stage_local_input(derived_storage, bench_rel, tmp)
+                    bench_sql = _quote_sql_str(str(bench_local))
+                    expected_rows = session_info(day).session_duration_s
+                    row_cnt, bad_ts, bad_active, bad_idx = con.execute(
+                        f"""
+                        WITH ordered AS (
+                            SELECT
+                                bucket_end_ts,
+                                LAG(bucket_end_ts) OVER (ORDER BY sec_since_open) AS prev_ts,
+                                active_constituents,
+                                LAG(active_constituents) OVER (ORDER BY sec_since_open)
+                                    AS prev_active,
+                                ew_index
+                            FROM read_parquet({bench_sql})
+                        )
+                        SELECT
+                            COUNT(*),
+                            COUNT(*) FILTER (
+                                WHERE prev_ts IS NOT NULL AND bucket_end_ts <= prev_ts
+                            ),
+                            COUNT(*) FILTER (
+                                WHERE prev_active IS NOT NULL AND active_constituents < prev_active
+                            ),
+                            COUNT(*) FILTER (
+                                WHERE ew_index IS NULL OR NOT isfinite(ew_index) OR ew_index <= 0
+                            )
+                        FROM ordered
+                        """
+                    ).fetchone()
+                    if row_cnt != expected_rows:
+                        issues.append(
+                            ValidationIssue(
+                                "ew_sp500_1s",
+                                day_iso,
+                                "dense_grid_rows",
+                                f"Expected {expected_rows} rows, found {row_cnt}.",
+                            )
+                        )
+                    if bad_ts > 0:
+                        issues.append(
+                            ValidationIssue(
+                                "ew_sp500_1s",
+                                day_iso,
+                                "monotonic_ts",
+                                f"Found {bad_ts} non-increasing bucket_end_ts rows.",
+                            )
+                        )
+                    if bad_active > 0:
+                        issues.append(
+                            ValidationIssue(
+                                "ew_sp500_1s",
+                                day_iso,
+                                "monotonic_active_constituents",
+                                f"Found {bad_active} decreasing active_constituents rows.",
+                            )
+                        )
+                    if bad_idx > 0:
+                        issues.append(
+                            ValidationIssue(
+                                "ew_sp500_1s",
+                                day_iso,
+                                "finite_positive_index",
+                                f"Found {bad_idx} non-finite or non-positive ew_index rows.",
                             )
                         )
         finally:

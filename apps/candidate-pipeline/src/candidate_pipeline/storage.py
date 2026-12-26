@@ -80,6 +80,15 @@ def nbbo_features_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
     )
 
 
+def ew_benchmark_rel_path(trading_date: dt.date, *, universe_id: str = "SP500") -> str:
+    uid = universe_id.strip().lower()
+    return (
+        f"benchmarks/ew_{uid}_1s/"
+        f"year={trading_date:%Y}/month={trading_date:%m}/"
+        f"date={trading_date:%Y-%m-%d}/data.parquet"
+    )
+
+
 def _is_temp_object(name: str) -> bool:
     basename = name.rsplit("/", 1)[-1]
     return basename.startswith(".") or basename.endswith((".tmp", ".part"))
