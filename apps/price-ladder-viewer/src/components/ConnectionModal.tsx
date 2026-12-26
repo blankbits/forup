@@ -61,44 +61,18 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             </select>
           </div>
 
-          {isMassive && (
-            <>
-              <div className="field-group">
-                <label className="field-label" htmlFor="futures-exchange-select">
-                  Futures Exchange
-                </label>
-                <select
-                  id="futures-exchange-select"
-                  className="field-select"
-                  value={draft.futuresExchange}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      futuresExchange: e.target.value as FeedConnectionConfig['futuresExchange'],
-                    })
-                  }
-                >
-                  <option value="">Default (Consolidated)</option>
-                  <option value="cme">CME</option>
-                  <option value="cbot">CBOT</option>
-                  <option value="comex">COMEX</option>
-                  <option value="nymex">NYMEX</option>
-                </select>
+          {isMassive &&
+            (serverHasKey ? (
+              <div className="info-callout">
+                Uses the server-configured Massive key via the local relay. Streams Level 1 NBBO
+                quotes and trades.
               </div>
-
-              {serverHasKey ? (
-                <div className="info-callout">
-                  Uses the server-configured Massive key via the local relay. Streams Level 1 NBBO
-                  quotes and trades.
-                </div>
-              ) : (
-                <div className="info-callout info-callout-warn">
-                  No Massive API key is configured on the server. Set{' '}
-                  <code>MASSIVE_API_KEY</code> on the server to enable Massive streams.
-                </div>
-              )}
-            </>
-          )}
+            ) : (
+              <div className="info-callout info-callout-warn">
+                No Massive API key is configured on the server. Set{' '}
+                <code>MASSIVE_API_KEY</code> on the server to enable Massive streams.
+              </div>
+            ))}
 
           {draft.mode === 'custom-ws' && (
             <div className="field-group">
