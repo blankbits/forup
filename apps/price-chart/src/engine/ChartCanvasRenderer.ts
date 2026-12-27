@@ -10,9 +10,8 @@ import {
 
 const COLORS = {
   bg: '#090d12',
-  volBg: '#0b111a',
   grid: '#151c27',
-  divider: '#263449',
+  divider: '#1e2838',
   axisText: '#7f93af',
   volAxisText: '#91a4be',
   axisTextStrong: '#d6e1f0',
@@ -23,18 +22,16 @@ const COLORS = {
   lineFillBottom: 'rgba(56, 189, 248, 0.0)',
   lineGlow: 'rgba(56, 189, 248, 0.35)',
 
-  // Candles & volume
+  // Candles & volume (solid opaque midpoint between 0.38 and 0.72 over #090d12)
   upFill: '#10b981',
   upWick: '#34d399',
-  upVolume: 'rgba(16, 185, 129, 0.72)',
-  upVolumeHover: '#34d399',
-  upVolumeEdge: 'rgba(52, 211, 153, 0.92)',
+  upVolume: '#0d6c4f',
+  upVolumeHover: '#108a64',
 
   downFill: '#ef4444',
   downWick: '#f87171',
-  downVolume: 'rgba(239, 68, 68, 0.72)',
-  downVolumeHover: '#f87171',
-  downVolumeEdge: 'rgba(248, 113, 113, 0.92)',
+  downVolume: '#882b2e',
+  downVolumeHover: '#b23539',
 
   // Exact marker palette from apps/price-ladder-viewer/src/engine/LadderCanvasRenderer.ts
   markerHigh: '#38bdf8',
@@ -49,7 +46,6 @@ const COLORS = {
   pillText: '#e5edf8',
 };
 
-const RIGHT_AXIS_W = 72;
 const BOTTOM_AXIS_H = 24;
 const TOP_PAD = 12;
 const PANE_GAP = 8;
@@ -70,6 +66,7 @@ export interface ChartGeometry {
   plotLeft: number;
   plotRight: number;
   plotWidth: number;
+  rightAxisW: number;
   priceTop: number;
   priceBottom: number;
   priceHeight: number;
@@ -85,8 +82,10 @@ export function computeChartGeometry(
   cssHeight: number,
   viewRange: ViewRange
 ): ChartGeometry {
-  const plotLeft = 8;
-  const plotRight = Math.max(plotLeft + 40, cssWidth - RIGHT_AXIS_W);
+  const isCompact = cssWidth < 520;
+  const rightAxisW = isCompact ? 60 : 72;
+  const plotLeft = isCompact ? 4 : 8;
+  const plotRight = Math.max(plotLeft + 40, cssWidth - rightAxisW);
   const plotWidth = plotRight - plotLeft;
 
   const usableH = Math.max(138, cssHeight - BOTTOM_AXIS_H - TOP_PAD - PANE_GAP);
@@ -105,6 +104,7 @@ export function computeChartGeometry(
     plotLeft,
     plotRight,
     plotWidth,
+    rightAxisW,
     priceTop,
     priceBottom,
     priceHeight,
@@ -193,16 +193,13 @@ export class ChartCanvasRenderer {
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Clear background + subtle volume pane tint for clear visual separation
+    // Clear background
     ctx.fillStyle = COLORS.bg;
     ctx.fillRect(0, 0, width, height);
 
     const { bars, viewRange, chartType, showHighLow, timespan, timeZone, hoverBarIndex, hoverY } =
       state;
     const g = computeChartGeometry(width, height, viewRange);
-
-    ctx.fillStyle = COLORS.volBg;
-    ctx.fillRect(0, g.priceBottom + PANE_GAP / 2, width, g.volBottom - (g.priceBottom + PANE_GAP / 2));
 
     // Pane divider & axis borders
     ctx.strokeStyle = COLORS.divider;
@@ -443,13 +440,14 @@ export class ChartCanvasRenderer {
 
     ctx.restore(); // End price clip
 
-    // Volume bars aligned 1:1 with price bars above
+    // Volume bars aligned 1:1 with price bars above (solid flat color, no accents/shadows)
     ctx.save();
     ctx.beginPath();
     ctx.rect(g.plotLeft, g.volTop, g.plotWidth, g.volHeight);
     ctx.clip();
+    ctx.shadowBlur = 0;
 
-    const volBarW = Math.max(1.5, Math.min(26, g.stepX * 0.76));
+    const volBarW = Math.max(1.5, Math.min(26, g.stepX * 0.72));
     const volHalfW = volBarW / 2;
 
     for (let i = viewRange.startIndex; i <= viewRange.endIndex; i++) {
@@ -473,11 +471,6 @@ export class ChartCanvasRenderer {
           ? COLORS.downVolumeHover
           : COLORS.downVolume;
       ctx.fillRect(drawX, topY, drawW, barH);
-
-      if (drawW >= 2) {
-        ctx.fillStyle = isUp ? COLORS.upVolumeEdge : COLORS.downVolumeEdge;
-        ctx.fillRect(drawX, topY, drawW, 1);
-      }
     }
     ctx.restore(); // End volume clip
 
@@ -486,7 +479,7 @@ export class ChartCanvasRenderer {
       const drawMarkerPill = (y: number, text: string, color: string, bg: string) => {
         const clampedY = Math.max(g.priceTop + 9, Math.min(g.priceBottom - 9, y));
         ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
-        const pillW = RIGHT_AXIS_W - 6;
+        const pillW = g.rightAxisW - 6;
         const pillH = 16;
         const pillX = g.plotRight + 3;
         const pillY = Math.round(clampedY - pillH / 2);
@@ -521,7 +514,7 @@ export class ChartCanvasRenderer {
     const closeTooCloseToMarker =
       showHighLow && (Math.abs(pillClampedY - highY) < 16 || Math.abs(pillClampedY - lowY) < 16);
     if (!closeTooCloseToMarker) {
-      const pillW = RIGHT_AXIS_W - 6;
+      const pillW = g.rightAxisW - 6;
       const pillH = 16;
       const pillX = g.plotRight + 3;
       const pillY = Math.round(pillClampedY - pillH / 2);
@@ -580,7 +573,7 @@ export class ChartCanvasRenderer {
       // Crosshair right-axis price pill
       if (hoverY !== null && hoverY >= g.priceTop && hoverY <= g.priceBottom) {
         const hoveredPrice = priceMin + (1 - (hoverY - g.priceTop) / g.priceHeight) * priceSpan;
-        const pillW = RIGHT_AXIS_W - 6;
+        const pillW = g.rightAxisW - 6;
         const pillH = 17;
         const pillX = g.plotRight + 3;
         const pillY = Math.round(

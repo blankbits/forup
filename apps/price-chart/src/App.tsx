@@ -564,7 +564,7 @@ export const App: React.FC = () => {
   return (
     <div className="app-shell">
       <header className="top-bar">
-        <div className="toolbar-left">
+        <div className="tb-brand">
           <div className="brand-mark">
             <span>PRICE CHART</span>
           </div>
@@ -587,7 +587,9 @@ export const App: React.FC = () => {
               Historical
             </button>
           </div>
+        </div>
 
+        <div className="tb-query">
           <form className="symbol-form" onSubmit={handleSymbolSubmit}>
             <input
               type="text"
@@ -611,7 +613,7 @@ export const App: React.FC = () => {
           </form>
 
           <select
-            className="toolbar-select"
+            className="toolbar-select toolbar-select-period"
             aria-label="Time period preset"
             title="Time period (trading days)"
             value={preset}
@@ -703,7 +705,7 @@ export const App: React.FC = () => {
           )}
         </div>
 
-        <div className="toolbar-right">
+        <div className="tb-controls">
           <div className="segmented" role="group" aria-label="Chart type">
             <button
               type="button"
@@ -773,17 +775,17 @@ export const App: React.FC = () => {
           )}
 
           <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
-
-          <button
-            type="button"
-            className="btn btn-help"
-            onClick={() => setShowHelpModal(true)}
-            title="Price chart controls & shortcuts"
-            aria-label="Help: controls and shortcuts"
-          >
-            ?
-          </button>
         </div>
+
+        <button
+          type="button"
+          className="btn btn-help"
+          onClick={() => setShowHelpModal(true)}
+          title="Price chart controls & shortcuts"
+          aria-label="Help: controls and shortcuts"
+        >
+          ?
+        </button>
       </header>
 
       <section className="info-ribbon" aria-label="Chart summary and hover readout">
@@ -815,9 +817,15 @@ export const App: React.FC = () => {
                 }`}
                 aria-hidden="true"
               />
-              {mode === 'live' ? 'LIVE · MASSIVE' : 'HIST · GCS'} · {responseMeta.barSize}
-              {responseMeta.fallbackToDaily ? ' (daily fallback)' : ''}
-              {responseMeta.extendedFallback ? ' (pre-mkt)' : ''}
+              <span>
+                {mode === 'live' ? 'LIVE' : 'HIST'}
+                <span className="meta-provider">
+                  {mode === 'live' ? ' · MASSIVE' : ' · GCS'}
+                </span>
+                {` · ${responseMeta.barSize}`}
+                {responseMeta.fallbackToDaily ? ' (daily)' : ''}
+                {responseMeta.extendedFallback ? ' (pre-mkt)' : ''}
+              </span>
             </span>
           )}
           {responseMeta && (
