@@ -1,0 +1,835 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PriceChartCanvas } from './components/PriceChartCanvas';
+import { TopBarClock } from './components/TopBarClock';
+import {
+  computeVisibleExtents,
+  DEFAULT_TIME_ZONE,
+  formatBarCrosshairLabel,
+  formatCompactVolume,
+  formatPrice,
+  formatSignedChange,
+  getNyDateString,
+  isValidTimeZone,
+} from './engine/chartMath';
+import {
+  ACTIVITY_THROTTLE_MS,
+  type FeedPauseReason,
+  HIDDEN_PAUSE_MS,
+  IDLE_CHECK_INTERVAL_MS,
+  isIdleExpired,
+  pauseMessageForReason,
+} from './engine/idlePolicy';
+import { applyLiveEventToBars, type MassiveLiveEvent } from './engine/liveBarUpdater';
+import {
+  DEFAULT_PRESET,
+  DEFAULT_SYMBOL,
+  PERIOD_PRESETS,
+  POPULAR_SYMBOLS,
+  type AppMode,
+  type BarsResponse,
+  type ChartType,
+  type HistoricalAvailability,
+  type LiveSocketState,
+  type OhlcvBar,
+  type PeriodPresetId,
+  type ViewRange,
+} from './types/chart';
+
+const STORAGE_KEY = 'forup-price-chart-prefs-v1';
+
+interface SavedPrefs {
+  mode: AppMode;
+  symbol: string;
+  preset: PeriodPresetId;
+  chartType: ChartType;
+  showHighLow: boolean;
+  adjusted: boolean;
+  extendedHours: boolean;
+  timeZone: string;
+}
+
+const DEFAULT_PREFS: SavedPrefs = {
+  mode: 'live',
+  symbol: DEFAULT_SYMBOL,
+  preset: DEFAULT_PRESET,
+  chartType: 'line',
+  showHighLow: true,
+  adjusted: true,
+  extendedHours: false,
+  timeZone: DEFAULT_TIME_ZONE,
+};
+
+function loadPrefs(): SavedPrefs {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_PREFS;
+    const p = JSON.parse(raw) as Partial<SavedPrefs>;
+    return {
+      mode: p.mode === 'historical' || p.mode === 'live' ? p.mode : DEFAULT_PREFS.mode,
+      symbol:
+        typeof p.symbol === 'string' && p.symbol.trim()
+          ? p.symbol.trim().toUpperCase().slice(0, 20)
+          : DEFAULT_PREFS.symbol,
+      preset: PERIOD_PRESETS.some((o) => o.id === p.preset)
+        ? (p.preset as PeriodPresetId)
+        : DEFAULT_PREFS.preset,
+      chartType:
+        p.chartType === 'candlestick' || p.chartType === 'line'
+          ? p.chartType
+          : DEFAULT_PREFS.chartType,
+      showHighLow: typeof p.showHighLow === 'boolean' ? p.showHighLow : DEFAULT_PREFS.showHighLow,
+      adjusted: typeof p.adjusted === 'boolean' ? p.adjusted : DEFAULT_PREFS.adjusted,
+      extendedHours:
+        typeof p.extendedHours === 'boolean' ? p.extendedHours : DEFAULT_PREFS.extendedHours,
+      timeZone:
+        typeof p.timeZone === 'string' && isValidTimeZone(p.timeZone)
+          ? p.timeZone
+          : DEFAULT_PREFS.timeZone,
+    };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
+
+function shiftDateDays(dateStr: string, delta: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+}
+
+export const App: React.FC = () => {
+  const initialPrefs = useMemo(() => loadPrefs(), []);
+  const todayEt = useMemo(() => getNyDateString(Date.now()), []);
+
+  const [mode, setMode] = useState<AppMode>(initialPrefs.mode);
+  const [symbol, setSymbol] = useState<string>(initialPrefs.symbol);
+  const [symbolInput, setSymbolInput] = useState<string>(initialPrefs.symbol);
+  const [preset, setPreset] = useState<PeriodPresetId>(initialPrefs.preset);
+  const [chartType, setChartType] = useState<ChartType>(initialPrefs.chartType);
+  const [showHighLow, setShowHighLow] = useState<boolean>(initialPrefs.showHighLow);
+  const [adjusted, setAdjusted] = useState<boolean>(initialPrefs.adjusted);
+  const [extendedHours, setExtendedHours] = useState<boolean>(initialPrefs.extendedHours);
+  const [timeZone, setTimeZone] = useState<string>(initialPrefs.timeZone);
+
+  // Date inputs
+  const [customFrom, setCustomFrom] = useState<string>(() => shiftDateDays(todayEt, -90));
+  const [customTo, setCustomTo] = useState<string>(todayEt);
+  const [histAsOf, setHistAsOf] = useState<string>('');
+  const [histAvailability, setHistAvailability] = useState<HistoricalAvailability | null>(null);
+  const [histAvailError, setHistAvailError] = useState<string | null>(null);
+
+  // Data state
+  const [loading, setLoading] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [responseMeta, setResponseMeta] = useState<Omit<BarsResponse, 'bars'> | null>(null);
+  const [bars, setBars] = useState<OhlcvBar[]>([]);
+  const [viewRange, setViewRange] = useState<ViewRange>({ startIndex: 0, endIndex: 0 });
+  const [hoverBar, setHoverBar] = useState<OhlcvBar | null>(null);
+  const [liveSocketState, setLiveSocketState] = useState<LiveSocketState>('idle');
+
+  // Scale-to-zero idle / visibility pause
+  const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
+  const pauseReasonRef = useRef<FeedPauseReason | null>(null);
+  const lastInteractionRef = useRef<number>(Date.now());
+  const hiddenTimerRef = useRef<number | null>(null);
+  pauseReasonRef.current = pauseReason;
+
+  // Keep refs of live WS bar options so socket handler always folds into current bar size
+  const metaRef = useRef<{
+    symbol: string;
+    timespan: BarsResponse['timespan'];
+    bucketSec: number;
+    extendedHours: boolean;
+  } | null>(null);
+
+  const followTailRef = useRef<boolean>(true);
+  const histDefaultsAppliedRef = useRef<boolean>(false);
+
+  // Persist user preferences
+  useEffect(() => {
+    try {
+      const payload: SavedPrefs = {
+        mode,
+        symbol,
+        preset,
+        chartType,
+        showHighLow,
+        adjusted,
+        extendedHours,
+        timeZone,
+      };
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+  }, [mode, symbol, preset, chartType, showHighLow, adjusted, extendedHours, timeZone]);
+
+  // Scale-to-zero visibility & inactivity lifecycle
+  const pauseFeed = useCallback((reason: FeedPauseReason) => {
+    if (pauseReasonRef.current === reason) return;
+    pauseReasonRef.current = reason;
+    setPauseReason(reason);
+  }, []);
+
+  const resumeFeed = useCallback(() => {
+    if (hiddenTimerRef.current !== null) {
+      window.clearTimeout(hiddenTimerRef.current);
+      hiddenTimerRef.current = null;
+    }
+    lastInteractionRef.current = Date.now();
+    if (pauseReasonRef.current !== null) {
+      pauseReasonRef.current = null;
+      setPauseReason(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    let lastTrack = 0;
+    const onActivity = () => {
+      const now = Date.now();
+      if (now - lastTrack < ACTIVITY_THROTTLE_MS && pauseReasonRef.current === null) return;
+      lastTrack = now;
+      lastInteractionRef.current = now;
+      if (!document.hidden && pauseReasonRef.current === 'idle') {
+        resumeFeed();
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (hiddenTimerRef.current === null) {
+          hiddenTimerRef.current = window.setTimeout(() => {
+            hiddenTimerRef.current = null;
+            if (document.hidden) pauseFeed('hidden');
+          }, HIDDEN_PAUSE_MS);
+        }
+        return;
+      }
+      if (hiddenTimerRef.current !== null) {
+        window.clearTimeout(hiddenTimerRef.current);
+        hiddenTimerRef.current = null;
+      }
+      lastInteractionRef.current = Date.now();
+      if (pauseReasonRef.current !== null) resumeFeed();
+    };
+
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'focus'];
+    for (const ev of events) window.addEventListener(ev, onActivity, { passive: true });
+    document.addEventListener('visibilitychange', onVisibility);
+    const id = window.setInterval(() => {
+      if (
+        !document.hidden &&
+        pauseReasonRef.current === null &&
+        isIdleExpired(lastInteractionRef.current, Date.now())
+      ) {
+        pauseFeed('idle');
+      }
+    }, IDLE_CHECK_INTERVAL_MS);
+
+    return () => {
+      for (const ev of events) window.removeEventListener(ev, onActivity);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(id);
+      if (hiddenTimerRef.current !== null) {
+        window.clearTimeout(hiddenTimerRef.current);
+        hiddenTimerRef.current = null;
+      }
+    };
+  }, [pauseFeed, resumeFeed]);
+
+  // Fetch Historical GCS availability when entering Historical mode
+  useEffect(() => {
+    if (mode !== 'historical' || histAvailability) return;
+    let cancelled = false;
+    setHistAvailError(null);
+    fetch('/api/historical/availability')
+      .then((res) => res.json())
+      .then((data: HistoricalAvailability) => {
+        if (cancelled) return;
+        if (data?.ok && data.maxDate) {
+          setHistAvailability(data);
+          if (!histDefaultsAppliedRef.current) {
+            histDefaultsAppliedRef.current = true;
+            setHistAsOf((prev) => prev || data.maxDate || '');
+            setCustomTo((prev) => (prev === todayEt && data.maxDate ? data.maxDate : prev));
+            setCustomFrom((prev) =>
+              data.maxDate && prev > data.maxDate ? shiftDateDays(data.maxDate, -90) : prev
+            );
+          }
+        } else {
+          setHistAvailError(data?.message || 'Unable to load historical date availability.');
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setHistAvailError(`Historical availability failed: ${String(err)}`);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, histAvailability, todayEt]);
+
+  // Adjust custom date bounds when switching between modes
+  const handleModeChange = (nextMode: AppMode) => {
+    if (nextMode === mode) return;
+    resumeFeed();
+    setErrorMsg(null);
+    setHoverBar(null);
+    setMode(nextMode);
+    if (nextMode === 'live' && customTo > todayEt) {
+      setCustomTo(todayEt);
+    }
+    if (nextMode === 'historical' && histAvailability?.maxDate) {
+      if (!histAsOf) setHistAsOf(histAvailability.maxDate);
+      if (customTo > histAvailability.maxDate) {
+        setCustomTo(histAvailability.maxDate);
+        if (customFrom > histAvailability.maxDate) {
+          setCustomFrom(shiftDateDays(histAvailability.maxDate, -90));
+        }
+      }
+    }
+  };
+
+  // Load OHLCV bars whenever query parameters change
+  useEffect(() => {
+    if (mode === 'historical' && !histAvailability && !histAvailError) {
+      return;
+    }
+    if (preset === 'custom' && (!customFrom || !customTo || customFrom > customTo)) {
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoading(true);
+    setErrorMsg(null);
+    setHoverBar(null);
+
+    const params = new URLSearchParams({
+      symbol,
+      preset,
+      adjusted: adjusted ? '1' : '0',
+      extended: extendedHours ? '1' : '0',
+    });
+
+    if (preset === 'custom') {
+      params.set('from', customFrom);
+      params.set('to', customTo);
+    } else if (mode === 'historical' && histAsOf) {
+      params.set('asOf', histAsOf);
+    }
+
+    const endpoint = mode === 'live' ? '/api/live/bars' : '/api/historical/bars';
+
+    fetch(`${endpoint}?${params.toString()}`, { signal: controller.signal })
+      .then(async (res) => {
+        const data = (await res.json()) as BarsResponse;
+        if (!res.ok || !data.ok) {
+          throw new Error(data?.message || `Request failed (HTTP ${res.status})`);
+        }
+        return data;
+      })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const { bars: nextBars, ...meta } = data;
+        setResponseMeta(meta);
+        setBars(nextBars);
+        setViewRange({
+          startIndex: 0,
+          endIndex: Math.max(0, nextBars.length - 1),
+        });
+        followTailRef.current = true;
+        metaRef.current = {
+          symbol: meta.symbol,
+          timespan: meta.timespan,
+          bucketSec: meta.bucketSec,
+          extendedHours: meta.extendedHours,
+        };
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setBars([]);
+        setResponseMeta(null);
+        metaRef.current = null;
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [
+    mode,
+    symbol,
+    preset,
+    adjusted,
+    extendedHours,
+    customFrom,
+    customTo,
+    histAsOf,
+    histAvailability,
+    histAvailError,
+  ]);
+
+  // Live WebSocket stream (only in Live mode, when range includes today, and not paused)
+  const shouldStreamLive =
+    mode === 'live' &&
+    pauseReason === null &&
+    responseMeta?.mode === 'live' &&
+    (preset !== 'custom' || customTo >= todayEt);
+
+  useEffect(() => {
+    if (!shouldStreamLive) {
+      setLiveSocketState(pauseReason !== null && mode === 'live' ? 'paused' : 'idle');
+      return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${proto}//${window.location.host}/ws/live`;
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let subscribedTopic = '';
+
+    setLiveSocketState('connecting');
+
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch {
+      setLiveSocketState('error');
+      return;
+    }
+
+    ws.onopen = () => {
+      if (closed || !ws) return;
+      ws.send(JSON.stringify({ action: 'auth', params: '' }));
+    };
+
+    ws.onmessage = (event) => {
+      if (closed) return;
+      let items: Array<MassiveLiveEvent & { status?: string }>;
+      try {
+        const parsed = JSON.parse(String(event.data));
+        items = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {
+        return;
+      }
+
+      for (let i = 0; i < items.length; i++) {
+        const msg = items[i];
+        if (!msg || typeof msg !== 'object') continue;
+        if (msg.ev === 'status') {
+          if (msg.status === 'auth_success' && ws && ws.readyState === WebSocket.OPEN) {
+            const target = metaRef.current;
+            if (target) {
+              subscribedTopic =
+                target.timespan === 'minute' && target.bucketSec === 60
+                  ? `AM.${target.symbol},T.${target.symbol}`
+                  : `T.${target.symbol}`;
+              ws.send(JSON.stringify({ action: 'subscribe', params: subscribedTopic }));
+            }
+            setLiveSocketState('live');
+          } else if (msg.status === 'auth_failed' || msg.status === 'error') {
+            setLiveSocketState('error');
+          } else if (msg.status === 'disconnected') {
+            setLiveSocketState('connecting');
+          }
+          continue;
+        }
+
+        const target = metaRef.current;
+        if (!target) continue;
+        if (msg.ev === 'T' || msg.ev === 'AM') {
+          setBars((prevBars) => {
+            const updated = applyLiveEventToBars(prevBars, msg, target);
+            if (updated !== prevBars && updated.length !== prevBars.length && followTailRef.current) {
+              setViewRange({
+                startIndex: 0,
+                endIndex: Math.max(0, updated.length - 1),
+              });
+            }
+            return updated;
+          });
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (!closed) setLiveSocketState('error');
+    };
+
+    ws.onclose = () => {
+      if (!closed) setLiveSocketState('idle');
+    };
+
+    return () => {
+      closed = true;
+      if (ws) {
+        if (subscribedTopic && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ action: 'unsubscribe', params: subscribedTopic }));
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [shouldStreamLive, symbol, preset, extendedHours, pauseReason, mode, responseMeta?.barSize]);
+
+  const handleSymbolSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = symbolInput.trim().toUpperCase();
+    if (!cleaned) return;
+    resumeFeed();
+    setSymbolInput(cleaned);
+    setSymbol(cleaned);
+  };
+
+  const handleChangeViewRange = useCallback((next: ViewRange) => {
+    setViewRange(next);
+    followTailRef.current = next.startIndex === 0 && next.endIndex >= bars.length - 1;
+  }, [bars.length]);
+
+  const handleResetZoom = useCallback(() => {
+    followTailRef.current = true;
+    setViewRange({
+      startIndex: 0,
+      endIndex: Math.max(0, bars.length - 1),
+    });
+  }, [bars.length]);
+
+  const handleHoverBarChange = useCallback((bar: OhlcvBar | null) => {
+    setHoverBar(bar);
+  }, []);
+
+  const isZoomed =
+    bars.length > 0 && (viewRange.startIndex > 0 || viewRange.endIndex < bars.length - 1);
+
+  const visibleExtents = useMemo(
+    () => computeVisibleExtents(bars, viewRange, chartType),
+    [bars, viewRange, chartType]
+  );
+
+  const firstVisibleBar = bars[viewRange.startIndex] ?? null;
+  const lastVisibleBar = bars[viewRange.endIndex] ?? null;
+  const displayBar = hoverBar ?? lastVisibleBar;
+  const periodDelta =
+    firstVisibleBar && lastVisibleBar ? lastVisibleBar.c - firstVisibleBar.o : 0;
+  const periodPct =
+    firstVisibleBar && firstVisibleBar.o > 0
+      ? (periodDelta / firstVisibleBar.o) * 100
+      : 0;
+
+  const isIntraday = responseMeta?.timespan === 'minute';
+  const showExtendedToggle =
+    preset === 'today' || preset === '1td' || preset === '5td' || preset === '20td' || isIntraday;
+
+  return (
+    <div className="app-shell">
+      <header className="top-bar">
+        <div className="toolbar-left">
+          <div className="brand-mark">
+            <span>PRICE CHART</span>
+          </div>
+
+          <div className="mode-picker" role="group" aria-label="Data source mode">
+            <button
+              type="button"
+              className={`mode-picker-btn ${mode === 'live' ? 'active' : ''}`}
+              aria-pressed={mode === 'live'}
+              onClick={() => handleModeChange('live')}
+            >
+              Live
+            </button>
+            <button
+              type="button"
+              className={`mode-picker-btn ${mode === 'historical' ? 'active' : ''}`}
+              aria-pressed={mode === 'historical'}
+              onClick={() => handleModeChange('historical')}
+            >
+              Historical
+            </button>
+          </div>
+
+          <form className="symbol-form" onSubmit={handleSymbolSubmit}>
+            <input
+              type="text"
+              className="symbol-input"
+              list="forup-symbols"
+              value={symbolInput}
+              onChange={(e) => setSymbolInput(e.target.value.toUpperCase())}
+              placeholder="Symbol…"
+              aria-label="Ticker symbol"
+              spellCheck={false}
+              autoComplete="off"
+            />
+            <datalist id="forup-symbols">
+              {POPULAR_SYMBOLS.map((s) => (
+                <option key={s} value={s} />
+              ))}
+            </datalist>
+            <button type="submit" className="btn btn-xs btn-primary">
+              Go
+            </button>
+          </form>
+
+          <select
+            className="toolbar-select"
+            aria-label="Time period preset"
+            value={preset}
+            onChange={(e) => {
+              resumeFeed();
+              setPreset(e.target.value as PeriodPresetId);
+            }}
+          >
+            {PERIOD_PRESETS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          {preset === 'custom' && (
+            <div className="date-range-group" role="group" aria-label="Custom date range">
+              <input
+                type="date"
+                className="toolbar-date"
+                aria-label="Start date"
+                value={customFrom}
+                min={mode === 'historical' ? histAvailability?.minDate ?? undefined : undefined}
+                max={customTo || (mode === 'historical' ? histAvailability?.maxDate ?? undefined : todayEt)}
+                onChange={(e) => setCustomFrom(e.target.value)}
+              />
+              <span className="date-sep">–</span>
+              <input
+                type="date"
+                className="toolbar-date"
+                aria-label="End date"
+                value={customTo}
+                min={customFrom || (mode === 'historical' ? histAvailability?.minDate ?? undefined : undefined)}
+                max={mode === 'historical' ? histAvailability?.maxDate ?? undefined : todayEt}
+                onChange={(e) => setCustomTo(e.target.value)}
+              />
+            </div>
+          )}
+
+          {mode === 'historical' && preset !== 'custom' && (
+            <label className="as-of-wrap" title="Anchor historical window ending on or before this trading date">
+              <span className="as-of-label">As of</span>
+              <input
+                type="date"
+                className="toolbar-date"
+                aria-label="Historical as-of date"
+                value={histAsOf}
+                min={histAvailability?.minDate ?? undefined}
+                max={histAvailability?.maxDate ?? undefined}
+                onChange={(e) => setHistAsOf(e.target.value)}
+              />
+            </label>
+          )}
+        </div>
+
+        <div className="toolbar-right">
+          <div className="segmented" role="group" aria-label="Chart type">
+            <button
+              type="button"
+              className={`seg-btn ${chartType === 'line' ? 'active' : ''}`}
+              aria-pressed={chartType === 'line'}
+              onClick={() => setChartType('line')}
+            >
+              Line
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${chartType === 'candlestick' ? 'active' : ''}`}
+              aria-pressed={chartType === 'candlestick'}
+              onClick={() => setChartType('candlestick')}
+            >
+              Candles
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className={`btn btn-xs toggle-hl ${showHighLow ? 'active' : ''}`}
+            aria-pressed={showHighLow}
+            onClick={() => setShowHighLow((v) => !v)}
+            title="Toggle horizontal High and Low price lines for the charted window"
+          >
+            <span className="hl-dot hl-dot-high" aria-hidden="true" />
+            <span className="hl-dot hl-dot-low" aria-hidden="true" />
+            <span>H/L</span>
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-xs ${adjusted ? 'btn-toggle-on' : ''}`}
+            aria-pressed={adjusted}
+            onClick={() => setAdjusted((v) => !v)}
+            title={
+              mode === 'historical'
+                ? 'Adjust historical bars for point-in-time splits from refdata'
+                : 'Toggle Massive split-adjusted aggregates'
+            }
+          >
+            Adj
+          </button>
+
+          {showExtendedToggle && (
+            <button
+              type="button"
+              className={`btn btn-xs ${extendedHours ? 'btn-toggle-on' : ''}`}
+              aria-pressed={extendedHours}
+              onClick={() => setExtendedHours((v) => !v)}
+              title="Include pre-market and after-hours bars (outside 09:30–16:00 ET)"
+            >
+              Ext
+            </button>
+          )}
+
+          {pauseReason !== null && mode === 'live' && (
+            <button
+              type="button"
+              className="btn btn-xs btn-paused-pill"
+              onClick={resumeFeed}
+              title={pauseMessageForReason(pauseReason)}
+            >
+              PAUSED · Resume
+            </button>
+          )}
+
+          <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+        </div>
+      </header>
+
+      <section className="info-ribbon" aria-label="Chart summary and hover readout">
+        <div className="info-left">
+          <span className="info-symbol">{symbol}</span>
+          {displayBar && (
+            <span className="info-price">{formatPrice(displayBar.c)}</span>
+          )}
+          {firstVisibleBar && lastVisibleBar && (
+            <span
+              className={`info-change ${
+                periodDelta > 0 ? 'up' : periodDelta < 0 ? 'down' : 'flat'
+              }`}
+            >
+              {formatSignedChange(periodDelta, periodPct)}
+            </span>
+          )}
+          {responseMeta && (
+            <span className="meta-pill">
+              <span
+                className={`meta-dot ${
+                  mode === 'live'
+                    ? liveSocketState === 'live'
+                      ? 'live'
+                      : liveSocketState === 'error'
+                        ? 'error'
+                        : 'connecting'
+                    : 'hist'
+                }`}
+                aria-hidden="true"
+              />
+              {mode === 'live' ? 'LIVE · MASSIVE' : 'HIST · GCS'} · {responseMeta.barSize}
+              {responseMeta.fallbackToDaily ? ' (daily fallback)' : ''}
+              {responseMeta.extendedFallback ? ' (pre-mkt)' : ''}
+            </span>
+          )}
+          {responseMeta && (
+            <span className="info-range">
+              {responseMeta.fromDate} → {responseMeta.toDate}
+            </span>
+          )}
+        </div>
+
+        <div className="info-right">
+          {hoverBar && responseMeta ? (
+            <div className="ohlcv-readout">
+              <span className="ohlcv-ts">
+                {formatBarCrosshairLabel(hoverBar, responseMeta.timespan, timeZone)}
+              </span>
+              <span>
+                <em>O</em> {formatPrice(hoverBar.o)}
+              </span>
+              <span>
+                <em>H</em> {formatPrice(hoverBar.h)}
+              </span>
+              <span>
+                <em>L</em> {formatPrice(hoverBar.l)}
+              </span>
+              <span>
+                <em>C</em> {formatPrice(hoverBar.c)}
+              </span>
+              <span>
+                <em>V</em> {formatCompactVolume(hoverBar.v)}
+              </span>
+            </div>
+          ) : visibleExtents ? (
+            <div className="ohlcv-readout">
+              <span className="stat-high">
+                <em>H</em> {formatPrice(visibleExtents.high)}
+              </span>
+              <span className="stat-low">
+                <em>L</em> {formatPrice(visibleExtents.low)}
+              </span>
+              <span>
+                <em>VOL</em> {formatCompactVolume(visibleExtents.totalVolume)}
+              </span>
+              <span>
+                <em>BARS</em> {viewRange.endIndex - viewRange.startIndex + 1}
+              </span>
+            </div>
+          ) : null}
+
+          {isZoomed && (
+            <button type="button" className="btn btn-xs" onClick={handleResetZoom}>
+              Reset Zoom
+            </button>
+          )}
+        </div>
+      </section>
+
+      <main className="chart-stage">
+        {histAvailError && mode === 'historical' && (
+          <div className="stage-banner stage-banner-error" role="alert">
+            {histAvailError}
+          </div>
+        )}
+
+        {errorMsg ? (
+          <div className="stage-message stage-message-error" role="alert">
+            <strong>Unable to load chart data</strong>
+            <span>{errorMsg}</span>
+          </div>
+        ) : !loading && bars.length === 0 ? (
+          <div className="stage-message">
+            <strong>No bars returned for {symbol}</strong>
+            <span>Try another symbol, date range, or toggle Extended hours.</span>
+          </div>
+        ) : (
+          <PriceChartCanvas
+            bars={bars}
+            viewRange={viewRange}
+            chartType={chartType}
+            showHighLow={showHighLow}
+            timespan={responseMeta?.timespan ?? 'day'}
+            timeZone={timeZone}
+            isLiveActive={mode === 'live' && liveSocketState === 'live'}
+            onChangeViewRange={handleChangeViewRange}
+            onResetZoom={handleResetZoom}
+            onHoverBarChange={handleHoverBarChange}
+          />
+        )}
+
+        {loading && (
+          <div className="stage-loading-pill" aria-live="polite">
+            Loading {symbol}…
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};

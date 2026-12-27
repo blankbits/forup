@@ -13,5 +13,10 @@
     "name": "Price Ladder Viewer",
     "url": "https://forup-plv.cloud.run",
     "description": "Visualize real-time and historical order book depth, price action, and trade flow across markets."
+  },
+  {
+    "name": "Price Chart",
+    "url": "https://forup-pc.cloud.run",
+    "description": "Explore live and historical price and volume charts across flexible trading-day windows."
   }
 ]

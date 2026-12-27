@@ -14,6 +14,7 @@ All Cloud Run Services and Jobs run in GCP project `blankbits`, region `us-east1
 | `apps/forup-hub` | Python 3.11+ (stdlib) | Cloud Run Service | `https://forup-hub.cloud.run` | Minimal two-column app index linking to all deployed `forup` web services | [`README.md`](../apps/forup-hub/README.md) |
 | `apps/market-metadata` | Python 3.11+, DuckDB, Parquet, OpenFIGI | Cloud Run Service | `https://forup-mm.cloud.run` | Point-in-time universe memberships and validated corporate splits stored as ZSTD Parquet, plus web viewer | [`README.md`](../apps/market-metadata/README.md) |
 | `apps/massive-ingest` | Python 3.11+, DuckDB, boto3, GCS | Cloud Run Service + Jobs | `https://forup-mi.cloud.run`; jobs `forup-massive-ingest`, `forup-massive-ingest-queue` | Daily Massive S3 flat-files ingestion into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent manifests | [`README.md`](../apps/massive-ingest/README.md) |
+| `apps/price-chart` | Node.js, Bun, React, TypeScript, Vite, Canvas 2D, DuckDB | Cloud Run Service | `https://forup-pc.cloud.run` | Minimalist live (Massive API) and historical (GCS Silver Parquet) price and volume chart with auto bar scaling and H/L markers | [`README.md`](../apps/price-chart/README.md) |
 | `apps/price-ladder-viewer` | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Cloud Run Service | `https://forup-plv.cloud.run` | Low-latency browser MD Trader-style price ladder viewer with Web Worker and pluggable feed adapters | [`README.md`](../apps/price-ladder-viewer/README.md) |
 
 ## GCS Data Lake Layout

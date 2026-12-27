@@ -17,6 +17,8 @@ forup/
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── massive-ingest/             # Daily Massive S3 flat-files -> Bronze/Silver Parquet pipeline
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
+│   ├── price-chart/                # Live (Massive) and historical (GCS) price & volume chart viewer
+│   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (bun test + build)
 │   └── price-ladder-viewer/        # Low-latency browser MD Trader-style price ladder viewer
 │       └── cloudbuild.yaml         # Path-filtered Cloud Build CI (bun test + build)
 ├── .agents/skills/new-forup-app/   # On-demand skill & canonical favicon for adding apps
@@ -44,6 +46,7 @@ forup/
 | [`apps/forup-hub`](apps/forup-hub) | Python 3.11+ (stdlib) | Lightweight two-column app index Web UX linking to all deployed `forup` web services (`https://forup-hub.cloud.run`) | [README](apps/forup-hub/README.md) |
 | [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) and validated splits (`refdata/silver/splits.parquet`) stored as ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validators, TSV export, and web viewer (`forup-mm.cloud.run`) | [README](apps/market-metadata/README.md) |
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |
+| [`apps/price-chart`](apps/price-chart) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D, DuckDB | Minimalist live (Massive REST/WS) and historical (GCS Silver Parquet) price and volume chart with auto bar scaling and optional H/L lines (`forup-pc.cloud.run`) | [README](apps/price-chart/README.md) |
 | [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
 
 ## Quickstart
@@ -88,6 +91,14 @@ uv venv .venv && source .venv/bin/activate
 uv pip install -e ".[gcs,research,dev]"
 cp .env.example .env
 massive-ingest sync --dry-run
+```
+
+### Price Chart (`apps/price-chart`)
+
+```bash
+cd apps/price-chart
+bun install && bun run test && bun run build
+MASSIVE_API_KEY=your_key npm start
 ```
 
 ### Price Ladder Viewer (`apps/price-ladder-viewer`)
