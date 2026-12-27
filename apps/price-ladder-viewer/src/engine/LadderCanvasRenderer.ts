@@ -320,7 +320,7 @@ export class LadderCanvasRenderer {
     const hdrY = l.headerHeight * 0.5 + 0.5;
     ctx.textAlign = 'center';
     ctx.fillText('M', l.markerX + l.markerW / 2, hdrY, Math.max(8, l.markerW - 2));
-    ctx.fillText('BIDS', l.bidSizeX + l.bidSizeW / 2, hdrY, Math.max(12, l.bidSizeW - 4));
+    ctx.fillText('BID', l.bidSizeX + l.bidSizeW / 2, hdrY, Math.max(12, l.bidSizeW - 4));
     if (l.bidTradeW > 0) {
       ctx.fillText('TRD B', l.bidTradeX + l.bidTradeW / 2, hdrY, Math.max(12, l.bidTradeW - 4));
     }
@@ -328,7 +328,7 @@ export class LadderCanvasRenderer {
     if (l.askTradeW > 0) {
       ctx.fillText('TRD A', l.askTradeX + l.askTradeW / 2, hdrY, Math.max(12, l.askTradeW - 4));
     }
-    ctx.fillText('ASKS', l.askSizeX + l.askSizeW / 2, hdrY, Math.max(12, l.askSizeW - 4));
+    ctx.fillText('ASK', l.askSizeX + l.askSizeW / 2, hdrY, Math.max(12, l.askSizeW - 4));
 
     // Header bottom rule
     ctx.strokeStyle = COLORS.headerBorder;
