@@ -7,6 +7,8 @@ import {
   formatBarCrosshairLabel,
   formatCompactVolume,
   formatPrice,
+  inferPriceDecimals,
+  inferTickDecimals,
   selectXAxisTicks,
 } from './chartMath';
 
@@ -86,10 +88,11 @@ export interface ChartGeometry {
 export function computeChartGeometry(
   cssWidth: number,
   cssHeight: number,
-  viewRange: ViewRange
+  viewRange: ViewRange,
+  rightAxisWOverride?: number
 ): ChartGeometry {
   const isCompact = cssWidth < 520;
-  const rightAxisW = isCompact ? 68 : 78;
+  const rightAxisW = rightAxisWOverride ?? (isCompact ? 68 : 78);
   const plotLeft = isCompact ? 4 : 8;
   const plotRight = Math.max(plotLeft + 40, cssWidth - rightAxisW);
   const plotWidth = plotRight - plotLeft;
@@ -150,6 +153,7 @@ export class ChartCanvasRenderer {
   private width = 0;
   private height = 0;
   private dpr = 1;
+  private rightAxisW = 78;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -168,6 +172,9 @@ export class ChartCanvasRenderer {
       this.width = w;
       this.height = h;
       this.dpr = dpr;
+      if (this.rightAxisW <= 0) {
+        this.rightAxisW = w < 520 ? 68 : 78;
+      }
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
     }
@@ -175,7 +182,7 @@ export class ChartCanvasRenderer {
 
   getBarIndexAtX(cssX: number, viewRange: ViewRange, totalBars: number): number | null {
     if (totalBars <= 0) return null;
-    const g = computeChartGeometry(this.width, this.height, viewRange);
+    const g = computeChartGeometry(this.width, this.height, viewRange, this.rightAxisW);
     if (cssX < g.plotLeft || cssX > g.plotRight) return null;
     const rel = Math.floor((cssX - g.plotLeft) / g.stepX);
     const idx = Math.max(viewRange.startIndex, Math.min(viewRange.endIndex, viewRange.startIndex + rel));
@@ -183,13 +190,13 @@ export class ChartCanvasRenderer {
   }
 
   getAnchorFractionAtX(cssX: number, viewRange: ViewRange): number {
-    const g = computeChartGeometry(this.width, this.height, viewRange);
+    const g = computeChartGeometry(this.width, this.height, viewRange, this.rightAxisW);
     if (g.plotWidth <= 0) return 0.5;
     return Math.max(0, Math.min(1, (cssX - g.plotLeft) / g.plotWidth));
   }
 
   getPlotWidth(viewRange: ViewRange): number {
-    return computeChartGeometry(this.width, this.height, viewRange).plotWidth;
+    return computeChartGeometry(this.width, this.height, viewRange, this.rightAxisW).plotWidth;
   }
 
   render(state: ChartRenderState): void {
@@ -214,7 +221,82 @@ export class ChartCanvasRenderer {
       hoverBarIndex,
       hoverY,
     } = state;
-    const g = computeChartGeometry(width, height, viewRange);
+
+    const extents = computeVisibleExtents(bars, viewRange, chartType);
+    if (!extents || bars.length === 0) {
+      const emptyG = computeChartGeometry(width, height, viewRange, this.rightAxisW);
+      ctx.strokeStyle = COLORS.divider;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, emptyG.priceBottom + PANE_GAP / 2 + 0.5);
+      ctx.lineTo(width, emptyG.priceBottom + PANE_GAP / 2 + 0.5);
+      ctx.moveTo(emptyG.plotRight + 0.5, 0);
+      ctx.lineTo(emptyG.plotRight + 0.5, emptyG.volBottom);
+      ctx.moveTo(0, emptyG.volBottom + 0.5);
+      ctx.lineTo(width, emptyG.volBottom + 0.5);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    const { priceMin, priceMax, maxVolume, high, highIndex, low, lowIndex } = extents;
+    const usableH = Math.max(138, height - BOTTOM_AXIS_H - TOP_PAD - PANE_GAP);
+    const volHeightPre = Math.max(64, Math.round(usableH * 0.25));
+    const priceHeightPre = Math.max(74, usableH - volHeightPre);
+    const targetPriceTicks = Math.max(3, Math.min(8, Math.floor(priceHeightPre / 52)));
+    const priceTicks = computeNiceTicks(priceMin, priceMax, targetPriceTicks);
+
+    // Shared Volume-at-Price (VAP) profile for both optional right-side bars and POC line
+    const volumeProfile =
+      showVolumeProfile || showHighLow
+        ? computeVolumeProfile(bars, viewRange, DEFAULT_VAP_BINS)
+        : null;
+
+    const maxAbsPrice = Math.max(Math.abs(priceMin), Math.abs(priceMax));
+    const priceDecimals = inferPriceDecimals(bars, viewRange, priceTicks);
+    const tickDecimals = inferTickDecimals(priceTicks, priceDecimals, maxAbsPrice);
+    const activeCloseBar = bars[viewRange.endIndex];
+
+    // Measure required right-axis width across ticks and worst-case pills (zero hover jitter)
+    let neededW = 0;
+    ctx.font = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+    for (const tick of priceTicks) {
+      neededW = Math.max(neededW, ctx.measureText(formatPrice(tick, tickDecimals)).width + 14);
+    }
+    ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
+    neededW = Math.max(neededW, ctx.measureText(formatCompactVolume(maxVolume)).width + 14);
+
+    ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+    for (const label of [
+      formatPrice(priceMax, priceDecimals),
+      formatPrice(priceMin, priceDecimals),
+      formatPrice(activeCloseBar.c, priceDecimals),
+    ]) {
+      neededW = Math.max(neededW, ctx.measureText(label).width + 16);
+    }
+
+    if (showHighLow) {
+      ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
+      const markerLabels = [
+        `H ${formatPrice(high, priceDecimals)}`,
+        `L ${formatPrice(low, priceDecimals)}`,
+      ];
+      if (volumeProfile) {
+        markerLabels.push(`POC ${formatPrice(volumeProfile.pocPrice, priceDecimals)}`);
+      }
+      for (const label of markerLabels) {
+        neededW = Math.max(neededW, ctx.measureText(label).width + 16);
+      }
+    }
+
+    const isCompact = width < 520;
+    const minRightAxisW = isCompact ? 64 : 74;
+    const maxRightAxisW = isCompact
+      ? Math.max(64, Math.min(116, Math.floor(width * 0.32)))
+      : Math.max(74, Math.min(148, Math.floor(width * 0.3)));
+    this.rightAxisW = Math.max(minRightAxisW, Math.min(maxRightAxisW, Math.ceil(neededW / 2) * 2));
+
+    const g = computeChartGeometry(width, height, viewRange, this.rightAxisW);
 
     // Pane divider & axis borders
     ctx.strokeStyle = COLORS.divider;
@@ -228,13 +310,6 @@ export class ChartCanvasRenderer {
     ctx.lineTo(width, g.volBottom + 0.5);
     ctx.stroke();
 
-    const extents = computeVisibleExtents(bars, viewRange, chartType);
-    if (!extents || bars.length === 0) {
-      ctx.restore();
-      return;
-    }
-
-    const { priceMin, priceMax, maxVolume, high, highIndex, low, lowIndex } = extents;
     const priceSpan = Math.max(1e-9, priceMax - priceMin);
     const priceToY = (p: number) =>
       g.priceTop + (1 - (p - priceMin) / priceSpan) * g.priceHeight;
@@ -243,15 +318,22 @@ export class ChartCanvasRenderer {
     const indexToX = (idx: number) =>
       g.plotLeft + (idx - viewRange.startIndex + 0.5) * g.stepX;
 
-    // Horizontal price grid + right axis ticks
-    const targetPriceTicks = Math.max(3, Math.min(8, Math.floor(g.priceHeight / 52)));
-    const priceTicks = computeNiceTicks(priceMin, priceMax, targetPriceTicks);
-    ctx.font = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+    // Horizontal price grid + right axis ticks (auto-fit font size to axis width)
+    const maxTickW = Math.max(20, g.rightAxisW - 10);
+    const priceTickFontSizes = [10.5, 9.5, 9, 8.5, 8, 7.5];
+    const priceTickLabels = priceTicks.map((tick) => formatPrice(tick, tickDecimals));
+    let priceTickFont = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+    for (const sz of priceTickFontSizes) {
+      priceTickFont = `500 ${sz}px "JetBrains Mono", ui-monospace, monospace`;
+      ctx.font = priceTickFont;
+      if (priceTickLabels.every((lbl) => ctx.measureText(lbl).width <= maxTickW)) break;
+    }
+    ctx.font = priceTickFont;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
 
-    for (const tick of priceTicks) {
-      const y = Math.round(priceToY(tick)) + 0.5;
+    for (let i = 0; i < priceTicks.length; i++) {
+      const y = Math.round(priceToY(priceTicks[i])) + 0.5;
       if (y < g.priceTop + 6 || y > g.priceBottom - 6) continue;
       ctx.strokeStyle = COLORS.grid;
       ctx.lineWidth = 1;
@@ -261,7 +343,7 @@ export class ChartCanvasRenderer {
       ctx.stroke();
 
       ctx.fillStyle = COLORS.axisText;
-      ctx.fillText(formatPrice(tick), g.plotRight + 7, y);
+      ctx.fillText(priceTickLabels[i], g.plotRight + 7, y, maxTickW);
     }
 
     // Volume axis label & top/mid ticks
@@ -273,10 +355,18 @@ export class ChartCanvasRenderer {
 
     const volMidTick = maxVolume / 2;
     const volTicks = [maxVolume, volMidTick];
-    ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
+    const volTickLabels = volTicks.map((vt) => formatCompactVolume(vt));
+    const volTickFontSizes = [10, 9, 8.5, 8, 7.5];
+    let volTickFont = '500 10px "JetBrains Mono", ui-monospace, monospace';
+    for (const sz of volTickFontSizes) {
+      volTickFont = `500 ${sz}px "JetBrains Mono", ui-monospace, monospace`;
+      ctx.font = volTickFont;
+      if (volTickLabels.every((lbl) => ctx.measureText(lbl).width <= maxTickW)) break;
+    }
+    ctx.font = volTickFont;
     ctx.textBaseline = 'middle';
-    for (const vt of volTicks) {
-      const y = Math.round(volToY(vt)) + 0.5;
+    for (let i = 0; i < volTicks.length; i++) {
+      const y = Math.round(volToY(volTicks[i])) + 0.5;
       if (y < g.volTop + 6 || y > g.volBottom - 8) continue;
       ctx.strokeStyle = COLORS.grid;
       ctx.beginPath();
@@ -284,7 +374,7 @@ export class ChartCanvasRenderer {
       ctx.lineTo(g.plotRight, y);
       ctx.stroke();
       ctx.fillStyle = COLORS.volAxisText;
-      ctx.fillText(formatCompactVolume(vt), g.plotRight + 7, y);
+      ctx.fillText(volTickLabels[i], g.plotRight + 7, y, maxTickW);
     }
 
     // X-axis vertical grid & labels (aligned to day starts / 12:00 on multi-day intraday)
@@ -312,12 +402,6 @@ export class ChartCanvasRenderer {
         lastLabelRight = x + textW / 2;
       }
     }
-
-    // Shared Volume-at-Price (VAP) profile for both optional right-side bars and POC line
-    const volumeProfile =
-      showVolumeProfile || showHighLow
-        ? computeVolumeProfile(bars, viewRange, DEFAULT_VAP_BINS)
-        : null;
 
     // Clip to plot panes for series rendering
     ctx.save();
@@ -381,7 +465,7 @@ export class ChartCanvasRenderer {
       ctx.restore();
     }
 
-    // Price Series (Line default or Candlestick)
+    // Price Series (Candlestick default or Line)
     if (chartType === 'line') {
       const grad = ctx.createLinearGradient(0, g.priceTop, 0, g.priceBottom);
       grad.addColorStop(0, COLORS.lineFillTop);
@@ -507,46 +591,59 @@ export class ChartCanvasRenderer {
     }
     ctx.restore(); // End volume clip
 
-    // Right-axis High / POC / Low pills with vertical separation so they never collide
-    if (showHighLow) {
-      const drawMarkerPill = (y: number, text: string, color: string, bg: string) => {
-        const pillW = g.rightAxisW - 6;
-        const pillH = 16;
-        const pillX = g.plotRight + 3;
-        const pillY = Math.round(y - pillH / 2);
-        const padX = 4;
-        const maxTextW = pillW - padX * 2;
-        drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 3);
-        ctx.fillStyle = bg;
-        ctx.fill();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = color;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        const fontSizes = [10, 9.5, 9, 8.5, 8, 7.5];
-        for (const sz of fontSizes) {
-          ctx.font = `700 ${sz}px "JetBrains Mono", ui-monospace, monospace`;
-          if (ctx.measureText(text).width <= maxTextW) break;
-        }
-        ctx.fillText(text, pillX + padX, pillY + pillH / 2 + 0.5, maxTextW);
-      };
+    const drawRightAxisPill = (
+      centerY: number,
+      text: string,
+      textColor: string,
+      bgColor: string,
+      borderColor: string,
+      weight: '600' | '700',
+      pillH: number
+    ) => {
+      const pillW = g.rightAxisW - 6;
+      const pillX = g.plotRight + 3;
+      const pillY = Math.round(
+        Math.max(g.priceTop, Math.min(g.priceBottom - pillH, centerY - pillH / 2))
+      );
+      const padX = 4;
+      const maxTextW = Math.max(12, pillW - padX * 2);
+      drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 3);
+      ctx.fillStyle = bgColor;
+      ctx.fill();
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = textColor;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const fontSizes = [10, 9.5, 9, 8.5, 8, 7.5, 7];
+      for (const sz of fontSizes) {
+        ctx.font = `${weight} ${sz}px "JetBrains Mono", ui-monospace, monospace`;
+        if (ctx.measureText(text).width <= maxTextW) break;
+      }
+      ctx.fillText(text, pillX + padX, pillY + pillH / 2 + 0.5, maxTextW);
+    };
 
-      const pills: Array<{ y: number; text: string; color: string; bg: string }> = [
-        { y: highY, text: `H ${formatPrice(high)}`, color: COLORS.markerHigh, bg: '#0a2233' },
-      ];
+    // Right-axis High / POC / Low pills with vertical separation so they never collide
+    const markerPills: Array<{ y: number; text: string; color: string; bg: string }> = [];
+    if (showHighLow) {
+      markerPills.push({
+        y: highY,
+        text: `H ${formatPrice(high, priceDecimals)}`,
+        color: COLORS.markerHigh,
+        bg: '#0a2233',
+      });
       if (volumeProfile && pocY !== null) {
-        pills.push({
+        markerPills.push({
           y: pocY,
-          text: `POC ${formatPrice(volumeProfile.pocPrice)}`,
+          text: `POC ${formatPrice(volumeProfile.pocPrice, priceDecimals)}`,
           color: COLORS.markerPoc,
           bg: COLORS.markerPocBg,
         });
       }
-      pills.push({
+      markerPills.push({
         y: lowY,
-        text: `L ${formatPrice(low)}`,
+        text: `L ${formatPrice(low, priceDecimals)}`,
         color: COLORS.markerLow,
         bg: '#2b180b',
       });
@@ -554,52 +651,41 @@ export class ChartCanvasRenderer {
       const minGap = 18;
       const minY = g.priceTop + 9;
       const maxY = g.priceBottom - 9;
-      pills.sort((a, b) => a.y - b.y);
-      for (const p of pills) p.y = Math.max(minY, Math.min(maxY, p.y));
-      for (let i = 1; i < pills.length; i++) {
-        if (pills[i].y - pills[i - 1].y < minGap) {
-          pills[i].y = pills[i - 1].y + minGap;
+      markerPills.sort((a, b) => a.y - b.y);
+      for (const p of markerPills) p.y = Math.max(minY, Math.min(maxY, p.y));
+      for (let i = 1; i < markerPills.length; i++) {
+        if (markerPills[i].y - markerPills[i - 1].y < minGap) {
+          markerPills[i].y = markerPills[i - 1].y + minGap;
         }
       }
-      if (pills[pills.length - 1].y > maxY) {
-        pills[pills.length - 1].y = maxY;
-        for (let i = pills.length - 2; i >= 0; i--) {
-          if (pills[i + 1].y - pills[i].y < minGap) {
-            pills[i].y = pills[i + 1].y - minGap;
+      if (markerPills[markerPills.length - 1].y > maxY) {
+        markerPills[markerPills.length - 1].y = maxY;
+        for (let i = markerPills.length - 2; i >= 0; i--) {
+          if (markerPills[i + 1].y - markerPills[i].y < minGap) {
+            markerPills[i].y = markerPills[i + 1].y - minGap;
           }
         }
       }
 
-      for (const p of pills) {
-        drawMarkerPill(p.y, p.text, p.color, p.bg);
+      for (const p of markerPills) {
+        drawRightAxisPill(p.y, p.text, p.color, p.bg, p.color, '700', 16);
       }
     }
 
-    // Latest close pill on right axis (skip if colliding with H/P/L markers)
-    const activeCloseBar = bars[viewRange.endIndex];
+    // Latest close pill on right axis (skip if colliding with separated H/POC/L markers)
     const latestY = priceToY(activeCloseBar.c);
     const pillClampedY = Math.max(g.priceTop + 9, Math.min(g.priceBottom - 9, latestY));
-    const closeTooCloseToMarker =
-      showHighLow &&
-      (Math.abs(pillClampedY - highY) < 16 ||
-        Math.abs(pillClampedY - lowY) < 16 ||
-        (pocY !== null && Math.abs(pillClampedY - pocY) < 16));
+    const closeTooCloseToMarker = markerPills.some((p) => Math.abs(pillClampedY - p.y) < 17);
     if (!closeTooCloseToMarker) {
-      const pillW = g.rightAxisW - 6;
-      const pillH = 16;
-      const pillX = g.plotRight + 3;
-      const pillY = Math.round(pillClampedY - pillH / 2);
-      drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 3);
-      ctx.fillStyle = '#0e1928';
-      ctx.fill();
-      ctx.strokeStyle = COLORS.pillBorder;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-      ctx.fillStyle = COLORS.axisTextStrong;
-      ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(formatPrice(activeCloseBar.c), pillX + 5, pillY + pillH / 2 + 0.5);
+      drawRightAxisPill(
+        pillClampedY,
+        formatPrice(activeCloseBar.c, priceDecimals),
+        COLORS.axisTextStrong,
+        '#0e1928',
+        COLORS.pillBorder,
+        '600',
+        16
+      );
     }
 
     // Crosshair
@@ -644,23 +730,15 @@ export class ChartCanvasRenderer {
       // Crosshair right-axis price pill
       if (hoverY !== null && hoverY >= g.priceTop && hoverY <= g.priceBottom) {
         const hoveredPrice = priceMin + (1 - (hoverY - g.priceTop) / g.priceHeight) * priceSpan;
-        const pillW = g.rightAxisW - 6;
-        const pillH = 17;
-        const pillX = g.plotRight + 3;
-        const pillY = Math.round(
-          Math.max(g.priceTop, Math.min(g.priceBottom - pillH, hoverY - pillH / 2))
+        drawRightAxisPill(
+          hoverY,
+          formatPrice(hoveredPrice, priceDecimals),
+          COLORS.pillText,
+          COLORS.pillBg,
+          COLORS.pillBorder,
+          '600',
+          17
         );
-        drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 3);
-        ctx.fillStyle = COLORS.pillBg;
-        ctx.fill();
-        ctx.strokeStyle = COLORS.pillBorder;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = COLORS.pillText;
-        ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(formatPrice(hoveredPrice), pillX + 5, pillY + pillH / 2 + 0.5);
       }
 
       // Crosshair bottom-axis timestamp pill

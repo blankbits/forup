@@ -214,9 +214,127 @@ export function formatBarCrosshairLabel(
   return fmt.format(new Date(bar.t));
 }
 
-export function formatPrice(value: number): string {
+const PRICE_TICK_CANDIDATES: ReadonlyArray<{ step: number; decimals: number; subDollarOnly?: boolean }> = [
+  { step: 0.01, decimals: 2 },
+  { step: 0.005, decimals: 3 },
+  { step: 0.001, decimals: 3 },
+  { step: 0.0025, decimals: 4 },
+  { step: 0.0005, decimals: 4 },
+  { step: 0.0001, decimals: 4 },
+  { step: 0.03125, decimals: 5 }, // 1/32nds (e.g., 30Y Treasury bond futures)
+  { step: 0.00005, decimals: 5 }, // e.g., FX futures
+  { step: 0.00001, decimals: 5, subDollarOnly: true },
+  { step: 0.015625, decimals: 6 }, // 1/64ths (e.g., 10Y Treasury note futures)
+  { step: 0.000001, decimals: 6, subDollarOnly: true },
+  { step: 0.0078125, decimals: 7 }, // 1/128ths (e.g., 2Y Treasury note futures)
+];
+
+function countDecimalDigits(value: number): number {
+  if (!Number.isFinite(value) || value === 0) return 0;
+  const s = Number(value.toPrecision(10)).toString();
+  const expIdx = s.search(/[eE]/);
+  if (expIdx !== -1) {
+    const mantissa = s.slice(0, expIdx);
+    const exp = Number(s.slice(expIdx + 1));
+    const fracLen = (mantissa.split('.')[1] ?? '').length;
+    return Math.max(0, fracLen - exp);
+  }
+  const dotIdx = s.indexOf('.');
+  return dotIdx === -1 ? 0 : s.length - dotIdx - 1;
+}
+
+function getTickStepDecimals(priceTicks: ReadonlyArray<number>): number {
+  let maxDecimals = 0;
+  if (priceTicks.length >= 2) {
+    maxDecimals = Math.max(maxDecimals, countDecimalDigits(Math.abs(priceTicks[1] - priceTicks[0])));
+  }
+  for (const tick of priceTicks) {
+    maxDecimals = Math.max(maxDecimals, countDecimalDigits(tick));
+  }
+  return Math.min(7, maxDecimals);
+}
+
+/**
+ * Infer display decimal places from visible bar OHLC values and optional axis ticks.
+ * Preserves fractional tick grids for futures, interest-rate futures (1/32, 1/64, 1/128),
+ * FX, and sub-dollar instruments without inflating precision for occasional sub-penny
+ * equity prints or repeating split-adjustment decimals.
+ */
+export function inferPriceDecimals(
+  bars: ReadonlyArray<OhlcvBar>,
+  viewRange: ViewRange,
+  priceTicks?: ReadonlyArray<number>
+): number {
+  const samples: number[] = [];
+  let maxAbs = 0;
+
+  if (bars.length > 0) {
+    const start = Math.max(0, Math.min(bars.length - 1, viewRange.startIndex));
+    const end = Math.max(start, Math.min(bars.length - 1, viewRange.endIndex));
+    const span = end - start + 1;
+    const stride = span > 200 ? span / 200 : 1;
+
+    for (let step = 0; step < Math.min(span, 200); step++) {
+      const idx = Math.min(end, Math.floor(start + step * stride));
+      const b = bars[idx];
+      for (const v of [b.o, b.h, b.l, b.c]) {
+        if (!Number.isFinite(v)) continue;
+        samples.push(v);
+        const abs = Math.abs(v);
+        if (abs > maxAbs) maxAbs = abs;
+      }
+    }
+  }
+
+  const baseDecimals = maxAbs > 0 && maxAbs < 1 ? 4 : 2;
+  const tickDecimals = priceTicks && priceTicks.length > 0 ? getTickStepDecimals(priceTicks) : 0;
+
+  let matchedDecimals = 0;
+  if (samples.length > 0) {
+    const threshold = Math.ceil(samples.length * 0.9);
+    for (const candidate of PRICE_TICK_CANDIDATES) {
+      if (candidate.subDollarOnly && maxAbs >= 1) continue;
+      let matches = 0;
+      for (const v of samples) {
+        const scaled = v / candidate.step;
+        if (Math.abs(scaled - Math.round(scaled)) < 1e-6) {
+          matches++;
+        }
+      }
+      if (matches >= threshold) {
+        matchedDecimals = candidate.decimals;
+        break;
+      }
+    }
+  }
+
+  return Math.min(7, Math.max(baseDecimals, tickDecimals, matchedDecimals));
+}
+
+/**
+ * Compute clean decimal places for regular Y-axis grid ticks so tick labels stay concise
+ * while still distinguishing adjacent grid lines.
+ */
+export function inferTickDecimals(
+  priceTicks: ReadonlyArray<number>,
+  priceDecimals: number,
+  maxAbs: number
+): number {
+  const baseDecimals = maxAbs > 0 && maxAbs < 1 ? 4 : 2;
+  const stepDecimals = getTickStepDecimals(priceTicks);
+  return Math.min(priceDecimals, Math.max(baseDecimals, stepDecimals));
+}
+
+export function formatPrice(value: number, decimals?: number): string {
   if (!Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
+  if (decimals !== undefined) {
+    const d = Math.max(0, Math.min(8, Math.round(decimals)));
+    if (abs >= 1000) {
+      return value.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+    }
+    return value.toFixed(d);
+  }
   if (abs >= 1000) return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (abs >= 1) return value.toFixed(2);
   return value.toFixed(4);
@@ -231,11 +349,11 @@ export function formatCompactVolume(value: number): string {
   return Math.round(value).toString();
 }
 
-export function formatSignedChange(delta: number, pct: number): string {
+export function formatSignedChange(delta: number, pct: number, decimals?: number): string {
   const sign = delta > 0 ? '+' : delta < 0 ? '−' : '';
   const absDelta = Math.abs(delta);
   const absPct = Math.abs(pct);
-  return `${sign}${formatPrice(absDelta)} (${sign}${absPct.toFixed(2)}%)`;
+  return `${sign}${formatPrice(absDelta, decimals)} (${sign}${absPct.toFixed(2)}%)`;
 }
 
 /**

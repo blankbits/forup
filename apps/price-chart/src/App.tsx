@@ -14,6 +14,7 @@ import {
   formatPrice,
   formatSignedChange,
   getNyDateString,
+  inferPriceDecimals,
   isBarSizeAllowed,
   isIntradayBarSize,
   isValidTimeZone,
@@ -44,7 +45,8 @@ import {
   type ViewRange,
 } from './types/chart';
 
-const STORAGE_KEY = 'forup-price-chart-prefs-v1';
+const STORAGE_KEY = 'forup-price-chart-prefs-v2';
+const LEGACY_STORAGE_KEY = 'forup-price-chart-prefs-v1';
 
 interface SavedPrefs {
   mode: AppMode;
@@ -64,7 +66,7 @@ const DEFAULT_PREFS: SavedPrefs = {
   symbol: DEFAULT_SYMBOL,
   preset: DEFAULT_PRESET,
   barSize: defaultBarSizeForPeriod(DEFAULT_PRESET),
-  chartType: 'line',
+  chartType: 'candlestick',
   showHighLow: true,
   showVolumeProfile: false,
   adjusted: true,
@@ -74,7 +76,9 @@ const DEFAULT_PREFS: SavedPrefs = {
 
 function loadPrefs(): SavedPrefs {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const rawV2 = window.localStorage.getItem(STORAGE_KEY);
+    const isLegacyMigration = !rawV2;
+    const raw = rawV2 ?? window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
     const p = JSON.parse(raw) as Partial<SavedPrefs>;
     const preset: PeriodPresetId = PERIOD_PRESETS.some((o) => o.id === p.preset)
@@ -97,7 +101,7 @@ function loadPrefs(): SavedPrefs {
       preset,
       barSize: safeBarSize,
       chartType:
-        p.chartType === 'candlestick' || p.chartType === 'line'
+        !isLegacyMigration && (p.chartType === 'candlestick' || p.chartType === 'line')
           ? p.chartType
           : DEFAULT_PREFS.chartType,
       showHighLow: typeof p.showHighLow === 'boolean' ? p.showHighLow : DEFAULT_PREFS.showHighLow,
@@ -573,6 +577,11 @@ export const App: React.FC = () => {
     [bars, viewRange]
   );
 
+  const priceDecimals = useMemo(
+    () => inferPriceDecimals(bars, viewRange),
+    [bars, viewRange]
+  );
+
   const firstVisibleBar = bars[viewRange.startIndex] ?? null;
   const lastVisibleBar = bars[viewRange.endIndex] ?? null;
   const displayBar = hoverBar ?? lastVisibleBar;
@@ -737,19 +746,19 @@ export const App: React.FC = () => {
           <div className="segmented" role="group" aria-label="Chart type">
             <button
               type="button"
-              className={`seg-btn ${chartType === 'line' ? 'active' : ''}`}
-              aria-pressed={chartType === 'line'}
-              onClick={() => setChartType('line')}
-            >
-              Line
-            </button>
-            <button
-              type="button"
               className={`seg-btn ${chartType === 'candlestick' ? 'active' : ''}`}
               aria-pressed={chartType === 'candlestick'}
               onClick={() => setChartType('candlestick')}
             >
               Candles
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${chartType === 'line' ? 'active' : ''}`}
+              aria-pressed={chartType === 'line'}
+              onClick={() => setChartType('line')}
+            >
+              Line
             </button>
           </div>
 
@@ -831,7 +840,7 @@ export const App: React.FC = () => {
         <div className="info-left">
           <span className="info-symbol">{symbol}</span>
           {displayBar && (
-            <span className="info-price">{formatPrice(displayBar.c)}</span>
+            <span className="info-price">{formatPrice(displayBar.c, priceDecimals)}</span>
           )}
           {firstVisibleBar && lastVisibleBar && (
             <span
@@ -839,37 +848,7 @@ export const App: React.FC = () => {
                 periodDelta > 0 ? 'up' : periodDelta < 0 ? 'down' : 'flat'
               }`}
             >
-              {formatSignedChange(periodDelta, periodPct)}
-            </span>
-          )}
-          {responseMeta && (
-            <span className="meta-pill">
-              <span
-                className={`meta-dot ${
-                  mode === 'live'
-                    ? liveSocketState === 'live'
-                      ? 'live'
-                      : liveSocketState === 'error'
-                        ? 'error'
-                        : 'connecting'
-                    : 'hist'
-                }`}
-                aria-hidden="true"
-              />
-              <span>
-                {mode === 'live' ? 'LIVE' : 'HIST'}
-                <span className="meta-provider">
-                  {mode === 'live' ? ' · MASSIVE' : ' · GCS'}
-                </span>
-                {` · ${responseMeta.barSize}`}
-                {responseMeta.fallbackToDaily ? ' (daily)' : ''}
-                {responseMeta.extendedFallback ? ' (pre-mkt)' : ''}
-              </span>
-            </span>
-          )}
-          {responseMeta && (
-            <span className="info-range">
-              {responseMeta.fromDate} → {responseMeta.toDate}
+              {formatSignedChange(periodDelta, periodPct, priceDecimals)}
             </span>
           )}
         </div>
@@ -881,16 +860,16 @@ export const App: React.FC = () => {
                 {formatBarCrosshairLabel(hoverBar, responseMeta.timespan, timeZone)}
               </span>
               <span>
-                <em>O</em> {formatPrice(hoverBar.o)}
+                <em>O</em> {formatPrice(hoverBar.o, priceDecimals)}
               </span>
               <span>
-                <em>H</em> {formatPrice(hoverBar.h)}
+                <em>H</em> {formatPrice(hoverBar.h, priceDecimals)}
               </span>
               <span>
-                <em>L</em> {formatPrice(hoverBar.l)}
+                <em>L</em> {formatPrice(hoverBar.l, priceDecimals)}
               </span>
               <span>
-                <em>C</em> {formatPrice(hoverBar.c)}
+                <em>C</em> {formatPrice(hoverBar.c, priceDecimals)}
               </span>
               <span>
                 <em>V</em> {formatCompactVolume(hoverBar.v)}
@@ -899,16 +878,16 @@ export const App: React.FC = () => {
           ) : visibleExtents ? (
             <div className="ohlcv-readout">
               <span className="stat-high">
-                <em>H</em> {formatPrice(visibleExtents.high)}
+                <em>H</em> {formatPrice(visibleExtents.high, priceDecimals)}
+              </span>
+              <span className="stat-low">
+                <em>L</em> {formatPrice(visibleExtents.low, priceDecimals)}
               </span>
               {volumeProfile && (
                 <span className="stat-poc">
-                  <em>POC</em> {formatPrice(volumeProfile.pocPrice)}
+                  <em>POC</em> {formatPrice(volumeProfile.pocPrice, priceDecimals)}
                 </span>
               )}
-              <span className="stat-low">
-                <em>L</em> {formatPrice(visibleExtents.low)}
-              </span>
               <span>
                 <em>VOL</em> {formatCompactVolume(visibleExtents.totalVolume)}
               </span>

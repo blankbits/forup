@@ -456,50 +456,6 @@ select {
   color: var(--text-secondary);
 }
 
-.meta-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(148, 163, 184, 0.08);
-  border: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.meta-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #64748b;
-}
-
-.meta-dot.live {
-  background: var(--accent-green);
-  box-shadow: 0 0 6px var(--accent-green);
-}
-
-.meta-dot.connecting {
-  background: var(--accent-amber);
-}
-
-.meta-dot.error {
-  background: var(--accent-red);
-}
-
-.meta-dot.hist {
-  background: var(--accent-cyan);
-}
-
-.info-range {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-
 .ohlcv-readout {
   display: inline-flex;
   align-items: center;
@@ -905,17 +861,6 @@ select {
     width: 100%;
     flex-wrap: wrap;
     gap: 6px;
-  }
-
-  .meta-pill {
-    margin-left: auto;
-    padding: 2px 7px;
-    font-size: 9.5px;
-  }
-
-  .meta-provider,
-  .info-range {
-    display: none;
   }
 
   .info-right {

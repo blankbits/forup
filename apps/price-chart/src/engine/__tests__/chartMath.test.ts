@@ -7,6 +7,10 @@ import {
   defaultBarSizeForPeriod,
   formatBarCrosshairLabel,
   formatCompactVolume,
+  formatPrice,
+  formatSignedChange,
+  inferPriceDecimals,
+  inferTickDecimals,
   isBarSizeAllowed,
   panViewRange,
   selectXAxisTicks,
@@ -300,5 +304,84 @@ describe('selectXAxisTicks', () => {
     expect(ticks.length).toBeLessThanOrEqual(4);
     expect(ticks.every((t) => t.isMajor)).toBe(true);
     expect(ticks.every((t) => t.label.startsWith('Dec '))).toBe(true);
+  });
+});
+
+describe('inferPriceDecimals & formatPrice', () => {
+  const makeBars = (prices: number[]): OhlcvBar[] =>
+    prices.map((p, i) => ({
+      t: Date.parse('2024-12-20T14:30:00Z') + i * 60_000,
+      tradingDate: '2024-12-20',
+      o: p,
+      h: p,
+      l: p,
+      c: p,
+      v: 1000,
+      n: 10,
+    }));
+
+  it('keeps standard equities with occasional sub-penny prints at 2 decimals', () => {
+    const prices = Array.from({ length: 19 }, (_, i) => 590.1 + i * 0.01);
+    prices.push(590.1234); // single dark-pool print (5% of bars)
+    const bars = makeBars(prices);
+    expect(inferPriceDecimals(bars, { startIndex: 0, endIndex: bars.length - 1 })).toBe(2);
+    expect(formatPrice(590.1, 2)).toBe('590.10');
+  });
+
+  it('does not inflate precision for 3:1 split-adjusted repeating decimals', () => {
+    const bars = makeBars([33.333333, 33.666667, 34.333333, 34.666667]);
+    expect(inferPriceDecimals(bars, { startIndex: 0, endIndex: bars.length - 1 })).toBe(2);
+    expect(formatPrice(33.333333, 2)).toBe('33.33');
+  });
+
+  it('formats index futures with commas and 2 decimals', () => {
+    const bars = makeBars([21485.25, 21490.5, 21495.75, 21500.0]);
+    const decimals = inferPriceDecimals(bars, { startIndex: 0, endIndex: bars.length - 1 });
+    expect(decimals).toBe(2);
+    expect(formatPrice(21485.25, decimals)).toBe('21,485.25');
+    expect(formatSignedChange(14.75, 0.07, decimals)).toBe('+14.75 (+0.07%)');
+  });
+
+  it('preserves Treasury bond/note and SOFR rate futures tick precision', () => {
+    // 30Y Bond (1/32 = 0.03125)
+    const zb = makeBars([118.0, 118.03125, 118.0625, 118.09375]);
+    const zbDec = inferPriceDecimals(zb, { startIndex: 0, endIndex: zb.length - 1 });
+    expect(zbDec).toBe(5);
+    expect(formatPrice(118.03125, zbDec)).toBe('118.03125');
+
+    // 10Y Note (1/64 = 0.015625)
+    const zn = makeBars([110.5, 110.515625, 110.53125, 110.546875]);
+    const znTicks = [110.5, 110.52, 110.54];
+    const znDec = inferPriceDecimals(zn, { startIndex: 0, endIndex: zn.length - 1 }, znTicks);
+    expect(znDec).toBe(6);
+    expect(formatPrice(110.515625, znDec)).toBe('110.515625');
+    expect(inferTickDecimals(znTicks, znDec, 110.55)).toBe(2);
+
+    // 2Y Note (1/128 = 0.0078125)
+    const zt = makeBars([102.0, 102.0078125, 102.015625, 102.0234375]);
+    const ztDec = inferPriceDecimals(zt, { startIndex: 0, endIndex: zt.length - 1 });
+    expect(ztDec).toBe(7);
+    expect(formatPrice(102.0078125, ztDec)).toBe('102.0078125');
+
+    // SOFR / Fed Funds (0.0025 quarter-bp)
+    const sr3 = makeBars([95.87, 95.8725, 95.875, 95.8775]);
+    const sr3Ticks = [95.87, 95.8725, 95.875, 95.8775];
+    const sr3Dec = inferPriceDecimals(sr3, { startIndex: 0, endIndex: sr3.length - 1 }, sr3Ticks);
+    expect(sr3Dec).toBe(4);
+    expect(formatPrice(95.8725, sr3Dec)).toBe('95.8725');
+    expect(inferTickDecimals(sr3Ticks, sr3Dec, 95.88)).toBe(4);
+    expect(formatSignedChange(-0.0025, -0.003, sr3Dec)).toBe('−0.0025 (−0.00%)');
+  });
+
+  it('preserves FX futures and sub-dollar precision', () => {
+    const fx = makeBars([1.0842, 1.08425, 1.0843, 1.08435]);
+    const fxDec = inferPriceDecimals(fx, { startIndex: 0, endIndex: fx.length - 1 });
+    expect(fxDec).toBe(5);
+    expect(formatPrice(1.08425, fxDec)).toBe('1.08425');
+
+    const sub = makeBars([0.0042, 0.00425, 0.0043, 0.00435]);
+    const subDec = inferPriceDecimals(sub, { startIndex: 0, endIndex: sub.length - 1 });
+    expect(subDec).toBe(5);
+    expect(formatPrice(0.00425, subDec)).toBe('0.00425');
   });
 });
