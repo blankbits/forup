@@ -16,10 +16,11 @@ from pathlib import Path
 from typing import Literal
 
 import duckdb
+from forup_lake.paths import resolve_lake_uris
+from forup_lake.storage import create_storage_backend
 
 from refdata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
 from refdata.splits import SPLITS_SILVER_REL_PATH
-from refdata.storage import create_storage_backend, default_storage_uri
 
 DEFAULT_GCS_CACHE_TTL_SECONDS = 300.0
 
@@ -142,7 +143,7 @@ class RefdataClient:
         *,
         cache_ttl_seconds: float | None = None,
     ) -> None:
-        resolved = str(storage_uri) if storage_uri is not None else default_storage_uri()
+        resolved = str(storage_uri) if storage_uri is not None else resolve_lake_uris().refdata_uri
         self._storage = create_storage_backend(resolved)
         self._is_gcs = self._storage.root_uri.startswith("gs://")
         if cache_ttl_seconds is not None:

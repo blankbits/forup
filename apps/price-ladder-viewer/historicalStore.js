@@ -14,7 +14,8 @@ import {
   toNum,
 } from './historicalUtils.js';
 
-export const DEFAULT_HISTORICAL_STORAGE_URI = 'gs://blankbits-forup-market-data/massive';
+export const DEFAULT_LAKE_URI = './data';
+export const DEFAULT_HISTORICAL_STORAGE_URI = `${DEFAULT_LAKE_URI}/massive`;
 const QUOTES_DATASET = 'us_stocks_sip/quotes_v1';
 const TRADES_DATASET = 'us_stocks_sip/trades_v1';
 const SYMBOL_RE = /^[A-Z0-9._:/-]{1,20}$/;

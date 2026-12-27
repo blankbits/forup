@@ -1,4 +1,4 @@
-"""Unit tests for `session_levels` and on-demand `compute_tod_baselines_for_points`."""
+"""Unit tests for `session_levels`."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from forup_lake.calendar import NS_PER_SECOND, prior_trading_days, session_info
 from forup_lake.paths import (
     massive_dataset_rel_path,
     rth_daily_summary_rel_path,
@@ -18,11 +19,7 @@ from forup_lake.refdata import MembershipInterval, RefdataSnapshot, SplitEvent
 from forup_lake.storage import LocalStorage
 
 from derived_market_data.bars import RAW_TRADES_DATASET, build_trades_1s_for_date
-from derived_market_data.baselines import (
-    build_session_levels_for_date,
-    compute_tod_baselines_for_points,
-)
-from derived_market_data.calendar import NS_PER_SECOND, prior_trading_days, session_info
+from derived_market_data.baselines import build_session_levels_for_date
 from derived_market_data.config import DerivedMarketDataConfig
 
 
@@ -223,53 +220,7 @@ def test_session_levels_split_adjustment_rename_continuity_and_settled_protectio
     assert rn["high_5td"] == pytest.approx(58.0)
 
 
-def test_on_demand_tod_excludes_early_close_and_keeps_open_unpooled(tmp_path: Path) -> None:
-    derived = LocalStorage(tmp_path / "derived")
-    target_day = dt.date(2024, 12, 2)
-    prior_full = prior_trading_days(target_day, 5, exclude_early_close=True)
-    early_day = dt.date(2024, 11, 29)
-
-    for idx, d in enumerate(prior_full):
-        rows = [
-            _bar_row("BBG_AAPL", "AAPL", d, sec=3, price=200.0, vol=100_000 + idx * 1000),
-            _bar_row("BBG_AAPL", "AAPL", d, sec=15, price=200.0, vol=100),
-            _bar_row("BBG_AAPL", "AAPL", d, sec=25, price=200.0, vol=100),
-            _bar_row("BBG_AAPL", "AAPL", d, sec=35, price=200.0, vol=100),
-        ]
-        _write_trades_1s(derived, d, rows)
-
-    _write_trades_1s(
-        derived,
-        early_day,
-        [_bar_row("BBG_AAPL", "AAPL", early_day, sec=15, price=200.0, vol=9_999_999)],
-    )
-
-    refdata = RefdataSnapshot(
-        universe_id="SP500",
-        memberships=[MembershipInterval("SP500", "AAPL", dt.date(2015, 12, 29), None, "BBG_AAPL")],
-        splits=[],
-        memberships_sha256="m1",
-        splits_sha256="s1",
-    )
-
-    lookup, hist_days = compute_tod_baselines_for_points(
-        target_day,
-        {("BBG_AAPL", 10), ("BBG_AAPL", 20), ("BBG_AAPL", 40)},
-        config=DerivedMarketDataConfig(),
-        derived_storage=derived,
-        refdata=refdata,
-    )
-    assert hist_days == 5
-    assert lookup[("BBG_AAPL", 10)]["v10s_mean_5td"] == pytest.approx(102_000.0)
-    assert lookup[("BBG_AAPL", 10)]["sample_days_5td"] == 5
-    assert lookup[("BBG_AAPL", 20)]["v10s_mean_5td"] == pytest.approx(100.0)
-    assert lookup[("BBG_AAPL", 40)]["v60s_mean_5td"] == pytest.approx(102_300.0)
-    assert lookup[("BBG_AAPL", 40)]["vcum_mean_5td"] == pytest.approx(102_300.0)
-
-
-def test_baselines_from_daily_rollups_and_on_demand_tod_match_fallback_losslessly(
-    tmp_path: Path,
-) -> None:
+def test_baselines_from_daily_rollups_match_fallback_losslessly(tmp_path: Path) -> None:
     massive = LocalStorage(tmp_path / "massive")
     derived_rollup = LocalStorage(tmp_path / "derived_rollup")
     derived_fallback = LocalStorage(tmp_path / "derived_fallback")
@@ -342,16 +293,6 @@ def test_baselines_from_daily_rollups_and_on_demand_tod_match_fallback_losslessl
         target_day, config=cfg, derived_storage=derived_fallback, refdata=refdata
     )
 
-    probe_bins = [10, 20, 40, 60, 80, 300, 23400]
-    needed = {("BBG_NVDA", b) for b in probe_bins}
-    tod_rollup, hist_r = compute_tod_baselines_for_points(
-        target_day, needed, config=cfg, derived_storage=derived_rollup, refdata=refdata
-    )
-    tod_fallback, hist_f = compute_tod_baselines_for_points(
-        target_day, needed, config=cfg, derived_storage=derived_fallback, refdata=refdata
-    )
-    assert hist_r == 5 and hist_f == 5
-
     con = duckdb.connect(":memory:")
     try:
         lv_r = con.execute(
@@ -367,19 +308,3 @@ def test_baselines_from_daily_rollups_and_on_demand_tod_match_fallback_losslessl
         assert lv_r == pytest.approx(lv_f, rel=1e-12)
     finally:
         con.close()
-
-    stat_cols = [
-        "v10s_mean_5td", "v10s_log_mean_5td", "v10s_log_std_5td",
-        "v10s_log_med_5td", "v10s_log_mad_5td",
-        "v60s_mean_5td", "v60s_log_mean_5td", "v60s_log_std_5td",
-        "v60s_log_med_5td", "v60s_log_mad_5td",
-        "v300s_mean_5td", "v300s_log_mean_5td", "v300s_log_std_5td",
-        "v300s_log_med_5td", "v300s_log_mad_5td",
-        "vcum_mean_5td", "vcum_log_mean_5td", "vcum_log_std_5td",
-        "vcum_log_med_5td", "vcum_log_mad_5td",
-    ]
-    for b in probe_bins:
-        r_stats = tod_rollup[("BBG_NVDA", b)]
-        f_stats = tod_fallback[("BBG_NVDA", b)]
-        for c_name in stat_cols:
-            assert r_stats[c_name] == pytest.approx(f_stats[c_name], rel=1e-12)

@@ -31,6 +31,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from forup_lake.catalog import validate_parquet_columns
+from forup_lake.paths import (
+    massive_bronze_rel_path as bronze_relative_path,
+)
+from forup_lake.paths import (
+    massive_dataset_rel_path as silver_relative_path,
+)
+from forup_lake.storage import StorageBackend, verify_local_parquet
+
 from massive_ingest.config import PipelineConfig, StorageConfig
 from massive_ingest.convert import (
     ConversionCancelledError,
@@ -42,12 +51,6 @@ from massive_ingest.datasets import DatasetSpec, get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.massive_s3 import MassiveS3Client, MassiveSource, RemoteFlatFile
 from massive_ingest.reference import is_reference_dataset, sync_reference_dataset
-from massive_ingest.storage import (
-    StorageBackend,
-    bronze_relative_path,
-    silver_relative_path,
-    verify_local_parquet,
-)
 
 if TYPE_CHECKING:
     from massive_ingest.runs import RunShardTracker
@@ -55,6 +58,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 MARKET_TZ = ZoneInfo("America/New_York")
 _GZIP_MAGIC = b"\x1f\x8b"
+_MASSIVE_CATALOG_IDS: dict[str, str] = {
+    "us_stocks_sip/trades_v1": "massive.silver.trades_v1",
+    "us_stocks_sip/quotes_v1": "massive.silver.quotes_v1",
+    "us_stocks_sip/minute_aggs_v1": "massive.silver.minute_aggs_v1",
+    "us_stocks_sip/day_aggs_v1": "massive.silver.day_aggs_v1",
+}
 
 
 class RunCancelledError(RuntimeError):
@@ -412,6 +421,15 @@ class IngestionPipeline:
                 if not ok:
                     raise OSError(f"Refusing to upload invalid Parquet ({v_reason})")
 
+                catalog_id = _MASSIVE_CATALOG_IDS.get(item.spec.prefix)
+                if catalog_id is not None:
+                    missing_cols = validate_parquet_columns(local_parquet, catalog_id)
+                    if missing_cols:
+                        raise RuntimeError(
+                            f"Refusing to upload {catalog_id} with missing catalog columns: "
+                            f"{missing_cols}"
+                        )
+
                 silver_rel = silver_relative_path(item.spec.prefix, item.remote.trading_date)
                 had_committed_receipt = (
                     item.remote.trading_date.isoformat() in item.manifest.fingerprints
@@ -451,7 +469,7 @@ class IngestionPipeline:
                                 "path=%s",
                                 silver_rel,
                             )
-                        except Exception as del_exc:  # noqa: BLE001
+                        except (OSError, RuntimeError) as del_exc:
                             logger.warning(
                                 "Failed rolling back uncommitted Silver object %s: %s",
                                 silver_rel,

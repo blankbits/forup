@@ -5,9 +5,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
-from forup_lake.refdata import MembershipInterval, RefdataSnapshot, SplitEvent
-
-from derived_market_data.calendar import (
+from forup_lake.calendar import (
     NS_PER_SECOND,
     future_trading_days,
     is_trading_day,
@@ -15,6 +13,7 @@ from derived_market_data.calendar import (
     session_info,
     trading_days_between,
 )
+from forup_lake.refdata import MembershipInterval, RefdataSnapshot, SplitEvent
 
 
 def test_calendar_handles_dst_and_early_closes() -> None:

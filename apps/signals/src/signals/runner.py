@@ -10,11 +10,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from forup_lake.calendar import is_trading_day, trading_days_in_range
 from forup_lake.manifest import StageManifest, hash_input_fingerprints
 from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import StorageBackend, create_storage_backend
 
-from signals.calendar import is_trading_day, trading_days_in_range
 from signals.config import SignalsConfig
 from signals.detectors import register_builtin_detectors as _ensure_builtins  # noqa: F401
 from signals.registry import DEFAULT_REGISTRY, DetectorContext, DetectorRegistry

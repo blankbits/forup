@@ -1,26 +1,20 @@
-# Cloud Build CI config for apps/derived-market-data.
-# Triggered on changes to `apps/derived-market-data/**` or `packages/forup-lake/**`.
+# Cloud Build CI config for apps/derived-market-data (locked via root uv.lock).
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/derived-market-data
-    entrypoint: bash
-    args:
-      - -ceu
-      - |
-        uv venv .venv
-        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ".[dev]"
+    entrypoint: uv
+    args: ["sync", "--frozen", "--package", "forup-derived-market-data", "--extra", "dev"]
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/derived-market-data
-    entrypoint: .venv/bin/ruff
+    entrypoint: /workspace/.venv/bin/ruff
     args: ["check", "src", "tests"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/derived-market-data
-    entrypoint: .venv/bin/pytest
+    entrypoint: /workspace/.venv/bin/pytest
     args: ["-v"]
 
 options:

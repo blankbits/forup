@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
+from forup_lake.storage import verify_local_parquet
 
 from massive_ingest.config import ParquetConfig
 from massive_ingest.datasets import (
@@ -38,7 +39,6 @@ from massive_ingest.datasets import (
     DatasetSpec,
 )
 from massive_ingest.massive_s3 import DuckDBS3Credentials
-from massive_ingest.storage import verify_local_parquet
 
 _CANCEL_POLL_INTERVAL_SECONDS = 0.25
 _NBBO_REQUIRED_COLUMNS = frozenset(
@@ -275,7 +275,7 @@ def _run_duckdb_conversion(
                     interrupted.set()
                     con.interrupt()
                     return
-            except Exception:  # noqa: BLE001
+            except (OSError, duckdb.Error, RuntimeError):
                 return
 
     try:
@@ -284,7 +284,7 @@ def _run_duckdb_conversion(
             watcher.start()
         try:
             con.execute(copy_sql)
-        except Exception as exc:
+        except duckdb.Error as exc:
             if interrupted.is_set() or (should_cancel is not None and should_cancel()):
                 raise ConversionCancelledError("Conversion cancelled") from exc
             raise

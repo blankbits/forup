@@ -10,9 +10,11 @@ from forup_lake.catalog import (
     render_markdown_catalog,
     validate_parquet_columns,
 )
+from forup_lake.config import LakeStorageConfig, StorageConfig
 from forup_lake.paths import (
     DEFAULT_LAKE_URI,
     LakeURIs,
+    dataset_rel_path,
     ew_benchmark_rel_path,
     ledger_lockbox_rel_path,
     ledger_run_rel_path,
@@ -45,10 +47,13 @@ __all__ = [
     "DEFAULT_LAKE_URI",
     "DatasetSpec",
     "GCSStorage",
+    "LakeStorageConfig",
     "LakeURIs",
     "LocalStorage",
     "StorageBackend",
+    "StorageConfig",
     "create_storage_backend",
+    "dataset_rel_path",
     "ew_benchmark_rel_path",
     "get_dataset",
     "ledger_lockbox_rel_path",

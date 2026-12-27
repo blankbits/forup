@@ -64,20 +64,26 @@ datasets:
     owner: apps/massive-ingest
     domain_prefix: massive
     rel_path_template: silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet
-    schema_version: 1
+    schema_version: 3
     format: parquet
     partitioning: year/month/date
-    grain: (ticker, sip_timestamp, sequence_number)
-    causality: raw_sip_events
+    grain: (ticker, bucket_end_ts)
+    causality: "<= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot)"
     upstream: []
-    description: Sorted ZSTD Silver Parquet SIP NBBO quotes from Massive S3 flat files.
+    description: Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Massive S3 SIP quotes flat files.
     columns:
       - {name: ticker, type: VARCHAR, description: Exchange ticker symbol}
-      - {name: sip_timestamp, type: BIGINT, description: Nanosecond UTC SIP timestamp}
+      - {name: bucket_end_ts, type: BIGINT, description: Right-closed 1s bucket end (UTC ns)}
+      - {name: last_sip_timestamp, type: BIGINT, description: Latest quote SIP timestamp inside bucket (UTC ns)}
       - {name: bid_price, type: DOUBLE, description: National best bid price}
+      - {name: bid_size, type: UINTEGER, description: National best bid size}
       - {name: ask_price, type: DOUBLE, description: National best ask price}
-      - {name: bid_size, type: BIGINT, description: National best bid size}
-      - {name: ask_size, type: BIGINT, description: National best ask size}
+      - {name: ask_size, type: UINTEGER, description: National best ask size}
+      - {name: bid_exchange, type: SMALLINT, description: National best bid exchange code}
+      - {name: ask_exchange, type: SMALLINT, description: National best ask exchange code}
+      - {name: tape, type: TINYINT, description: SIP tape identifier (1=A, 2=B, 3=C)}
+      - {name: quote_updates, type: UINTEGER, description: Eligible quote updates in bucket}
+      - {name: is_locked, type: BOOLEAN, description: True when ask <= bid (locked or crossed)}
 
   - id: massive.silver.minute_aggs_v1
     tier: raw
@@ -136,7 +142,7 @@ datasets:
     columns:
       - {name: universe_id, type: VARCHAR, description: Universe identifier (e.g. SP500)}
       - {name: symbol, type: VARCHAR, description: Active ticker symbol during interval}
-      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: instrument_id, type: VARCHAR, description: Canonical OpenFIGI composite identifier (stored as instrument_id in refdata memberships)}
       - {name: valid_from, type: DATE, description: Inclusive interval start date}
       - {name: valid_to, type: DATE, description: Exclusive interval end date (NULL if still active)}
 
@@ -315,6 +321,7 @@ datasets:
     domain_prefix: signals
     rel_path_template: level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 2
+    path_version: 1
     format: parquet
     partitioning: v/year/month/date
     grain: (event_id)

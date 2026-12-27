@@ -1,26 +1,20 @@
-# Cloud Build CI config for apps/refdata.
-# Triggered on changes to `apps/refdata/**`, `packages/forup-lake/**`, or `packages/forup-web/**`.
+# Cloud Build CI config for apps/refdata (locked via root uv.lock).
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/refdata
-    entrypoint: bash
-    args:
-      - -ceu
-      - |
-        uv venv .venv
-        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
+    entrypoint: uv
+    args: ["sync", "--frozen", "--package", "forup-refdata", "--extra", "dev"]
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/refdata
-    entrypoint: .venv/bin/ruff
+    entrypoint: /workspace/.venv/bin/ruff
     args: ["check", "src", "tests", "main.py"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/refdata
-    entrypoint: .venv/bin/pytest
+    entrypoint: /workspace/.venv/bin/pytest
     args: ["-v"]
 
 options:

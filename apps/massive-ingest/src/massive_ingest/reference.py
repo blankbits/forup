@@ -23,7 +23,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from massive_ingest.storage import StorageBackend
+from forup_lake.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
 

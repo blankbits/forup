@@ -10,13 +10,14 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import numpy as np
+from forup_lake.calendar import trading_days_in_range
+from forup_lake.storage import create_storage_backend
 
 from backtest_engine.benchmarks import (
     EvaluatedTrade,
     attach_benchmark_returns,
     compute_ebta_drift_per_s,
 )
-from backtest_engine.calendar import trading_days_in_range
 from backtest_engine.config import EngineConfig
 from backtest_engine.cv import (
     CPCVPlan,
@@ -55,7 +56,6 @@ from backtest_engine.stats import (
     compute_romano_wolf_stepdown,
     estimate_effective_trials,
 )
-from backtest_engine.storage import create_storage_backend
 from backtest_engine.strategy import FoldContext, Strategy
 
 
@@ -456,28 +456,15 @@ class BacktestRunner:
 
         return report
 
-    def run_cv(
+    def _select_cv_plan(
         self,
-        strategies: Strategy | Sequence[Strategy],
-        start_date: dt.date,
-        end_date: dt.date,
+        strat_list: list[Strategy],
+        days: list[dt.date],
         *,
-        mode: str = "rules",
-        force_walk_forward: bool = False,
-        hooks: ExecutionHooks | None = None,
-        lockbox_auth: LockboxAuthorization | None = None,
-        record_ledger: bool = True,
-        n_bootstrap: int = 500,
-    ) -> CVRunReport:
-        """Run generalized CPCV (or chronological walk-forward fallback) on 1+ strategies."""
-        strat_list = [strategies] if not isinstance(strategies, Sequence) else list(strategies)
-        if not strat_list:
-            raise ValueError("At least one strategy is required")
-
-        days = trading_days_in_range(start_date, end_date)
-        if not days:
-            raise ValueError(f"No NYSE trading days in [{start_date}, {end_date}]")
-
+        mode: str,
+        force_walk_forward: bool,
+    ) -> CPCVPlan:
+        """Select optimal CPCV or chronological walk-forward fallback plan."""
         max_lookback = max(int(s.max_lookback_td) for s in strat_list)
         max_holding = max(int(s.max_holding_td) for s in strat_list)
         plan = select_cpcv_params(
@@ -495,222 +482,252 @@ class BacktestRunner:
                 left_purge_td=plan.left_purge_td,
                 reason="forced_walk_forward",
             )
+        return plan
 
-        primary = strat_list[0]
-        now_utc = dt.datetime.now(dt.UTC)
-        batch_run_id = generate_run_id(now_utc)
-        git_sha, git_dirty = detect_git_state()
-        uses_lockbox, active_loader = self._prepare_lockbox_and_loader(
-            run_id=batch_run_id,
-            strategy_id=primary.strategy_id,
-            family_id=primary.family_id,
-            start_date=start_date,
-            end_date=end_date,
-            days=days,
-            lockbox_auth=lockbox_auth,
-            git_sha=git_sha,
-            git_dirty=git_dirty,
+    def _run_cpcv_splits(
+        self,
+        strat_list: list[Strategy],
+        days: list[dt.date],
+        plan: CPCVPlan,
+        *,
+        slices_by_day: dict[dt.date, Any],
+        benchmarks_by_day: dict[dt.date, Any],
+        active_loader: MarketDataLoader,
+        hooks: ExecutionHooks | None,
+    ) -> tuple[
+        dict[str, list[EvaluatedTrade]],
+        dict[str, Counter[str]],
+        dict[str, Counter[str]],
+        list[dt.date],
+        np.ndarray,
+        list[dict[str, Any]],
+        dict[str, Any] | None,
+    ]:
+        """Evaluate all CPCV splits, reconstruct stitched OOS paths, and compute PBO."""
+        assert plan.n_blocks is not None and plan.k_test is not None
+        n_strats = len(strat_list)
+        cpcv_splits = build_cpcv_splits(days, plan)
+        blocks = partition_blocks(len(days), plan.n_blocks)
+        paths = reconstruct_cpcv_paths(cpcv_splits, plan.n_blocks, plan.k_test)
+        is_scores = np.zeros((len(cpcv_splits), n_strats), dtype=np.float64)
+        oos_scores = np.zeros((len(cpcv_splits), n_strats), dtype=np.float64)
+        split_oos_daily: dict[tuple[int, int], dict[dt.date, dict[str, float]]] = {}
+        oos_trades_by_strat: dict[str, list[EvaluatedTrade]] = {
+            s.strategy_id: [] for s in strat_list
+        }
+        skips_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
+        anoms_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
+        seen_trade_keys: dict[str, set[tuple[int, str]]] = {
+            s.strategy_id: set() for s in strat_list
+        }
+
+        for sp in cpcv_splits:
+            train_slices = [slices_by_day[d] for d in sp.train_dates]
+            ebta_drift = compute_ebta_drift_per_s([benchmarks_by_day[d] for d in sp.train_dates])
+            fold_ctx = FoldContext(
+                fold_id=sp.split_id,
+                mode="cpcv",
+                train_start=sp.train_dates[0] if sp.train_dates else None,
+                train_end=sp.train_dates[-1] if sp.train_dates else None,
+                test_start=sp.test_dates[0],
+                test_end=sp.test_dates[-1],
+            )
+            for s_idx, strat in enumerate(strat_list):
+                state = strat.fit(train_slices, fold_ctx)
+                is_trades, _, _ = self._simulate_days(
+                    strat,
+                    state,
+                    sp.train_dates,
+                    slices_by_day,
+                    benchmarks_by_day,
+                    active_loader,
+                    ebta_drift,
+                    hooks=hooks,
+                )
+                oos_trades, sk, an = self._simulate_days(
+                    strat,
+                    state,
+                    sp.test_dates,
+                    slices_by_day,
+                    benchmarks_by_day,
+                    active_loader,
+                    ebta_drift,
+                    hooks=hooks,
+                )
+                skips_by_strat[strat.strategy_id].update(sk)
+                anoms_by_strat[strat.strategy_id].update(an)
+
+                is_ser = build_daily_return_series(
+                    is_trades, sp.train_dates, view="market_residual", aggregation="trade_weighted"
+                )
+                oos_ser = build_daily_return_series(
+                    oos_trades, sp.test_dates, view="market_residual", aggregation="trade_weighted"
+                )
+                oos_raw = build_daily_return_series(
+                    oos_trades, sp.test_dates, view="raw", aggregation="trade_weighted"
+                )
+                oos_ebta = build_daily_return_series(
+                    oos_trades, sp.test_dates, view="ebta_detrended", aggregation="trade_weighted"
+                )
+                is_scores[sp.split_id, s_idx] = _series_sharpe(is_ser)
+                oos_scores[sp.split_id, s_idx] = _series_sharpe(oos_ser)
+
+                split_oos_daily[(sp.split_id, s_idx)] = {
+                    d: {
+                        "raw": float(oos_raw[i]),
+                        "ebta": float(oos_ebta[i]),
+                        "residual": float(oos_ser[i]),
+                    }
+                    for i, d in enumerate(sp.test_dates)
+                }
+                for t in oos_trades:
+                    k = (sp.split_id, t.fill.event_id)
+                    if k not in seen_trade_keys[strat.strategy_id]:
+                        seen_trade_keys[strat.strategy_id].add(k)
+                        oos_trades_by_strat[strat.strategy_id].append(t)
+
+        cv_path_rows: list[dict[str, Any]] = []
+        path0_matrix = np.zeros((len(days), n_strats), dtype=np.float64)
+        for s_idx, strat in enumerate(strat_list):
+            for path_id, block_pairs in enumerate(paths):
+                for block_idx, split_id in block_pairs:
+                    b_start, b_end = blocks[block_idx]
+                    day_map = split_oos_daily[(split_id, s_idx)]
+                    for d_idx in range(b_start, b_end):
+                        day = days[d_idx]
+                        vals = day_map[day]
+                        cv_path_rows.append(
+                            {
+                                "path_id": path_id,
+                                "strategy_id": strat.strategy_id,
+                                "trading_date": day,
+                                "block_idx": block_idx,
+                                "split_id": split_id,
+                                "raw_ret": vals["raw"],
+                                "ebta_ret": vals["ebta"],
+                                "residual_ret": vals["residual"],
+                            }
+                        )
+                        if path_id == 0:
+                            path0_matrix[d_idx, s_idx] = vals["residual"]
+
+        pbo_dict = asdict(compute_pbo(is_scores, oos_scores)) if n_strats >= 2 else None
+        return (
+            oos_trades_by_strat,
+            skips_by_strat,
+            anoms_by_strat,
+            days,
+            path0_matrix,
+            cv_path_rows,
+            pbo_dict,
         )
 
-        slices_by_day = {d: active_loader.load_day_slice(d) for d in days}
-        benchmarks_by_day = {d: active_loader.load_day_benchmark(d) for d in days}
+    def _run_walk_forward_splits(
+        self,
+        strat_list: list[Strategy],
+        days: list[dt.date],
+        plan: CPCVPlan,
+        *,
+        slices_by_day: dict[dt.date, Any],
+        benchmarks_by_day: dict[dt.date, Any],
+        active_loader: MarketDataLoader,
+        hooks: ExecutionHooks | None,
+    ) -> tuple[
+        dict[str, list[EvaluatedTrade]],
+        dict[str, Counter[str]],
+        dict[str, Counter[str]],
+        list[dt.date],
+        np.ndarray,
+    ]:
+        """Evaluate chronological walk-forward fallback splits."""
+        wf_splits = build_walk_forward_splits(
+            days,
+            plan,
+            test_block_td=self.config.cv.walk_forward_test_block_td,
+            expanding=self.config.cv.walk_forward_expanding,
+        )
+        oos_trades_by_strat: dict[str, list[EvaluatedTrade]] = {
+            s.strategy_id: [] for s in strat_list
+        }
+        skips_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
+        anoms_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
+        oos_date_order: list[dt.date] = []
+        seen_dates: set[dt.date] = set()
+        for sp in wf_splits:
+            train_slices = [slices_by_day[d] for d in sp.train_dates]
+            ebta_drift = compute_ebta_drift_per_s([benchmarks_by_day[d] for d in sp.train_dates])
+            fold_ctx = FoldContext(
+                fold_id=sp.split_id,
+                mode="chronological_walk_forward",
+                train_start=sp.train_dates[0],
+                train_end=sp.train_dates[-1],
+                test_start=sp.test_dates[0],
+                test_end=sp.test_dates[-1],
+            )
+            for d in sp.test_dates:
+                if d not in seen_dates:
+                    seen_dates.add(d)
+                    oos_date_order.append(d)
+            for strat in strat_list:
+                state = strat.fit(train_slices, fold_ctx)
+                oos_trades, sk, an = self._simulate_days(
+                    strat,
+                    state,
+                    sp.test_dates,
+                    slices_by_day,
+                    benchmarks_by_day,
+                    active_loader,
+                    ebta_drift,
+                    hooks=hooks,
+                )
+                skips_by_strat[strat.strategy_id].update(sk)
+                anoms_by_strat[strat.strategy_id].update(an)
+                oos_trades_by_strat[strat.strategy_id].extend(oos_trades)
 
+        eval_dates_oos = oos_date_order or list(days)
+        daily_matrix = np.column_stack(
+            [
+                build_daily_return_series(
+                    oos_trades_by_strat[s.strategy_id],
+                    eval_dates_oos,
+                    view="market_residual",
+                    aggregation="trade_weighted",
+                )
+                for s in strat_list
+            ]
+        )
+        return oos_trades_by_strat, skips_by_strat, anoms_by_strat, eval_dates_oos, daily_matrix
+
+    def _assemble_cv_reports(
+        self,
+        strat_list: list[Strategy],
+        days: list[dt.date],
+        plan: CPCVPlan,
+        *,
+        batch_run_id: str,
+        now_utc: dt.datetime,
+        git_sha: str,
+        git_dirty: bool,
+        uses_lockbox: bool,
+        benchmarks_by_day: dict[dt.date, Any],
+        oos_trades_by_strat: dict[str, list[EvaluatedTrade]],
+        skips_by_strat: dict[str, Counter[str]],
+        anoms_by_strat: dict[str, Counter[str]],
+        eval_dates_oos: list[dt.date],
+        daily_matrix_for_tests: np.ndarray,
+        cv_path_rows: list[dict[str, Any]],
+        pbo_dict: dict[str, Any] | None,
+        n_bootstrap: int,
+        record_ledger: bool,
+    ) -> CVRunReport:
+        """Compute shared multiple-testing stats (SPA/RW/DSR) and optionally persist to ledger."""
         n_strats = len(strat_list)
-        if plan.method == "cpcv" and plan.n_blocks is not None and plan.k_test is not None:
-            cpcv_splits = build_cpcv_splits(days, plan)
-            blocks = partition_blocks(len(days), plan.n_blocks)
-            paths = reconstruct_cpcv_paths(cpcv_splits, plan.n_blocks, plan.k_test)
-            is_scores = np.zeros((len(cpcv_splits), n_strats), dtype=np.float64)
-            oos_scores = np.zeros((len(cpcv_splits), n_strats), dtype=np.float64)
-            split_oos_daily: dict[tuple[int, int], dict[dt.date, dict[str, float]]] = {}
-            oos_trades_by_strat: dict[str, list[EvaluatedTrade]] = {
-                s.strategy_id: [] for s in strat_list
-            }
-            skips_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
-            anoms_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
-            seen_trade_keys: dict[str, set[tuple[int, str]]] = {
-                s.strategy_id: set() for s in strat_list
-            }
-
-            for sp in cpcv_splits:
-                train_slices = [slices_by_day[d] for d in sp.train_dates]
-                ebta_drift = compute_ebta_drift_per_s(
-                    [benchmarks_by_day[d] for d in sp.train_dates]
-                )
-                fold_ctx = FoldContext(
-                    fold_id=sp.split_id,
-                    mode="cpcv",
-                    train_start=sp.train_dates[0] if sp.train_dates else None,
-                    train_end=sp.train_dates[-1] if sp.train_dates else None,
-                    test_start=sp.test_dates[0],
-                    test_end=sp.test_dates[-1],
-                )
-                for s_idx, strat in enumerate(strat_list):
-                    state = strat.fit(train_slices, fold_ctx)
-                    is_trades, _, _ = self._simulate_days(
-                        strat,
-                        state,
-                        sp.train_dates,
-                        slices_by_day,
-                        benchmarks_by_day,
-                        active_loader,
-                        ebta_drift,
-                        hooks=hooks,
-                    )
-                    oos_trades, sk, an = self._simulate_days(
-                        strat,
-                        state,
-                        sp.test_dates,
-                        slices_by_day,
-                        benchmarks_by_day,
-                        active_loader,
-                        ebta_drift,
-                        hooks=hooks,
-                    )
-                    skips_by_strat[strat.strategy_id].update(sk)
-                    anoms_by_strat[strat.strategy_id].update(an)
-
-                    is_ser = build_daily_return_series(
-                        is_trades,
-                        sp.train_dates,
-                        view="market_residual",
-                        aggregation="trade_weighted",
-                    )
-                    oos_ser = build_daily_return_series(
-                        oos_trades,
-                        sp.test_dates,
-                        view="market_residual",
-                        aggregation="trade_weighted",
-                    )
-                    oos_raw = build_daily_return_series(
-                        oos_trades, sp.test_dates, view="raw", aggregation="trade_weighted"
-                    )
-                    oos_ebta = build_daily_return_series(
-                        oos_trades,
-                        sp.test_dates,
-                        view="ebta_detrended",
-                        aggregation="trade_weighted",
-                    )
-                    is_scores[sp.split_id, s_idx] = _series_sharpe(is_ser)
-                    oos_scores[sp.split_id, s_idx] = _series_sharpe(oos_ser)
-
-                    day_map: dict[dt.date, dict[str, float]] = {}
-                    for i, d in enumerate(sp.test_dates):
-                        day_map[d] = {
-                            "raw": float(oos_raw[i]),
-                            "ebta": float(oos_ebta[i]),
-                            "residual": float(oos_ser[i]),
-                        }
-                    split_oos_daily[(sp.split_id, s_idx)] = day_map
-
-                    # Keep unique `(day, event_id)` trades for aggregate reporting.
-                    for t in oos_trades:
-                        k = (sp.split_id, t.fill.event_id)
-                        if k not in seen_trade_keys[strat.strategy_id]:
-                            seen_trade_keys[strat.strategy_id].add(k)
-                            oos_trades_by_strat[strat.strategy_id].append(t)
-
-            # Build stitched CV path rows and path-0 daily return matrix for SPA/RW.
-            cv_path_rows: list[dict[str, Any]] = []
-            path0_matrix = np.zeros((len(days), n_strats), dtype=np.float64)
-            for s_idx, strat in enumerate(strat_list):
-                for path_id, block_pairs in enumerate(paths):
-                    for block_idx, split_id in block_pairs:
-                        b_start, b_end = blocks[block_idx]
-                        day_map = split_oos_daily[(split_id, s_idx)]
-                        for d_idx in range(b_start, b_end):
-                            day = days[d_idx]
-                            vals = day_map[day]
-                            cv_path_rows.append(
-                                {
-                                    "path_id": path_id,
-                                    "strategy_id": strat.strategy_id,
-                                    "trading_date": day,
-                                    "block_idx": block_idx,
-                                    "split_id": split_id,
-                                    "raw_ret": vals["raw"],
-                                    "ebta_ret": vals["ebta"],
-                                    "residual_ret": vals["residual"],
-                                }
-                            )
-                            if path_id == 0:
-                                path0_matrix[d_idx, s_idx] = vals["residual"]
-
-            pbo_dict: dict[str, Any] | None = None
-            if n_strats >= 2:
-                pbo_dict = asdict(compute_pbo(is_scores, oos_scores))
-            eval_dates_oos = days
-            daily_matrix_for_tests = path0_matrix
-            cv_plan_dict = asdict(plan)
-        else:
-            wf_splits = build_walk_forward_splits(
-                days,
-                plan,
-                test_block_td=self.config.cv.walk_forward_test_block_td,
-                expanding=self.config.cv.walk_forward_expanding,
-            )
-            oos_trades_by_strat = {s.strategy_id: [] for s in strat_list}
-            skips_by_strat = {s.strategy_id: Counter() for s in strat_list}
-            anoms_by_strat = {s.strategy_id: Counter() for s in strat_list}
-            oos_date_order: list[dt.date] = []
-            seen_dates: set[dt.date] = set()
-            for sp in wf_splits:
-                train_slices = [slices_by_day[d] for d in sp.train_dates]
-                ebta_drift = compute_ebta_drift_per_s(
-                    [benchmarks_by_day[d] for d in sp.train_dates]
-                )
-                fold_ctx = FoldContext(
-                    fold_id=sp.split_id,
-                    mode="chronological_walk_forward",
-                    train_start=sp.train_dates[0],
-                    train_end=sp.train_dates[-1],
-                    test_start=sp.test_dates[0],
-                    test_end=sp.test_dates[-1],
-                )
-                for d in sp.test_dates:
-                    if d not in seen_dates:
-                        seen_dates.add(d)
-                        oos_date_order.append(d)
-                for strat in strat_list:
-                    state = strat.fit(train_slices, fold_ctx)
-                    oos_trades, sk, an = self._simulate_days(
-                        strat,
-                        state,
-                        sp.test_dates,
-                        slices_by_day,
-                        benchmarks_by_day,
-                        active_loader,
-                        ebta_drift,
-                        hooks=hooks,
-                    )
-                    skips_by_strat[strat.strategy_id].update(sk)
-                    anoms_by_strat[strat.strategy_id].update(an)
-                    oos_trades_by_strat[strat.strategy_id].extend(oos_trades)
-
-            eval_dates_oos = oos_date_order or list(days)
-            daily_matrix_for_tests = np.column_stack(
-                [
-                    build_daily_return_series(
-                        oos_trades_by_strat[s.strategy_id],
-                        eval_dates_oos,
-                        view="market_residual",
-                        aggregation="trade_weighted",
-                    )
-                    for s in strat_list
-                ]
-            )
-            cv_path_rows = []
-            pbo_dict = None
-            cv_plan_dict = asdict(plan)
-
-        # Shared multiple-testing statistics across the candidate set.
+        cv_plan_dict = asdict(plan)
         m_eff = estimate_effective_trials(daily_matrix_for_tests)
         spa_dict: dict[str, Any] | None = None
         rw_dict: dict[str, Any] | None = None
         if len(eval_dates_oos) >= 2:
-            spa_dict = asdict(
-                compute_hansen_spa(daily_matrix_for_tests, n_bootstrap=n_bootstrap)
-            )
+            spa_dict = asdict(compute_hansen_spa(daily_matrix_for_tests, n_bootstrap=n_bootstrap))
             rw_dict = asdict(
                 compute_romano_wolf_stepdown(
                     daily_matrix_for_tests,
@@ -812,7 +829,109 @@ class BacktestRunner:
         )
         return CVRunReport(
             plan=plan,
-            primary_strategy_id=primary.strategy_id,
+            primary_strategy_id=strat_list[0].strategy_id,
             reports=reports,
             stats_summary=batch_stats,
+        )
+
+    def run_cv(
+        self,
+        strategies: Strategy | Sequence[Strategy],
+        start_date: dt.date,
+        end_date: dt.date,
+        *,
+        mode: str = "rules",
+        force_walk_forward: bool = False,
+        hooks: ExecutionHooks | None = None,
+        lockbox_auth: LockboxAuthorization | None = None,
+        record_ledger: bool = True,
+        n_bootstrap: int = 500,
+    ) -> CVRunReport:
+        """Run generalized CPCV (or chronological walk-forward fallback) on 1+ strategies."""
+        strat_list = [strategies] if not isinstance(strategies, Sequence) else list(strategies)
+        if not strat_list:
+            raise ValueError("At least one strategy is required")
+
+        days = trading_days_in_range(start_date, end_date)
+        if not days:
+            raise ValueError(f"No NYSE trading days in [{start_date}, {end_date}]")
+
+        plan = self._select_cv_plan(
+            strat_list, days, mode=mode, force_walk_forward=force_walk_forward
+        )
+        primary = strat_list[0]
+        now_utc = dt.datetime.now(dt.UTC)
+        batch_run_id = generate_run_id(now_utc)
+        git_sha, git_dirty = detect_git_state()
+        uses_lockbox, active_loader = self._prepare_lockbox_and_loader(
+            run_id=batch_run_id,
+            strategy_id=primary.strategy_id,
+            family_id=primary.family_id,
+            start_date=start_date,
+            end_date=end_date,
+            days=days,
+            lockbox_auth=lockbox_auth,
+            git_sha=git_sha,
+            git_dirty=git_dirty,
+        )
+
+        slices_by_day = {d: active_loader.load_day_slice(d) for d in days}
+        benchmarks_by_day = {d: active_loader.load_day_benchmark(d) for d in days}
+
+        if plan.method == "cpcv" and plan.n_blocks is not None and plan.k_test is not None:
+            (
+                oos_trades_by_strat,
+                skips_by_strat,
+                anoms_by_strat,
+                eval_dates_oos,
+                daily_matrix_for_tests,
+                cv_path_rows,
+                pbo_dict,
+            ) = self._run_cpcv_splits(
+                strat_list,
+                days,
+                plan,
+                slices_by_day=slices_by_day,
+                benchmarks_by_day=benchmarks_by_day,
+                active_loader=active_loader,
+                hooks=hooks,
+            )
+        else:
+            (
+                oos_trades_by_strat,
+                skips_by_strat,
+                anoms_by_strat,
+                eval_dates_oos,
+                daily_matrix_for_tests,
+            ) = self._run_walk_forward_splits(
+                strat_list,
+                days,
+                plan,
+                slices_by_day=slices_by_day,
+                benchmarks_by_day=benchmarks_by_day,
+                active_loader=active_loader,
+                hooks=hooks,
+            )
+            cv_path_rows = []
+            pbo_dict = None
+
+        return self._assemble_cv_reports(
+            strat_list,
+            days,
+            plan,
+            batch_run_id=batch_run_id,
+            now_utc=now_utc,
+            git_sha=git_sha,
+            git_dirty=git_dirty,
+            uses_lockbox=uses_lockbox,
+            benchmarks_by_day=benchmarks_by_day,
+            oos_trades_by_strat=oos_trades_by_strat,
+            skips_by_strat=skips_by_strat,
+            anoms_by_strat=anoms_by_strat,
+            eval_dates_oos=eval_dates_oos,
+            daily_matrix_for_tests=daily_matrix_for_tests,
+            cv_path_rows=cv_path_rows,
+            pbo_dict=pbo_dict,
+            n_bootstrap=n_bootstrap,
+            record_ledger=record_ledger,
         )

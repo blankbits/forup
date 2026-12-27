@@ -18,7 +18,7 @@ import datetime as dt
 import json
 from dataclasses import dataclass
 
-from massive_ingest.storage import StorageBackend
+from forup_lake.storage import StorageBackend
 
 MANIFEST_FORMAT_VERSION = 3
 

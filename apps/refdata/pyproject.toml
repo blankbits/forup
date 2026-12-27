@@ -10,6 +10,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "duckdb>=1.1.0",
+    "forup-lake",
+    "forup-web",
 ]
 
 [project.optional-dependencies]

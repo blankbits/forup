@@ -9,16 +9,16 @@ from typing import Any
 
 import duckdb
 import pytest
-
-from backtest_engine.calendar import NS_PER_SECOND, session_info
-from backtest_engine.config import EngineConfig, StorageConfig
-from backtest_engine.storage import (
+from forup_lake.calendar import NS_PER_SECOND, session_info
+from forup_lake.paths import (
     ew_benchmark_rel_path,
     level_touches_rel_path,
+    massive_dataset_rel_path,
     nbbo_features_rel_path,
-    quotes_1s_rel_path,
     trades_1s_rel_path,
 )
+
+from backtest_engine.config import EngineConfig, StorageConfig
 
 
 def write_parquet(path: Path, ddl: str, rows: list[tuple[Any, ...]], col_types: list[str]) -> None:
@@ -164,7 +164,12 @@ def populate_synthetic_day(
             x_ts = min(e_ts + 60 * NS_PER_SECOND, sess.eod_cutoff_ts_ns(300))
             quote_rows.append((tkr, e_ts, e_ts, 99.98, 100.02, 100, 100, False))
             quote_rows.append((tkr, x_ts, x_ts, 100.48, 100.52, 100, 100, False))
-    write_parquet(massive_root / quotes_1s_rel_path(trading_date), q_ddl, quote_rows, q_types)
+    write_parquet(
+        massive_root / massive_dataset_rel_path("us_stocks_sip/quotes_v1", trading_date),
+        q_ddl,
+        quote_rows,
+        q_types,
+    )
 
     # 4. bars_1s/trades_1s
     if trades_1s_rows is not None:

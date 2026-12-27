@@ -104,3 +104,58 @@ def test_backtest_engine_2025_lockbox_literal_guard() -> None:
     assert not violations, (
         f"Unguarded '2025-' literal outside lockbox/config in backtest-engine: {violations}"
     )
+
+
+def test_no_hardcoded_lake_paths_in_js_apps() -> None:
+    forbidden_re = re.compile(
+        r"gs://blankbits-forup-market-data/(massive|refdata|derived|signals|experiments)\b"
+    )
+    candidates: list[Path] = []
+    for app in _app_dirs():
+        candidates.extend(sorted(app.glob("*.js")))
+        src_dir = app / "src"
+        if src_dir.is_dir():
+            for ext in ("*.js", "*.ts", "*.tsx"):
+                candidates.extend(sorted(src_dir.rglob(ext)))
+
+    violations: list[str] = []
+    for js_file in candidates:
+        for lineno, line in enumerate(js_file.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith(("//", "/*", "*")):
+                continue
+            if forbidden_re.search(line):
+                violations.append(f"{js_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
+    assert not violations, f"Hardcoded GCS lake paths found in JS/TS apps: {violations}"
+
+
+def test_uv_workspace_and_lockfile_present() -> None:
+    import tomllib
+
+    root_pyproject = REPO_ROOT / "pyproject.toml"
+    lockfile = REPO_ROOT / "uv.lock"
+    assert root_pyproject.is_file(), "Missing root pyproject.toml"
+    assert lockfile.is_file(), "Missing root uv.lock"
+
+    data = tomllib.loads(root_pyproject.read_text(encoding="utf-8"))
+    members = set(data.get("tool", {}).get("uv", {}).get("workspace", {}).get("members", []))
+    expected_members: set[str] = set()
+    for pkg_dir in sorted((REPO_ROOT / "packages").iterdir()):
+        if (pkg_dir / "pyproject.toml").is_file():
+            expected_members.add(f"packages/{pkg_dir.name}")
+    for app_dir in _app_dirs():
+        if (app_dir / "pyproject.toml").is_file():
+            expected_members.add(f"apps/{app_dir.name}")
+
+    # Allow glob `packages/*` to satisfy package members.
+    resolved_members: set[str] = set()
+    for m in members:
+        if "*" in m:
+            for match in REPO_ROOT.glob(m):
+                if (match / "pyproject.toml").is_file():
+                    resolved_members.add(str(match.relative_to(REPO_ROOT)))
+        else:
+            resolved_members.add(m)
+
+    missing = sorted(expected_members - resolved_members)
+    assert not missing, f"Python workspace members missing from root pyproject.toml: {missing}"

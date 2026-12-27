@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
+from forup_lake.calendar import NS_PER_SECOND, session_info
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
@@ -25,7 +26,6 @@ from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import StorageBackend, stage_local_input, verify_local_parquet
 
 from derived_market_data.bars import TRADES_1S_STAGE
-from derived_market_data.calendar import NS_PER_SECOND, session_info
 from derived_market_data.config import DerivedMarketDataConfig
 
 EW_BENCHMARK_STAGE = "ew_sp500_1s"

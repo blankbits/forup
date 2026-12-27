@@ -9,6 +9,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from forup_lake.storage import LocalStorage
 
 from massive_ingest.config import (
     ParquetConfig,
@@ -26,7 +27,6 @@ from massive_ingest.runs import (
     RunShardTracker,
     RunSpec,
 )
-from massive_ingest.storage import LocalStorage
 from massive_ingest.web import create_server
 
 

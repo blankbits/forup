@@ -12,7 +12,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from backtest_engine.calendar import DEFAULT_EOD_BUFFER_S, NS_PER_SECOND, SessionInfo
+from forup_lake.calendar import DEFAULT_EOD_BUFFER_S, NS_PER_SECOND, SessionInfo
+
 from backtest_engine.data import DaySlice
 
 

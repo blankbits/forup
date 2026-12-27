@@ -23,12 +23,10 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from forup_lake.paths import resolve_lake_uris
+from forup_lake.storage import StorageBackend, create_storage_backend
+
 from refdata.build import MEMBERSHIPS_CSV_COLUMNS, load_universe_seed
-from refdata.storage import (
-    StorageBackend,
-    create_storage_backend,
-    default_massive_storage_uri,
-)
 
 OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
 TICKERS_BRONZE_REL_PATH = "bronze/reference/tickers.json"
@@ -514,7 +512,7 @@ def resolve_universe_figis(
                 time.sleep(delay)
     else:
         resolved_massive = (
-            str(massive_uri) if massive_uri is not None else default_massive_storage_uri()
+            str(massive_uri) if massive_uri is not None else resolve_lake_uris().massive_uri
         )
         massive_storage = create_storage_backend(resolved_massive)
         tickers_index = load_bronze_tickers_index(massive_storage)

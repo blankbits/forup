@@ -1,0 +1,18 @@
+# Virtual uv workspace root for `blankbits/forup` Python packages and apps.
+# Update lockfile via: uv lock
+# Verify lockfile is current via: uv lock --check
+
+[tool.uv.workspace]
+members = [
+    "packages/*",
+    "apps/backtest-engine",
+    "apps/derived-market-data",
+    "apps/forup-hub",
+    "apps/massive-ingest",
+    "apps/refdata",
+    "apps/signals",
+]
+
+[tool.uv.sources]
+forup-lake = { workspace = true }
+forup-web = { workspace = true }

@@ -24,7 +24,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from backtest_engine.calendar import NS_PER_SECOND, SessionInfo
+from forup_lake.calendar import NS_PER_SECOND, SessionInfo
+
 from backtest_engine.config import QuoteHygieneConfig
 from backtest_engine.data import DayQuotes, DayTradesClose, QuoteSnapshot
 from backtest_engine.strategy import OrderIntent

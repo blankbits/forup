@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
+from forup_lake.calendar import STANDARD_RTH_DURATION_S, prior_trading_days
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
@@ -28,7 +29,6 @@ from forup_lake.storage import (
     stage_local_inputs_parallel,
 )
 
-from signals.calendar import STANDARD_RTH_DURATION_S, prior_trading_days
 from signals.config import SignalsConfig
 
 TOD_10S_ROLLUP_BIN_WIDTH_S = 10

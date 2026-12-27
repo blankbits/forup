@@ -10,9 +10,16 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
-from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
+from forup_web import (
+    compose_app_css,
+    favicon_svg_bytes,
+    parse_query_params,
+    send_error_json,
+    send_json,
+    serve_http_with_graceful_shutdown,
+)
 
 from refdata.build import MANIFEST_REL_PATH, build_refdata
 from refdata.client import (
@@ -128,561 +135,571 @@ def _compute_pit_summary(
     }
 
 
-def _make_handler(meta: RefdataClient) -> type[BaseHTTPRequestHandler]:
-    static_root = STATIC_DIR.resolve()
 
-    class RefdataHandler(BaseHTTPRequestHandler):
-        server_version = "forup-refdata/0.1"
 
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
+class RefdataHandler(BaseHTTPRequestHandler):
+    server_version = "forup-refdata/0.1"
+    meta: RefdataClient
+    static_root: Path = STATIC_DIR.resolve()
 
-        def _send_bytes(
-            self,
-            status: int,
-            body: bytes,
-            content_type: str,
-            *,
-            extra_headers: dict[str, str] | None = None,
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            if extra_headers:
-                for key, value in extra_headers.items():
-                    self.send_header(key, value)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
 
-        def _send_json(self, status: int, payload: dict[str, object]) -> None:
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_json(self, status: int, payload: dict[str, object]) -> None:
+        if self.command == "HEAD":
             body = json.dumps(payload, indent=None, separators=(",", ":")).encode("utf-8")
             self._send_bytes(
                 status,
                 body,
                 "application/json; charset=utf-8",
-                extra_headers={"Cache-Control": "no-store"},
+                extra_headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
             )
+            return
+        send_json(self, status, payload)
 
-        def _send_error_json(
-            self,
-            status: int,
-            message: str,
-            *,
-            extra: dict[str, object] | None = None,
-        ) -> None:
+    def _send_error_json(
+        self,
+        status: int,
+        message: str,
+        *,
+        extra: dict[str, object] | None = None,
+    ) -> None:
+        if self.command == "HEAD":
             payload: dict[str, object] = {"error": message}
             if extra:
                 payload.update(extra)
             self._send_json(status, payload)
+            return
+        send_error_json(self, status, message, **(extra or {}))
 
-        def _serve_static(self, filename: str) -> None:
-            if filename == "favicon.svg":
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    favicon_svg_bytes(),
-                    "image/svg+xml",
-                    extra_headers={"Cache-Control": "public, max-age=86400"},
-                )
-                return
-            candidate = (static_root / filename).resolve()
-            if candidate.parent != static_root or not candidate.is_file():
-                self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-                return
-            mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
-            body = candidate.read_bytes()
-            if filename == "app.css":
-                body = compose_app_css(body)
-            cache = "no-store" if candidate.suffix.lower() == ".html" else "public, max-age=300"
+    def _serve_static(self, filename: str) -> None:
+        if filename == "favicon.svg":
             self._send_bytes(
                 HTTPStatus.OK,
-                body,
-                mime,
-                extra_headers={"Cache-Control": cache},
+                favicon_svg_bytes(),
+                "image/svg+xml",
+                extra_headers={"Cache-Control": "public, max-age=86400"},
             )
+            return
+        candidate = (self.static_root / filename).resolve()
+        if candidate.parent != self.static_root or not candidate.is_file():
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+            return
+        mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+        body = candidate.read_bytes()
+        if filename == "app.css":
+            body = compose_app_css(body)
+        cache = "no-store" if candidate.suffix.lower() == ".html" else "public, max-age=300"
+        self._send_bytes(
+            HTTPStatus.OK,
+            body,
+            mime,
+            extra_headers={"Cache-Control": cache},
+        )
 
-        def _parse_splits_filters(
-            self,
-            query: dict[str, list[str]],
-        ) -> tuple[str, str | None, dt.date | None, dt.date | None, str | None, str | None] | None:
-            raw_scope = (query.get("scope", ["ALL"])[0] or "ALL").strip().upper()
-            universe_id: str | None = None
-            if raw_scope != "ALL":
-                try:
-                    meta.universe_coverage(raw_scope)
-                except KeyError as exc:
-                    self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
-                    return None
-                universe_id = raw_scope
-
+    def _parse_splits_filters(
+        self,
+        query: dict[str, list[str]],
+    ) -> tuple[str, str | None, dt.date | None, dt.date | None, str | None, str | None] | None:
+        raw_scope = (query.get("scope", ["ALL"])[0] or "ALL").strip().upper()
+        universe_id: str | None = None
+        if raw_scope != "ALL":
             try:
-                start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
-                end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return None
-
-            raw_status = (query.get("status", [""])[0] or "").strip() or None
-            raw_q = (query.get("q", [""])[0] or "").strip() or None
-            return raw_scope, universe_id, start_date, end_date, raw_status, raw_q
-
-        def _handle_health(self) -> None:
-            manifest = meta.manifest()
-            universes = manifest.get("universes", {})
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "ok": True,
-                    "service": "refdata",
-                    "built_at_utc": manifest.get("built_at_utc"),
-                    "universe_count": len(universes),
-                    "has_splits": meta.has_splits(),
-                    "storage_backend": "gcs" if meta.storage_uri.startswith("gs://") else "local",
-                    "manifest_path": MANIFEST_REL_PATH,
-                },
-            )
-
-        def _handle_list_universes(self) -> None:
-            manifest = meta.manifest()
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "built_at_utc": manifest.get("built_at_utc"),
-                    "default_export_columns": list(DEFAULT_EXPORT_COLUMNS),
-                    "universes": meta.list_universes(),
-                    "splits": meta.splits_summary(),
-                },
-            )
-
-        def _handle_members(self, raw_uid: str, query: dict[str, list[str]]) -> None:
-            uid = unquote(raw_uid).strip().upper()
-            try:
-                cov_start, cov_end = meta.universe_coverage(uid)
+                self.meta.universe_coverage(raw_scope)
             except KeyError as exc:
                 self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
-                return
+                return None
+            universe_id = raw_scope
 
-            raw_date = query.get("date", [None])[0]
-            try:
-                as_of_date = _parse_as_of_param(raw_date, cov_end)
-            except ValueError as exc:
-                self._send_error_json(
-                    HTTPStatus.BAD_REQUEST,
-                    str(exc),
-                    extra={
-                        "coverage_start": cov_start.isoformat(),
-                        "coverage_end": cov_end.isoformat(),
-                    },
-                )
-                return
+        try:
+            start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
+            end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return None
 
-            t0 = time.perf_counter()
-            try:
-                rows = meta.universe_members_rows(uid, as_of_date)
-            except CoverageError as exc:
-                self._send_error_json(
-                    HTTPStatus.BAD_REQUEST,
-                    str(exc),
-                    extra={
-                        "coverage_start": cov_start.isoformat(),
-                        "coverage_end": cov_end.isoformat(),
-                    },
-                )
-                return
-            query_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        raw_status = (query.get("status", [""])[0] or "").strip() or None
+        raw_q = (query.get("q", [""])[0] or "").strip() or None
+        return raw_scope, universe_id, start_date, end_date, raw_status, raw_q
 
-            figi_count = sum(1 for row in rows if row["instrument_id"])
-            cik_count = sum(1 for row in rows if row["cik"])
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "universe_id": uid,
-                    "as_of_date": as_of_date.isoformat(),
+    def _handle_health(self) -> None:
+        manifest = self.meta.manifest()
+        universes = manifest.get("universes", {})
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "service": "refdata",
+                "built_at_utc": manifest.get("built_at_utc"),
+                "universe_count": len(universes),
+                "has_splits": self.meta.has_splits(),
+                "storage_backend": "gcs" if self.meta.storage_uri.startswith("gs://") else "local",
+                "manifest_path": MANIFEST_REL_PATH,
+            },
+        )
+
+    def _handle_list_universes(self) -> None:
+        manifest = self.meta.manifest()
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "built_at_utc": manifest.get("built_at_utc"),
+                "default_export_columns": list(DEFAULT_EXPORT_COLUMNS),
+                "universes": self.meta.list_universes(),
+                "splits": self.meta.splits_summary(),
+            },
+        )
+
+    def _handle_members(self, raw_uid: str, query: dict[str, list[str]]) -> None:
+        uid = unquote(raw_uid).strip().upper()
+        try:
+            cov_start, cov_end = self.meta.universe_coverage(uid)
+        except KeyError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+            return
+
+        raw_date = query.get("date", [None])[0]
+        try:
+            as_of_date = _parse_as_of_param(raw_date, cov_end)
+        except ValueError as exc:
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST,
+                str(exc),
+                extra={
                     "coverage_start": cov_start.isoformat(),
                     "coverage_end": cov_end.isoformat(),
-                    "count": len(rows),
-                    "figi_count": figi_count,
-                    "cik_count": cik_count,
-                    "query_ms": query_ms,
-                    "columns": list(DEFAULT_EXPORT_COLUMNS),
-                    "rows": rows,
                 },
             )
+            return
 
-        def _handle_export_tsv(self, raw_uid: str, query: dict[str, list[str]]) -> None:
-            uid = unquote(raw_uid).strip().upper()
-            try:
-                cov_start, cov_end = meta.universe_coverage(uid)
-            except KeyError as exc:
-                self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
-                return
-
-            raw_date = query.get("date", [None])[0]
-            raw_cols = query.get("columns", [None])[0]
-            try:
-                as_of_date = _parse_as_of_param(raw_date, cov_end)
-                columns = _parse_columns_param(raw_cols)
-                tsv_text = str(meta.export_universe_tsv(uid, as_of_date, columns=columns))
-            except CoverageError as exc:
-                self._send_error_json(
-                    HTTPStatus.BAD_REQUEST,
-                    str(exc),
-                    extra={
-                        "coverage_start": cov_start.isoformat(),
-                        "coverage_end": cov_end.isoformat(),
-                    },
-                )
-                return
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-
-            filename = f"{uid.lower()}_{as_of_date.isoformat()}.tsv"
-            self._send_bytes(
-                HTTPStatus.OK,
-                tsv_text.encode("utf-8"),
-                "text/tab-separated-values; charset=utf-8",
-                extra_headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    "Cache-Control": "no-store",
+        t0 = time.perf_counter()
+        try:
+            rows = self.meta.universe_members_rows(uid, as_of_date)
+        except CoverageError as exc:
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST,
+                str(exc),
+                extra={
+                    "coverage_start": cov_start.isoformat(),
+                    "coverage_end": cov_end.isoformat(),
                 },
             )
+            return
+        query_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        def _handle_history(self, raw_uid: str, query: dict[str, list[str]]) -> None:
-            uid = unquote(raw_uid).strip().upper()
-            try:
-                meta.universe_coverage(uid)
-            except KeyError as exc:
-                self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
-                return
+        figi_count = sum(1 for row in rows if row["instrument_id"])
+        cik_count = sum(1 for row in rows if row["cik"])
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "universe_id": uid,
+                "as_of_date": as_of_date.isoformat(),
+                "coverage_start": cov_start.isoformat(),
+                "coverage_end": cov_end.isoformat(),
+                "count": len(rows),
+                "figi_count": figi_count,
+                "cik_count": cik_count,
+                "query_ms": query_ms,
+                "columns": list(DEFAULT_EXPORT_COLUMNS),
+                "rows": rows,
+            },
+        )
 
-            raw_symbol = query.get("symbol", [None])[0]
-            if raw_symbol is None or not raw_symbol.strip():
-                self._send_error_json(
-                    HTTPStatus.BAD_REQUEST,
-                    "Missing required query parameter: symbol",
-                )
-                return
+    def _handle_export_tsv(self, raw_uid: str, query: dict[str, list[str]]) -> None:
+        uid = unquote(raw_uid).strip().upper()
+        try:
+            cov_start, cov_end = self.meta.universe_coverage(uid)
+        except KeyError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+            return
 
-            try:
-                as_of_date = _parse_optional_date(query.get("as_of", [None])[0], name="as_of")
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-
-            sym = raw_symbol.strip().upper()
-            try:
-                intervals = meta.symbol_history_rows(uid, sym)
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-
-            keys = _canonical_keys_from_intervals(intervals)
-            splits = meta.instrument_splits_rows(
-                composite_figis=keys,
-                ticker=sym if not keys else None,
+        raw_date = query.get("date", [None])[0]
+        raw_cols = query.get("columns", [None])[0]
+        try:
+            as_of_date = _parse_as_of_param(raw_date, cov_end)
+            columns = _parse_columns_param(raw_cols)
+            tsv_text = str(self.meta.export_universe_tsv(uid, as_of_date, columns=columns))
+        except CoverageError as exc:
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST,
+                str(exc),
+                extra={
+                    "coverage_start": cov_start.isoformat(),
+                    "coverage_end": cov_end.isoformat(),
+                },
             )
-            pit_summary = _compute_pit_summary(splits, as_of_date)
+            return
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
 
+        filename = f"{uid.lower()}_{as_of_date.isoformat()}.tsv"
+        self._send_bytes(
+            HTTPStatus.OK,
+            tsv_text.encode("utf-8"),
+            "text/tab-separated-values; charset=utf-8",
+            extra_headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    def _handle_history(self, raw_uid: str, query: dict[str, list[str]]) -> None:
+        uid = unquote(raw_uid).strip().upper()
+        try:
+            self.meta.universe_coverage(uid)
+        except KeyError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+            return
+
+        raw_symbol = query.get("symbol", [None])[0]
+        if raw_symbol is None or not raw_symbol.strip():
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST,
+                "Missing required query parameter: symbol",
+            )
+            return
+
+        try:
+            as_of_date = _parse_optional_date(query.get("as_of", [None])[0], name="as_of")
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        sym = raw_symbol.strip().upper()
+        try:
+            intervals = self.meta.symbol_history_rows(uid, sym)
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        keys = _canonical_keys_from_intervals(intervals)
+        splits = self.meta.instrument_splits_rows(
+            composite_figis=keys,
+            ticker=sym if not keys else None,
+        )
+        pit_summary = _compute_pit_summary(splits, as_of_date)
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "universe_id": uid,
+                "symbol": sym,
+                "as_of_date": as_of_date.isoformat() if as_of_date else None,
+                "intervals": intervals,
+                "splits": splits,
+                "pit_summary": pit_summary,
+            },
+        )
+
+    def _handle_splits(self, query: dict[str, list[str]]) -> None:
+        parsed = self._parse_splits_filters(query)
+        if parsed is None:
+            return
+        scope, universe_id, start_date, end_date, status, q = parsed
+
+        try:
+            limit = _parse_int_param(
+                query.get("limit", [None])[0],
+                default=DEFAULT_SPLITS_LIMIT,
+                minimum=1,
+                maximum=MAX_SPLITS_LIMIT,
+            )
+            offset = _parse_int_param(
+                query.get("offset", [None])[0],
+                default=0,
+                minimum=0,
+                maximum=1_000_000,
+            )
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        if not self.meta.has_splits():
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "universe_id": uid,
-                    "symbol": sym,
-                    "as_of_date": as_of_date.isoformat() if as_of_date else None,
-                    "intervals": intervals,
-                    "splits": splits,
-                    "pit_summary": pit_summary,
+                    "available": False,
+                    "scope": scope,
+                    "total_matched": 0,
+                    "returned": 0,
+                    "offset": offset,
+                    "truncated": False,
+                    "columns": list(DEFAULT_SPLITS_EXPORT_COLUMNS),
+                    "rows": [],
+                    "summary": self.meta.splits_summary(),
                 },
             )
+            return
 
-        def _handle_splits(self, query: dict[str, list[str]]) -> None:
-            parsed = self._parse_splits_filters(query)
-            if parsed is None:
-                return
-            scope, universe_id, start_date, end_date, status, q = parsed
+        rows, total_matched = self.meta.splits_rows(
+            universe_id=universe_id,
+            start=start_date,
+            end=end_date,
+            status=status,
+            query=q,
+            limit=limit,
+            offset=offset,
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "available": True,
+                "scope": scope,
+                "total_matched": total_matched,
+                "returned": len(rows),
+                "offset": offset,
+                "truncated": (offset + len(rows)) < total_matched,
+                "columns": list(DEFAULT_SPLITS_EXPORT_COLUMNS),
+                "rows": rows,
+                "summary": self.meta.splits_summary(),
+            },
+        )
 
-            try:
-                limit = _parse_int_param(
-                    query.get("limit", [None])[0],
-                    default=DEFAULT_SPLITS_LIMIT,
-                    minimum=1,
-                    maximum=MAX_SPLITS_LIMIT,
-                )
-                offset = _parse_int_param(
-                    query.get("offset", [None])[0],
-                    default=0,
-                    minimum=0,
-                    maximum=1_000_000,
-                )
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
+    def _handle_splits_export_tsv(self, query: dict[str, list[str]]) -> None:
+        if not self.meta.has_splits():
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Splits table is not available")
+            return
 
-            if not meta.has_splits():
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "available": False,
-                        "scope": scope,
-                        "total_matched": 0,
-                        "returned": 0,
-                        "offset": offset,
-                        "truncated": False,
-                        "columns": list(DEFAULT_SPLITS_EXPORT_COLUMNS),
-                        "rows": [],
-                        "summary": meta.splits_summary(),
-                    },
-                )
-                return
+        parsed = self._parse_splits_filters(query)
+        if parsed is None:
+            return
+        scope, universe_id, start_date, end_date, status, q = parsed
 
-            rows, total_matched = meta.splits_rows(
+        try:
+            columns = _parse_columns_param(query.get("columns", [None])[0])
+            tsv_text = self.meta.export_splits_tsv(
                 universe_id=universe_id,
                 start=start_date,
                 end=end_date,
                 status=status,
                 query=q,
-                limit=limit,
-                offset=offset,
+                columns=columns,
             )
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "available": True,
-                    "scope": scope,
-                    "total_matched": total_matched,
-                    "returned": len(rows),
-                    "offset": offset,
-                    "truncated": (offset + len(rows)) < total_matched,
-                    "columns": list(DEFAULT_SPLITS_EXPORT_COLUMNS),
-                    "rows": rows,
-                    "summary": meta.splits_summary(),
-                },
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        filename = f"splits_{scope.lower()}.tsv"
+        self._send_bytes(
+            HTTPStatus.OK,
+            tsv_text.encode("utf-8"),
+            "text/tab-separated-values; charset=utf-8",
+            extra_headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    def _handle_splits_instrument(self, query: dict[str, list[str]]) -> None:
+        raw_figi = (query.get("composite_figi", [""])[0] or "").strip()
+        raw_ticker = (query.get("ticker", [""])[0] or "").strip().upper()
+        if not raw_figi and not raw_ticker:
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST,
+                "Provide composite_figi or ticker query parameter",
             )
+            return
 
-        def _handle_splits_export_tsv(self, query: dict[str, list[str]]) -> None:
-            if not meta.has_splits():
-                self._send_error_json(HTTPStatus.NOT_FOUND, "Splits table is not available")
-                return
+        intervals = self.meta.instrument_history_by_figi(raw_figi) if raw_figi else []
+        splits = self.meta.instrument_splits_rows(
+            composite_figis=[raw_figi] if raw_figi else (),
+            ticker=raw_ticker or None,
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "composite_figi": raw_figi or None,
+                "ticker": raw_ticker or None,
+                "intervals": intervals,
+                "splits": splits,
+            },
+        )
 
-            parsed = self._parse_splits_filters(query)
-            if parsed is None:
-                return
-            scope, universe_id, start_date, end_date, status, q = parsed
+    def _handle_changes(self, raw_uid: str, query: dict[str, list[str]]) -> None:
+        uid = unquote(raw_uid).strip().upper()
+        try:
+            cov_start, cov_end = self.meta.universe_coverage(uid)
+        except KeyError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+            return
 
-            try:
-                columns = _parse_columns_param(query.get("columns", [None])[0])
-                tsv_text = meta.export_splits_tsv(
-                    universe_id=universe_id,
-                    start=start_date,
-                    end=end_date,
-                    status=status,
-                    query=q,
-                    columns=columns,
-                )
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
-
-            filename = f"splits_{scope.lower()}.tsv"
-            self._send_bytes(
-                HTTPStatus.OK,
-                tsv_text.encode("utf-8"),
-                "text/tab-separated-values; charset=utf-8",
-                extra_headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    "Cache-Control": "no-store",
-                },
+        raw_action = (query.get("action", [""])[0] or "").strip() or None
+        raw_q = (query.get("q", [""])[0] or "").strip() or None
+        try:
+            start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
+            end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+            rows = self.meta.universe_changes_rows(
+                uid,
+                action=raw_action,
+                start=start_date,
+                end=end_date,
+                query=raw_q,
             )
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
 
-        def _handle_splits_instrument(self, query: dict[str, list[str]]) -> None:
-            raw_figi = (query.get("composite_figi", [""])[0] or "").strip()
-            raw_ticker = (query.get("ticker", [""])[0] or "").strip().upper()
-            if not raw_figi and not raw_ticker:
-                self._send_error_json(
-                    HTTPStatus.BAD_REQUEST,
-                    "Provide composite_figi or ticker query parameter",
-                )
-                return
+        counts = {"ADDED": 0, "REMOVED": 0, "RENAMED": 0}
+        for row in rows:
+            act = str(row.get("action") or "")
+            if act in counts:
+                counts[act] += 1
 
-            intervals = meta.instrument_history_by_figi(raw_figi) if raw_figi else []
-            splits = meta.instrument_splits_rows(
-                composite_figis=[raw_figi] if raw_figi else (),
-                ticker=raw_ticker or None,
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "universe_id": uid,
+                "coverage_start": cov_start.isoformat(),
+                "coverage_end": cov_end.isoformat(),
+                "count": len(rows),
+                "counts": counts,
+                "columns": list(DEFAULT_CHANGES_EXPORT_COLUMNS),
+                "rows": rows,
+            },
+        )
+
+    def _handle_changes_export_tsv(self, raw_uid: str, query: dict[str, list[str]]) -> None:
+        uid = unquote(raw_uid).strip().upper()
+        try:
+            self.meta.universe_coverage(uid)
+        except KeyError as exc:
+            self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+            return
+
+        raw_action = (query.get("action", [""])[0] or "").strip() or None
+        raw_q = (query.get("q", [""])[0] or "").strip() or None
+        try:
+            start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
+            end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+            columns = _parse_columns_param(query.get("columns", [None])[0])
+            tsv_text = self.meta.export_universe_changes_tsv(
+                uid,
+                action=raw_action,
+                start=start_date,
+                end=end_date,
+                query=raw_q,
+                columns=columns,
             )
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "composite_figi": raw_figi or None,
-                    "ticker": raw_ticker or None,
-                    "intervals": intervals,
-                    "splits": splits,
-                },
-            )
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
 
-        def _handle_changes(self, raw_uid: str, query: dict[str, list[str]]) -> None:
-            uid = unquote(raw_uid).strip().upper()
-            try:
-                cov_start, cov_end = meta.universe_coverage(uid)
-            except KeyError as exc:
-                self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+        filename = f"{uid.lower()}_changes.tsv"
+        self._send_bytes(
+            HTTPStatus.OK,
+            tsv_text.encode("utf-8"),
+            "text/tab-separated-values; charset=utf-8",
+            extra_headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    def _dispatch(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_query_params(parsed.query)
+
+        if path == "/":
+            self._serve_static("index.html")
+            return
+
+        if path == "/favicon.svg":
+            self._serve_static("favicon.svg")
+            return
+
+        if path.startswith("/assets/"):
+            rel = unquote(path[len("/assets/") :])
+            if "/" in rel or "\\" in rel or not rel:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
                 return
+            self._serve_static(rel)
+            return
 
-            raw_action = (query.get("action", [""])[0] or "").strip() or None
-            raw_q = (query.get("q", [""])[0] or "").strip() or None
-            try:
-                start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
-                end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
-                rows = meta.universe_changes_rows(
-                    uid,
-                    action=raw_action,
-                    start=start_date,
-                    end=end_date,
-                    query=raw_q,
-                )
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
+        if path == "/api/health":
+            self._handle_health()
+            return
 
-            counts = {"ADDED": 0, "REMOVED": 0, "RENAMED": 0}
-            for row in rows:
-                act = str(row.get("action") or "")
-                if act in counts:
-                    counts[act] += 1
+        if path == "/api/universes":
+            self._handle_list_universes()
+            return
 
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "universe_id": uid,
-                    "coverage_start": cov_start.isoformat(),
-                    "coverage_end": cov_end.isoformat(),
-                    "count": len(rows),
-                    "counts": counts,
-                    "columns": list(DEFAULT_CHANGES_EXPORT_COLUMNS),
-                    "rows": rows,
-                },
-            )
+        if path == "/api/splits":
+            self._handle_splits(query)
+            return
 
-        def _handle_changes_export_tsv(self, raw_uid: str, query: dict[str, list[str]]) -> None:
-            uid = unquote(raw_uid).strip().upper()
-            try:
-                meta.universe_coverage(uid)
-            except KeyError as exc:
-                self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
-                return
+        if path == "/api/splits/export.tsv":
+            self._handle_splits_export_tsv(query)
+            return
 
-            raw_action = (query.get("action", [""])[0] or "").strip() or None
-            raw_q = (query.get("q", [""])[0] or "").strip() or None
-            try:
-                start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
-                end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
-                columns = _parse_columns_param(query.get("columns", [None])[0])
-                tsv_text = meta.export_universe_changes_tsv(
-                    uid,
-                    action=raw_action,
-                    start=start_date,
-                    end=end_date,
-                    query=raw_q,
-                    columns=columns,
-                )
-            except ValueError as exc:
-                self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
+        if path == "/api/splits/instrument":
+            self._handle_splits_instrument(query)
+            return
 
-            filename = f"{uid.lower()}_changes.tsv"
-            self._send_bytes(
-                HTTPStatus.OK,
-                tsv_text.encode("utf-8"),
-                "text/tab-separated-values; charset=utf-8",
-                extra_headers={
-                    "Content-Disposition": f'attachment; filename="{filename}"',
-                    "Cache-Control": "no-store",
-                },
-            )
-
-        def _dispatch(self) -> None:
-            parsed = urlparse(self.path)
-            path = parsed.path
-            query = parse_qs(parsed.query)
-
-            if path == "/":
-                self._serve_static("index.html")
-                return
-
-            if path == "/favicon.svg":
-                self._serve_static("favicon.svg")
-                return
-
-            if path.startswith("/assets/"):
-                rel = unquote(path[len("/assets/") :])
-                if "/" in rel or "\\" in rel or not rel:
-                    self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+        if path.startswith("/api/universes/"):
+            rest = path[len("/api/universes/") :]
+            parts = rest.split("/")
+            if len(parts) == 2 and parts[0]:
+                raw_uid, action = parts
+                if action == "members":
+                    self._handle_members(raw_uid, query)
                     return
-                self._serve_static(rel)
-                return
+                if action == "export.tsv":
+                    self._handle_export_tsv(raw_uid, query)
+                    return
+                if action == "history":
+                    self._handle_history(raw_uid, query)
+                    return
+                if action == "changes":
+                    self._handle_changes(raw_uid, query)
+                    return
+                if action == "changes.tsv":
+                    self._handle_changes_export_tsv(raw_uid, query)
+                    return
 
-            if path == "/api/health":
-                self._handle_health()
-                return
+        if path.startswith("/api/"):
+            self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}")
+            return
 
-            if path == "/api/universes":
-                self._handle_list_universes()
-                return
+        self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
 
-            if path == "/api/splits":
-                self._handle_splits(query)
-                return
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch()
 
-            if path == "/api/splits/export.tsv":
-                self._handle_splits_export_tsv(query)
-                return
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._dispatch()
 
-            if path == "/api/splits/instrument":
-                self._handle_splits_instrument(query)
-                return
+    def _method_not_allowed(self) -> None:
+        self._send_error_json(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
 
-            if path.startswith("/api/universes/"):
-                rest = path[len("/api/universes/") :]
-                parts = rest.split("/")
-                if len(parts) == 2 and parts[0]:
-                    raw_uid, action = parts
-                    if action == "members":
-                        self._handle_members(raw_uid, query)
-                        return
-                    if action == "export.tsv":
-                        self._handle_export_tsv(raw_uid, query)
-                        return
-                    if action == "history":
-                        self._handle_history(raw_uid, query)
-                        return
-                    if action == "changes":
-                        self._handle_changes(raw_uid, query)
-                        return
-                    if action == "changes.tsv":
-                        self._handle_changes_export_tsv(raw_uid, query)
-                        return
+    do_POST = _method_not_allowed  # noqa: N815
+    do_PUT = _method_not_allowed  # noqa: N815
+    do_DELETE = _method_not_allowed  # noqa: N815
+    do_PATCH = _method_not_allowed  # noqa: N815
 
-            if path.startswith("/api/"):
-                self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}")
-                return
 
-            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-
-        def do_GET(self) -> None:  # noqa: N802
-            self._dispatch()
-
-        def do_HEAD(self) -> None:  # noqa: N802
-            self._dispatch()
-
-        def _method_not_allowed(self) -> None:
-            self._send_error_json(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
-
-        do_POST = _method_not_allowed  # noqa: N815
-        do_PUT = _method_not_allowed  # noqa: N815
-        do_DELETE = _method_not_allowed  # noqa: N815
-        do_PATCH = _method_not_allowed  # noqa: N815
-
-    return RefdataHandler
+def _make_handler(meta: RefdataClient) -> type[BaseHTTPRequestHandler]:
+    """Bind `meta` onto a subclass of `RefdataHandler` for `ThreadingHTTPServer`."""
+    return type("BoundRefdataHandler", (RefdataHandler,), {"meta": meta})
 
 
 def create_server(

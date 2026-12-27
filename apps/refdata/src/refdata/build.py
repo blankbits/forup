@@ -22,8 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
-
-from refdata.storage import create_storage_backend, default_storage_uri
+from forup_lake.catalog import validate_parquet_columns
+from forup_lake.paths import resolve_lake_uris
+from forup_lake.storage import create_storage_backend
 
 FORMAT_VERSION = 2
 SCHEMA_VERSION = 1
@@ -315,7 +316,7 @@ def build_refdata(
 ) -> BuildResult:
     """Compile all discovered universe seed CSVs into Silver ZSTD Parquet and manifest."""
     resolved_seeds = Path(seeds_root) if seeds_root is not None else default_seeds_root()
-    resolved_uri = str(storage_uri) if storage_uri is not None else default_storage_uri()
+    resolved_uri = str(storage_uri) if storage_uri is not None else resolve_lake_uris().refdata_uri
     storage = create_storage_backend(resolved_uri)
 
     all_intervals: list[MembershipInterval] = []
@@ -362,6 +363,13 @@ def build_refdata(
     with tempfile.TemporaryDirectory(prefix="refdata_") as tmpdir:
         local_parquet = Path(tmpdir) / "universe_memberships.parquet"
         _write_memberships_parquet(all_intervals, local_parquet)
+        missing_cols = validate_parquet_columns(
+            local_parquet, "refdata.silver.universe_memberships"
+        )
+        if missing_cols:
+            raise RuntimeError(
+                f"universe_memberships schema drift — missing catalog columns: {missing_cols}"
+            )
         parquet_uri = storage.upload_file(local_parquet, MEMBERSHIPS_REL_PATH)
 
     existing_manifest_raw = storage.read_text(MANIFEST_REL_PATH)

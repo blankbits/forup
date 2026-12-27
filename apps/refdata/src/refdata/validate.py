@@ -33,13 +33,10 @@ from pathlib import Path
 from typing import Literal
 
 import duckdb
+from forup_lake.paths import resolve_lake_uris
+from forup_lake.storage import StorageBackend, create_storage_backend
 
 from refdata.client import RefdataClient
-from refdata.storage import (
-    StorageBackend,
-    create_storage_backend,
-    default_massive_storage_uri,
-)
 
 DEFAULT_CALENDAR_SYMBOL = "SPY"
 DEFAULT_MAX_HALT_DAYS = 2
@@ -375,7 +372,7 @@ def validate_universe(
         )
 
     resolved_massive = (
-        str(massive_uri) if massive_uri is not None else default_massive_storage_uri()
+        str(massive_uri) if massive_uri is not None else resolve_lake_uris().massive_uri
     )
     massive_storage = create_storage_backend(resolved_massive)
     day_files = _list_day_aggs_files(massive_storage, start_date=eff_start, end_date=eff_end)

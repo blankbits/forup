@@ -33,18 +33,14 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from forup_lake.paths import resolve_lake_uris
+from forup_lake.storage import StorageBackend, create_storage_backend
 
 from refdata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
 from refdata.figi import (
     TICKERS_BRONZE_REL_PATH,
     load_bronze_tickers_index,
     match_bronze_ticker,
-)
-from refdata.storage import (
-    StorageBackend,
-    create_storage_backend,
-    default_massive_storage_uri,
-    default_storage_uri,
 )
 
 SPLITS_BRONZE_REL_PATH = "bronze/reference/splits.json"
@@ -840,9 +836,11 @@ def sync_splits(
 ) -> SplitsSyncResult:
     """Compile Silver `splits.parquet` strictly offline from `massive/bronze/reference/`."""
     del use_cached_bronze  # Retained as harmless backward-compatible parameter; always offline.
-    resolved_refdata = str(storage_uri) if storage_uri is not None else default_storage_uri()
+    resolved_refdata = (
+        str(storage_uri) if storage_uri is not None else resolve_lake_uris().refdata_uri
+    )
     resolved_massive = (
-        str(massive_uri) if massive_uri is not None else default_massive_storage_uri()
+        str(massive_uri) if massive_uri is not None else resolve_lake_uris().massive_uri
     )
     refdata_storage = create_storage_backend(resolved_refdata)
     massive_storage = create_storage_backend(resolved_massive)
@@ -888,8 +886,15 @@ def sync_splits(
     in_scope_count = sum(1 for r in records if resolver.is_in_scope(r.ticker, r.execution_date))
 
     with tempfile.TemporaryDirectory(prefix="mm_splits_out_") as tmpdir:
+        from forup_lake.catalog import validate_parquet_columns
+
         local_parquet = Path(tmpdir) / "splits.parquet"
         _write_splits_parquet(records, local_parquet)
+        missing_cols = validate_parquet_columns(local_parquet, "refdata.silver.splits")
+        if missing_cols:
+            raise RuntimeError(
+                f"splits.parquet schema drift — missing catalog columns: {missing_cols}"
+            )
         silver_uri = refdata_storage.upload_file(local_parquet, SPLITS_SILVER_REL_PATH)
 
     manifest_uri = _update_manifest_with_splits(
@@ -922,9 +927,11 @@ def validate_splits(
     end_date: dt.date | None = None,
 ) -> SplitsValidationReport:
     """Validate published `refdata/silver/splits.parquet` against unadjusted `day_aggs_v1`."""
-    resolved_refdata = str(storage_uri) if storage_uri is not None else default_storage_uri()
+    resolved_refdata = (
+        str(storage_uri) if storage_uri is not None else resolve_lake_uris().refdata_uri
+    )
     resolved_massive = (
-        str(massive_uri) if massive_uri is not None else default_massive_storage_uri()
+        str(massive_uri) if massive_uri is not None else resolve_lake_uris().massive_uri
     )
     refdata_storage = create_storage_backend(resolved_refdata)
     massive_storage = create_storage_backend(resolved_massive)

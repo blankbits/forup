@@ -7,6 +7,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from forup_lake.calendar import NS_PER_SECOND, session_info
 from forup_lake.catalog import validate_parquet_columns
 from forup_lake.paths import (
     massive_dataset_rel_path,
@@ -18,7 +19,6 @@ from forup_lake.refdata import MembershipInterval, RefdataSnapshot
 from forup_lake.storage import LocalStorage
 
 from derived_market_data.bars import RAW_TRADES_DATASET, build_trades_1s_for_date
-from derived_market_data.calendar import NS_PER_SECOND, session_info
 from derived_market_data.config import DerivedMarketDataConfig
 
 

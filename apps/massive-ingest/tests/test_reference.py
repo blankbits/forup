@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from forup_lake.storage import LocalStorage
 
 from massive_ingest import cli, reference
 from massive_ingest.config import (
@@ -35,7 +36,6 @@ from massive_ingest.reference import (
     sync_reference_dataset,
 )
 from massive_ingest.runs import RunSpec, validate_and_normalize_spec
-from massive_ingest.storage import LocalStorage
 from massive_ingest.web import create_server
 
 

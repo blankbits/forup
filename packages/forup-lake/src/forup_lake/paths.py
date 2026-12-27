@@ -94,6 +94,23 @@ def _date_kwargs(trading_date: dt.date) -> dict[str, str]:
     }
 
 
+def dataset_rel_path(
+    dataset_id: str,
+    trading_date: dt.date | None = None,
+    *,
+    version: int | None = None,
+    lake_relative: bool = False,
+    **kwargs: object,
+) -> str:
+    """Render any catalog dataset path without adding bespoke per-detector helpers."""
+    params: dict[str, object] = dict(kwargs)
+    if trading_date is not None:
+        params.update(_date_kwargs(trading_date))
+    if version is not None:
+        params["version"] = int(version)
+    return render_dataset_path(dataset_id, lake_relative=lake_relative, **params)
+
+
 def massive_bronze_rel_path(dataset: str, trading_date: dt.date) -> str:
     clean = dataset.strip("/")
     return (
@@ -126,58 +143,45 @@ def refdata_splits_rel_path() -> str:
     return get_dataset("refdata.silver.splits").rel_path_template
 
 
-def trades_1s_rel_path(trading_date: dt.date, *, version: int = 3) -> str:
-    return render_dataset_path(
-        "derived.bars.trades_1s", version=int(version), **_date_kwargs(trading_date)
-    )
+def trades_1s_rel_path(trading_date: dt.date, *, version: int | None = None) -> str:
+    return dataset_rel_path("derived.bars.trades_1s", trading_date, version=version)
 
 
-def rth_daily_summary_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
-    return render_dataset_path(
-        "derived.rollups.rth_daily_summary", version=int(version), **_date_kwargs(trading_date)
-    )
+def rth_daily_summary_rel_path(trading_date: dt.date, *, version: int | None = None) -> str:
+    return dataset_rel_path("derived.rollups.rth_daily_summary", trading_date, version=version)
 
 
-def tod_10s_daily_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
-    return render_dataset_path(
-        "derived.rollups.tod_10s_daily", version=int(version), **_date_kwargs(trading_date)
-    )
+def tod_10s_daily_rel_path(trading_date: dt.date, *, version: int | None = None) -> str:
+    return dataset_rel_path("derived.rollups.tod_10s_daily", trading_date, version=version)
 
 
 def ew_benchmark_rel_path(
     trading_date: dt.date,
     *,
     universe_id: str = "SP500",
-    version: int = 1,
+    version: int | None = None,
 ) -> str:
     uid = universe_id.strip().lower()
     if uid == "sp500":
-        return render_dataset_path(
-            "derived.benchmarks.ew_sp500_1s", version=int(version), **_date_kwargs(trading_date)
-        )
+        return dataset_rel_path("derived.benchmarks.ew_sp500_1s", trading_date, version=version)
+    eff_ver = int(version) if version is not None else 1
     return (
-        f"benchmarks/ew_{uid}_1s/v={int(version)}/"
+        f"benchmarks/ew_{uid}_1s/v={eff_ver}/"
         f"year={trading_date:%Y}/month={trading_date:%m}/"
         f"date={trading_date:%Y-%m-%d}/data.parquet"
     )
 
 
-def session_levels_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
-    return render_dataset_path(
-        "derived.baselines.session_levels", version=int(version), **_date_kwargs(trading_date)
-    )
+def session_levels_rel_path(trading_date: dt.date, *, version: int | None = None) -> str:
+    return dataset_rel_path("derived.baselines.session_levels", trading_date, version=version)
 
 
-def level_touches_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
-    return render_dataset_path(
-        "signals.level_touches", version=int(version), **_date_kwargs(trading_date)
-    )
+def level_touches_rel_path(trading_date: dt.date, *, version: int | None = None) -> str:
+    return dataset_rel_path("signals.level_touches", trading_date, version=version)
 
 
-def nbbo_features_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
-    return render_dataset_path(
-        "signals.features.level_touches_nbbo", version=int(version), **_date_kwargs(trading_date)
-    )
+def nbbo_features_rel_path(trading_date: dt.date, *, version: int | None = None) -> str:
+    return dataset_rel_path("signals.features.level_touches_nbbo", trading_date, version=version)
 
 
 def ledger_run_rel_path(run_id: str, created_at_utc: dt.datetime | str) -> str:

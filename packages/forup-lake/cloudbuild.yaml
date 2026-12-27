@@ -1,32 +1,20 @@
-# Cloud Build CI config for packages/forup-lake.
-# Triggered on changes to `packages/forup-lake/**`, or run manually from repo root:
-#   gcloud builds submit . \
-#     --config=packages/forup-lake/cloudbuild.yaml \
-#     --region=us-east1 \
-#     --default-buckets-behavior=regional-user-owned-bucket \
-#     --project=blankbits
-
+# Cloud Build CI config for packages/forup-lake (locked via root uv.lock).
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: packages/forup-lake
-    entrypoint: bash
-    args:
-      - -ceu
-      - |
-        uv venv .venv
-        uv pip install --python .venv/bin/python -e ".[dev]"
+    entrypoint: uv
+    args: ["sync", "--frozen", "--package", "forup-lake", "--extra", "dev"]
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: packages/forup-lake
-    entrypoint: .venv/bin/ruff
+    entrypoint: /workspace/.venv/bin/ruff
     args: ["check", "src", "tests"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: packages/forup-lake
-    entrypoint: .venv/bin/pytest
+    entrypoint: /workspace/.venv/bin/pytest
     args: ["-v"]
 
 options:

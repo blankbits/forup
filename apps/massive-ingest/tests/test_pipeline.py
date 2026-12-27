@@ -7,6 +7,7 @@ import gzip
 from pathlib import Path
 
 import duckdb
+from forup_lake.storage import LocalStorage
 
 from massive_ingest.cli import build_parser
 from massive_ingest.config import (
@@ -23,7 +24,6 @@ from massive_ingest.query import (
     query_ticker_ticks,
     query_universe_ticks,
 )
-from massive_ingest.storage import LocalStorage
 
 from .test_universe import write_test_refdata
 

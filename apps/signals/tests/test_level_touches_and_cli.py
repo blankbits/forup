@@ -9,6 +9,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+from forup_lake.calendar import NS_PER_SECOND, prior_trading_days, session_info
 from forup_lake.paths import (
     level_touches_rel_path,
     massive_dataset_rel_path,
@@ -19,7 +20,6 @@ from forup_lake.paths import (
 )
 from forup_lake.storage import LocalStorage
 
-from signals.calendar import NS_PER_SECOND, prior_trading_days, session_info
 from signals.cli import main as cli_main
 from signals.config import LevelTouchesConfig, SignalsConfig, StorageConfig
 from signals.detectors.level_touches_nbbo import RAW_QUOTES_DATASET

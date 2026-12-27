@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import signal
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 THEME_CSS_PATH = STATIC_DIR / "theme.css"
 FAVICON_SVG_PATH = STATIC_DIR / "favicon.svg"
+
+DEFAULT_CONTENT_TYPES: dict[str, str] = {
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".txt": "text/plain; charset=utf-8",
+}
 
 
 def theme_css_bytes() -> bytes:
@@ -29,6 +41,19 @@ def compose_app_css(app_css: bytes | str) -> bytes:
     """Prepend `theme.css` to app-specific CSS so `/assets/app.css` stays one request."""
     body = app_css.encode("utf-8") if isinstance(app_css, str) else app_css
     return theme_css_bytes() + b"\n" + body
+
+
+def parse_query_params(raw_query: str) -> dict[str, list[str]]:
+    """Parse a raw URL query string into `{key: [values...]}`."""
+    return parse_qs(raw_query or "", keep_blank_values=False)
+
+
+def first_query_param(params: dict[str, list[str]], key: str, default: str = "") -> str:
+    """Return the first stripped value for `key`, or `default` if absent."""
+    values = params.get(key)
+    if not values:
+        return default
+    return str(values[0]).strip()
 
 
 def send_bytes(
@@ -65,6 +90,57 @@ def send_json(
         "application/json; charset=utf-8",
         cache_control=cache_control,
     )
+
+
+def send_error_json(
+    handler: BaseHTTPRequestHandler,
+    status: HTTPStatus | int,
+    message: str,
+    **extra: Any,
+) -> None:
+    """Write a standardized JSON error response (`{\"error\": message, ...}`)."""
+    payload: dict[str, Any] = {"error": message, **extra}
+    send_json(handler, status, payload)
+
+
+def serve_static_file(
+    handler: BaseHTTPRequestHandler,
+    static_dir: Path,
+    rel_path: str,
+    *,
+    content_types: dict[str, str] | None = None,
+    cache_control: str = "no-store",
+) -> bool:
+    """Serve a file strictly contained within `static_dir`, rejecting path traversal.
+
+    Returns `True` if served, `False` if missing or outside `static_dir`.
+    """
+    clean_rel = str(rel_path or "").lstrip("/")
+    if not clean_rel or "\x00" in clean_rel:
+        return False
+    base = static_dir.resolve()
+    target = (base / clean_rel).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return False
+    if not target.is_file():
+        return False
+
+    suffix = target.suffix.lower()
+    mapping = content_types if content_types is not None else DEFAULT_CONTENT_TYPES
+    content_type = mapping.get(suffix)
+    if content_type is None:
+        guessed, _enc = mimetypes.guess_type(target.name)
+        content_type = guessed or "application/octet-stream"
+    send_bytes(
+        handler,
+        HTTPStatus.OK,
+        target.read_bytes(),
+        content_type,
+        cache_control=cache_control,
+    )
+    return True
 
 
 def serve_http_with_graceful_shutdown(

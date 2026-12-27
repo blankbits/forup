@@ -34,6 +34,11 @@ class DatasetSpec:
     upstream: tuple[str, ...]
     description: str
     columns: tuple[ColumnSpec, ...]
+    path_version: int | None = None
+
+    @property
+    def effective_path_version(self) -> int:
+        return self.path_version if self.path_version is not None else self.schema_version
 
     @property
     def lake_path_template(self) -> str:
@@ -41,7 +46,7 @@ class DatasetSpec:
 
     def render_rel_path(self, **kwargs: Any) -> str:
         """Render path relative to the dataset's domain prefix (`massive/`, `refdata/`, etc.)."""
-        params = {"version": self.schema_version, **kwargs}
+        params = {"version": self.effective_path_version, **kwargs}
         return self.rel_path_template.format(**params)
 
     def render_lake_path(self, **kwargs: Any) -> str:
@@ -58,6 +63,7 @@ def _parse_dataset(raw: dict[str, Any]) -> DatasetSpec:
         )
         for c in raw.get("columns") or []
     )
+    raw_path_ver = raw.get("path_version")
     return DatasetSpec(
         id=str(raw["id"]),
         tier=str(raw["tier"]),
@@ -65,6 +71,7 @@ def _parse_dataset(raw: dict[str, Any]) -> DatasetSpec:
         domain_prefix=str(raw["domain_prefix"]).strip("/"),
         rel_path_template=str(raw["rel_path_template"]).lstrip("/"),
         schema_version=int(raw["schema_version"]),
+        path_version=int(raw_path_ver) if raw_path_ver is not None else None,
         format=str(raw["format"]),
         partitioning=str(raw["partitioning"]),
         grain=str(raw["grain"]),
@@ -176,13 +183,23 @@ def render_markdown_catalog(catalog_path: Path | None = None) -> str:
         "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for s in specs:
+        ver_label = (
+            f"v={s.effective_path_version} (schema v{s.schema_version})"
+            if s.effective_path_version != s.schema_version
+            else f"v={s.effective_path_version}"
+        )
         lines.append(
-            f"| `{s.id}` | `{s.tier}` | `{s.owner}` | `v={s.schema_version}` | "
+            f"| `{s.id}` | `{s.tier}` | `{s.owner}` | `{ver_label}` | "
             f"`{s.lake_path_template}` | `{s.grain}` | {s.causality} |"
         )
 
     lines.extend(["", "## Dataset Details", ""])
     for s in specs:
+        ver_label = (
+            f"v={s.effective_path_version} (schema v{s.schema_version})"
+            if s.effective_path_version != s.schema_version
+            else f"v={s.effective_path_version}"
+        )
         lines.append(f"### `{s.id}`")
         lines.append("")
         lines.append(s.description)
@@ -190,8 +207,7 @@ def render_markdown_catalog(catalog_path: Path | None = None) -> str:
         lines.append(f"- **Path:** `{s.lake_path_template}`")
         lines.append(f"- **Owner:** `{s.owner}`")
         lines.append(
-            f"- **Tier:** `{s.tier}` | **Format:** `{s.format}` "
-            f"| **Version:** `v={s.schema_version}`"
+            f"- **Tier:** `{s.tier}` | **Format:** `{s.format}` | **Version:** `{ver_label}`"
         )
         lines.append(f"- **Partitioning:** `{s.partitioning}` | **Grain:** `{s.grain}`")
         lines.append(f"- **Causality:** {s.causality}")

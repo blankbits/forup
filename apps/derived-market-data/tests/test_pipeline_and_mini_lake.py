@@ -8,11 +8,9 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import LocalStorage
 from forup_lake.testing import build_mini_lake
 
-from derived_market_data.baselines import compute_tod_baselines_for_points
 from derived_market_data.cli import main as cli_main
 from derived_market_data.config import DerivedMarketDataConfig, StorageConfig
 from derived_market_data.pipeline import DerivedMarketDataPipeline
@@ -46,7 +44,7 @@ def test_stage_config_hashes_match_candidate_pipeline_receipts() -> None:
     )
 
 
-def test_mini_lake_pipeline_validate_tod_and_cli(tmp_path: Path, capsys) -> None:
+def test_mini_lake_pipeline_validate_and_cli(tmp_path: Path, capsys) -> None:
     lake = build_mini_lake(tmp_path / "lake")
     cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
     dates = [dt.date(2024, 6, 13), dt.date(2024, 6, 14)]
@@ -61,17 +59,6 @@ def test_mini_lake_pipeline_validate_tod_and_cli(tmp_path: Path, capsys) -> None
     assert report.ok, report.issues
     assert report.dates_checked == 2
     assert report.tables_checked == 10  # 5 foundational tables x 2 dates
-
-    ref = RefdataSnapshot.load(LocalStorage(lake / "refdata"))
-    tod_lookup, hist_days = compute_tod_baselines_for_points(
-        dt.date(2024, 6, 14),
-        {("BBG000000001", 10)},
-        config=cfg,
-        derived_storage=derived,
-        refdata=ref,
-    )
-    assert hist_days == 4
-    assert ("BBG000000001", 10) in tod_lookup
 
     # CLI smoke checks: status, validate --format json, run --dry-run
     assert cli_main(["--storage-uri", str(lake), "status"]) == 0

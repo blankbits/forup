@@ -6,6 +6,7 @@ import datetime as dt
 from pathlib import Path
 
 import pytest
+from forup_lake.storage import create_storage_backend
 from stubs import FixedSideStub
 
 from backtest_engine.config import EngineConfig
@@ -20,7 +21,6 @@ from backtest_engine.lockbox import (
     assert_dates_allowed,
 )
 from backtest_engine.runner import BacktestRunner
-from backtest_engine.storage import create_storage_backend
 
 
 def test_default_ceiling_allows_2024_and_blocks_2025() -> None:

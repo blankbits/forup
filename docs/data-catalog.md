@@ -17,7 +17,7 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `massive.bronze.reference.splits` | `raw` | `apps/massive-ingest` | `v=1` | `massive/bronze/reference/splits.json` | `vendor_envelope` | raw_vendor_snapshot |
 | `massive.bronze.reference.tickers` | `raw` | `apps/massive-ingest` | `v=1` | `massive/bronze/reference/tickers.json` | `vendor_envelope` | raw_vendor_snapshot |
 | `massive.silver.trades_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/trades_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, sip_timestamp, sequence_number, id)` | raw_sip_events |
-| `massive.silver.quotes_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, sip_timestamp, sequence_number)` | raw_sip_events |
+| `massive.silver.quotes_v1` | `raw` | `apps/massive-ingest` | `v=3` | `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, bucket_end_ts)` | <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot) |
 | `massive.silver.minute_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `massive.silver.day_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `refdata.silver.universe_memberships` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, symbol, valid_from)` | point_in_time_half_open |
@@ -27,7 +27,7 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `derived.rollups.tod_10s_daily` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi, bin_idx)` | end_of_day_settled |
 | `derived.benchmarks.ew_sp500_1s` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, bucket_end_ts)` | <= bucket_end_ts (zero backward backfill) |
 | `derived.baselines.session_levels` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | strictly d < trading_date (PIT split-adjusted) |
-| `signals.level_touches` | `signals` | `apps/signals` | `v=2` | `signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (zero forward data) |
+| `signals.level_touches` | `signals` | `apps/signals` | `v=1 (schema v2)` | `signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (zero forward data) |
 | `signals.features.level_touches_nbbo` | `signals` | `apps/signals` | `v=1` | `signals/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (backward ASOF quotes_v1) |
 | `experiments.ledger_runs` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/runs/{year}/{month}/{run_id}.json` | `(run_id)` | append_only_immutable |
 | `experiments.lockbox_2025` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/lockbox_2025/{run_id}.json` | `(run_id)` | append_only_immutable |
@@ -79,23 +79,29 @@ Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
 
 ### `massive.silver.quotes_v1`
 
-Sorted ZSTD Silver Parquet SIP NBBO quotes from Massive S3 flat files.
+Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Massive S3 SIP quotes flat files.
 
 - **Path:** `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/massive-ingest`
-- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=1`
-- **Partitioning:** `year/month/date` | **Grain:** `(ticker, sip_timestamp, sequence_number)`
-- **Causality:** raw_sip_events
+- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=3`
+- **Partitioning:** `year/month/date` | **Grain:** `(ticker, bucket_end_ts)`
+- **Causality:** <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot)
 - **Upstream:** none
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
 | `ticker` | `VARCHAR` | Exchange ticker symbol |
-| `sip_timestamp` | `BIGINT` | Nanosecond UTC SIP timestamp |
+| `bucket_end_ts` | `BIGINT` | Right-closed 1s bucket end (UTC ns) |
+| `last_sip_timestamp` | `BIGINT` | Latest quote SIP timestamp inside bucket (UTC ns) |
 | `bid_price` | `DOUBLE` | National best bid price |
+| `bid_size` | `UINTEGER` | National best bid size |
 | `ask_price` | `DOUBLE` | National best ask price |
-| `bid_size` | `BIGINT` | National best bid size |
-| `ask_size` | `BIGINT` | National best ask size |
+| `ask_size` | `UINTEGER` | National best ask size |
+| `bid_exchange` | `SMALLINT` | National best bid exchange code |
+| `ask_exchange` | `SMALLINT` | National best ask exchange code |
+| `tape` | `TINYINT` | SIP tape identifier (1=A |
+| `quote_updates` | `UINTEGER` | Eligible quote updates in bucket |
+| `is_locked` | `BOOLEAN` | True when ask <= bid (locked or crossed) |
 
 ### `massive.silver.minute_aggs_v1`
 
@@ -154,7 +160,7 @@ Point-in-time universe constituent membership intervals keyed by composite_figi.
 | :--- | :--- | :--- |
 | `universe_id` | `VARCHAR` | Universe identifier (e.g. SP500) |
 | `symbol` | `VARCHAR` | Active ticker symbol during interval |
-| `composite_figi` | `VARCHAR` | Canonical OpenFIGI composite identifier |
+| `instrument_id` | `VARCHAR` | Canonical OpenFIGI composite identifier (stored as instrument_id in refdata memberships) |
 | `valid_from` | `DATE` | Inclusive interval start date |
 | `valid_to` | `DATE` | Exclusive interval end date (NULL if still active) |
 
@@ -320,7 +326,7 @@ Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clo
 
 - **Path:** `signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/signals`
-- **Tier:** `signals` | **Format:** `parquet` | **Version:** `v=2`
+- **Tier:** `signals` | **Format:** `parquet` | **Version:** `v=1 (schema v2)`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(event_id)`
 - **Causality:** <= signal_ts_ns (zero forward data)
 - **Upstream:** `derived.bars.trades_1s`, `derived.baselines.session_levels`, `derived.rollups.tod_10s_daily`, `refdata.silver.splits`

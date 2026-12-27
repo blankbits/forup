@@ -1,26 +1,20 @@
-# Cloud Build CI config for apps/massive-ingest.
-# Triggered on changes to `apps/massive-ingest/**`, `packages/forup-lake/**`, or `packages/forup-web/**`.
+# Cloud Build CI config for apps/massive-ingest (locked via root uv.lock).
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/massive-ingest
-    entrypoint: bash
-    args:
-      - -ceu
-      - |
-        uv venv .venv
-        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
+    entrypoint: uv
+    args: ["sync", "--frozen", "--package", "forup-massive-ingest", "--extra", "dev"]
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/massive-ingest
-    entrypoint: .venv/bin/ruff
+    entrypoint: /workspace/.venv/bin/ruff
     args: ["check", "src", "tests", "examples"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/massive-ingest
-    entrypoint: .venv/bin/pytest
+    entrypoint: /workspace/.venv/bin/pytest
     args: ["-v"]
 
 options:

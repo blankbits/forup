@@ -42,12 +42,17 @@ def test_catalog_loads_and_renders_markdown() -> None:
     specs = load_catalog()
     assert len(specs) >= 15
     assert get_dataset("derived.bars.trades_1s").schema_version == 3
-    assert get_dataset("signals.level_touches").domain_prefix == "signals"
+    lt = get_dataset("signals.level_touches")
+    assert lt.domain_prefix == "signals"
+    assert lt.schema_version == 2
+    assert lt.path_version == 1
+    assert lt.effective_path_version == 1
     assert get_dataset("signals.features.level_touches_nbbo").domain_prefix == "signals"
     assert len(list_datasets(tier="experiments")) == 3
     assert all(s.domain_prefix == "experiments" for s in list_datasets(tier="experiments"))
     md = render_markdown_catalog()
     assert "# `forup` Data Catalog" in md
+    assert "v=1 (schema v2)" in md
     assert "signals/level_touches/v={version}/" in md
     assert "signals/features/level_touches_nbbo/v={version}/" in md
     assert "experiments/_ledger/runs/{year}/{month}/{run_id}.json" in md
@@ -55,6 +60,8 @@ def test_catalog_loads_and_renders_markdown() -> None:
 
 
 def test_resolve_lake_uris_rejects_subfolder_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forup_lake.config import LakeStorageConfig
+
     for var in (
         "FORUP_STORAGE_URI",
         "FORUP_MASSIVE_URI",
@@ -73,6 +80,13 @@ def test_resolve_lake_uris_rejects_subfolder_root(monkeypatch: pytest.MonkeyPatc
     assert uris.signals_uri == "gs://blankbits-forup-market-data/signals"
     assert uris.experiments_uri == "gs://blankbits-forup-market-data/experiments"
 
+    cfg = LakeStorageConfig(root_uri="gs://blankbits-forup-market-data")
+    assert cfg.resolved_massive_uri() == "gs://blankbits-forup-market-data/massive"
+    assert cfg.resolved_refdata_uri() == "gs://blankbits-forup-market-data/refdata"
+    assert cfg.resolved_derived_uri() == "gs://blankbits-forup-market-data/derived"
+    assert cfg.resolved_signals_uri() == "gs://blankbits-forup-market-data/signals"
+    assert cfg.resolved_experiments_uri() == "gs://blankbits-forup-market-data/experiments"
+
     for bad in (
         "gs://blankbits-forup-market-data/massive",
         "gs://blankbits-forup-market-data/refdata/",
@@ -86,6 +100,7 @@ def test_resolve_lake_uris_rejects_subfolder_root(monkeypatch: pytest.MonkeyPatc
 
 def test_canonical_derived_paths() -> None:
     from forup_lake.paths import (
+        dataset_rel_path,
         ledger_lockbox_rel_path,
         ledger_run_rel_path,
         run_artifact_rel_path,
@@ -99,6 +114,11 @@ def test_canonical_derived_paths() -> None:
     assert ew_benchmark_rel_path(day) == f"benchmarks/ew_sp500_1s/v=1/{suf}"
     assert session_levels_rel_path(day) == f"baselines/session_levels/v=1/{suf}"
     assert level_touches_rel_path(day) == f"level_touches/v=1/{suf}"
+    assert dataset_rel_path("signals.level_touches", day) == f"level_touches/v=1/{suf}"
+    assert (
+        dataset_rel_path("signals.level_touches", day, lake_relative=True)
+        == f"signals/level_touches/v=1/{suf}"
+    )
     assert nbbo_features_rel_path(day) == f"features/level_touches_nbbo/v=1/{suf}"
     assert (
         ledger_run_rel_path("run-1", "2024-06-14T12:00:00+00:00")
@@ -126,6 +146,8 @@ def test_local_storage_and_exclusive_write(tmp_path: Path) -> None:
 
 
 def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
+    from forup_lake.paths import refdata_memberships_rel_path, refdata_splits_rel_path
+
     assert quote_sql_str("O'Brien") == "'O''Brien'"
     con = duckdb.connect(database=":memory:")
     try:
@@ -140,9 +162,12 @@ def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
     lake = build_mini_lake(tmp_path / "lake")
     day = MINI_LAKE_DATES[-1]
     assert day.year == 2024
+    ref_dir = lake / "refdata"
     der = lake / "derived"
     sig = lake / "signals"
     checks = [
+        (ref_dir / refdata_memberships_rel_path(), "refdata.silver.universe_memberships"),
+        (ref_dir / refdata_splits_rel_path(), "refdata.silver.splits"),
         (der / trades_1s_rel_path(day), "derived.bars.trades_1s"),
         (der / rth_daily_summary_rel_path(day), "derived.rollups.rth_daily_summary"),
         (der / tod_10s_daily_rel_path(day), "derived.rollups.tod_10s_daily"),
@@ -157,7 +182,7 @@ def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
         missing = validate_parquet_columns(path, ds_id)
         assert missing == [], f"{ds_id} missing columns: {missing}"
 
-    ref = RefdataSnapshot.load(LocalStorage(lake / "refdata"))
+    ref = RefdataSnapshot.load(LocalStorage(ref_dir))
     assert len(ref.active_members(day)) == 3
 
     manifest = StageManifest.load("trades_1s", LocalStorage(der))

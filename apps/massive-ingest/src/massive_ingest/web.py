@@ -20,10 +20,19 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
-from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
+from forup_lake.paths import massive_dataset_rel_path as silver_relative_path
+from forup_lake.storage import create_storage_backend
+from forup_web import (
+    compose_app_css,
+    favicon_svg_bytes,
+    parse_query_params,
+    send_error_json,
+    send_json,
+    serve_http_with_graceful_shutdown,
+)
 
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.datasets import get_dataset_spec
@@ -36,7 +45,6 @@ from massive_ingest.reference import (
     list_reference_receipts,
 )
 from massive_ingest.runs import RunManager, validate_run_id
-from massive_ingest.storage import create_storage_backend, silver_relative_path
 from massive_ingest.universe import parse_dates_spec
 
 logger = logging.getLogger(__name__)
@@ -231,31 +239,38 @@ def _build_storage_tree(files: list[dict[str, Any]]) -> dict[str, Any]:
     return _finalize(root)
 
 
-def _make_handler(
-    config: PipelineConfig,
-    *,
-    config_path: Path | None,
-    backend_override: str | None,
-) -> type[BaseHTTPRequestHandler]:
-    static_root = STATIC_DIR.resolve()
-    storage = create_storage_backend(config.storage.root_uri)
-    manager = RunManager.from_config(
-        config,
-        backend_override=backend_override,
-        config_path=config_path,
-    )
 
-    index_lock = threading.Lock()
-    index_cache: dict[str, Any] = {"ts": 0.0, "data": None}
-    s3_month_lock = threading.Lock()
-    s3_month_cache: dict[tuple[str, int, int], tuple[float, dict[dt.date, str]]] = {}
+class _MassiveIngestAppState:
+    """Shared state, caches, and read/estimate endpoints for `MassiveIngestHandler`."""
 
-    def _invalidate_index() -> None:
-        with index_lock:
-            index_cache["ts"] = 0.0
-            index_cache["data"] = None
+    def __init__(
+        self,
+        config: PipelineConfig,
+        *,
+        config_path: Path | None,
+        backend_override: str | None,
+    ) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.backend_override = backend_override
+        self.static_root = STATIC_DIR.resolve()
+        self.storage = create_storage_backend(config.storage.root_uri)
+        self.manager = RunManager.from_config(
+            config,
+            backend_override=backend_override,
+            config_path=config_path,
+        )
+        self.index_lock = threading.Lock()
+        self.index_cache: dict[str, Any] = {"ts": 0.0, "data": None}
+        self.s3_month_lock = threading.Lock()
+        self.s3_month_cache: dict[tuple[str, int, int], tuple[float, dict[dt.date, str]]] = {}
 
-    def _load_s3_month_etags(
+    def _invalidate_index(self) -> None:
+        with self.index_lock:
+            self.index_cache["ts"] = 0.0
+            self.index_cache["data"] = None
+
+    def _load_s3_month_etags(self,
         dataset: str,
         year: int,
         month: int,
@@ -267,14 +282,14 @@ def _make_handler(
             return None
         key = (dataset, year, month)
         now = time.monotonic()
-        with s3_month_lock:
-            cached = s3_month_cache.get(key)
+        with self.s3_month_lock:
+            cached = self.s3_month_cache.get(key)
             if cached is not None and (now - cached[0]) < _S3_MONTH_CACHE_TTL_SECONDS:
                 return cached[1]
         try:
             from massive_ingest.massive_s3 import MassiveS3Client
 
-            client = MassiveS3Client(config.massive)
+            client = MassiveS3Client(self.config.massive)
             m_start = dt.date(year, month, 1)
             if month == 12:
                 m_end = dt.date(year, 12, 31)
@@ -282,7 +297,7 @@ def _make_handler(
                 m_end = dt.date(year, month + 1, 1) - dt.timedelta(days=1)
             found = client.list_files(dataset, m_start, m_end)
             etag_map = {rf.trading_date: rf.etag for rf in found}
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
             logger.warning(
                 "S3 calendar lookup failed for %s %04d-%02d: %s",
                 dataset,
@@ -291,24 +306,24 @@ def _make_handler(
                 exc,
             )
             return None
-        with s3_month_lock:
-            s3_month_cache[key] = (now, etag_map)
+        with self.s3_month_lock:
+            self.s3_month_cache[key] = (now, etag_map)
         return etag_map
 
-    def _load_lake_index(force_refresh: bool = False) -> dict[str, Any]:
+    def _load_lake_index(self, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
-        with index_lock:
+        with self.index_lock:
             if (
                 not force_refresh
-                and index_cache["data"] is not None
-                and (now - float(index_cache["ts"])) < _CACHE_TTL_SECONDS
+                and self.index_cache["data"] is not None
+                and (now - float(self.index_cache["ts"])) < _CACHE_TTL_SECONDS
             ):
-                return index_cache["data"]
+                return self.index_cache["data"]
 
         known_s3_ids = [
             item["id"] for item in DATASET_CATALOG if not is_reference_dataset(item["id"])
         ]
-        for ds in config.sync.datasets:
+        for ds in self.config.sync.datasets:
             if not is_reference_dataset(ds) and ds not in known_s3_ids:
                 known_s3_ids.append(ds)
 
@@ -324,10 +339,10 @@ def _make_handler(
         futures_by_ds: dict[str, tuple[Any, Any]] = {}
         max_pool = max(3, min(10, len(known_s3_ids) * 2 + 1))
         with ThreadPoolExecutor(max_workers=max_pool) as pool:
-            f_ref = pool.submit(list_reference_receipts, storage)
+            f_ref = pool.submit(list_reference_receipts, self.storage)
             for ds_id in known_s3_ids:
-                f_manifest = pool.submit(DatasetManifest.load, ds_id, storage)
-                f_sizes = pool.submit(storage.list_files_with_sizes, f"silver/{ds_id}/")
+                f_manifest = pool.submit(DatasetManifest.load, ds_id, self.storage)
+                f_sizes = pool.submit(self.storage.list_files_with_sizes, f"silver/{ds_id}/")
                 futures_by_ds[ds_id] = (f_manifest, f_sizes)
 
             for ds_id in known_s3_ids:
@@ -335,7 +350,7 @@ def _make_handler(
                 try:
                     manifest = f_manifest.result()
                     silver_sizes = f_sizes.result()
-                except Exception as exc:  # noqa: BLE001
+                except (OSError, ValueError, KeyError, RuntimeError) as exc:
                     logger.warning("Failed loading lake summary for %s: %s", ds_id, exc)
                     continue
 
@@ -383,7 +398,9 @@ def _make_handler(
                         {
                             "storage_path": rel_path,
                             "silver_uri": (
-                                entry.silver_uri if entry is not None else storage.uri_for(rel_path)
+                                entry.silver_uri
+                                if entry is not None
+                                else self.storage.uri_for(rel_path)
                             ),
                             "dataset": ds_id,
                             "trading_date": d_str,
@@ -423,7 +440,7 @@ def _make_handler(
 
             try:
                 ref_receipts = f_ref.result()
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
                 logger.warning("Failed loading reference receipts: %s", exc)
                 ref_receipts = []
 
@@ -437,7 +454,7 @@ def _make_handler(
             records.append(
                 {
                     "storage_path": bronze_rel,
-                    "silver_uri": storage.uri_for(bronze_rel),
+                    "silver_uri": self.storage.uri_for(bronze_rel),
                     "dataset": str(rec["dataset"]),
                     "trading_date": ing_ts[:10] if ing_ts else "reference",
                     "ingested_at_utc": ing_ts,
@@ -471,17 +488,17 @@ def _make_handler(
             "reference_snapshots": ref_receipts,
             "totals": {"rows": total_rows, "silver_bytes": total_silver_bytes},
         }
-        with index_lock:
-            index_cache["ts"] = now
-            index_cache["data"] = index_data
+        with self.index_lock:
+            self.index_cache["ts"] = now
+            self.index_cache["data"] = index_data
         return index_data
 
-    def _build_ingested_payload(query: dict[str, list[str]]) -> dict[str, Any]:
+    def _build_ingested_payload(self, query: dict[str, list[str]]) -> dict[str, Any]:
         force_refresh = query.get("refresh", [""])[0] == "1"
         raw_prefix = query.get("prefix", [""])[0].strip().lstrip("/")
         raw_dataset = query.get("dataset", [""])[0].strip("/")
 
-        idx = _load_lake_index(force_refresh=force_refresh)
+        idx = self._load_lake_index(force_refresh=force_refresh)
         matched: list[dict[str, Any]] = []
         for rec in idx["records"]:
             if raw_dataset and rec["dataset"] != raw_dataset:
@@ -491,7 +508,7 @@ def _make_handler(
             matched.append(rec)
 
         return {
-            "storage_uri": storage.root_uri,
+            "storage_uri": self.storage.root_uri,
             "prefix_filter": raw_prefix,
             "dataset_filter": raw_dataset,
             "total_files": len(matched),
@@ -502,7 +519,7 @@ def _make_handler(
             "files": matched,
         }
 
-    def _build_estimate_payload(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    def _build_estimate_payload(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         raw_datasets = body.get("datasets")
         if not isinstance(raw_datasets, list) or not raw_datasets:
             return int(HTTPStatus.BAD_REQUEST), {"error": "Select at least one dataset."}
@@ -534,7 +551,7 @@ def _make_handler(
         force = bool(body.get("force", False))
         force_refresh = bool(body.get("refresh", False))
 
-        idx = _load_lake_index(force_refresh=force_refresh)
+        idx = self._load_lake_index(force_refresh=force_refresh)
         manifests: dict[str, DatasetManifest] = idx["manifests"]
         silver_sizes_by_ds: dict[str, dict[str, int]] = idx["silver_sizes"]
 
@@ -583,7 +600,7 @@ def _make_handler(
             if use_s3_calendar:
                 s3_ok = True
                 for y, m in months:
-                    month_map = _load_s3_month_etags(ds_id, y, m)
+                    month_map = self._load_s3_month_etags(ds_id, y, m)
                     if month_map is None:
                         s3_ok = False
                         break
@@ -659,311 +676,333 @@ def _make_handler(
             "by_dataset": by_dataset,
         }
 
-    class MassiveIngestHandler(BaseHTTPRequestHandler):
-        server_version = "forup-massive-ingest/0.3"
 
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
-            return
 
-        def _send_bytes(
-            self,
-            status: int,
-            body: bytes,
-            content_type: str,
-            *,
-            extra_headers: dict[str, str] | None = None,
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            if extra_headers:
-                for key, value in extra_headers.items():
-                    self.send_header(key, value)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
+class MassiveIngestHandler(BaseHTTPRequestHandler):
+    server_version = "forup-massive-ingest/0.3"
+    app: _MassiveIngestAppState
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        if self.command == "HEAD":
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
             self._send_bytes(
                 status,
                 body,
                 "application/json; charset=utf-8",
-                extra_headers={"Cache-Control": "no-store"},
+                extra_headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
             )
+            return
+        send_json(self, status, payload)
 
-        def _send_error_json(self, status: int, message: str) -> None:
+    def _send_error_json(self, status: int, message: str) -> None:
+        if self.command == "HEAD":
             self._send_json(status, {"error": message})
+            return
+        send_error_json(self, status, message)
 
-        def _read_json_body(self) -> dict[str, Any]:
-            length_raw = self.headers.get("Content-Length", "0").strip()
-            try:
-                length = int(length_raw)
-            except ValueError as exc:
-                raise ValueError("Invalid Content-Length header") from exc
-            if length <= 0:
-                return {}
-            if length > 1024 * 1024:
-                raise ValueError("Request body too large")
-            raw = self.rfile.read(length).decode("utf-8")
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                raise ValueError("Expected JSON object")
-            return parsed
+    def _read_json_body(self) -> dict[str, Any]:
+        length_raw = self.headers.get("Content-Length", "0").strip()
+        try:
+            length = int(length_raw)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length <= 0:
+            return {}
+        if length > 1024 * 1024:
+            raise ValueError("Request body too large")
+        raw = self.rfile.read(length).decode("utf-8")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object")
+        return parsed
 
-        def _serve_static(self, filename: str) -> None:
-            if filename == "favicon.svg":
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    favicon_svg_bytes(),
-                    "image/svg+xml",
-                    extra_headers={"Cache-Control": "public, max-age=86400"},
-                )
-                return
-            candidate = (static_root / filename).resolve()
-            if candidate.parent != static_root or not candidate.is_file():
-                self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-                return
-            mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
-            body = candidate.read_bytes()
-            if filename == "app.css":
-                body = compose_app_css(body)
-            cache = (
-                "no-store"
-                if candidate.suffix.lower() in {".html", ".js", ".css"}
-                else "public, max-age=300"
-            )
+    def _serve_static(self, filename: str) -> None:
+        if filename == "favicon.svg":
             self._send_bytes(
                 HTTPStatus.OK,
-                body,
-                mime,
-                extra_headers={"Cache-Control": cache},
+                favicon_svg_bytes(),
+                "image/svg+xml",
+                extra_headers={"Cache-Control": "public, max-age=86400"},
             )
+            return
+        candidate = (self.app.static_root / filename).resolve()
+        if candidate.parent != self.app.static_root or not candidate.is_file():
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+            return
+        mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+        body = candidate.read_bytes()
+        if filename == "app.css":
+            body = compose_app_css(body)
+        cache = (
+            "no-store"
+            if candidate.suffix.lower() in {".html", ".js", ".css"}
+            else "public, max-age=300"
+        )
+        self._send_bytes(
+            HTTPStatus.OK,
+            body,
+            mime,
+            extra_headers={"Cache-Control": cache},
+        )
 
-        def _handle_start_run(self) -> None:
+    def _handle_start_run(self) -> None:
+        try:
+            body = self._read_json_body()
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        cli_args: list[str] = ["start"]
+
+        name = str(body.get("name") or "").strip()
+        if name:
+            cli_args.extend(["--name", name])
+
+        dates = body.get("dates")
+        start_date = str(body.get("start_date") or "").strip()
+        end_date = str(body.get("end_date") or "").strip()
+        if isinstance(dates, str) and dates.strip():
+            cli_args.extend(["--dates", dates.strip()])
+        elif isinstance(dates, list) and dates:
+            cleaned_d = [str(d).strip() for d in dates if str(d).strip()]
+            if cleaned_d:
+                cli_args.extend(["--dates", *cleaned_d])
+        elif start_date or end_date:
+            if start_date:
+                cli_args.extend(["--start", start_date])
+            if end_date:
+                cli_args.extend(["--end", end_date])
+
+        datasets = body.get("datasets")
+        if isinstance(datasets, list) and datasets:
+            cleaned_ds = [str(d).strip() for d in datasets if str(d).strip()]
+            if cleaned_ds:
+                cli_args.extend(["--datasets", *cleaned_ds])
+
+        tasks = body.get("tasks")
+        if tasks is not None:
+            try:
+                cli_args.extend(["--tasks", str(max(1, int(tasks)))])
+            except ValueError:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid tasks value")
+                return
+
+        workers = body.get("workers")
+        if workers is not None:
+            try:
+                cli_args.extend(["--workers", str(max(1, int(workers)))])
+            except ValueError:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid workers value")
+                return
+
+        if body.get("force"):
+            cli_args.append("--force")
+        if body.get("keep_bronze"):
+            cli_args.append("--keep-bronze")
+        if body.get("dry_run"):
+            cli_args.append("--dry-run")
+
+        status, payload = _invoke_cli_runs(
+            cli_args,
+            config_path=self.app.config_path,
+            backend_override=self.app.backend_override,
+        )
+        if status == HTTPStatus.OK:
+            status = HTTPStatus.CREATED
+            self.app._invalidate_index()
+        self._send_json(status, payload)
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_query_params(parsed.query)
+
+        if path == "/":
+            self._serve_static("index.html")
+            return
+
+        if path == "/favicon.svg":
+            self._serve_static("favicon.svg")
+            return
+
+        if path.startswith("/assets/"):
+            rel = unquote(path[len("/assets/") :])
+            if "/" in rel or "\\" in rel or not rel:
+                self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+                return
+            self._serve_static(rel)
+            return
+
+        if path == "/api/health":
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "service": "massive-ingest",
+                    "backend": self.app.manager.backend_name,
+                    "storage_uri": self.app.storage.root_uri,
+                },
+            )
+            return
+
+        if path == "/api/meta":
+            payload: dict[str, Any] = {
+                "storage_uri": self.app.storage.root_uri,
+                "backend": self.app.manager.backend_name,
+                "default_datasets": list(DEFAULT_DATASETS),
+                "datasets": DATASET_CATALOG,
+                "keep_bronze_default": self.app.config.storage.keep_bronze,
+            }
+            if query.get("include_summary", [""])[0] == "1":
+                force_refresh = query.get("refresh", [""])[0] == "1"
+                idx = self.app._load_lake_index(force_refresh=force_refresh)
+                payload["lake_summary"] = idx["lake_summary"]
+                payload["totals"] = idx["totals"]
+            self._send_json(HTTPStatus.OK, payload)
+            return
+
+        if path == "/api/ingested":
+            self._send_json(HTTPStatus.OK, self.app._build_ingested_payload(query))
+            return
+
+        if path == "/api/runs":
+            runs = self.app.manager.list_runs(reconcile=True, include_details=False)
+            self._send_json(
+                HTTPStatus.OK,
+                {"backend": self.app.manager.backend_name, "runs": runs},
+            )
+            return
+
+        if path.startswith("/api/runs/"):
+            rest = path[len("/api/runs/") :].strip("/")
+            if rest and "/" not in rest:
+                try:
+                    rid = validate_run_id(unquote(rest))
+                    data = self.app.manager.get_run(rid, reconcile=True)
+                    self._send_json(HTTPStatus.OK, data)
+                except FileNotFoundError as exc:
+                    self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+                except ValueError as exc:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                return
+
+        self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.do_GET()
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/runs/estimate":
             try:
                 body = self._read_json_body()
             except ValueError as exc:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
                 return
-
-            cli_args: list[str] = ["start"]
-
-            name = str(body.get("name") or "").strip()
-            if name:
-                cli_args.extend(["--name", name])
-
-            dates = body.get("dates")
-            start_date = str(body.get("start_date") or "").strip()
-            end_date = str(body.get("end_date") or "").strip()
-            if isinstance(dates, str) and dates.strip():
-                cli_args.extend(["--dates", dates.strip()])
-            elif isinstance(dates, list) and dates:
-                cleaned_d = [str(d).strip() for d in dates if str(d).strip()]
-                if cleaned_d:
-                    cli_args.extend(["--dates", *cleaned_d])
-            elif start_date or end_date:
-                if start_date:
-                    cli_args.extend(["--start", start_date])
-                if end_date:
-                    cli_args.extend(["--end", end_date])
-
-            datasets = body.get("datasets")
-            if isinstance(datasets, list) and datasets:
-                cleaned_ds = [str(d).strip() for d in datasets if str(d).strip()]
-                if cleaned_ds:
-                    cli_args.extend(["--datasets", *cleaned_ds])
-
-            tasks = body.get("tasks")
-            if tasks is not None:
-                try:
-                    cli_args.extend(["--tasks", str(max(1, int(tasks)))])
-                except ValueError:
-                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid tasks value")
-                    return
-
-            workers = body.get("workers")
-            if workers is not None:
-                try:
-                    cli_args.extend(["--workers", str(max(1, int(workers)))])
-                except ValueError:
-                    self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid workers value")
-                    return
-
-            if body.get("force"):
-                cli_args.append("--force")
-            if body.get("keep_bronze"):
-                cli_args.append("--keep-bronze")
-            if body.get("dry_run"):
-                cli_args.append("--dry-run")
-
-            status, payload = _invoke_cli_runs(
-                cli_args,
-                config_path=config_path,
-                backend_override=backend_override,
-            )
-            if status == HTTPStatus.OK:
-                status = HTTPStatus.CREATED
-                _invalidate_index()
+            status, payload = self.app._build_estimate_payload(body)
             self._send_json(status, payload)
+            return
 
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            path = parsed.path
-            query = parse_qs(parsed.query)
+        if path == "/api/runs":
+            self._handle_start_run()
+            return
 
-            if path == "/":
-                self._serve_static("index.html")
-                return
-
-            if path == "/favicon.svg":
-                self._serve_static("favicon.svg")
-                return
-
-            if path.startswith("/assets/"):
-                rel = unquote(path[len("/assets/") :])
-                if "/" in rel or "\\" in rel or not rel:
-                    self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-                    return
-                self._serve_static(rel)
-                return
-
-            if path == "/api/health":
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "ok": True,
-                        "service": "massive-ingest",
-                        "backend": manager.backend_name,
-                        "storage_uri": storage.root_uri,
-                    },
-                )
-                return
-
-            if path == "/api/meta":
-                payload: dict[str, Any] = {
-                    "storage_uri": storage.root_uri,
-                    "backend": manager.backend_name,
-                    "default_datasets": list(DEFAULT_DATASETS),
-                    "datasets": DATASET_CATALOG,
-                    "keep_bronze_default": config.storage.keep_bronze,
-                }
-                if query.get("include_summary", [""])[0] == "1":
-                    force_refresh = query.get("refresh", [""])[0] == "1"
-                    idx = _load_lake_index(force_refresh=force_refresh)
-                    payload["lake_summary"] = idx["lake_summary"]
-                    payload["totals"] = idx["totals"]
-                self._send_json(HTTPStatus.OK, payload)
-                return
-
-            if path == "/api/ingested":
-                self._send_json(HTTPStatus.OK, _build_ingested_payload(query))
-                return
-
-            if path == "/api/runs":
-                runs = manager.list_runs(reconcile=True, include_details=False)
-                self._send_json(
-                    HTTPStatus.OK,
-                    {"backend": manager.backend_name, "runs": runs},
-                )
-                return
-
-            if path.startswith("/api/runs/"):
-                rest = path[len("/api/runs/") :].strip("/")
-                if rest and "/" not in rest:
-                    try:
-                        rid = validate_run_id(unquote(rest))
-                        data = manager.get_run(rid, reconcile=True)
-                        self._send_json(HTTPStatus.OK, data)
-                    except FileNotFoundError as exc:
-                        self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
-                    except ValueError as exc:
-                        self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                    return
-
-            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-
-        def do_HEAD(self) -> None:  # noqa: N802
-            self.do_GET()
-
-        def do_POST(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            path = parsed.path
-
-            if path == "/api/runs/estimate":
+        if path.startswith("/api/runs/"):
+            parts = path[len("/api/runs/") :].strip("/").split("/")
+            if len(parts) == 2 and parts[1] in {"pause", "resume"}:
                 try:
-                    body = self._read_json_body()
+                    rid = validate_run_id(unquote(parts[0]))
                 except ValueError as exc:
                     self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
                     return
-                status, payload = _build_estimate_payload(body)
-                self._send_json(status, payload)
-                return
-
-            if path == "/api/runs":
-                self._handle_start_run()
-                return
-
-            if path.startswith("/api/runs/"):
-                parts = path[len("/api/runs/") :].strip("/").split("/")
-                if len(parts) == 2 and parts[1] in {"pause", "resume"}:
-                    try:
-                        rid = validate_run_id(unquote(parts[0]))
-                    except ValueError as exc:
-                        self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                        return
-                    status, payload = _invoke_cli_runs(
-                        [parts[1], rid],
-                        config_path=config_path,
-                        backend_override=backend_override,
-                    )
-                    if status == HTTPStatus.OK:
-                        _invalidate_index()
-                    self._send_json(status, payload)
-                    return
-
-            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-
-        def do_DELETE(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            path = parsed.path
-            query = parse_qs(parsed.query)
-
-            if path == "/api/runs":
-                cli_args = ["clear"]
-                if query.get("include_active", [""])[0] == "1":
-                    cli_args.append("--all")
                 status, payload = _invoke_cli_runs(
-                    cli_args,
-                    config_path=config_path,
-                    backend_override=backend_override,
+                    [parts[1], rid],
+                    config_path=self.app.config_path,
+                    backend_override=self.app.backend_override,
                 )
                 if status == HTTPStatus.OK:
-                    _invalidate_index()
+                    self.app._invalidate_index()
                 self._send_json(status, payload)
                 return
 
-            if path.startswith("/api/runs/"):
-                parts = path[len("/api/runs/") :].strip("/").split("/")
-                if len(parts) == 1 and parts[0]:
-                    try:
-                        rid = validate_run_id(unquote(parts[0]))
-                    except ValueError as exc:
-                        self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                        return
-                    status, payload = _invoke_cli_runs(
-                        ["delete", rid],
-                        config_path=config_path,
-                        backend_override=backend_override,
-                    )
-                    if status == HTTPStatus.OK:
-                        _invalidate_index()
-                    self._send_json(status, payload)
+        self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_query_params(parsed.query)
+
+        if path == "/api/runs":
+            cli_args = ["clear"]
+            if query.get("include_active", [""])[0] == "1":
+                cli_args.append("--all")
+            status, payload = _invoke_cli_runs(
+                cli_args,
+                config_path=self.app.config_path,
+                backend_override=self.app.backend_override,
+            )
+            if status == HTTPStatus.OK:
+                self.app._invalidate_index()
+            self._send_json(status, payload)
+            return
+
+        if path.startswith("/api/runs/"):
+            parts = path[len("/api/runs/") :].strip("/").split("/")
+            if len(parts) == 1 and parts[0]:
+                try:
+                    rid = validate_run_id(unquote(parts[0]))
+                except ValueError as exc:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
                     return
+                status, payload = _invoke_cli_runs(
+                    ["delete", rid],
+                    config_path=self.app.config_path,
+                    backend_override=self.app.backend_override,
+                )
+                if status == HTTPStatus.OK:
+                    self.app._invalidate_index()
+                self._send_json(status, payload)
+                return
 
-            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+        self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
 
-    return MassiveIngestHandler
+
+def _make_handler(
+    config: PipelineConfig,
+    *,
+    config_path: Path | None,
+    backend_override: str | None,
+) -> type[BaseHTTPRequestHandler]:
+    """Bind `_MassiveIngestAppState` onto `MassiveIngestHandler` for `ThreadingHTTPServer`."""
+    state = _MassiveIngestAppState(
+        config,
+        config_path=config_path,
+        backend_override=backend_override,
+    )
+    return type("BoundMassiveIngestHandler", (MassiveIngestHandler,), {"app": state})
 
 
 def create_server(

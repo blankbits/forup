@@ -5,8 +5,8 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+from forup_lake.calendar import NS_PER_SECOND, session_info
 
-from backtest_engine.calendar import NS_PER_SECOND, session_info
 from backtest_engine.config import QuoteHygieneConfig
 from backtest_engine.data import DayQuotes, DayTradesClose, QuoteSnapshot
 from backtest_engine.execution import ExecutionHooks, NBBOQuoteExecutionModel

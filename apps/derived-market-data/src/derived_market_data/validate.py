@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import duckdb
+from forup_lake.calendar import STANDARD_RTH_DURATION_S, session_info
 from forup_lake.catalog import validate_parquet_columns
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import (
@@ -20,7 +21,6 @@ from forup_lake.paths import (
 from forup_lake.storage import StorageBackend, stage_local_input
 
 from derived_market_data.bars import TOD_10S_ROLLUP_BIN_WIDTH_S
-from derived_market_data.calendar import STANDARD_RTH_DURATION_S, session_info
 from derived_market_data.config import DerivedMarketDataConfig
 
 _SESSION_LEVEL_DATE_COLS: tuple[str, ...] = (

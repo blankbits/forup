@@ -27,6 +27,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from forup_lake.storage import StorageBackend, create_storage_backend
+
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.runs_backends import (
     BackendStatus as BackendStatus,
@@ -46,7 +48,6 @@ from massive_ingest.runs_backends import (
 from massive_ingest.runs_backends import (
     create_execution_backend as create_execution_backend,
 )
-from massive_ingest.storage import StorageBackend, create_storage_backend
 from massive_ingest.universe import parse_dates_spec
 
 if TYPE_CHECKING:
@@ -377,7 +378,7 @@ class RunShardTracker:
                 shard_progress_path(self.run_id, self.progress.shard_index),
                 json.dumps(self.progress.to_dict(), indent=2) + "\n",
             )
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Failed writing shard progress for %s: %s", self.run_id, exc)
 
     def _append_event_locked(
@@ -424,7 +425,7 @@ class RunShardTracker:
             if control == "cancel":
                 return "cancel"
             return control if control in {"run", "pause"} else "run"
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, json.JSONDecodeError, ValueError, KeyError) as exc:
             logger.warning("Failed reading run control for %s: %s", self.run_id, exc)
             return "run"
 
@@ -593,7 +594,7 @@ class RunManager:
                 return None
             try:
                 sp = ShardProgress.from_dict(json.loads(raw))
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                 logger.warning("Skipping corrupt shard progress %s: %s", rel_path, exc)
                 return None
             return sp if sp.generation == generation else None
@@ -695,7 +696,7 @@ class RunManager:
             record.final_summary = summary
             try:
                 self._save_record(record)
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
                 logger.warning("Failed freezing final_summary for %s: %s", record.run_id, exc)
 
         out = record.to_dict()
@@ -737,7 +738,7 @@ class RunManager:
                 return None
             try:
                 return RunRecord.from_dict(json.loads(raw))
-            except Exception as exc:  # noqa: BLE001
+            except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
                 logger.warning("Skipping corrupt run record %s: %s", rel_path, exc)
                 return None
 
@@ -1233,7 +1234,7 @@ class RunManager:
                             "skipped": skipped,
                             "failed": failed,
                         }
-                    except Exception as exc:  # noqa: BLE001
+                    except (OSError, ValueError, KeyError, RuntimeError) as exc:
                         logger.warning("Transient poll error for %s: %s", run_id, exc)
                         continue
 
@@ -1463,9 +1464,10 @@ def _slice_pending_counts(
     silver_sizes_by_ds: dict[str, dict[str, int]] | None = None,
 ) -> tuple[int, int]:
     """Return `(discovered, pending)` counts using receipt + Silver size verification."""
+    from forup_lake.paths import massive_dataset_rel_path as silver_relative_path
+
     from massive_ingest.datasets import get_dataset_spec
     from massive_ingest.manifest import DatasetManifest
-    from massive_ingest.storage import silver_relative_path
 
     if not spec.start_date or not spec.end_date:
         return 0, 0

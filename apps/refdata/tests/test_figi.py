@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from forup_lake.storage import LocalStorage
 
 from refdata.figi import (
     TICKERS_BRONZE_REL_PATH,
@@ -20,7 +21,6 @@ from refdata.figi import (
     select_best_openfigi_candidate,
     to_openfigi_ticker,
 )
-from refdata.storage import LocalStorage
 
 
 class _FakeHTTPResponse:

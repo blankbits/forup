@@ -8,38 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from forup_lake.paths import resolve_lake_uris
-
-
-@dataclass(frozen=True)
-class StorageConfig:
-    root_uri: str = "./data"
-    massive_uri: str | None = None
-    refdata_uri: str | None = None
-    derived_uri: str | None = None
-    signals_uri: str | None = None
-    scratch_dir: str | None = None
-
-    def _uris(self):
-        return resolve_lake_uris(
-            self.root_uri,
-            massive_uri=self.massive_uri,
-            refdata_uri=self.refdata_uri,
-            derived_uri=self.derived_uri,
-            signals_uri=self.signals_uri,
-        )
-
-    def resolved_massive_uri(self) -> str:
-        return self._uris().massive_uri
-
-    def resolved_refdata_uri(self) -> str:
-        return self._uris().refdata_uri
-
-    def resolved_derived_uri(self) -> str:
-        return self._uris().derived_uri
-
-    def resolved_signals_uri(self) -> str:
-        return self._uris().signals_uri
+from forup_lake.config import LakeStorageConfig as StorageConfig
 
 
 @dataclass(frozen=True)

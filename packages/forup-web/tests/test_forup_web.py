@@ -2,7 +2,36 @@
 
 from __future__ import annotations
 
-from forup_web import compose_app_css, favicon_svg_bytes, theme_css_bytes
+import io
+import json
+from http import HTTPStatus
+from pathlib import Path
+
+from forup_web import (
+    compose_app_css,
+    favicon_svg_bytes,
+    first_query_param,
+    parse_query_params,
+    send_error_json,
+    serve_static_file,
+    theme_css_bytes,
+)
+
+
+class _DummyHandler:
+    def __init__(self) -> None:
+        self.status: int | None = None
+        self.headers: dict[str, str] = {}
+        self.wfile = io.BytesIO()
+
+    def send_response(self, status: int) -> None:
+        self.status = status
+
+    def send_header(self, key: str, value: str) -> None:
+        self.headers[key] = value
+
+    def end_headers(self) -> None:
+        pass
 
 
 def test_shared_theme_and_favicon_assets() -> None:
@@ -16,3 +45,42 @@ def test_shared_theme_and_favicon_assets() -> None:
     fav = favicon_svg_bytes().decode("utf-8")
     assert "<svg" in fav
     assert "#38bdf8" in fav
+
+
+def test_query_params_and_error_json() -> None:
+    params = parse_query_params("symbol=AAPL&limit=10&empty=")
+    assert first_query_param(params, "symbol") == "AAPL"
+    assert first_query_param(params, "limit") == "10"
+    assert first_query_param(params, "missing", "default") == "default"
+
+    h = _DummyHandler()
+    send_error_json(h, HTTPStatus.BAD_REQUEST, "bad input", field="limit")
+    assert h.status == 400
+    assert h.headers["X-Content-Type-Options"] == "nosniff"
+    assert json.loads(h.wfile.getvalue().decode("utf-8")) == {
+        "error": "bad input",
+        "field": "limit",
+    }
+
+
+def test_serve_static_file_blocks_path_traversal(tmp_path: Path) -> None:
+    static = tmp_path / "static"
+    static.mkdir()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+    asset = static / "app.js"
+    asset.write_text("console.log('ok');", encoding="utf-8")
+
+    h_ok = _DummyHandler()
+    assert serve_static_file(h_ok, static, "app.js") is True
+    assert h_ok.status == 200
+    assert h_ok.headers["Content-Type"] == "application/javascript; charset=utf-8"
+    assert b"ok" in h_ok.wfile.getvalue()
+
+    h_bad = _DummyHandler()
+    assert serve_static_file(h_bad, static, "../secret.txt") is False
+    assert h_bad.status is None
+
+    h_missing = _DummyHandler()
+    assert serve_static_file(h_missing, static, "nope.js") is False
+    assert h_missing.status is None

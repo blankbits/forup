@@ -35,6 +35,8 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from forup_lake.storage import create_storage_backend
+
 from massive_ingest.config import PipelineConfig, RunControlConfig, load_config
 from massive_ingest.manifest import DatasetManifest
 from massive_ingest.reference import (
@@ -44,7 +46,6 @@ from massive_ingest.reference import (
     sync_reference_dataset,
 )
 from massive_ingest.runs import RunManager, RunShardTracker, RunSpec, build_batch_plan
-from massive_ingest.storage import create_storage_backend
 from massive_ingest.universe import parse_dates_spec
 
 if TYPE_CHECKING:

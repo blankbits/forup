@@ -15,8 +15,9 @@ import {
   resolveBarSpec,
 } from './barScaling.js';
 
-export const DEFAULT_HISTORICAL_STORAGE_URI = 'gs://blankbits-forup-market-data/massive';
-export const DEFAULT_REFDATA_STORAGE_URI = 'gs://blankbits-forup-market-data/refdata';
+export const DEFAULT_LAKE_URI = './data';
+export const DEFAULT_HISTORICAL_STORAGE_URI = `${DEFAULT_LAKE_URI}/massive`;
+export const DEFAULT_REFDATA_STORAGE_URI = `${DEFAULT_LAKE_URI}/refdata`;
 
 const DAY_AGGS_DATASET = 'us_stocks_sip/day_aggs_v1';
 const MINUTE_AGGS_DATASET = 'us_stocks_sip/minute_aggs_v1';

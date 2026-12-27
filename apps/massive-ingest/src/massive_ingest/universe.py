@@ -23,8 +23,7 @@ from forup_lake.refdata import (
     CoverageError,
 )
 from forup_lake.refdata import coerce_date as _coerce_date
-
-from massive_ingest.storage import StorageBackend, create_storage_backend
+from forup_lake.storage import StorageBackend, create_storage_backend
 
 logger = logging.getLogger(__name__)
 
@@ -249,16 +248,17 @@ class UniverseCatalog:
 
         intervals_by_universe: dict[str, list[UniverseInterval]] = defaultdict(list)
         with tempfile.TemporaryDirectory(prefix="forup_refdata_") as tmpdir:
-            local_parquet = Path(tmpdir) / "universe_memberships.parquet"
-            backend.download_file(MEMBERSHIPS_REL_PATH, local_parquet)
-            parquet_sql = str(local_parquet).replace("'", "''")
+            from forup_lake.storage import stage_local_input
+
+            local_parquet = stage_local_input(backend, MEMBERSHIPS_REL_PATH, Path(tmpdir))
             import duckdb
 
             con = duckdb.connect(database=":memory:")
             try:
                 rows = con.execute(
-                    f"SELECT universe_id, symbol, valid_from, valid_to "
-                    f"FROM read_parquet('{parquet_sql}')"
+                    "SELECT universe_id, symbol, valid_from, valid_to "
+                    "FROM read_parquet(?)",
+                    [str(local_parquet)],
                 ).fetchall()
             finally:
                 con.close()

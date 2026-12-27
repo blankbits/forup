@@ -1,26 +1,20 @@
-# Cloud Build CI config for apps/backtest-engine.
-# Triggered on changes to `apps/backtest-engine/**`, `packages/forup-lake/**`, or `packages/forup-web/**`.
+# Cloud Build CI config for apps/backtest-engine (locked via root uv.lock).
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/backtest-engine
-    entrypoint: bash
-    args:
-      - -ceu
-      - |
-        uv venv .venv
-        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
+    entrypoint: uv
+    args: ["sync", "--frozen", "--package", "forup-backtest-engine", "--extra", "dev"]
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/backtest-engine
-    entrypoint: .venv/bin/ruff
+    entrypoint: /workspace/.venv/bin/ruff
     args: ["check", "src", "tests"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/backtest-engine
-    entrypoint: .venv/bin/pytest
+    entrypoint: /workspace/.venv/bin/pytest
     args: ["-v"]
 
 options:

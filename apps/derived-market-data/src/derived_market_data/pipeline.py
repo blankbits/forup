@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from forup_lake.calendar import is_trading_day, prior_trading_days, trading_days_in_range
 from forup_lake.manifest import StageManifest, hash_input_fingerprints
 from forup_lake.paths import (
     ew_benchmark_rel_path,
@@ -37,7 +38,6 @@ from derived_market_data.benchmarks import (
     EW_BENCHMARK_STAGE,
     build_ew_benchmark_1s_for_date,
 )
-from derived_market_data.calendar import is_trading_day, prior_trading_days, trading_days_in_range
 from derived_market_data.config import DerivedMarketDataConfig
 
 LOGGER = logging.getLogger(__name__)

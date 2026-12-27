@@ -150,7 +150,7 @@ class CloudRunJobBackend:
                     execution_name,
                     resp.text[:300],
                 )
-        except Exception as exc:  # noqa: BLE001
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
             logger.warning("Failed cancelling Cloud Run execution %s: %s", execution_name, exc)
 
 
@@ -202,7 +202,7 @@ class LocalProcessBackend:
             os.killpg(pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        except Exception:  # noqa: BLE001
+        except OSError:
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:

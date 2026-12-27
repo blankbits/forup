@@ -7,8 +7,9 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+from forup_lake.storage import LocalStorage
+
 from massive_ingest.manifest import DatasetManifest, ManifestEntry, receipt_relative_path
-from massive_ingest.storage import LocalStorage
 
 
 def _write_fake_parquet(

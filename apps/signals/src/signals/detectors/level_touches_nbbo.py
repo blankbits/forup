@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 import duckdb
+from forup_lake.catalog import validate_parquet_columns
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
@@ -241,6 +242,11 @@ def enrich_level_touches_nbbo_for_date(
             ok, reason = verify_local_parquet(out_local)
             if not ok:
                 raise OSError(f"level_touches_nbbo verification failed ({reason}): {out_local}")
+            missing_cols = validate_parquet_columns(out_local, NBBO_FEATURES_DATASET_ID)
+            if missing_cols:
+                raise RuntimeError(
+                    f"level_touches_nbbo schema drift — missing catalog columns: {missing_cols}"
+                )
 
             row_count, distinct_inst = con.execute(
                 f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) "
@@ -327,6 +333,16 @@ class LevelTouchesNbboDetector:
         day_iso = trading_date.isoformat()
         rel = self.output_rel_path(trading_date, config)
         local = stage_local_input(signals_storage, rel, tmp_dir)
+        missing_cols = validate_parquet_columns(local, self.dataset_id)
+        if missing_cols:
+            issues.append(
+                ValidationIssue(
+                    self.name,
+                    day_iso,
+                    "catalog_schema",
+                    f"Missing catalog columns: {missing_cols}",
+                )
+            )
         sql_path = _quote_sql_str(str(local))
 
         (dup_ev,) = con.execute(

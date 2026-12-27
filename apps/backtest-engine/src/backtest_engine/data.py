@@ -22,24 +22,23 @@ from typing import Any
 
 import duckdb
 import numpy as np
+from forup_lake.calendar import SessionInfo, session_info, trading_days_in_range
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
+from forup_lake.paths import (
+    ew_benchmark_rel_path,
+    level_touches_rel_path,
+    massive_dataset_rel_path,
+    nbbo_features_rel_path,
+    trades_1s_rel_path,
+)
+from forup_lake.storage import StorageBackend, stage_local_input
 
-from backtest_engine.calendar import SessionInfo, session_info, trading_days_in_range
 from backtest_engine.config import EngineConfig
 from backtest_engine.lockbox import (
     LockboxAuthorization,
     LockboxViolationError,
     assert_dates_allowed,
-)
-from backtest_engine.storage import (
-    StorageBackend,
-    ew_benchmark_rel_path,
-    level_touches_rel_path,
-    nbbo_features_rel_path,
-    quotes_1s_rel_path,
-    stage_local_input,
-    trades_1s_rel_path,
 )
 
 
@@ -389,7 +388,7 @@ class MarketDataLoader:
         """Load sparse 1s NBBO `quotes_v1` restricted to RTH when configured."""
         self._guard_dates([trading_date])
         sess = session_info(trading_date)
-        quotes_rel = quotes_1s_rel_path(trading_date)
+        quotes_rel = massive_dataset_rel_path("us_stocks_sip/quotes_v1", trading_date)
         if not self.massive_storage.exists(quotes_rel):
             raise FileNotFoundError(
                 f"Missing quotes_v1 for {trading_date.isoformat()}: "
