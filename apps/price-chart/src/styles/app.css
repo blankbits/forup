@@ -224,11 +224,17 @@ select {
   background: #070b11;
   border: 1px solid var(--border-strong);
   border-radius: 6px;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
+  font-weight: 500;
   color: var(--text-primary);
   color-scheme: dark;
+}
+
+.toolbar-date::-webkit-datetime-edit {
+  font-family: var(--font-ui);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Buttons */
@@ -336,29 +342,33 @@ select {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   font-weight: 600;
-  color: var(--text-secondary);
+  color: #ffffff;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .top-clock-btn {
   cursor: pointer;
+  transition: background 100ms, border-color 100ms, color 100ms;
 }
 
 .top-clock-btn:hover,
 .top-clock-btn.open {
   background: var(--bg-elevated);
   border-color: rgba(56, 189, 248, 0.5);
-  color: var(--text-primary);
+  color: #ffffff;
 }
 
 .top-clock-caret {
   font-size: 9px;
   color: var(--text-muted);
+  line-height: 1;
 }
 
 .tz-menu {
   position: fixed;
   z-index: 60;
+  min-width: 176px;
   padding: 4px;
   background: #0f1621;
   border: 1px solid var(--border-strong);
@@ -381,7 +391,10 @@ select {
   background: transparent;
   color: var(--text-primary);
   font-size: 11px;
+  font-weight: 500;
+  text-align: left;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .tz-option:hover {
@@ -398,6 +411,10 @@ select {
   font-family: var(--font-mono);
   font-size: 10px;
   color: var(--text-muted);
+}
+
+.tz-option.active .tz-option-abbr {
+  color: #7dd3fc;
 }
 
 /* Info Ribbon */
