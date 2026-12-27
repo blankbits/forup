@@ -1,0 +1,27 @@
+# Cloud Build CI config for apps/signals.
+# Triggered on changes to `apps/signals/**` or `packages/forup-lake/**`.
+steps:
+  - id: install
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/signals
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv venv .venv
+        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ".[dev]"
+
+  - id: lint
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/signals
+    entrypoint: .venv/bin/ruff
+    args: ["check", "src", "tests"]
+
+  - id: test
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/signals
+    entrypoint: .venv/bin/pytest
+    args: ["-v"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

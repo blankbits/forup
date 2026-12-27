@@ -15,8 +15,9 @@ This document captures the locked-in statistical rigor, simulated execution, ben
 
 | Responsibility | Layer |
 | :--- | :--- |
-| Causal (`<= signal_ts_ns`) 1s bars, `ew_sp500_1s` benchmark, PIT baselines, `signals/level_touches/v=1` (with `approach_side` incl. `gapped_beyond`), `features/level_touches_nbbo/v=1` | Candidate Generation (`apps/candidate-pipeline`) |
-| Strategy protocol, quote-based NBBO execution & quote hygiene filters, tape-correction sensitivity audit, 3 side-by-side return views, long/short & equal-weighted-by-day slices, CPCV + chronological walk-forward, PBO/DSR/SPA/Romano-Wolf, immutable run ledger, `2025` lockbox | Backtesting & Validation Engine (future app) |
+| Causal (`<= bucket_end_ts`) 1s bars (`trades_1s`), daily rollups (`rth_daily_summary`, `tod_10s_daily`), `ew_sp500_1s` benchmark, PIT split-adjusted `session_levels` | Foundational Derived Market Data (`apps/derived-market-data`) |
+| Modular, versioned signal detectors: `signals/level_touches/v=1` (with `approach_side` incl. `gapped_beyond` and lossless on-demand TOD scoring), `features/level_touches_nbbo/v=1` | Signals / Candidate Generation (`apps/signals`) |
+| Strategy protocol, quote-based NBBO execution & quote hygiene filters, tape-correction sensitivity audit, 3 side-by-side return views, long/short & equal-weighted-by-day slices, CPCV + chronological walk-forward, PBO/DSR/SPA/Romano-Wolf, immutable run ledger, `2025` lockbox | Backtesting & Validation Engine (`apps/backtest-engine`) |
 | Declarative entry rules (v1) / optional ML meta-labeling (v2), session time filters (e.g., `09:30–09:35 ET`), `gapped_beyond` policy, same-symbol re-trigger policy, exit criteria, directionality, sizing, concurrency limits/ranking | Strategy Definitions (future separate app/modules) |
 
 ## 3. Simulated Execution (v1) & Quote Hygiene

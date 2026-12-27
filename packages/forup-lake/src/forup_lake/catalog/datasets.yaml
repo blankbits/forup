@@ -309,7 +309,7 @@ datasets:
 
   - id: derived.signals.level_touches
     tier: signals
-    owner: apps/candidate-pipeline
+    owner: apps/signals
     domain_prefix: derived
     rel_path_template: signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 2
@@ -344,7 +344,7 @@ datasets:
 
   - id: derived.features.level_touches_nbbo
     tier: signals
-    owner: apps/candidate-pipeline
+    owner: apps/signals
     domain_prefix: derived
     rel_path_template: features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 1

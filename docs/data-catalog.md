@@ -27,8 +27,8 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `derived.rollups.tod_10s_daily` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi, bin_idx)` | end_of_day_settled |
 | `derived.benchmarks.ew_sp500_1s` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, bucket_end_ts)` | <= bucket_end_ts (zero backward backfill) |
 | `derived.baselines.session_levels` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | strictly d < trading_date (PIT split-adjusted) |
-| `derived.signals.level_touches` | `signals` | `apps/candidate-pipeline` | `v=2` | `derived/signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (zero forward data) |
-| `derived.features.level_touches_nbbo` | `signals` | `apps/candidate-pipeline` | `v=1` | `derived/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (backward ASOF quotes_v1) |
+| `derived.signals.level_touches` | `signals` | `apps/signals` | `v=2` | `derived/signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (zero forward data) |
+| `derived.features.level_touches_nbbo` | `signals` | `apps/signals` | `v=1` | `derived/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (backward ASOF quotes_v1) |
 | `derived.experiments.ledger_runs` | `experiments` | `apps/backtest-engine` | `v=1` | `derived/experiments/_ledger/runs/{year}/{month}/{run_id}.json` | `(run_id)` | append_only_immutable |
 | `derived.experiments.lockbox_2025` | `experiments` | `apps/backtest-engine` | `v=1` | `derived/experiments/_ledger/lockbox_2025/{run_id}.json` | `(run_id)` | append_only_immutable |
 | `derived.experiments.run_artifacts` | `experiments` | `apps/backtest-engine` | `v=1` | `derived/experiments/runs/{run_id}/{filename}` | `(run_id, filename)` | append_only_immutable |
@@ -319,7 +319,7 @@ Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range
 Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clock-second volume & TOD z-scores.
 
 - **Path:** `derived/signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet`
-- **Owner:** `apps/candidate-pipeline`
+- **Owner:** `apps/signals`
 - **Tier:** `signals` | **Format:** `parquet` | **Version:** `v=2`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(event_id)`
 - **Causality:** <= signal_ts_ns (zero forward data)
@@ -350,7 +350,7 @@ Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clo
 Causal NBBO microstructure snapshot attached to each level_touches event.
 
 - **Path:** `derived/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet`
-- **Owner:** `apps/candidate-pipeline`
+- **Owner:** `apps/signals`
 - **Tier:** `signals` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(event_id)`
 - **Causality:** <= signal_ts_ns (backward ASOF quotes_v1)

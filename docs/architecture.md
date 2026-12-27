@@ -20,13 +20,14 @@ All Cloud Run Services and Jobs run in GCP project `blankbits`, region `us-east1
 | App | Runtime / Stack | Deployment Type | Custom Domain / Job Names | Role |
 | :--- | :--- | :--- | :--- | :--- |
 | `apps/backtest-engine` | Python 3.11+, DuckDB, NumPy, SciPy | Cloud Run Service + Job | `https://forup-be.cloud.run`; job `forup-backtest-engine` | Strategy-agnostic backtesting, purged CV, statistical validation, immutable experiment ledger, and read-only Ledger Web UX |
-| `apps/candidate-pipeline` | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Cloud Run Jobs | `forup-candidate-pipeline`, `forup-candidate-pipeline-lite` | Legacy combined pipeline *(foundational derived data moved to `apps/derived-market-data`; remaining `signals/level_touches` and `features/level_touches_nbbo` pending extraction to `apps/signals`)* |
+| `apps/candidate-pipeline` | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Cloud Run Jobs | `forup-candidate-pipeline`, `forup-candidate-pipeline-lite` | Legacy combined pipeline *(pending retirement — foundational datasets owned by `apps/derived-market-data`, signal/feature datasets owned by `apps/signals`)* |
 | `apps/derived-market-data` | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Cloud Run Jobs | `forup-derived-market-data`, `forup-derived-market-data-lite` | Strategy-agnostic foundational derived data: causal 1s bars (`bars/trades_1s/v=3`), daily rollups (`rollups/*/v=1`), `benchmarks/ew_sp500_1s/v=1`, PIT split-adjusted `baselines/session_levels/v=1`, and on-demand TOD scoring |
 | `apps/forup-hub` | Python 3.11+ (stdlib) | Cloud Run Service | `https://forup-hub.cloud.run` | Minimal two-column app index linking to all deployed `forup` web services |
 | `apps/market-metadata` | Python 3.11+, DuckDB, Parquet, OpenFIGI | Cloud Run Service | `https://forup-mm.cloud.run` | Point-in-time universe memberships and offline-validated corporate splits (`refdata/`) plus web viewer |
 | `apps/massive-ingest` | Python 3.11+, DuckDB, boto3, GCS | Cloud Run Service + Jobs | `https://forup-mi.cloud.run`; jobs `forup-massive-ingest`, `forup-massive-ingest-queue` | Sole writer of `massive/` (`bronze/reference/*.json` + sorted ZSTD Silver Parquet) with idempotent manifests and Monitor Web UX |
 | `apps/price-chart` | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Cloud Run Service | `https://forup-pc.cloud.run` | Live Massive and historical GCS price/volume charting SPA across flexible trading-day windows |
 | `apps/price-ladder-viewer` | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Cloud Run Service | `https://forup-plv.cloud.run` | Low-latency browser MD Trader-style static price ladder viewer with Web Worker and pluggable feed adapters |
+| `apps/signals` | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Cloud Run Job | `forup-signals` | Modular plugin/registry trading signal and candidate detectors (`level_touches`, `level_touches_nbbo`) with lossless on-demand TOD scoring |
 
 ## GCS Data Lake Layout
 
@@ -57,7 +58,7 @@ gs://blankbits-forup-market-data/
 ## Target 4-Layer Quant System Separation
 
 1. **Foundational Derived Market Data** (`apps/derived-market-data`) — Strategy-agnostic causal `bars/trades_1s`, `rollups/*`, `benchmarks/ew_sp500_1s`, and `baselines/session_levels`.
-2. **Signals / Candidate Generation** *(currently inside `apps/candidate-pipeline`; future `apps/signals`)* — Modular, versioned signal detectors (`signals/level_touches/v=1`, `features/level_touches_nbbo/v=1`).
+2. **Signals / Candidate Generation** (`apps/signals`) — Modular, versioned signal detectors (`signals/level_touches/v=1`, `features/level_touches_nbbo/v=1`).
 3. **Backtesting & Statistical Validation** (`apps/backtest-engine`) — Strategy-agnostic execution simulation, 3-view `ew_sp500_1s` reporting, CPCV/walk-forward, PBO/DSR/SPA/Romano-Wolf, immutable ledger, and `2025` OOS lockbox.
 4. **Strategy Definitions** *(future separate app/modules)* — Declarative rules, time filters, `gapped_beyond` policy, exits, directionality, sizing, and concurrency limits.
 

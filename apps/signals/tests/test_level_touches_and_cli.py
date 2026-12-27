@@ -1,0 +1,511 @@
+"""End-to-end offline 2024 tests for `level_touches`, `level_touches_nbbo`, validator, and CLI."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import duckdb
+import pytest
+from forup_lake.paths import (
+    level_touches_rel_path,
+    massive_dataset_rel_path,
+    nbbo_features_rel_path,
+    session_levels_rel_path,
+    tod_10s_daily_rel_path,
+    trades_1s_rel_path,
+)
+from forup_lake.storage import LocalStorage
+
+from signals.calendar import NS_PER_SECOND, prior_trading_days, session_info
+from signals.cli import main as cli_main
+from signals.config import LevelTouchesConfig, SignalsConfig, StorageConfig
+from signals.detectors.level_touches_nbbo import RAW_QUOTES_DATASET
+from signals.runner import SignalsRunner
+from signals.validate import validate_signals_dates
+
+
+def _seed_refdata(refdata_root: Path) -> None:
+    (refdata_root / "silver").mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE universe_memberships (
+                universe_id VARCHAR, symbol VARCHAR, valid_from DATE, valid_to DATE,
+                name VARCHAR, instrument_id VARCHAR, share_class_figi VARCHAR, cik VARCHAR
+            );
+            INSERT INTO universe_memberships VALUES
+                ('SP500', 'AAPL', DATE '2015-12-29', NULL, 'Apple', 'BBG_AAPL', 'SC_A', NULL),
+                ('SP500', 'MSFT', DATE '2015-12-29', NULL, 'Microsoft', 'BBG_MSFT', 'SC_M', NULL);
+            """
+        )
+        mem_out = refdata_root / "silver" / "universe_memberships.parquet"
+        con.execute(f"COPY universe_memberships TO '{mem_out}' (FORMAT PARQUET)")
+        con.execute(
+            """
+            CREATE TABLE splits (
+                split_id VARCHAR, composite_figi VARCHAR, ticker VARCHAR, execution_date DATE,
+                split_from DOUBLE, split_to DOUBLE, split_ratio DOUBLE,
+                price_factor DOUBLE, volume_factor DOUBLE, adjustment_type VARCHAR,
+                vendor_historical_adjustment_factor DOUBLE, figi_resolution_source VARCHAR,
+                validation_status VARCHAR, observed_price_jump_ratio DOUBLE, source VARCHAR
+            );
+            """
+        )
+        con.execute(
+            f"COPY splits TO '{refdata_root / 'silver' / 'splits.parquet'}' (FORMAT PARQUET)"
+        )
+    finally:
+        con.close()
+
+
+def _write_trades_1s(
+    derived_storage: LocalStorage,
+    day: dt.date,
+    rows: list[tuple[str, str, int, float, int, int, int, bool]],
+) -> None:
+    """Write synthetic v3 `trades_1s` rows: (figi, ticker, sec, px, vol, iso_vol, odd_vol, corr)."""
+    rel = trades_1s_rel_path(day)
+    dest = Path(derived_storage.uri_for(rel))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    open_ns = session_info(day).rth_open_ts_ns
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE b (
+                composite_figi VARCHAR, ticker VARCHAR, bucket_end_ts BIGINT,
+                sec_since_open INTEGER, is_rth BOOLEAN,
+                first_sip_offset_ns UINTEGER, last_sip_offset_ns UINTEGER,
+                open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+                volume BIGINT, dollar_volume DOUBLE, stale_volume BIGINT,
+                trade_count UINTEGER, price_eligible_count UINTEGER,
+                odd_lot_volume BIGINT, iso_volume BIGINT,
+                has_opening_print BOOLEAN, has_closing_print BOOLEAN,
+                settled_high_override DOUBLE, settled_low_override DOUBLE,
+                settled_close_override DOUBLE, settled_volume_override BIGINT,
+                has_later_corrected_trade BOOLEAN
+            )
+            """
+        )
+        formatted = [
+            (
+                figi,
+                sym,
+                open_ns + sec * NS_PER_SECOND,
+                sec,
+                True,
+                0,
+                0,
+                px,
+                px,
+                px,
+                px,
+                vol,
+                float(px * vol),
+                0,
+                1,
+                1,
+                odd_vol,
+                iso_vol,
+                sec == 1,
+                False,
+                None,
+                None,
+                None,
+                None,
+                corr,
+            )
+            for figi, sym, sec, px, vol, iso_vol, odd_vol, corr in rows
+        ]
+        con.executemany(
+            "INSERT INTO b VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            formatted,
+        )
+        con.execute(f"COPY b TO '{dest}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+
+def _write_tod_10s(
+    derived_storage: LocalStorage,
+    day: dt.date,
+    rows: list[tuple[str, int, int]],
+) -> None:
+    """Write synthetic `tod_10s_daily` rows: (figi, bin_idx, settled_volume)."""
+    rel = tod_10s_daily_rel_path(day)
+    dest = Path(derived_storage.uri_for(rel))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE r (
+                trading_date DATE, composite_figi VARCHAR,
+                bin_idx SMALLINT, settled_volume BIGINT
+            )
+            """
+        )
+        con.executemany(
+            "INSERT INTO r VALUES (?, ?, ?, ?)",
+            [(day, figi, b_idx, vol) for figi, b_idx, vol in rows],
+        )
+        con.execute(f"COPY r TO '{dest}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+
+def _write_session_levels(
+    derived_storage: LocalStorage,
+    day: dt.date,
+    rows: list[tuple[str, str, float, dt.date, float, dt.date, float, dt.date, float]],
+) -> None:
+    """Write `session_levels`: (figi, sym, hi1, hi1_dt, hi5, hi5_dt, lo1, lo1_dt, prev_close)."""
+    rel = session_levels_rel_path(day)
+    dest = Path(derived_storage.uri_for(rel))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    sess = session_info(day)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE sl (
+                trading_date DATE, composite_figi VARCHAR, ticker VARCHAR,
+                rth_open_ts_ns BIGINT, rth_close_ts_ns BIGINT,
+                session_duration_s INTEGER, is_early_close BOOLEAN,
+                history_td_count SMALLINT, prev_close DOUBLE,
+                high_1td DOUBLE, high_1td_date DATE,
+                low_1td DOUBLE, low_1td_date DATE,
+                high_5td DOUBLE, high_5td_date DATE,
+                low_5td DOUBLE, low_5td_date DATE,
+                high_20td DOUBLE, high_20td_date DATE,
+                low_20td DOUBLE, low_20td_date DATE,
+                high_60td DOUBLE, high_60td_date DATE,
+                low_60td DOUBLE, low_60td_date DATE,
+                avg_range_pct_20td DOUBLE, split_adjusted_any BOOLEAN
+            )
+            """
+        )
+        con.executemany(
+            "INSERT INTO sl VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    day,
+                    figi,
+                    sym,
+                    sess.rth_open_ts_ns,
+                    sess.rth_close_ts_ns,
+                    sess.session_duration_s,
+                    sess.is_early_close,
+                    5,
+                    prev_close,
+                    hi1,
+                    hi1_dt,
+                    lo1,
+                    lo1_dt,
+                    hi5,
+                    hi5_dt,
+                    lo1,
+                    lo1_dt,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0.02,
+                    False,
+                )
+                for figi, sym, hi1, hi1_dt, hi5, hi5_dt, lo1, lo1_dt, prev_close in rows
+            ],
+        )
+        con.execute(f"COPY sl TO '{dest}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+
+def _write_quotes(
+    massive_storage: LocalStorage,
+    day: dt.date,
+    rows: list[tuple[str, int, int, float, int, float, int, int, bool]],
+) -> None:
+    rel = massive_dataset_rel_path(RAW_QUOTES_DATASET, day)
+    dest = Path(massive_storage.uri_for(rel))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE q (
+                ticker VARCHAR, bucket_end_ts BIGINT, last_sip_timestamp BIGINT,
+                bid_price DOUBLE, bid_size UINTEGER, ask_price DOUBLE, ask_size UINTEGER,
+                quote_updates UINTEGER, is_locked BOOLEAN
+            )
+            """
+        )
+        con.executemany("INSERT INTO q VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        con.execute(f"COPY q TO '{dest}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+
+def test_end_to_end_level_touches_collapse_tod_nbbo_and_cli(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _seed_refdata(tmp_path / "refdata")
+    massive = LocalStorage(tmp_path / "massive")
+    derived = LocalStorage(tmp_path / "derived")
+
+    target_day = dt.date(2024, 6, 14)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=True)
+    for idx, d in enumerate(prior5):
+        _write_tod_10s(
+            derived,
+            d,
+            [
+                ("BBG_AAPL", 0, 100),
+                ("BBG_AAPL", 9, 100),
+                ("BBG_AAPL", 19, 100 + idx * 10),
+                ("BBG_MSFT", 0, 100),
+            ],
+        )
+
+    _write_session_levels(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 105.0, prior5[-1], 105.0, prior5[-1], 99.0, prior5[0], 104.0),
+            ("BBG_MSFT", "MSFT", 204.0, prior5[-1], 204.0, prior5[-1], 195.0, prior5[0], 203.0),
+        ],
+    )
+    _write_trades_1s(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 10, 103.0, 50, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 100, 104.0, 500, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 200, 105.5, 5000, 5000, 0, False),
+            # Second touch at sec=250 must NOT fire in retouch_mode='none'.
+            ("BBG_AAPL", "AAPL", 250, 106.0, 100, 0, 0, False),
+            # MSFT gaps beyond 1td_high & 5td_high at sec=1 with correction sensitivity flag.
+            ("BBG_MSFT", "MSFT", 1, 206.0, 300, 0, 0, True),
+        ],
+    )
+
+    t0 = session_info(target_day).rth_open_ts_ns
+    _write_quotes(
+        massive,
+        target_day,
+        [
+            (
+                "AAPL",
+                t0 + 200 * NS_PER_SECOND,
+                t0 + 200 * NS_PER_SECOND - 5_000_000,
+                105.40,
+                400,
+                105.60,
+                100,
+                12,
+                False,
+            ),
+            # Future quote at sec=201 MUST NOT be joined!
+            (
+                "AAPL",
+                t0 + 201 * NS_PER_SECOND,
+                t0 + 201 * NS_PER_SECOND - 1_000_000,
+                109.00,
+                100,
+                109.10,
+                100,
+                5,
+                False,
+            ),
+        ],
+    )
+
+    config = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    runner = SignalsRunner(config)
+
+    summaries = runner.run_detectors(["level_touches", "level_touches_nbbo"], [target_day])
+    assert all(s.failed == 0 and s.built == 1 for s in summaries)
+
+    # Idempotency check: re-run skips cleanly.
+    rerun = runner.run_detectors(["all"], [target_day])
+    assert all(s.built == 0 and s.skipped == 1 and s.failed == 0 for s in rerun)
+
+    cand_path = runner.derived_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.sql(
+            f"SELECT * FROM read_parquet('{cand_path}') ORDER BY composite_figi, signal_ts_ns"
+        ).fetchall()
+        cols = [
+            d[0]
+            for d in con.execute(f"SELECT * FROM read_parquet('{cand_path}') LIMIT 0").description
+        ]
+    finally:
+        con.close()
+
+    assert len(rows) == 2
+    by_figi = {
+        dict(zip(cols, r, strict=True))["composite_figi"]: dict(zip(cols, r, strict=True))
+        for r in rows
+    }
+
+    a = by_figi["BBG_AAPL"]
+    assert a["sec_since_open"] == 200
+    assert a["level_side"] == "high"
+    assert a["approach_side"] == "from_below"
+    assert a["levels_touched"] == ["1td_high", "5td_high"]
+    assert a["max_window_td"] == 5
+    assert a["level_count_touched"] == 2
+    assert a["primary_level_price"] == pytest.approx(105.0)
+    assert a["vol_10s"] == 5000
+    assert a["vol_60s"] == 5000
+    assert a["vol_300s"] == 5550
+    assert a["cum_vol"] == 5550
+    assert a["iso_vol_frac_60s"] == pytest.approx(1.0)
+    assert a["vol_z_10s_5td"] is not None and a["vol_z_10s_5td"] > 2.0
+    assert a["local_burst_10s_vs_300s_z"] is not None and a["local_burst_10s_vs_300s_z"] > 2.0
+    assert a["has_later_corrected_trade"] is False
+
+    m = by_figi["BBG_MSFT"]
+    assert m["sec_since_open"] == 1
+    assert m["approach_side"] == "gapped_beyond"
+    assert m["levels_touched"] == ["1td_high", "5td_high"]
+    assert m["has_later_corrected_trade"] is True
+
+    nbbo_path = runner.derived_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        nb_rows = con.sql(
+            f"SELECT composite_figi, signal_ts_ns, quote_bucket_end_ts, bid_price, ask_price, "
+            f"mid_price, bid_ask_imbalance FROM read_parquet('{nbbo_path}') "
+            f"ORDER BY composite_figi"
+        ).fetchall()
+    finally:
+        con.close()
+    assert len(nb_rows) == 2
+    a_nb = nb_rows[0]
+    assert a_nb[0] == "BBG_AAPL"
+    assert a_nb[2] == a_nb[1]  # Exact causal sec=200 quote, never future sec=201!
+    assert a_nb[3] == pytest.approx(105.40)
+    assert a_nb[4] == pytest.approx(105.60)
+    assert a_nb[5] == pytest.approx(105.50)
+    assert a_nb[6] == pytest.approx((400 - 100) / 500)
+
+    # Validation passes on built day, and catches missing day when require_exists=True.
+    ok_report = validate_signals_dates(
+        [target_day], config=config, derived_storage=runner.derived_storage
+    )
+    assert ok_report.ok, f"Unexpected validation issues: {ok_report.issues}"
+
+    missing_report = validate_signals_dates(
+        [dt.date(2024, 6, 13)],
+        config=config,
+        derived_storage=runner.derived_storage,
+        require_exists=True,
+    )
+    assert not missing_report.ok
+    assert all(i.rule == "missing_output" for i in missing_report.issues)
+
+    # CLI smoke checks.
+    assert cli_main(["list-detectors"]) == 0
+    assert cli_main(["--storage-uri", str(tmp_path), "status"]) == 0
+    assert (
+        cli_main(
+            [
+                "--storage-uri",
+                str(tmp_path),
+                "run",
+                "--dry-run",
+                "--dates",
+                target_day.isoformat(),
+            ]
+        )
+        == 0
+    )
+    assert (
+        cli_main(
+            ["--storage-uri", str(tmp_path), "validate", "--dates", target_day.isoformat()]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "--storage-uri",
+                str(tmp_path),
+                "validate",
+                "--dates",
+                target_day.isoformat(),
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    val_json = json.loads(capsys.readouterr().out)
+    assert val_json["ok"] is True
+    assert val_json["dates_checked"] == 1
+
+
+def test_cooldown_retouch_and_from_above_pullback(tmp_path: Path) -> None:
+    _seed_refdata(tmp_path / "refdata")
+    derived = LocalStorage(tmp_path / "derived")
+
+    target_day = dt.date(2024, 6, 14)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=True)
+    for d in prior5:
+        _write_tod_10s(derived, d, [("BBG_AAPL", 0, 100), ("BBG_AAPL", 8, 100)])
+
+    _write_session_levels(
+        derived,
+        target_day,
+        [("BBG_AAPL", "AAPL", 100.0, prior5[-1], 100.0, prior5[-1], 95.0, prior5[0], 99.0)],
+    )
+    _write_trades_1s(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 1, 102.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 10, 102.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 80, 102.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 90, 100.0, 200, 0, 0, False),
+        ],
+    )
+
+    config = SignalsConfig(
+        storage=StorageConfig(root_uri=str(tmp_path)),
+        level_touches=replace(
+            LevelTouchesConfig(),
+            retouch_mode="cooldown",
+            retouch_excursion_bps=25.0,
+            retouch_cooldown_s=60,
+        ),
+    )
+    runner = SignalsRunner(config)
+    summary = runner.run_detector("level_touches", [target_day])
+    assert summary.failed == 0 and summary.built == 1
+
+    cand_path = runner.derived_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.sql(
+            f"SELECT sec_since_open, level_side, approach_side, touch_rank, "
+            f"is_first_touch_max_window "
+            f"FROM read_parquet('{cand_path}') ORDER BY sec_since_open"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert rows == [
+        (1, "high", "gapped_beyond", 1, True),
+        (90, "high", "from_above", 2, False),
+    ]
