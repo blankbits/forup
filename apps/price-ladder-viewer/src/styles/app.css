@@ -154,7 +154,7 @@ select {
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   font-weight: 600;
-  color: var(--text-secondary);
+  color: #ffffff;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -168,7 +168,7 @@ select {
 .top-clock-btn.open {
   background: var(--bg-elevated);
   border-color: rgba(56, 189, 248, 0.5);
-  color: var(--text-primary);
+  color: #ffffff;
 }
 
 .top-clock-caret {
@@ -646,14 +646,15 @@ select {
 
 .historical-date-input {
   height: 22px;
-  width: 114px;
+  width: 112px;
   padding: 0 5px;
   background: #0b1017;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-primary);
   color-scheme: dark;
   min-width: 0;
@@ -687,9 +688,10 @@ select {
   background: transparent;
   border: none;
   border-radius: 0;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-primary);
   color-scheme: dark;
   min-width: 0;
@@ -697,6 +699,12 @@ select {
 
 .historical-time-picker .historical-time-input:focus {
   outline: none;
+}
+
+.historical-date-input::-webkit-datetime-edit,
+.historical-time-picker .historical-time-input::-webkit-datetime-edit {
+  font-family: var(--font-ui);
+  font-variant-numeric: tabular-nums;
 }
 
 .historical-tz-btn {
@@ -708,8 +716,8 @@ select {
   background: transparent;
   border: none;
   border-left: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-family: var(--font-ui);
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-secondary);
   cursor: pointer;
@@ -727,11 +735,16 @@ select {
 .historical-load-btn {
   flex-shrink: 0;
   min-width: 38px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .historical-play-btn {
   min-width: 64px;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
   flex-shrink: 0;
 }
 
@@ -754,9 +767,9 @@ select {
   background-size: 10px 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-primary);
   cursor: pointer;
@@ -1355,7 +1368,7 @@ select {
   }
 
   .top-historical-controls {
-    order: 4;
+    order: 5;
     width: 100%;
     flex-wrap: wrap;
     padding: 5px 6px;
@@ -1396,7 +1409,7 @@ select {
   .top-clock-wrap {
     display: flex;
     align-items: center;
-    order: 5;
+    order: 4;
     width: 100%;
   }
 
@@ -1411,7 +1424,7 @@ select {
   }
 
   .btn-paused-pill {
-    order: 5;
+    order: 6;
   }
 
   .btn-data-sources {
@@ -1424,7 +1437,7 @@ select {
   }
 
   .add-symbol-form {
-    order: 6;
+    order: 7;
     width: 100%;
   }
 
@@ -1600,7 +1613,13 @@ select {
     font-size: 9.5px;
   }
 
+  .historical-load-btn,
+  .historical-speed-select {
+    font-size: 10px;
+  }
+
   .historical-play-btn {
     min-width: 60px;
+    font-size: 10px;
   }
 }

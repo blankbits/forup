@@ -33,7 +33,7 @@ const COLUMN_DEFS = [
     badge: 'Mode',
     title: 'Live vs. Historical Playback',
     description:
-      'Switch between Live market feeds and Historical replay using the top-bar mode picker. In Historical mode, start date/time, Play/Pause, and .1X to 10X speed controls appear directly to the right of the mode picker and drive all side-by-side ladders in sync. Ladders without data for the selected time are grayed out.',
+      'Switch between Live market feeds and Historical replay using the top-bar mode picker. In Historical mode, start date/time, Play/Pause, and .1X to 10X speed controls appear in the top bar and drive all side-by-side ladders in sync. Ladders without data for the selected time are grayed out.',
   },
 ];
 

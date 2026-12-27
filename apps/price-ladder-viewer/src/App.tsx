@@ -705,6 +705,20 @@ export const App: React.FC = () => {
             </div>
           </div>
 
+          <div className="top-clock-wrap">
+            {appMode === 'live' ? (
+              <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+            ) : (
+              <span
+                className="top-clock top-hist-clock"
+                title={`Historical replay time (${timeZone})`}
+                aria-label="Historical replay time"
+              >
+                {histReplayClockLabel}
+              </span>
+            )}
+          </div>
+
           {appMode === 'historical' && (
             <div
               className={`top-historical-controls ${
@@ -794,20 +808,6 @@ export const App: React.FC = () => {
               </div>
             </div>
           )}
-
-          <div className="top-clock-wrap">
-            {appMode === 'live' ? (
-              <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
-            ) : (
-              <span
-                className="top-clock top-hist-clock"
-                title={`Historical replay time (${timeZone})`}
-                aria-label="Historical replay time"
-              >
-                {histReplayClockLabel}
-              </span>
-            )}
-          </div>
         </div>
 
         <div className="toolbar-right">
