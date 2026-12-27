@@ -488,18 +488,9 @@ class BacktestRunner:
             vol_embargo_floor_td=self.config.cv.vol_embargo_floor_td,
         )
         if force_walk_forward and plan.method == "cpcv":
-            plan = CPCVPlan(
-                method="chronological_walk_forward",
-                n_blocks=None,
-                k_test=None,
+            plan = CPCVPlan.walk_forward(
                 right_embargo_td=plan.right_embargo_td,
                 left_purge_td=plan.left_purge_td,
-                block_td=None,
-                splits=None,
-                oos_paths=None,
-                min_train_td=None,
-                min_train_frac=None,
-                block_survival=None,
                 reason="forced_walk_forward",
             )
 

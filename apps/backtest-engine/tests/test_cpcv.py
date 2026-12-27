@@ -40,11 +40,35 @@ def test_select_cpcv_params_2021_2024_rules_and_ml() -> None:
 def test_select_cpcv_params_fallback_and_validation() -> None:
     with pytest.raises(ValueError):
         select_cpcv_params(total_td=0, max_lookback_td=20)
+    with pytest.raises(ValueError, match="min_block_survival"):
+        select_cpcv_params(total_td=1004, max_lookback_td=60, min_block_survival=1.0)
+    with pytest.raises(ValueError, match="Unknown mode"):
+        select_cpcv_params(total_td=1004, max_lookback_td=60, mode="invalid")
+
+    p_rules = select_cpcv_params(total_td=1004, max_lookback_td=60, mode="rules")
+    assert (
+        p_rules.n_blocks,
+        p_rules.k_test,
+        p_rules.block_td,
+        p_rules.splits,
+        p_rules.oos_paths,
+        p_rules.min_train_td,
+        p_rules.min_train_frac,
+        p_rules.block_survival,
+    ) == (8, 2, 125.5, 28, 7, 633.0, 0.63, 0.522)
+
+    p_ml = select_cpcv_params(total_td=1004, max_lookback_td=60, mode="ml")
+    assert (p_ml.n_blocks, p_ml.k_test, p_ml.splits, p_ml.oos_paths) == (8, 2, 28, 7)
 
     short = select_cpcv_params(total_td=120, max_lookback_td=60, mode="rules")
     assert short.method == "chronological_walk_forward"
     assert short.n_blocks is None
     assert short.right_embargo_td == 60
+    assert (
+        short.reason
+        == "No CPCV (N, k) keeps >= 55% training and >= 50% block survival "
+        "for total_td=120, embargo+purge=60td"
+    )
 
     # Embargo floor applies when lookback < vol_embargo_floor_td.
     fl = select_cpcv_params(total_td=1004, max_lookback_td=1, vol_embargo_floor_td=5)
