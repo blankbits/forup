@@ -388,3 +388,297 @@ export function computeVisibleExtents(
     priceMax: plotMax + pad,
   };
 }
+
+export const DEFAULT_VAP_BINS = 48;
+
+export interface VolumeProfileBin {
+  priceLow: number;
+  priceHigh: number;
+  priceMid: number;
+  volume: number;
+}
+
+export interface VolumeProfileResult {
+  bins: VolumeProfileBin[];
+  maxBinVolume: number;
+  pocPrice: number;
+  pocBinIndex: number;
+}
+
+/**
+ * Compute Volume-at-Price (VAP) horizontal histogram and Point of Control (POC)
+ * over the visible bar range. Bar volume is distributed uniformly across bins
+ * overlapping each bar's [low, high] range (or into the close bin if flat).
+ */
+export function computeVolumeProfile(
+  bars: ReadonlyArray<OhlcvBar>,
+  range: ViewRange,
+  binCount: number = DEFAULT_VAP_BINS
+): VolumeProfileResult | null {
+  if (bars.length === 0 || binCount <= 0) return null;
+  const start = Math.max(0, Math.min(bars.length - 1, range.startIndex));
+  const end = Math.max(start, Math.min(bars.length - 1, range.endIndex));
+
+  let minLow = Infinity;
+  let maxHigh = -Infinity;
+  let totalVol = 0;
+
+  for (let i = start; i <= end; i++) {
+    const b = bars[i];
+    if (b.l < minLow) minLow = b.l;
+    if (b.h > maxHigh) maxHigh = b.h;
+    if (b.v > 0) totalVol += b.v;
+  }
+
+  if (!Number.isFinite(minLow) || !Number.isFinite(maxHigh) || totalVol <= 0) {
+    return null;
+  }
+
+  const priceSpan = maxHigh - minLow;
+  if (priceSpan <= 0) {
+    return {
+      bins: [
+        {
+          priceLow: minLow,
+          priceHigh: minLow,
+          priceMid: minLow,
+          volume: totalVol,
+        },
+      ],
+      maxBinVolume: totalVol,
+      pocPrice: minLow,
+      pocBinIndex: 0,
+    };
+  }
+
+  const effectiveBins = Math.max(1, Math.round(binCount));
+  const step = priceSpan / effectiveBins;
+  const bins: VolumeProfileBin[] = Array.from({ length: effectiveBins }, (_, idx) => {
+    const priceLow = minLow + idx * step;
+    const priceHigh = idx === effectiveBins - 1 ? maxHigh : priceLow + step;
+    return {
+      priceLow,
+      priceHigh,
+      priceMid: (priceLow + priceHigh) / 2,
+      volume: 0,
+    };
+  });
+
+  for (let i = start; i <= end; i++) {
+    const b = bars[i];
+    if (!(b.v > 0)) continue;
+    if (b.h <= b.l) {
+      const idx = Math.max(0, Math.min(effectiveBins - 1, Math.floor((b.c - minLow) / step)));
+      bins[idx].volume += b.v;
+      continue;
+    }
+    const lowIdx = Math.max(0, Math.min(effectiveBins - 1, Math.floor((b.l - minLow) / step)));
+    const highIdx = Math.max(lowIdx, Math.min(effectiveBins - 1, Math.floor((b.h - minLow) / step)));
+    const spanBins = highIdx - lowIdx + 1;
+    const share = b.v / spanBins;
+    for (let k = lowIdx; k <= highIdx; k++) {
+      bins[k].volume += share;
+    }
+  }
+
+  let pocBinIndex = 0;
+  let maxBinVolume = 0;
+  for (let k = 0; k < bins.length; k++) {
+    if (bins[k].volume > maxBinVolume) {
+      maxBinVolume = bins[k].volume;
+      pocBinIndex = k;
+    }
+  }
+
+  if (maxBinVolume <= 0) return null;
+
+  return {
+    bins,
+    maxBinVolume,
+    pocPrice: bins[pocBinIndex].priceMid,
+    pocBinIndex,
+  };
+}
+
+export interface XAxisTick {
+  index: number;
+  label: string;
+  isMajor: boolean;
+}
+
+const localPartsFmtCache = new Map<string, Intl.DateTimeFormat>();
+
+function getLocalBarParts(epochMs: number, timeZone: string): {
+  dateKey: string;
+  monthShort: string;
+  dayNum: number;
+  hour: number;
+  minute: number;
+} {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
+  let fmt = localPartsFmtCache.get(safeTz);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: safeTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    localPartsFmtCache.set(safeTz, fmt);
+  }
+  const parts = fmt.formatToParts(new Date(epochMs));
+  let y = '1970';
+  let m = '01';
+  let d = '01';
+  let hour = 0;
+  let minute = 0;
+  for (const p of parts) {
+    if (p.type === 'year') y = p.value;
+    else if (p.type === 'month') m = p.value;
+    else if (p.type === 'day') d = p.value;
+    else if (p.type === 'hour') hour = p.value === '24' ? 0 : Number(p.value);
+    else if (p.type === 'minute') minute = Number(p.value);
+  }
+  const monthIdx = Math.max(0, Math.min(11, Number(m) - 1));
+  return {
+    dateKey: `${y}-${m}-${d}`,
+    monthShort: MONTH_ABBR[monthIdx] ?? m,
+    dayNum: Number(d),
+    hour,
+    minute,
+  };
+}
+
+/**
+ * Select clean X-axis tick positions and labels:
+ * - Daily / weekly: evenly strided trading dates.
+ * - Multi-day intraday: aligned strictly to day starts (00:00 / session open) and 12:00 midday.
+ * - Single-day intraday: aligned to clean hour / half-hour boundaries when available.
+ */
+export function selectXAxisTicks(
+  bars: ReadonlyArray<OhlcvBar>,
+  viewRange: ViewRange,
+  timespan: BarTimespan,
+  timeZone: string,
+  maxLabels: number,
+  plotWidth: number
+): XAxisTick[] {
+  if (bars.length === 0) return [];
+  const start = Math.max(0, Math.min(bars.length - 1, viewRange.startIndex));
+  const end = Math.max(start, Math.min(bars.length - 1, viewRange.endIndex));
+  const barCount = end - start + 1;
+  const safeMax = Math.max(2, maxLabels);
+
+  const firstBar = bars[start];
+  const lastBar = bars[end];
+  const spansMultipleDays = firstBar.tradingDate !== lastBar.tradingDate;
+
+  if (timespan === 'day' || timespan === 'week') {
+    const showYear = firstBar.tradingDate.slice(0, 4) !== lastBar.tradingDate.slice(0, 4);
+    const step = Math.max(1, Math.ceil(barCount / safeMax));
+    const ticks: XAxisTick[] = [];
+    for (let i = start; i <= end; i += step) {
+      ticks.push({
+        index: i,
+        label: formatTradingDateShort(bars[i].tradingDate, showYear),
+        isMajor: true,
+      });
+    }
+    return ticks;
+  }
+
+  // Multi-day intraday: align strictly to local day starts and 12:00 midday marks
+  if (spansMultipleDays) {
+    const prevDateKey = start > 0 ? getLocalBarParts(bars[start - 1].t, timeZone).dateKey : '';
+    const dayStarts: XAxisTick[] = [];
+    const middayTicks: XAxisTick[] = [];
+    const middaySeen = new Set<string>();
+    let lastDateKey = prevDateKey;
+
+    for (let i = start; i <= end; i++) {
+      const lp = getLocalBarParts(bars[i].t, timeZone);
+      if (lp.dateKey !== lastDateKey) {
+        dayStarts.push({
+          index: i,
+          label: `${lp.monthShort} ${lp.dayNum}`,
+          isMajor: true,
+        });
+        lastDateKey = lp.dateKey;
+      }
+
+      if (!middaySeen.has(lp.dateKey) && lp.hour === 12 && lp.minute <= 5) {
+        middaySeen.add(lp.dateKey);
+        middayTicks.push({
+          index: i,
+          label: '12:00',
+          isMajor: false,
+        });
+      }
+    }
+
+    if (dayStarts.length === 0) {
+      const firstLp = getLocalBarParts(bars[start].t, timeZone);
+      dayStarts.push({
+        index: start,
+        label: `${firstLp.monthShort} ${firstLp.dayNum}`,
+        isMajor: true,
+      });
+    }
+
+    const pxPerDay = plotWidth / Math.max(1, dayStarts.length);
+    if (dayStarts.length <= safeMax) {
+      if (pxPerDay >= 105 && middayTicks.length > 0) {
+        const merged = [...dayStarts, ...middayTicks];
+        merged.sort((a, b) => a.index - b.index);
+        return merged;
+      }
+      return dayStarts;
+    }
+
+    const step = Math.ceil(dayStarts.length / safeMax);
+    return dayStarts.filter((_, idx) => idx % step === 0);
+  }
+
+  // Single-day intraday: prefer whole-hour then half-hour marks
+  const hourTicks: XAxisTick[] = [];
+  const halfHourTicks: XAxisTick[] = [];
+  for (let i = start; i <= end; i++) {
+    const lp = getLocalBarParts(bars[i].t, timeZone);
+    if (lp.minute === 0) {
+      const hh = String(lp.hour).padStart(2, '0');
+      const tick: XAxisTick = { index: i, label: `${hh}:00`, isMajor: true };
+      hourTicks.push(tick);
+      halfHourTicks.push(tick);
+    } else if (lp.minute === 30) {
+      const hh = String(lp.hour).padStart(2, '0');
+      halfHourTicks.push({ index: i, label: `${hh}:30`, isMajor: false });
+    }
+  }
+
+  const chosen =
+    halfHourTicks.length >= 2 && halfHourTicks.length <= safeMax
+      ? halfHourTicks
+      : hourTicks.length >= 2
+        ? hourTicks
+        : null;
+
+  if (chosen) {
+    const step = Math.max(1, Math.ceil(chosen.length / safeMax));
+    return chosen.filter((_, idx) => idx % step === 0);
+  }
+
+  const step = Math.max(1, Math.ceil(barCount / safeMax));
+  const ticks: XAxisTick[] = [];
+  for (let i = start; i <= end; i += step) {
+    ticks.push({
+      index: i,
+      label: formatBarAxisLabel(bars[i], timespan, timeZone, false, false),
+      isMajor: false,
+    });
+  }
+  return ticks;
+}
+

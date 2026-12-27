@@ -3,11 +3,13 @@ import {
   clampViewRange,
   computeNiceTicks,
   computeVisibleExtents,
+  computeVolumeProfile,
   defaultBarSizeForPeriod,
   formatBarCrosshairLabel,
   formatCompactVolume,
   isBarSizeAllowed,
   panViewRange,
+  selectXAxisTicks,
   zoomViewRange,
 } from '../chartMath';
 import { applyLiveEventToBars } from '../liveBarUpdater';
@@ -189,5 +191,114 @@ describe('applyLiveEventToBars', () => {
     expect(updated).toHaveLength(1);
     expect(updated[0].h).toBe(593);
     expect(updated[0].v).toBe(1250);
+  });
+});
+
+describe('computeVolumeProfile', () => {
+  it('distributes volume uniformly across bins and picks the highest-volume POC', () => {
+    const bars: OhlcvBar[] = [
+      { t: 1, tradingDate: '2024-12-20', o: 100, h: 102, l: 100, c: 101, v: 1000, n: 10 },
+      { t: 2, tradingDate: '2024-12-20', o: 104, h: 106, l: 104, c: 105, v: 5000, n: 50 },
+      { t: 3, tradingDate: '2024-12-20', o: 108, h: 110, l: 108, c: 109, v: 1000, n: 10 },
+    ];
+    const profile = computeVolumeProfile(bars, { startIndex: 0, endIndex: 2 }, 10);
+    expect(profile).not.toBeNull();
+    expect(profile!.bins).toHaveLength(10);
+    const totalDistributed = profile!.bins.reduce((sum, b) => sum + b.volume, 0);
+    expect(totalDistributed).toBeCloseTo(7000, 4);
+    expect(profile!.pocPrice).toBeGreaterThanOrEqual(104);
+    expect(profile!.pocPrice).toBeLessThanOrEqual(106);
+    expect(profile!.maxBinVolume).toBe(profile!.bins[profile!.pocBinIndex].volume);
+  });
+
+  it('handles flat single-price bars and zero-volume bars gracefully', () => {
+    const flat: OhlcvBar[] = [
+      { t: 1, tradingDate: '2024-12-20', o: 200, h: 200, l: 200, c: 200, v: 300, n: 3 },
+    ];
+    const profile = computeVolumeProfile(flat, { startIndex: 0, endIndex: 0 }, 24);
+    expect(profile).not.toBeNull();
+    expect(profile!.pocPrice).toBe(200);
+    expect(profile!.maxBinVolume).toBe(300);
+
+    expect(computeVolumeProfile([], { startIndex: 0, endIndex: 0 })).toBeNull();
+    expect(
+      computeVolumeProfile(
+        [{ t: 1, tradingDate: '2024-12-20', o: 100, h: 101, l: 99, c: 100, v: 0, n: 0 }],
+        { startIndex: 0, endIndex: 0 }
+      )
+    ).toBeNull();
+  });
+});
+
+describe('selectXAxisTicks', () => {
+  it('aligns multi-day intraday ticks to day starts and 12:00 midday marks', () => {
+    // 2024-12-18 and 2024-12-19 EST (UTC-5): 09:30 ET = 14:30Z, 12:00 ET = 17:00Z, 15:30 ET = 20:30Z
+    const makeDay = (date: string) =>
+      [14.5, 15, 15.5, 16, 16.5, 17, 17.5, 18, 18.5, 19, 19.5, 20, 20.5].map((h) => {
+        const whole = Math.floor(h);
+        const mins = Math.round((h - whole) * 60);
+        const iso = `${date}T${String(whole).padStart(2, '0')}:${String(mins).padStart(2, '0')}:00Z`;
+        return {
+          t: Date.parse(iso),
+          tradingDate: date,
+          o: 100,
+          h: 101,
+          l: 99,
+          c: 100.5,
+          v: 1000,
+          n: 10,
+        };
+      });
+
+    const multiDay = [...makeDay('2024-12-18'), ...makeDay('2024-12-19')];
+    const wideTicks = selectXAxisTicks(
+      multiDay,
+      { startIndex: 0, endIndex: multiDay.length - 1 },
+      'minute',
+      'America/New_York',
+      8,
+      600
+    );
+    expect(wideTicks.map((t) => t.label)).toEqual(['Dec 18', '12:00', 'Dec 19', '12:00']);
+    expect(wideTicks.map((t) => t.isMajor)).toEqual([true, false, true, false]);
+
+    // When narrow, omit 12:00 and keep only day starts
+    const narrowTicks = selectXAxisTicks(
+      multiDay,
+      { startIndex: 0, endIndex: multiDay.length - 1 },
+      'minute',
+      'America/New_York',
+      8,
+      160
+    );
+    expect(narrowTicks.map((t) => t.label)).toEqual(['Dec 18', 'Dec 19']);
+  });
+
+  it('strides day starts cleanly when many trading days are visible', () => {
+    const dates = [
+      '2024-12-09',
+      '2024-12-10',
+      '2024-12-11',
+      '2024-12-12',
+      '2024-12-13',
+      '2024-12-16',
+      '2024-12-17',
+      '2024-12-18',
+    ];
+    const bars: OhlcvBar[] = dates.flatMap((d) => [
+      { t: Date.parse(`${d}T14:30:00Z`), tradingDate: d, o: 100, h: 101, l: 99, c: 100, v: 500, n: 5 },
+      { t: Date.parse(`${d}T17:00:00Z`), tradingDate: d, o: 100, h: 101, l: 99, c: 100, v: 500, n: 5 },
+    ]);
+    const ticks = selectXAxisTicks(
+      bars,
+      { startIndex: 0, endIndex: bars.length - 1 },
+      'hour',
+      'America/New_York',
+      4,
+      400
+    );
+    expect(ticks.length).toBeLessThanOrEqual(4);
+    expect(ticks.every((t) => t.isMajor)).toBe(true);
+    expect(ticks.every((t) => t.label.startsWith('Dec '))).toBe(true);
   });
 });

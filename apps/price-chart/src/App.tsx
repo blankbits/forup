@@ -4,7 +4,9 @@ import { PriceChartCanvas } from './components/PriceChartCanvas';
 import { TopBarClock } from './components/TopBarClock';
 import {
   computeVisibleExtents,
+  computeVolumeProfile,
   DEFAULT_TIME_ZONE,
+  DEFAULT_VAP_BINS,
   defaultBarSizeForPeriod,
   estimatePeriodTradingDays,
   formatBarCrosshairLabel,
@@ -51,6 +53,7 @@ interface SavedPrefs {
   barSize: BarSizeId;
   chartType: ChartType;
   showHighLow: boolean;
+  showVolumeProfile: boolean;
   adjusted: boolean;
   extendedHours: boolean;
   timeZone: string;
@@ -63,6 +66,7 @@ const DEFAULT_PREFS: SavedPrefs = {
   barSize: defaultBarSizeForPeriod(DEFAULT_PRESET),
   chartType: 'line',
   showHighLow: true,
+  showVolumeProfile: false,
   adjusted: true,
   extendedHours: false,
   timeZone: DEFAULT_TIME_ZONE,
@@ -97,6 +101,10 @@ function loadPrefs(): SavedPrefs {
           ? p.chartType
           : DEFAULT_PREFS.chartType,
       showHighLow: typeof p.showHighLow === 'boolean' ? p.showHighLow : DEFAULT_PREFS.showHighLow,
+      showVolumeProfile:
+        typeof p.showVolumeProfile === 'boolean'
+          ? p.showVolumeProfile
+          : DEFAULT_PREFS.showVolumeProfile,
       adjusted: typeof p.adjusted === 'boolean' ? p.adjusted : DEFAULT_PREFS.adjusted,
       extendedHours:
         typeof p.extendedHours === 'boolean' ? p.extendedHours : DEFAULT_PREFS.extendedHours,
@@ -126,6 +134,9 @@ export const App: React.FC = () => {
   const [barSize, setBarSize] = useState<BarSizeId>(initialPrefs.barSize);
   const [chartType, setChartType] = useState<ChartType>(initialPrefs.chartType);
   const [showHighLow, setShowHighLow] = useState<boolean>(initialPrefs.showHighLow);
+  const [showVolumeProfile, setShowVolumeProfile] = useState<boolean>(
+    initialPrefs.showVolumeProfile
+  );
   const [adjusted, setAdjusted] = useState<boolean>(initialPrefs.adjusted);
   const [extendedHours, setExtendedHours] = useState<boolean>(initialPrefs.extendedHours);
   const [timeZone, setTimeZone] = useState<string>(initialPrefs.timeZone);
@@ -175,6 +186,7 @@ export const App: React.FC = () => {
         barSize,
         chartType,
         showHighLow,
+        showVolumeProfile,
         adjusted,
         extendedHours,
         timeZone,
@@ -183,7 +195,18 @@ export const App: React.FC = () => {
     } catch {
       // ignore storage errors
     }
-  }, [mode, symbol, preset, barSize, chartType, showHighLow, adjusted, extendedHours, timeZone]);
+  }, [
+    mode,
+    symbol,
+    preset,
+    barSize,
+    chartType,
+    showHighLow,
+    showVolumeProfile,
+    adjusted,
+    extendedHours,
+    timeZone,
+  ]);
 
   // Scale-to-zero visibility & inactivity lifecycle
   const pauseFeed = useCallback((reason: FeedPauseReason) => {
@@ -545,6 +568,11 @@ export const App: React.FC = () => {
     [bars, viewRange, chartType]
   );
 
+  const volumeProfile = useMemo(
+    () => computeVolumeProfile(bars, viewRange, DEFAULT_VAP_BINS),
+    [bars, viewRange]
+  );
+
   const firstVisibleBar = bars[viewRange.startIndex] ?? null;
   const lastVisibleBar = bars[viewRange.endIndex] ?? null;
   const displayBar = hoverBar ?? lastVisibleBar;
@@ -730,11 +758,22 @@ export const App: React.FC = () => {
             className={`btn btn-xs toggle-hl ${showHighLow ? 'active' : ''}`}
             aria-pressed={showHighLow}
             onClick={() => setShowHighLow((v) => !v)}
-            title="Toggle horizontal High and Low price lines for the charted window"
+            title="Toggle High, Low, and Point of Control (POC) horizontal lines"
           >
             <span className="hl-dot hl-dot-high" aria-hidden="true" />
             <span className="hl-dot hl-dot-low" aria-hidden="true" />
-            <span>H/L</span>
+            <span className="hl-dot hl-dot-poc" aria-hidden="true" />
+            <span>H/L/POC</span>
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-xs ${showVolumeProfile ? 'btn-toggle-on' : ''}`}
+            aria-pressed={showVolumeProfile}
+            onClick={() => setShowVolumeProfile((v) => !v)}
+            title="Toggle right-side Volume-at-Price (VAP) bars"
+          >
+            VAP
           </button>
 
           <button
@@ -862,6 +901,11 @@ export const App: React.FC = () => {
               <span className="stat-high">
                 <em>H</em> {formatPrice(visibleExtents.high)}
               </span>
+              {volumeProfile && (
+                <span className="stat-poc">
+                  <em>POC</em> {formatPrice(volumeProfile.pocPrice)}
+                </span>
+              )}
               <span className="stat-low">
                 <em>L</em> {formatPrice(visibleExtents.low)}
               </span>
@@ -905,6 +949,7 @@ export const App: React.FC = () => {
             viewRange={viewRange}
             chartType={chartType}
             showHighLow={showHighLow}
+            showVolumeProfile={showVolumeProfile}
             timespan={responseMeta?.timespan ?? 'day'}
             timeZone={timeZone}
             isLiveActive={mode === 'live' && liveSocketState === 'live'}

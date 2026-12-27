@@ -24,10 +24,16 @@ const HELP_ITEMS = [
       'Choose 1m, 5m, 15m, 30m, 1h, 1D, or 1W bars. Changing the time period automatically snaps Bar Size to a visually balanced default, and you can override it via the dropdown. Options exceeding the mode range cap are disabled.',
   },
   {
-    badge: 'H/L',
-    title: 'High & Low Horizontal Lines',
+    badge: 'H/L/POC',
+    title: 'High, Low & Point of Control Lines',
     description:
-      'Optional dashed horizontal lines, extremum ring markers, and right-axis pills marking the highest (#38bdf8 cyan) and lowest (#fb923c orange) traded prices in the visible window, matching Price Ladder Viewer.',
+      'Optional dashed horizontal lines and right-axis pills marking the highest (#38bdf8 cyan) and lowest (#fb923c orange) traded prices plus the gray Point of Control (#94a3b8) price level with the highest traded volume in the visible window.',
+  },
+  {
+    badge: 'VAP',
+    title: 'Volume-at-Price Profile (Optional)',
+    description:
+      'Off by default. Displays solid gray horizontal bars along the right edge of the price pane showing cumulative volume traded at each price bucket over the visible window. Aligns directly with the POC line.',
   },
   {
     badge: 'Adj',

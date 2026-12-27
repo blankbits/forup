@@ -8,6 +8,7 @@ interface PriceChartCanvasProps {
   viewRange: ViewRange;
   chartType: ChartType;
   showHighLow: boolean;
+  showVolumeProfile: boolean;
   timespan: BarTimespan;
   timeZone: string;
   isLiveActive: boolean;
@@ -21,6 +22,7 @@ export const PriceChartCanvas: React.FC<PriceChartCanvasProps> = ({
   viewRange,
   chartType,
   showHighLow,
+  showVolumeProfile,
   timespan,
   timeZone,
   isLiveActive,
@@ -85,6 +87,7 @@ export const PriceChartCanvas: React.FC<PriceChartCanvasProps> = ({
         viewRange,
         chartType,
         showHighLow,
+        showVolumeProfile,
         timespan,
         timeZone,
         hoverBarIndex,
@@ -98,6 +101,7 @@ export const PriceChartCanvas: React.FC<PriceChartCanvasProps> = ({
     viewRange,
     chartType,
     showHighLow,
+    showVolumeProfile,
     timespan,
     timeZone,
     hoverBarIndex,

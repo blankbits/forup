@@ -308,6 +308,10 @@ select {
   background: var(--accent-orange);
 }
 
+.hl-dot-poc {
+  background: #94a3b8;
+}
+
 .btn-paused-pill {
   border-radius: 999px;
   font-family: var(--font-mono);
@@ -527,6 +531,10 @@ select {
   color: var(--accent-orange);
 }
 
+.stat-poc {
+  color: #94a3b8;
+}
+
 /* Main Chart Stage */
 .chart-stage {
   position: relative;
@@ -717,7 +725,7 @@ select {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 52px;
+  min-width: 66px;
   height: 24px;
   padding: 0 7px;
   border-radius: 5px;

@@ -2,42 +2,47 @@ import type { BarTimespan, ChartType, OhlcvBar, ViewRange } from '../types/chart
 import {
   computeNiceTicks,
   computeVisibleExtents,
-  formatBarAxisLabel,
+  computeVolumeProfile,
+  DEFAULT_VAP_BINS,
   formatBarCrosshairLabel,
   formatCompactVolume,
   formatPrice,
+  selectXAxisTicks,
 } from './chartMath';
 
 const COLORS = {
   bg: '#090d12',
   grid: '#151c27',
+  gridMajor: '#1c2636',
   divider: '#1e2838',
   axisText: '#7f93af',
+  axisTextMajor: '#91a4be',
   volAxisText: '#91a4be',
   axisTextStrong: '#d6e1f0',
 
-  // Line chart
-  lineStroke: '#38bdf8',
-  lineFillTop: 'rgba(56, 189, 248, 0.22)',
-  lineFillBottom: 'rgba(56, 189, 248, 0.0)',
-  lineGlow: 'rgba(56, 189, 248, 0.35)',
+  // Purple line chart
+  lineStroke: '#a855f7',
+  lineFillTop: 'rgba(168, 85, 247, 0.22)',
+  lineFillBottom: 'rgba(168, 85, 247, 0.0)',
+  lineGlow: 'rgba(168, 85, 247, 0.38)',
 
-  // Candles & volume (solid opaque midpoint between 0.38 and 0.72 over #090d12)
+  // Candles
   upFill: '#10b981',
   upWick: '#34d399',
-  upVolume: '#0d6c4f',
-  upVolumeHover: '#108a64',
-
   downFill: '#ef4444',
   downWick: '#f87171',
-  downVolume: '#882b2e',
-  downVolumeHover: '#b23539',
 
-  // Exact marker palette from apps/price-ladder-viewer/src/engine/LadderCanvasRenderer.ts
+  // Solid flat gray volume bars (used for both bottom time-volume and right-side VAP)
+  volumeBar: '#475569',
+  volumeBarHover: '#64748b',
+
+  // Exact H/L marker palette from apps/price-ladder-viewer + gray POC marker
   markerHigh: '#38bdf8',
   markerHighGlow: 'rgba(56, 189, 248, 0.24)',
   markerLow: '#fb923c',
   markerLowGlow: 'rgba(251, 146, 60, 0.24)',
+  markerPoc: '#94a3b8',
+  markerPocBg: '#161e2b',
 
   // Crosshair & pills
   crosshair: 'rgba(148, 163, 184, 0.42)',
@@ -55,6 +60,7 @@ export interface ChartRenderState {
   viewRange: ViewRange;
   chartType: ChartType;
   showHighLow: boolean;
+  showVolumeProfile: boolean;
   timespan: BarTimespan;
   timeZone: string;
   hoverBarIndex: number | null;
@@ -197,8 +203,17 @@ export class ChartCanvasRenderer {
     ctx.fillStyle = COLORS.bg;
     ctx.fillRect(0, 0, width, height);
 
-    const { bars, viewRange, chartType, showHighLow, timespan, timeZone, hoverBarIndex, hoverY } =
-      state;
+    const {
+      bars,
+      viewRange,
+      chartType,
+      showHighLow,
+      showVolumeProfile,
+      timespan,
+      timeZone,
+      hoverBarIndex,
+      hoverY,
+    } = state;
     const g = computeChartGeometry(width, height, viewRange);
 
     // Pane divider & axis borders
@@ -272,44 +287,37 @@ export class ChartCanvasRenderer {
       ctx.fillText(formatCompactVolume(vt), g.plotRight + 7, y);
     }
 
-    // X-axis vertical grid & labels
-    const firstBar = bars[viewRange.startIndex];
-    const lastBar = bars[viewRange.endIndex];
-    const spansMultipleDays = firstBar.tradingDate !== lastBar.tradingDate;
-    const showYearOnDaily =
-      (timespan === 'day' || timespan === 'week') &&
-      firstBar.tradingDate.slice(0, 4) !== lastBar.tradingDate.slice(0, 4);
+    // X-axis vertical grid & labels (aligned to day starts / 12:00 on multi-day intraday)
     const maxLabels = Math.max(3, Math.min(10, Math.floor(g.plotWidth / 96)));
-    const labelStep = Math.max(1, Math.ceil(g.barCount / maxLabels));
+    const xTicks = selectXAxisTicks(bars, viewRange, timespan, timeZone, maxLabels, g.plotWidth);
 
     ctx.font = '500 10px "JetBrains Mono", ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
     let lastLabelRight = -Infinity;
-    for (let i = viewRange.startIndex; i <= viewRange.endIndex; i += labelStep) {
-      const x = Math.round(indexToX(i)) + 0.5;
-      ctx.strokeStyle = COLORS.grid;
+    for (const tick of xTicks) {
+      const x = Math.round(indexToX(tick.index)) + 0.5;
+      ctx.strokeStyle = tick.isMajor ? COLORS.gridMajor : COLORS.grid;
       ctx.beginPath();
       ctx.moveTo(x, g.priceTop);
       ctx.lineTo(x, g.volBottom);
       ctx.stroke();
 
-      const label = formatBarAxisLabel(
-        bars[i],
-        timespan,
-        timeZone,
-        spansMultipleDays,
-        showYearOnDaily
-      );
-      const textW = ctx.measureText(label).width;
+      const textW = ctx.measureText(tick.label).width;
       const left = x - textW / 2;
-      if (left > lastLabelRight + 10 && x + textW / 2 < g.plotRight + 24) {
-        ctx.fillStyle = COLORS.axisText;
-        ctx.fillText(label, x, g.volBottom + BOTTOM_AXIS_H / 2 + 0.5);
+      if (left > lastLabelRight + 8 && x + textW / 2 < g.plotRight + 24) {
+        ctx.fillStyle = tick.isMajor ? COLORS.axisTextMajor : COLORS.axisText;
+        ctx.fillText(tick.label, x, g.volBottom + BOTTOM_AXIS_H / 2 + 0.5);
         lastLabelRight = x + textW / 2;
       }
     }
+
+    // Shared Volume-at-Price (VAP) profile for both optional right-side bars and POC line
+    const volumeProfile =
+      showVolumeProfile || showHighLow
+        ? computeVolumeProfile(bars, viewRange, DEFAULT_VAP_BINS)
+        : null;
 
     // Clip to plot panes for series rendering
     ctx.save();
@@ -317,9 +325,27 @@ export class ChartCanvasRenderer {
     ctx.rect(g.plotLeft, g.priceTop, g.plotWidth, g.priceHeight);
     ctx.clip();
 
-    // Optional Period High / Low horizontal lines (price-ladder-viewer marker palette)
+    // Optional right-side Volume-at-Price (VAP) horizontal histogram (behind price & lines)
+    if (showVolumeProfile && volumeProfile && volumeProfile.maxBinVolume > 0) {
+      const maxProfileW = Math.min(140, Math.round(g.plotWidth * 0.24));
+      ctx.save();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = COLORS.volumeBar;
+      for (const bin of volumeProfile.bins) {
+        if (!(bin.volume > 0)) continue;
+        const yTop = priceToY(bin.priceHigh);
+        const yBot = priceToY(bin.priceLow);
+        const h = Math.max(1, yBot - yTop - 1);
+        const w = Math.max(1, Math.round((bin.volume / volumeProfile.maxBinVolume) * maxProfileW));
+        ctx.fillRect(g.plotRight - w, Math.round(yTop), w, h);
+      }
+      ctx.restore();
+    }
+
+    // Optional Period High / Low / Point of Control horizontal lines
     const highY = priceToY(high);
     const lowY = priceToY(low);
+    const pocY = volumeProfile ? priceToY(volumeProfile.pocPrice) : null;
     if (showHighLow) {
       ctx.save();
       ctx.setLineDash([4, 4]);
@@ -332,7 +358,17 @@ export class ChartCanvasRenderer {
       ctx.lineTo(g.plotRight, Math.round(highY) + 0.5);
       ctx.stroke();
 
+      if (pocY !== null) {
+        ctx.strokeStyle = COLORS.markerPoc;
+        ctx.globalAlpha = 0.78;
+        ctx.beginPath();
+        ctx.moveTo(g.plotLeft, Math.round(pocY) + 0.5);
+        ctx.lineTo(g.plotRight, Math.round(pocY) + 0.5);
+        ctx.stroke();
+      }
+
       ctx.strokeStyle = COLORS.markerLow;
+      ctx.globalAlpha = 0.72;
       ctx.beginPath();
       ctx.moveTo(g.plotLeft, Math.round(lowY) + 0.5);
       ctx.lineTo(g.plotRight, Math.round(lowY) + 0.5);
@@ -440,7 +476,7 @@ export class ChartCanvasRenderer {
 
     ctx.restore(); // End price clip
 
-    // Volume bars aligned 1:1 with price bars above (solid flat color, no accents/shadows)
+    // Volume bars aligned 1:1 with price bars above (solid flat gray, no accents/shadows)
     ctx.save();
     ctx.beginPath();
     ctx.rect(g.plotLeft, g.volTop, g.plotWidth, g.volHeight);
@@ -453,8 +489,6 @@ export class ChartCanvasRenderer {
     for (let i = viewRange.startIndex; i <= viewRange.endIndex; i++) {
       const b = bars[i];
       const x = indexToX(i);
-      const isUp =
-        i > 0 && chartType === 'line' ? b.c >= bars[i - 1].c : b.c >= b.o;
       const isHovered = hoverBarIndex === i;
       const rawTopY = volToY(b.v);
       const barH = b.v > 0 ? Math.max(2, g.volBottom - rawTopY) : 0;
@@ -463,26 +497,19 @@ export class ChartCanvasRenderer {
       const drawX = volBarW <= 1.5 ? Math.floor(x) : Math.round(x - volHalfW);
       const drawW = volBarW <= 1.5 ? volBarW : Math.round(volBarW);
 
-      ctx.fillStyle = isUp
-        ? isHovered
-          ? COLORS.upVolumeHover
-          : COLORS.upVolume
-        : isHovered
-          ? COLORS.downVolumeHover
-          : COLORS.downVolume;
+      ctx.fillStyle = isHovered ? COLORS.volumeBarHover : COLORS.volumeBar;
       ctx.fillRect(drawX, topY, drawW, barH);
     }
     ctx.restore(); // End volume clip
 
-    // Right-axis High / Low pills (drawn above grid ticks)
+    // Right-axis High / POC / Low pills with vertical separation so they never collide
     if (showHighLow) {
       const drawMarkerPill = (y: number, text: string, color: string, bg: string) => {
-        const clampedY = Math.max(g.priceTop + 9, Math.min(g.priceBottom - 9, y));
         ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
         const pillW = g.rightAxisW - 6;
         const pillH = 16;
         const pillX = g.plotRight + 3;
-        const pillY = Math.round(clampedY - pillH / 2);
+        const pillY = Math.round(y - pillH / 2);
         drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 3);
         ctx.fillStyle = bg;
         ctx.fill();
@@ -495,24 +522,57 @@ export class ChartCanvasRenderer {
         ctx.fillText(text, pillX + 5, pillY + pillH / 2 + 0.5);
       };
 
-      let adjustedHighY = highY;
-      let adjustedLowY = lowY;
-      if (Math.abs(adjustedLowY - adjustedHighY) < 18) {
-        const mid = (adjustedHighY + adjustedLowY) / 2;
-        adjustedHighY = mid - 9;
-        adjustedLowY = mid + 9;
+      const pills: Array<{ y: number; text: string; color: string; bg: string }> = [
+        { y: highY, text: `H ${formatPrice(high)}`, color: COLORS.markerHigh, bg: '#0a2233' },
+      ];
+      if (volumeProfile && pocY !== null) {
+        pills.push({
+          y: pocY,
+          text: `P ${formatPrice(volumeProfile.pocPrice)}`,
+          color: COLORS.markerPoc,
+          bg: COLORS.markerPocBg,
+        });
+      }
+      pills.push({
+        y: lowY,
+        text: `L ${formatPrice(low)}`,
+        color: COLORS.markerLow,
+        bg: '#2b180b',
+      });
+
+      const minGap = 18;
+      const minY = g.priceTop + 9;
+      const maxY = g.priceBottom - 9;
+      pills.sort((a, b) => a.y - b.y);
+      for (const p of pills) p.y = Math.max(minY, Math.min(maxY, p.y));
+      for (let i = 1; i < pills.length; i++) {
+        if (pills[i].y - pills[i - 1].y < minGap) {
+          pills[i].y = pills[i - 1].y + minGap;
+        }
+      }
+      if (pills[pills.length - 1].y > maxY) {
+        pills[pills.length - 1].y = maxY;
+        for (let i = pills.length - 2; i >= 0; i--) {
+          if (pills[i + 1].y - pills[i].y < minGap) {
+            pills[i].y = pills[i + 1].y - minGap;
+          }
+        }
       }
 
-      drawMarkerPill(adjustedHighY, `H ${formatPrice(high)}`, COLORS.markerHigh, '#0a2233');
-      drawMarkerPill(adjustedLowY, `L ${formatPrice(low)}`, COLORS.markerLow, '#2b180b');
+      for (const p of pills) {
+        drawMarkerPill(p.y, p.text, p.color, p.bg);
+      }
     }
 
-    // Latest close pill on right axis (only when not hovering over price pane)
+    // Latest close pill on right axis (skip if colliding with H/P/L markers)
     const activeCloseBar = bars[viewRange.endIndex];
     const latestY = priceToY(activeCloseBar.c);
     const pillClampedY = Math.max(g.priceTop + 9, Math.min(g.priceBottom - 9, latestY));
     const closeTooCloseToMarker =
-      showHighLow && (Math.abs(pillClampedY - highY) < 16 || Math.abs(pillClampedY - lowY) < 16);
+      showHighLow &&
+      (Math.abs(pillClampedY - highY) < 16 ||
+        Math.abs(pillClampedY - lowY) < 16 ||
+        (pocY !== null && Math.abs(pillClampedY - pocY) < 16));
     if (!closeTooCloseToMarker) {
       const pillW = g.rightAxisW - 6;
       const pillH = 16;
