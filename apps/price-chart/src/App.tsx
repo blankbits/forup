@@ -82,13 +82,14 @@ function loadPrefs(): SavedPrefs {
     const raw = rawV2 ?? window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
     const p = JSON.parse(raw) as Partial<SavedPrefs>;
-    const preset: PeriodPresetId = PERIOD_PRESETS.some((o) => o.id === p.preset)
+    const mode: AppMode = p.mode === 'historical' || p.mode === 'live' ? p.mode : DEFAULT_PREFS.mode;
+    const rawPreset: PeriodPresetId = PERIOD_PRESETS.some((o) => o.id === p.preset)
       ? (p.preset as PeriodPresetId)
       : DEFAULT_PREFS.preset;
+    const preset: PeriodPresetId = mode === 'historical' && rawPreset === 'today' ? '1td' : rawPreset;
     const barSize: BarSizeId = BAR_SIZE_OPTIONS.some((o) => o.id === p.barSize)
       ? (p.barSize as BarSizeId)
       : defaultBarSizeForPeriod(preset);
-    const mode: AppMode = p.mode === 'historical' || p.mode === 'live' ? p.mode : DEFAULT_PREFS.mode;
     const safeBarSize: BarSizeId =
       preset !== 'custom' && !isBarSizeAllowed(barSize, mode, estimatePeriodTradingDays(preset, '', ''))
         ? defaultBarSizeForPeriod(preset)
@@ -342,9 +343,14 @@ export const App: React.FC = () => {
         }
       }
     }
-    const nextTradingDays = estimatePeriodTradingDays(preset, nextFrom, nextTo);
+    const nextPreset: PeriodPresetId =
+      nextMode === 'historical' && preset === 'today' ? '1td' : preset;
+    if (nextPreset !== preset) {
+      setPreset(nextPreset);
+    }
+    const nextTradingDays = estimatePeriodTradingDays(nextPreset, nextFrom, nextTo);
     if (!isBarSizeAllowed(barSize, nextMode, nextTradingDays)) {
-      setBarSize(defaultBarSizeForPeriod(preset, nextFrom, nextTo));
+      setBarSize(defaultBarSizeForPeriod(nextPreset, nextFrom, nextTo));
     }
   };
 
@@ -671,7 +677,10 @@ export const App: React.FC = () => {
               setBarSize(defaultBarSizeForPeriod(nextPreset, customFrom, customTo));
             }}
           >
-            {PERIOD_PRESETS.map((opt) => (
+            {(mode === 'historical'
+              ? PERIOD_PRESETS.filter((opt) => opt.id !== 'today')
+              : PERIOD_PRESETS
+            ).map((opt) => (
               <option key={opt.id} value={opt.id}>
                 {opt.label}
               </option>

@@ -15,7 +15,7 @@ const HELP_ITEMS = [
     badge: 'Period',
     title: 'Time Period Presets (td = Trading Days)',
     description:
-      'Presets cover Today, 1td, 5td, 20td, 60td (default), 1 Year, and Custom. Today queries the current US Eastern date (empty on weekends, holidays, or before market open); use 1td for the most recent completed session.',
+      'Presets cover Today (Live mode only), 1td, 5td, 20td, 60td (default), 1 Year, and Custom. Today queries the current US Eastern date (empty on weekends, holidays, or before market open); use 1td for the most recent completed session.',
   },
   {
     badge: 'Bar',
