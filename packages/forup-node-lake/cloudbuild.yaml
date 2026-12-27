@@ -1,0 +1,17 @@
+# Cloud Build CI config for packages/forup-node-lake.
+# Triggered on changes to `packages/forup-node-lake/**`, or run manually from repo root:
+#   gcloud builds submit . \
+#     --config=packages/forup-node-lake/cloudbuild.yaml \
+#     --region=us-east1 \
+#     --default-buckets-behavior=regional-user-owned-bucket \
+#     --project=blankbits
+
+steps:
+  - id: test
+    name: node:22-slim
+    dir: packages/forup-node-lake
+    entrypoint: node
+    args: ["--test", "test/*.test.js"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

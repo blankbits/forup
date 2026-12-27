@@ -34,3 +34,32 @@ bun run build
 # Optionally configure a provider key for server-side /ws/feed relay auth
 MASSIVE_API_KEY=your_key npm start
 ```
+
+## Cloud Run Deployment (`blankbits`, `us-east1`)
+
+Build from the **repo root** using the multi-stage `apps/price-ladder-viewer/Dockerfile` (which bundles `packages/forup-node-lake` and `packages/forup-web/src/forup_web/static/theme.css`):
+
+```bash
+TAG=$(git rev-parse --short HEAD)
+IMAGE="us-east1-docker.pkg.dev/blankbits/forup/price-ladder-viewer:${TAG}"
+
+gcloud builds submit . \
+  --project="blankbits" \
+  --region="us-east1" \
+  --default-buckets-behavior=regional-user-owned-bucket \
+  --config=/dev/stdin <<EOF
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "apps/price-ladder-viewer/Dockerfile", "-t", "${IMAGE}", "."]
+images: ["${IMAGE}"]
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+EOF
+
+gcloud run services update price-ladder-viewer \
+  --project="blankbits" \
+  --region="us-east1" \
+  --image="${IMAGE}" \
+  --quiet
+```

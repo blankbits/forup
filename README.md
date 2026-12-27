@@ -27,6 +27,7 @@ forup/
 │       └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 ├── packages/
 │   ├── forup-lake/                 # Shared storage, catalog (datasets.yaml), paths, DuckDB utils, refdata, mini-lake
+│   ├── forup-node-lake/            # Zero-dependency Node ESM lake URI, SQL/date helpers & DuckDB/GCS client
 │   └── forup-web/                  # Shared dark theme.css, canonical favicon.svg, HTTP/SIGTERM helpers
 ├── checks/
 │   └── test_repo_invariants.py     # Mechanical CI guardrails (catalog sync, no dup storage, 2025 lint)
@@ -146,7 +147,7 @@ MASSIVE_API_KEY=your_key npm start
 
 ## Monorepo Conventions (Adding New Apps)
 
-- **Self-contained apps under `apps/<kebab-case-name>/`:** Each app owns its own dependency manifest (`pyproject.toml` or `package.json`), `.env.example`, `.gitignore`, `.gcloudignore`, tests, `README.md`, and optional `Dockerfile` / `deploy/` scripts. Vendor-specific ingestion apps (like `apps/massive-ingest`) are encouraged.
+- **Self-contained apps under `apps/<kebab-case-name>/`:** Each app owns its own dependency manifest (`pyproject.toml` or `package.json`), `.env.example`, `.gitignore`, tests, `README.md`, and root-context `Dockerfile` / `cloudbuild.yaml` (using the root `.gcloudignore`). Vendor-specific ingestion apps (like `apps/massive-ingest`) are encouraged.
 - **Scoped package names:** Keep Python package names scoped to the app (e.g., `massive_ingest`, not top-level `forup`) so multiple Python apps can coexist without import collisions.
 - **Extract shared code only when reused:** Keep vendor-agnostic helpers cleanly decoupled inside an app (for example, `storage.py`, `manifest.py`, `convert.py`, and `query.py` in `apps/massive-ingest`) and promote them into `packages/<pkg-name>/` only once a second app needs them.
 - **Shared cloud data & secret conventions:**

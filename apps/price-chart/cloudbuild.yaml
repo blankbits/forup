@@ -1,5 +1,5 @@
 # Cloud Build CI config for apps/price-chart.
-# Triggered on changes to `apps/price-chart/**`, or run manually from repo root:
+# Triggered on changes to `apps/price-chart/**`, `packages/forup-node-lake/**`, or `packages/forup-web/**`, or run manually from repo root:
 #   gcloud builds submit . \
 #     --config=apps/price-chart/cloudbuild.yaml \
 #     --region=us-east1 \

@@ -11,6 +11,7 @@ This document is the durable reference for `forup`'s app inventory, shared packa
 | Package | Purpose |
 | :--- | :--- |
 | `packages/forup-lake` | Declarative data catalog (`datasets.yaml`), unified lake-root `FORUP_STORAGE_URI` resolver (`resolve_lake_uris`), `LocalStorage`/`GCSStorage`, DuckDB helpers, `StageManifest`/`StageReceipt`, PIT `RefdataSnapshot`, and synthetic `2024` mini-lake test fixture (`build_mini_lake`). |
+| `packages/forup-node-lake` | Zero-dependency ESM package shared by Node.js viewers (`price-chart`, `price-ladder-viewer`): lake-root `FORUP_STORAGE_URI` resolver, SQL/date/path helpers, cached OAuth bearer-token GCS listing, and dependency-injected serialized DuckDB `httpfs` client. |
 | `packages/forup-web` | Zero-dependency shared dark trading-desk CSS tokens (`theme.css`), canonical double-chevron `/favicon.svg`, `compose_app_css()`, HTTP helpers, and graceful `SIGTERM` shutdown. |
 
 ## App Inventory & Cloud Run Targets
@@ -67,5 +68,5 @@ gs://blankbits-forup-market-data/
 
 - **Scale-to-zero:** Web services use `min-instances=0`, request-based CPU billing, `startup-cpu-boost`, graceful `SIGTERM` drain, and hidden-tab/idle pausing. Batch jobs run on Cloud Run Jobs.
 - **CI/CD (Cloud Build only):** GitHub Actions is disabled on `blankbits`. Each app/package owns a path-filtered `cloudbuild.yaml`, and root `cloudbuild.yaml` runs `checks/test_repo_invariants.py`.
-- **Docker deploys:** Python services/jobs build from the **repo root** via `cloudbuild.deploy.yaml` so `packages/forup-lake` and `packages/forup-web` are installed cleanly. Node/Vite SPAs bundle `theme.css` into `dist/` during `bun run build`.
+- **Docker deploys:** All services and jobs (Python and Node/Vite) build from the **repo root** so shared packages (`packages/forup-lake`, `packages/forup-node-lake`, `packages/forup-web`) and `theme.css` are bundled cleanly into Artifact Registry images.
 - **Secrets:** GCP Secret Manager names `massive-api-key`, `massive-s3-access-key-id`, `massive-s3-secret-access-key`.

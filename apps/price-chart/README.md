@@ -49,19 +49,29 @@ MASSIVE_API_KEY=your_key npm start
 
 ## Cloud Run Deployment (`blankbits`, `us-east1`)
 
+Build from the **repo root** using the multi-stage `apps/price-chart/Dockerfile` (which bundles `packages/forup-node-lake` and `packages/forup-web/src/forup_web/static/theme.css`):
+
 ```bash
-cd apps/price-chart
-CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy price-chart \
+TAG=$(git rev-parse --short HEAD)
+IMAGE="us-east1-docker.pkg.dev/blankbits/forup/price-chart:${TAG}"
+
+gcloud builds submit . \
   --project="blankbits" \
-  --billing-project="blankbits" \
-  --source . --no-build --base-image=nodejs22 --run-upload \
   --region="us-east1" \
-  --cpu=1 --memory=1Gi \
-  --min-instances=0 --cpu-boost \
-  --allow-unauthenticated \
-  --set-env-vars="FORUP_STORAGE_URI=gs://blankbits-forup-market-data" \
-  --set-secrets="MASSIVE_API_KEY=massive-api-key:latest" \
-  --labels=managed-by=antigravity \
-  --domain="forup-pc.cloud.run" \
+  --default-buckets-behavior=regional-user-owned-bucket \
+  --config=/dev/stdin <<EOF
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "apps/price-chart/Dockerfile", "-t", "${IMAGE}", "."]
+images: ["${IMAGE}"]
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+EOF
+
+gcloud run services update price-chart \
+  --project="blankbits" \
+  --region="us-east1" \
+  --image="${IMAGE}" \
   --quiet
 ```

@@ -2,7 +2,9 @@ import path from 'node:path';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { GoogleAuth } from 'google-auth-library';
 import {
+  DEFAULT_LAKE_URI,
   NS_PER_MS,
+  createDuckDbLakeClient,
   encodeObjectPath,
   nsToMs,
   parseGsUri,
@@ -12,9 +14,9 @@ import {
   sqlString,
   toBigIntOrNull,
   toNum,
-} from './historicalUtils.js';
+} from 'forup-node-lake';
 
-export const DEFAULT_LAKE_URI = './data';
+export { DEFAULT_LAKE_URI };
 export const DEFAULT_HISTORICAL_STORAGE_URI = `${DEFAULT_LAKE_URI}/massive`;
 const QUOTES_DATASET = 'us_stocks_sip/quotes_v1';
 const TRADES_DATASET = 'us_stocks_sip/trades_v1';
@@ -23,8 +25,6 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_CHUNK_EVENTS = 12_000;
 const BOOTSTRAP_TRADES_LIMIT = 100;
 const AVAILABILITY_CACHE_MS = 5 * 60 * 1000;
-const TOKEN_REFRESH_BUFFER_MS = 60 * 1000;
-const TOKEN_FALLBACK_TTL_MS = 30 * 60 * 1000;
 const MAX_BOUNDS_CACHE_SIZE = 256;
 
 /**
@@ -62,74 +62,22 @@ export function createHistoricalStore(options = {}) {
       ? options.availabilityCacheMs
       : AVAILABILITY_CACHE_MS;
 
-  /** @type {GoogleAuth | null} */
-  let auth = null;
-  let cachedToken = '';
-  let cachedTokenExpiryMs = 0;
-
-  /** @type {Promise<DuckDBInstance> | null} */
-  let instancePromise = null;
-  let httpfsReady = false;
-  let activeSecretToken = '';
-  let activeSecretScope = '';
-
-  /** @type {Promise<void>} */
-  let queryChain = Promise.resolve();
+  const lakeClient = createDuckDbLakeClient({
+    DuckDBInstance,
+    GoogleAuth,
+    isRemoteHttp,
+    httpBaseUrl: options.httpBaseUrl ?? null,
+    getBearerToken: options.getBearerToken ?? null,
+    memoryLimit,
+    threads,
+  });
+  const { listGcsDatasetObjects, withDuckDb } = lakeClient;
 
   /** @type {{ expiresAtMs: number; quotes: Map<string, string>; trades: Map<string, string>; dates: string[] } | null} */
   let availabilityCache = null;
 
   /** @type {Map<string, { quoteCount: number; tradeCount: number; quoteMinNs: bigint | null; quoteMaxNs: bigint | null; tradeMinNs: bigint | null; tradeMaxNs: bigint | null }>} */
   const boundsCache = new Map();
-
-  function getAuthToken() {
-    if (options.getBearerToken) {
-      return (async () => {
-        if (cachedToken && Date.now() + TOKEN_REFRESH_BUFFER_MS < cachedTokenExpiryMs) {
-          return cachedToken;
-        }
-        const res = await options.getBearerToken();
-        cachedToken = String(res?.token || '').trim();
-        cachedTokenExpiryMs =
-          typeof res?.expiryMs === 'number' && Number.isFinite(res.expiryMs)
-            ? res.expiryMs
-            : Date.now() + TOKEN_FALLBACK_TTL_MS;
-        return cachedToken;
-      })();
-    }
-
-    return (async () => {
-      if (cachedToken && Date.now() + TOKEN_REFRESH_BUFFER_MS < cachedTokenExpiryMs) {
-        return cachedToken;
-      }
-      if (!auth) {
-        auth = new GoogleAuth({
-          scopes: ['https://www.googleapis.com/auth/devstorage.read_only'],
-        });
-      }
-      const client = await auth.getClient();
-      const tokenRes = await client.getAccessToken();
-      const token =
-        typeof tokenRes === 'string' ? tokenRes : tokenRes?.token ? String(tokenRes.token) : '';
-      if (!token) {
-        throw new Error('Failed to acquire Google Cloud access token for historical storage');
-      }
-      cachedToken = token;
-      const credExpiry = client.credentials?.expiry_date;
-      cachedTokenExpiryMs =
-        typeof credExpiry === 'number' && Number.isFinite(credExpiry)
-          ? credExpiry
-          : Date.now() + TOKEN_FALLBACK_TTL_MS;
-      return cachedToken;
-    })();
-  }
-
-  function getHttpScope() {
-    if (options.httpBaseUrl) {
-      return options.httpBaseUrl.replace(/\/+$/, '');
-    }
-    return 'https://storage.googleapis.com';
-  }
 
   function formatStorageUri(dataset, dateStr, objOrLocalPath) {
     if (options.httpBaseUrl) {
@@ -153,51 +101,6 @@ export function createHistoricalStore(options = {}) {
     );
   }
 
-  async function listGcsDatasetObjects(dataset) {
-    /** @type {Map<string, string>} */
-    const map = new Map();
-    if (!gsInfo) return map;
-    const token = await getAuthToken();
-    const prefix = gsInfo.prefix
-      ? `${gsInfo.prefix}/silver/${dataset}/`
-      : `silver/${dataset}/`;
-
-    let pageToken = '';
-    do {
-      const qs = new URLSearchParams({
-        prefix,
-        fields: 'items(name,size),nextPageToken',
-        pageSize: '1000',
-      });
-      if (pageToken) qs.set('pageToken', pageToken);
-      const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(
-        gsInfo.bucket
-      )}/o?${qs.toString()}`;
-      const resp = await fetch(url, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!resp.ok) {
-        const body = await resp.text().catch(() => '');
-        throw new Error(
-          `GCS list failed for ${dataset} (HTTP ${resp.status}): ${body.slice(0, 200)}`
-        );
-      }
-      const data = await resp.json();
-      const items = Array.isArray(data?.items) ? data.items : [];
-      for (const item of items) {
-        const name = typeof item?.name === 'string' ? item.name : '';
-        if (!name.endsWith('.parquet')) continue;
-        const match = DATE_PATH_RE.exec(name);
-        if (match) {
-          map.set(match[1], name);
-        }
-      }
-      pageToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : '';
-    } while (pageToken);
-
-    return map;
-  }
-
   async function getAvailabilityMaps(forceRefresh = false) {
     const now = Date.now();
     if (!forceRefresh && availabilityCache && now < availabilityCache.expiresAtMs) {
@@ -208,8 +111,8 @@ export function createHistoricalStore(options = {}) {
     let trades;
     if (isGcs) {
       [quotes, trades] = await Promise.all([
-        listGcsDatasetObjects(QUOTES_DATASET),
-        listGcsDatasetObjects(TRADES_DATASET),
+        listGcsDatasetObjects(gsInfo, QUOTES_DATASET),
+        listGcsDatasetObjects(gsInfo, TRADES_DATASET),
       ]);
     } else {
       quotes = scanLocalParquetDates(path.join(localRoot, 'silver', QUOTES_DATASET));
@@ -229,58 +132,6 @@ export function createHistoricalStore(options = {}) {
       dates,
     };
     return availabilityCache;
-  }
-
-  async function ensureDuckDb() {
-    if (!instancePromise) {
-      instancePromise = DuckDBInstance.create(':memory:');
-    }
-    return instancePromise;
-  }
-
-  async function withDuckDb(fn) {
-    const prev = queryChain;
-    let release;
-    queryChain = new Promise((resolve) => {
-      release = resolve;
-    });
-    await prev;
-
-    const instance = await ensureDuckDb();
-    const conn = await instance.connect();
-    try {
-      await conn.run(`SET home_directory = '/tmp';`);
-      await conn.run(`SET extension_directory = '/tmp/duckdb_ext';`);
-      await conn.run(`SET memory_limit = ${sqlString(memoryLimit)};`);
-      await conn.run(`SET threads = ${threads};`);
-
-      if (isRemoteHttp) {
-        if (!httpfsReady) {
-          await conn.run('LOAD httpfs;').catch(async () => {
-            await conn.run('INSTALL httpfs;');
-            await conn.run('LOAD httpfs;');
-          });
-          httpfsReady = true;
-        }
-        const scope = getHttpScope();
-        const token = await getAuthToken();
-        if (token !== activeSecretToken || scope !== activeSecretScope) {
-          const headersSql = token
-            ? `EXTRA_HTTP_HEADERS MAP {'Authorization': ${sqlString(`Bearer ${token}`)}}, `
-            : '';
-          await conn.run(
-            `CREATE OR REPLACE SECRET gcs_http (TYPE HTTP, ${headersSql}SCOPE ${sqlString(scope)});`
-          );
-          activeSecretToken = token;
-          activeSecretScope = scope;
-        }
-      }
-
-      return await fn(conn);
-    } finally {
-      conn.closeSync();
-      release();
-    }
   }
 
   function resolveParquetRef(avail, dataset, dateStr) {

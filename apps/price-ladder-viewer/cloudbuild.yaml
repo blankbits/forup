@@ -1,5 +1,5 @@
 # Cloud Build CI config for apps/price-ladder-viewer.
-# Triggered on changes to `apps/price-ladder-viewer/**`, or run manually from repo root:
+# Triggered on changes to `apps/price-ladder-viewer/**`, `packages/forup-node-lake/**`, or `packages/forup-web/**`, or run manually from repo root:
 #   gcloud builds submit . \
 #     --config=apps/price-ladder-viewer/cloudbuild.yaml \
 #     --region=us-east1 \

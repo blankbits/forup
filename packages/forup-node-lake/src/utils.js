@@ -1,10 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+export const DEFAULT_LAKE_URI = './data';
 export const NS_PER_MS = 1_000_000n;
-const DATE_PATH_RE = /\/date=(\d{4}-\d{2}-\d{2})\/[^/]+\.parquet$/i;
-const FORBIDDEN_ROOT_SUFFIXES = ['/massive', '/refdata', '/derived'];
+export const DATE_PATH_RE = /\/date=(\d{4}-\d{2}-\d{2})\/[^/]+\.parquet$/i;
+export const FORBIDDEN_ROOT_SUFFIXES = [
+  '/massive',
+  '/refdata',
+  '/derived',
+  '/signals',
+  '/experiments',
+];
 
+/**
+ * Resolve a lake domain URI (`massive`, `refdata`, etc.) from an explicit
+ * override, `FORUP_STORAGE_URI` (validated to point to the lake root), or
+ * a fallback URI.
+ *
+ * @param {string} domain
+ * @param {string | undefined} explicitOverride
+ * @param {string} fallbackUri
+ */
 export function resolveLakeDomainUri(domain, explicitOverride, fallbackUri) {
   const override = String(explicitOverride ?? '').trim();
   if (override) return override.replace(/\/+$/, '');
@@ -12,7 +28,7 @@ export function resolveLakeDomainUri(domain, explicitOverride, fallbackUri) {
   if (lakeRoot) {
     for (const suffix of FORBIDDEN_ROOT_SUFFIXES) {
       if (lakeRoot.endsWith(suffix)) {
-        const suggested = lakeRoot.slice(0, -suffix.length) || './data';
+        const suggested = lakeRoot.slice(0, -suffix.length) || DEFAULT_LAKE_URI;
         throw new Error(
           `FORUP_STORAGE_URI must point to the lake root (e.g. '${suggested}'), not '${lakeRoot}'.`
         );
@@ -25,6 +41,10 @@ export function resolveLakeDomainUri(domain, explicitOverride, fallbackUri) {
 
 export function sqlString(value) {
   return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+export function sqlStringList(values) {
+  return `[${values.map((v) => sqlString(v)).join(', ')}]`;
 }
 
 export function encodeObjectPath(objPath) {
@@ -74,6 +94,13 @@ export function parseYearMonthDay(dateStr) {
   return { year, month };
 }
 
+/**
+ * Recursively scan a local dataset directory for hive-partitioned Parquet files
+ * matching `.../date=YYYY-MM-DD/*.parquet`.
+ *
+ * @param {string} datasetDir
+ * @returns {Map<string, string>}
+ */
 export function scanLocalParquetDates(datasetDir) {
   /** @type {Map<string, string>} */
   const map = new Map();
