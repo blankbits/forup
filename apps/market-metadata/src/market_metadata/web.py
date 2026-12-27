@@ -5,14 +5,14 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
-import signal
 import tempfile
-import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
 
 from market_metadata.build import MANIFEST_REL_PATH, build_refdata
 from market_metadata.client import (
@@ -177,12 +177,22 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
             self._send_json(status, payload)
 
         def _serve_static(self, filename: str) -> None:
+            if filename == "favicon.svg":
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    favicon_svg_bytes(),
+                    "image/svg+xml",
+                    extra_headers={"Cache-Control": "public, max-age=86400"},
+                )
+                return
             candidate = (static_root / filename).resolve()
             if candidate.parent != static_root or not candidate.is_file():
                 self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
                 return
             mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
             body = candidate.read_bytes()
+            if filename == "app.css":
+                body = compose_app_css(body)
             cache = "no-store" if candidate.suffix.lower() == ".html" else "public, max-age=300"
             self._send_bytes(
                 HTTPStatus.OK,
@@ -697,20 +707,4 @@ def serve(
 ) -> None:
     """Run the market metadata HTTP server until interrupted."""
     server = create_server(storage_uri=storage_uri, host=host, port=port, auto_build=auto_build)
-    bound_host, bound_port = server.server_address[:2]
-    print(f"Market Metadata Viewer listening at http://{bound_host}:{bound_port}", flush=True)
-
-    if threading.current_thread() is threading.main_thread():
-
-        def _handle_sigterm(signum: int, _frame: object) -> None:
-            print(f"Received signal {signum}; shutting down gracefully", flush=True)
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, _handle_sigterm)
-
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    serve_http_with_graceful_shutdown(server, label="Market Metadata Viewer")

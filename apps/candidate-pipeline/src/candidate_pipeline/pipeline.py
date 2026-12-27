@@ -11,7 +11,6 @@ from pathlib import Path
 
 from candidate_pipeline.bars import (
     RAW_TRADES_DATASET,
-    TOD_10S_ROLLUP_BIN_WIDTH_S,
     TRADES_1S_SCHEMA_VERSION,
     TRADES_1S_STAGE,
     build_trades_1s_for_date,
@@ -19,10 +18,7 @@ from candidate_pipeline.bars import (
 from candidate_pipeline.baselines import (
     SESSION_LEVELS_SCHEMA_VERSION,
     SESSION_LEVELS_STAGE,
-    TOD_PROFILES_SCHEMA_VERSION,
-    TOD_PROFILES_STAGE,
     build_session_levels_for_date,
-    build_tod_volume_profiles_for_date,
     discover_prior_baseline_inputs,
 )
 from candidate_pipeline.benchmarks import (
@@ -54,8 +50,6 @@ from candidate_pipeline.storage import (
     nbbo_features_rel_path,
     rth_daily_summary_rel_path,
     session_levels_rel_path,
-    tod_10s_daily_rel_path,
-    tod_profiles_rel_path,
     trades_1s_rel_path,
 )
 from candidate_pipeline.universe import RefdataSnapshot
@@ -67,7 +61,6 @@ ALL_STAGE_IDS: tuple[str, ...] = (
     TRADES_1S_STAGE,
     EW_BENCHMARK_STAGE,
     SESSION_LEVELS_STAGE,
-    TOD_PROFILES_STAGE,
     LEVEL_TOUCHES_STAGE,
     NBBO_FEATURES_STAGE,
 )
@@ -79,10 +72,7 @@ STAGE_ALIASES: dict[str, tuple[str, ...]] = {
     "benchmarks": (EW_BENCHMARK_STAGE,),
     "ew_sp500_1s": (EW_BENCHMARK_STAGE,),
     "baselines": (SESSION_LEVELS_STAGE,),
-    "all_baselines": (SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE),
     "session_levels": (SESSION_LEVELS_STAGE,),
-    "tod_volume_profiles": (TOD_PROFILES_STAGE,),
-    "tod": (TOD_PROFILES_STAGE,),
     "candidates": (LEVEL_TOUCHES_STAGE,),
     "level_touches": (LEVEL_TOUCHES_STAGE,),
     "features": (NBBO_FEATURES_STAGE,),
@@ -193,7 +183,6 @@ class CandidatePipeline:
             TRADES_1S_STAGE: TRADES_1S_SCHEMA_VERSION,
             EW_BENCHMARK_STAGE: EW_BENCHMARK_SCHEMA_VERSION,
             SESSION_LEVELS_STAGE: SESSION_LEVELS_SCHEMA_VERSION,
-            TOD_PROFILES_STAGE: TOD_PROFILES_SCHEMA_VERSION,
             LEVEL_TOUCHES_STAGE: LEVEL_TOUCHES_SCHEMA_VERSION,
             NBBO_FEATURES_STAGE: NBBO_FEATURES_SCHEMA_VERSION,
         }[stage]
@@ -206,8 +195,6 @@ class CandidatePipeline:
             return ew_benchmark_rel_path(day, universe_id=self.config.universe.universe_id)
         if stage == SESSION_LEVELS_STAGE:
             return session_levels_rel_path(day)
-        if stage == TOD_PROFILES_STAGE:
-            return tod_profiles_rel_path(day)
         if stage == LEVEL_TOUCHES_STAGE:
             return level_touches_rel_path(day, version=ver)
         if stage == NBBO_FEATURES_STAGE:
@@ -218,11 +205,10 @@ class CandidatePipeline:
         ver = self.config.candidates.version
         uid = self.config.universe.universe_id.strip().lower()
         return {
-            TRADES_1S_STAGE: "bars_1s/trades_1s/",
-            EW_BENCHMARK_STAGE: f"benchmarks/ew_{uid}_1s/",
-            SESSION_LEVELS_STAGE: "baselines/session_levels/",
-            TOD_PROFILES_STAGE: "baselines/tod_volume_profiles/",
-            LEVEL_TOUCHES_STAGE: f"candidates/level_touches/v={ver}/",
+            TRADES_1S_STAGE: "bars/trades_1s/v=3/",
+            EW_BENCHMARK_STAGE: f"benchmarks/ew_{uid}_1s/v=1/",
+            SESSION_LEVELS_STAGE: "baselines/session_levels/v=1/",
+            LEVEL_TOUCHES_STAGE: f"signals/level_touches/v={ver}/",
             NBBO_FEATURES_STAGE: f"features/level_touches_nbbo/v={ver}/",
         }[stage]
 
@@ -276,31 +262,6 @@ class CandidatePipeline:
                     "splits_sha256": ref.splits_sha256[:16],
                     "prior_days_count": str(len(prior_available)),
                     "prior_days_sig": hash_input_fingerprints(
-                        {
-                            d.isoformat(): f"{'r' if is_r else 'b'}:{sz}"
-                            for d, _rel, sz, is_r in prior_available
-                        }
-                    ),
-                }
-            )
-        if stage == TOD_PROFILES_STAGE:
-            ref = self.refdata(require_splits=False)
-            max_w = max(self.config.baselines.tod_windows_td)
-            use_10s = int(self.config.baselines.tod_bin_width_s) % TOD_10S_ROLLUP_BIN_WIDTH_S == 0
-            prior_available = discover_prior_baseline_inputs(
-                day,
-                max_w,
-                self.derived_storage,
-                exclude_early_close=True,
-                preferred_rel_fn=tod_10s_daily_rel_path if use_10s else None,
-                known_file_sizes=bars_file_sizes,
-            )
-            return hash_input_fingerprints(
-                {
-                    "memberships_sha256": ref.memberships_sha256[:16],
-                    "splits_sha256": ref.splits_sha256[:16],
-                    "prior_full_days_count": str(len(prior_available)),
-                    "prior_full_days_sig": hash_input_fingerprints(
                         {
                             d.isoformat(): f"{'r' if is_r else 'b'}:{sz}"
                             for d, _rel, sz, is_r in prior_available
@@ -372,10 +333,12 @@ class CandidatePipeline:
         if stage in (
             EW_BENCHMARK_STAGE,
             SESSION_LEVELS_STAGE,
-            TOD_PROFILES_STAGE,
             LEVEL_TOUCHES_STAGE,
         ):
-            bars_file_sizes = self.derived_storage.list_files_with_sizes("bars_1s/")
+            bars_file_sizes = {
+                **self.derived_storage.list_files_with_sizes("bars/"),
+                **self.derived_storage.list_files_with_sizes("rollups/"),
+            }
 
         schema_ver = self._stage_schema_version(stage)
         config_hash = self.config.stage_config_hash(stage)
@@ -393,7 +356,6 @@ class CandidatePipeline:
         )
         owns_cache = rollup_cache_dir is None and stage in (
             SESSION_LEVELS_STAGE,
-            TOD_PROFILES_STAGE,
             LEVEL_TOUCHES_STAGE,
         )
         temp_cache_ctx = (
@@ -455,16 +417,6 @@ class CandidatePipeline:
                         )
                     elif stage == SESSION_LEVELS_STAGE:
                         res = build_session_levels_for_date(
-                            day,
-                            config=self.config,
-                            derived_storage=self.derived_storage,
-                            refdata=self.refdata(require_splits=False),
-                            known_file_sizes=bars_file_sizes,
-                            rollup_cache_dir=active_cache_dir,
-                            scratch_root=scratch_root,
-                        )
-                    elif stage == TOD_PROFILES_STAGE:
-                        res = build_tod_volume_profiles_for_date(
                             day,
                             config=self.config,
                             derived_storage=self.derived_storage,

@@ -1,7 +1,5 @@
 # Cloud Build CI config for apps/market-metadata.
-# Triggered on changes to `apps/market-metadata/**`, or run manually from repo root:
-#   gcloud builds submit --project=blankbits --config=apps/market-metadata/cloudbuild.yaml .
-
+# Triggered on changes to `apps/market-metadata/**`, `packages/forup-lake/**`, or `packages/forup-web/**`.
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -11,13 +9,13 @@ steps:
       - -ceu
       - |
         uv venv .venv
-        uv pip install --python .venv/bin/python -e ".[dev]"
+        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/market-metadata
     entrypoint: .venv/bin/ruff
-    args: ["check", "src", "tests"]
+    args: ["check", "src", "tests", "main.py"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim

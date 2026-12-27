@@ -145,18 +145,41 @@ function formatIsoDate(value) {
  *
  * Strictly zero Massive API calls.
  */
+function resolveLakeDomainUri(domain, explicitOverride, fallbackUri) {
+  const override = String(explicitOverride ?? '').trim();
+  if (override) return override.replace(/\/+$/, '');
+  const lakeRoot = String(process.env.FORUP_STORAGE_URI ?? '').trim().replace(/\/+$/, '');
+  if (lakeRoot) {
+    for (const suffix of ['/massive', '/refdata', '/derived']) {
+      if (lakeRoot.endsWith(suffix)) {
+        const suggested = lakeRoot.slice(0, -suffix.length) || './data';
+        throw new Error(
+          `FORUP_STORAGE_URI must point to the lake root (e.g. '${suggested}'), not '${lakeRoot}'.`
+        );
+      }
+    }
+    return `${lakeRoot}/${domain}`;
+  }
+  return fallbackUri;
+}
+
 export function createHistoricalStore(options = {}) {
   const rawUri = String(
     options.storageUri ??
-      process.env.FORUP_HISTORICAL_STORAGE_URI ??
-      process.env.FORUP_STORAGE_URI ??
-      DEFAULT_HISTORICAL_STORAGE_URI
+      resolveLakeDomainUri(
+        'massive',
+        process.env.FORUP_HISTORICAL_STORAGE_URI,
+        DEFAULT_HISTORICAL_STORAGE_URI
+      )
   ).trim();
 
   const rawRefUri = String(
     options.refdataUri ??
-      process.env.FORUP_REFDATA_STORAGE_URI ??
-      DEFAULT_REFDATA_STORAGE_URI
+      resolveLakeDomainUri(
+        'refdata',
+        process.env.FORUP_REFDATA_STORAGE_URI ?? process.env.FORUP_REFDATA_URI,
+        DEFAULT_REFDATA_STORAGE_URI
+      )
   ).trim();
 
   const gsInfo = parseGsUri(rawUri);

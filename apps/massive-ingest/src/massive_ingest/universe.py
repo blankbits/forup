@@ -17,16 +17,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from forup_lake.refdata import (
+    MANIFEST_REL_PATH,
+    MEMBERSHIPS_REL_PATH,
+    CoverageError,
+)
+from forup_lake.refdata import coerce_date as _coerce_date
+
 from massive_ingest.storage import StorageBackend, create_storage_backend
 
 logger = logging.getLogger(__name__)
 
-MEMBERSHIPS_REL_PATH = "silver/universe_memberships.parquet"
-MANIFEST_REL_PATH = "_meta/manifest.json"
 
 
-class CoverageError(ValueError):
-    """Raised when a trading date falls outside a universe's verified coverage bounds."""
 
 
 @dataclass(frozen=True)
@@ -161,13 +164,6 @@ def compute_universe_hash(universes: Sequence[str], symbols: Sequence[str]) -> s
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
-
-def _coerce_date(value: object) -> dt.date:
-    if isinstance(value, dt.datetime):
-        return value.date()
-    if isinstance(value, dt.date):
-        return value
-    return dt.date.fromisoformat(str(value))
 
 
 class UniverseCatalog:

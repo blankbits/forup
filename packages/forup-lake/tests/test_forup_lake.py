@@ -1,0 +1,158 @@
+"""Tests for `forup_lake` catalog, paths, storage, DuckDB utils, manifest, refdata & mini-lake."""
+
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import duckdb
+import pytest
+
+from forup_lake.catalog import (
+    get_dataset,
+    list_datasets,
+    load_catalog,
+    render_markdown_catalog,
+    validate_parquet_columns,
+)
+from forup_lake.duckdb_utils import (
+    bulk_insert_unnest,
+    configure_duckdb,
+    parquet_copy_options,
+    quote_sql_str,
+)
+from forup_lake.manifest import StageManifest, StageReceipt, hash_input_fingerprints
+from forup_lake.paths import (
+    ew_benchmark_rel_path,
+    level_touches_rel_path,
+    nbbo_features_rel_path,
+    normalize_lake_root_uri,
+    resolve_lake_uris,
+    rth_daily_summary_rel_path,
+    session_levels_rel_path,
+    tod_10s_daily_rel_path,
+    trades_1s_rel_path,
+)
+from forup_lake.refdata import RefdataSnapshot
+from forup_lake.storage import LocalStorage, verify_local_parquet
+from forup_lake.testing import MINI_LAKE_DATES, build_mini_lake
+
+
+def test_catalog_loads_and_renders_markdown() -> None:
+    specs = load_catalog()
+    assert len(specs) >= 15
+    assert get_dataset("derived.bars.trades_1s").schema_version == 3
+    assert len(list_datasets(tier="experiments")) == 3
+    md = render_markdown_catalog()
+    assert "# `forup` Data Catalog" in md
+    assert "derived/signals/level_touches/v={version}/" in md
+    assert "massive/bronze/reference/splits.json" in md
+
+
+def test_resolve_lake_uris_rejects_subfolder_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("FORUP_STORAGE_URI", "FORUP_MASSIVE_URI", "FORUP_REFDATA_URI", "FORUP_DERIVED_URI"):
+        monkeypatch.delenv(var, raising=False)
+
+    uris = resolve_lake_uris("gs://blankbits-forup-market-data/")
+    assert uris.root_uri == "gs://blankbits-forup-market-data"
+    assert uris.massive_uri == "gs://blankbits-forup-market-data/massive"
+    assert uris.refdata_uri == "gs://blankbits-forup-market-data/refdata"
+    assert uris.derived_uri == "gs://blankbits-forup-market-data/derived"
+
+    for bad in (
+        "gs://blankbits-forup-market-data/massive",
+        "gs://blankbits-forup-market-data/refdata/",
+        "./data/derived",
+    ):
+        with pytest.raises(ValueError, match="lake root"):
+            normalize_lake_root_uri(bad)
+
+
+def test_canonical_derived_paths() -> None:
+    day = dt.date(2024, 6, 14)
+    suf = "year=2024/month=06/date=2024-06-14/data.parquet"
+    assert trades_1s_rel_path(day) == f"bars/trades_1s/v=3/{suf}"
+    assert rth_daily_summary_rel_path(day) == f"rollups/rth_daily_summary/v=1/{suf}"
+    assert tod_10s_daily_rel_path(day) == f"rollups/tod_10s_daily/v=1/{suf}"
+    assert ew_benchmark_rel_path(day) == f"benchmarks/ew_sp500_1s/v=1/{suf}"
+    assert session_levels_rel_path(day) == f"baselines/session_levels/v=1/{suf}"
+    assert level_touches_rel_path(day) == f"signals/level_touches/v=1/{suf}"
+    assert nbbo_features_rel_path(day) == f"features/level_touches_nbbo/v=1/{suf}"
+
+
+def test_local_storage_and_exclusive_write(tmp_path: Path) -> None:
+    st = LocalStorage(tmp_path)
+    st.write_text("a/b.txt", "hello")
+    assert st.read_text("a/b.txt") == "hello"
+    assert st.list_files("a/") == ["a/b.txt"]
+
+    st.copy_file("a/b.txt", "c/d.txt")
+    assert st.read_text("c/d.txt") == "hello"
+
+    st.write_text_exclusive("immut.json", "{}")
+    with pytest.raises(FileExistsError):
+        st.write_text_exclusive("immut.json", "{}")
+
+    assert st.delete_file("a/b.txt") is True
+    assert st.delete_prefix("c/") == 1
+
+
+def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
+    assert quote_sql_str("O'Brien") == "'O''Brien'"
+    con = duckdb.connect(database=":memory:")
+    try:
+        configure_duckdb(con, threads=1, memory_limit="256MB", temp_dir=tmp_path / "duck")
+        con.execute("CREATE TEMP TABLE t (a INT, b VARCHAR)")
+        bulk_insert_unnest(con, "t", ("INT", "VARCHAR"), [(1, "x"), (2, "y")])
+        assert con.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 2
+        assert "COMPRESSION ZSTD" in parquet_copy_options()
+    finally:
+        con.close()
+
+    lake = build_mini_lake(tmp_path / "lake")
+    day = MINI_LAKE_DATES[-1]
+    assert day.year == 2024
+    der = lake / "derived"
+    checks = [
+        (der / trades_1s_rel_path(day), "derived.bars.trades_1s"),
+        (der / rth_daily_summary_rel_path(day), "derived.rollups.rth_daily_summary"),
+        (der / tod_10s_daily_rel_path(day), "derived.rollups.tod_10s_daily"),
+        (der / ew_benchmark_rel_path(day), "derived.benchmarks.ew_sp500_1s"),
+        (der / session_levels_rel_path(day), "derived.baselines.session_levels"),
+        (der / level_touches_rel_path(day), "derived.signals.level_touches"),
+        (der / nbbo_features_rel_path(day), "derived.features.level_touches_nbbo"),
+    ]
+    for path, ds_id in checks:
+        ok, reason = verify_local_parquet(path)
+        assert ok, f"{ds_id}: {reason}"
+        missing = validate_parquet_columns(path, ds_id)
+        assert missing == [], f"{ds_id} missing columns: {missing}"
+
+    ref = RefdataSnapshot.load(LocalStorage(lake / "refdata"))
+    assert len(ref.active_members(day)) == 3
+
+    manifest = StageManifest.load("trades_1s", LocalStorage(der))
+    fp_hash = hash_input_fingerprints({"a": "1"})
+    receipt = StageReceipt(
+        stage="trades_1s",
+        trading_date=day.isoformat(),
+        schema_version=3,
+        config_hash="cfg",
+        inputs_hash=fp_hash,
+        input_fingerprints={"a": "1"},
+        output_uri=str(der / trades_1s_rel_path(day)),
+        output_size_bytes=(der / trades_1s_rel_path(day)).stat().st_size,
+        row_count=12,
+        distinct_instruments=3,
+        built_at_utc="2024-06-14T20:00:00+00:00",
+    )
+    manifest.save_receipt(receipt)
+    reloaded = StageManifest.load("trades_1s", LocalStorage(der))
+    should_build, reason = reloaded.check_existing(
+        day,
+        schema_version=3,
+        config_hash="cfg",
+        inputs_hash=fp_hash,
+        output_rel_path=trades_1s_rel_path(day),
+    )
+    assert should_build is False and reason == "up_to_date"

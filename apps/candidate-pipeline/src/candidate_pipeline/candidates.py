@@ -35,6 +35,10 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
+from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
+from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 
 from candidate_pipeline.bars import TOD_10S_ROLLUP_BIN_WIDTH_S
 from candidate_pipeline.baselines import (
@@ -50,7 +54,6 @@ from candidate_pipeline.storage import (
     session_levels_rel_path,
     stage_local_input,
     tod_10s_daily_rel_path,
-    tod_profiles_rel_path,
     trades_1s_rel_path,
     verify_local_parquet,
 )
@@ -73,29 +76,25 @@ class CandidatesBuildResult:
     receipt: StageReceipt
 
 
-def _quote_sql_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: PipelineConfig, temp_dir: Path
 ) -> None:
-    con.execute(f"SET memory_limit = {_quote_sql_str(config.parquet.duckdb_memory_limit)}")
-    con.execute(f"SET threads = {max(1, int(config.parquet.duckdb_threads))}")
-    con.execute(f"SET temp_directory = {_quote_sql_str(str(temp_dir))}")
-    con.execute("SET preserve_insertion_order = false")
+    _forup_configure_duckdb(
+        con,
+        threads=config.parquet.duckdb_threads,
+        memory_limit=config.parquet.duckdb_memory_limit,
+        temp_dir=temp_dir,
+        preserve_insertion_order=False,
+    )
 
 
 def _parquet_copy_options(config: PipelineConfig) -> str:
-    opts = [
-        "FORMAT PARQUET",
-        f"PARQUET_VERSION {config.parquet.parquet_version.upper()}",
-        f"COMPRESSION {_quote_sql_str(config.parquet.compression.upper())}",
-        f"ROW_GROUP_SIZE {int(config.parquet.row_group_size)}",
-    ]
-    if config.parquet.compression.upper() == "ZSTD":
-        opts.append(f"COMPRESSION_LEVEL {int(config.parquet.compression_level)}")
-    return ", ".join(opts)
+    return _forup_parquet_copy_options(
+        compression=config.parquet.compression,
+        compression_level=config.parquet.compression_level,
+        parquet_version=config.parquet.parquet_version,
+        row_group_size=config.parquet.row_group_size,
+    )
 
 
 def _safe_z(
@@ -123,18 +122,6 @@ def _lerp(a: float | None, b: float | None, alpha: float) -> float | None:
     return a + (b - a) * alpha
 
 
-def _bulk_insert_unnest(
-    con: duckdb.DuckDBPyConnection,
-    table_name: str,
-    col_types: tuple[str, ...],
-    rows: list[tuple[object, ...]],
-) -> None:
-    """Bulk-insert Python tuples via DuckDB UNNEST (~100x faster than executemany)."""
-    if not rows:
-        return
-    cols_data = [[row[i] for row in rows] for i in range(len(col_types))]
-    exprs = ", ".join(f"unnest(?::{dtype}[])" for dtype in col_types)
-    con.execute(f"INSERT INTO {table_name} SELECT {exprs}", cols_data)
 
 
 def _local_burst_z_from_lookup(
@@ -305,9 +292,7 @@ def candidate_input_fingerprints(
             {d.isoformat(): f"{'r' if is_r else 'b'}:{sz}" for d, _r, sz, is_r in prior_tod}
         )
     else:
-        tod_rel = tod_profiles_rel_path(trading_date)
-        fps["tod_mode"] = "materialized"
-        fps["tod_profiles_size"] = str(derived_storage.file_size(tod_rel) or 0)
+        fps["tod_mode"] = "none"
     return fps
 
 
@@ -330,14 +315,10 @@ def detect_level_touches_for_date(
     """
     bars_rel = trades_1s_rel_path(trading_date)
     levels_rel = session_levels_rel_path(trading_date)
-    tod_rel = tod_profiles_rel_path(trading_date)
-
     required: list[tuple[str, str]] = [
         ("trades_1s", bars_rel),
         ("session_levels", levels_rel),
     ]
-    if refdata is None:
-        required.append(("tod_volume_profiles", tod_rel))
     for label, rel in required:
         if not derived_storage.exists(rel):
             raise FileNotFoundError(
@@ -371,11 +352,7 @@ def detect_level_touches_for_date(
         tmp = Path(tmpdir)
         bars_local = stage_local_input(derived_storage, bars_rel, tmp / "in")
         levels_local = stage_local_input(derived_storage, levels_rel, tmp / "in")
-        tod_local = (
-            stage_local_input(derived_storage, tod_rel, tmp / "in")
-            if refdata is None
-            else None
-        )
+        tod_local = None
         out_local = tmp / "level_touches.parquet"
         duck_tmp = tmp / "ducktmp"
         duck_tmp.mkdir(parents=True, exist_ok=True)

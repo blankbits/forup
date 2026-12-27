@@ -11,7 +11,6 @@ import datetime as dt
 import json
 import logging
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -24,9 +23,12 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
 
+from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
+
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.datasets import get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
+from massive_ingest.nyse_calendar import estimate_trading_dates as _estimate_trading_dates
 from massive_ingest.reference import (
     SPLITS_DATASET,
     TICKERS_DATASET,
@@ -112,100 +114,6 @@ _CACHE_TTL_SECONDS = 30.0
 _S3_MONTH_CACHE_TTL_SECONDS = 300.0
 _MAX_S3_ESTIMATE_MONTHS = 4
 
-
-def _easter_sunday(year: int) -> dt.date:
-    """Anonymous Gregorian algorithm for Easter Sunday."""
-    a = year % 19
-    b = year // 100
-    c = year % 100
-    d = b // 4
-    e = b % 4
-    f = (b + 8) // 25
-    g = (b - f + 1) // 3
-    h = (19 * a + b - d - g + 15) % 30
-    i = c // 4
-    k = c % 4
-    l_val = (32 + 2 * e + 2 * i - h - k) % 7
-    m = (a + 11 * h + 22 * l_val) // 451
-    month = (h + l_val - 7 * m + 114) // 31
-    day = ((h + l_val - 7 * m + 114) % 31) + 1
-    return dt.date(year, month, day)
-
-
-def _observed_holiday(day: dt.date) -> dt.date:
-    if day.weekday() == 5:  # Saturday -> Friday
-        return day - dt.timedelta(days=1)
-    if day.weekday() == 6:  # Sunday -> Monday
-        return day + dt.timedelta(days=1)
-    return day
-
-
-def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
-    first = dt.date(year, month, 1)
-    offset = (weekday - first.weekday()) % 7
-    return first + dt.timedelta(days=offset + 7 * (n - 1))
-
-
-def _last_weekday(year: int, month: int, weekday: int) -> dt.date:
-    if month == 12:
-        nxt = dt.date(year + 1, 1, 1)
-    else:
-        nxt = dt.date(year, month + 1, 1)
-    last = nxt - dt.timedelta(days=1)
-    offset = (last.weekday() - weekday) % 7
-    return last - dt.timedelta(days=offset)
-
-
-def _nyse_holidays(year: int) -> set[dt.date]:
-    holidays: set[dt.date] = {
-        _observed_holiday(dt.date(year, 1, 1)),  # New Year's Day
-        _nth_weekday(year, 1, 0, 3),  # MLK Day
-        _nth_weekday(year, 2, 0, 3),  # Presidents' Day
-        _easter_sunday(year) - dt.timedelta(days=2),  # Good Friday
-        _last_weekday(year, 5, 0),  # Memorial Day
-        _observed_holiday(dt.date(year, 7, 4)),  # Independence Day
-        _nth_weekday(year, 9, 0, 1),  # Labor Day
-        _nth_weekday(year, 11, 3, 4),  # Thanksgiving
-        _observed_holiday(dt.date(year, 12, 25)),  # Christmas
-    }
-    if year >= 2022:
-        holidays.add(_observed_holiday(dt.date(year, 6, 19)))  # Juneteenth
-    return holidays
-
-
-def _estimate_trading_dates(
-    start_date: dt.date,
-    end_date: dt.date,
-    explicit_dates: frozenset[dt.date] | None,
-    *,
-    cap_today: bool = True,
-) -> list[dt.date]:
-    today_et = dt.datetime.now(MARKET_TZ).date()
-    effective_end = min(end_date, today_et) if cap_today else end_date
-    if effective_end < start_date:
-        return []
-    holiday_cache: dict[int, set[dt.date]] = {}
-    out: list[dt.date] = []
-    if explicit_dates is not None:
-        candidates = [d for d in sorted(explicit_dates) if start_date <= d <= effective_end]
-    else:
-        candidates = []
-        cur = start_date
-        while cur <= effective_end:
-            candidates.append(cur)
-            cur += dt.timedelta(days=1)
-
-    for day in candidates:
-        if day.weekday() >= 5:
-            continue
-        hols = holiday_cache.get(day.year)
-        if hols is None:
-            hols = _nyse_holidays(day.year)
-            holiday_cache[day.year] = hols
-        if day in hols:
-            continue
-        out.append(day)
-    return out
 
 
 def _invoke_cli_runs(
@@ -804,12 +712,22 @@ def _make_handler(
             return parsed
 
         def _serve_static(self, filename: str) -> None:
+            if filename == "favicon.svg":
+                self._send_bytes(
+                    HTTPStatus.OK,
+                    favicon_svg_bytes(),
+                    "image/svg+xml",
+                    extra_headers={"Cache-Control": "public, max-age=86400"},
+                )
+                return
             candidate = (static_root / filename).resolve()
             if candidate.parent != static_root or not candidate.is_file():
                 self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
                 return
             mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
             body = candidate.read_bytes()
+            if filename == "app.css":
+                body = compose_app_css(body)
             cache = (
                 "no-store"
                 if candidate.suffix.lower() in {".html", ".js", ".css"}
@@ -1081,19 +999,4 @@ def serve(
         config_path=config_path,
         backend_override=backend_override,
     )
-    bound_host, bound_port = server.server_address[:2]
-    print(f"Massive Ingest Monitor listening at http://{bound_host}:{bound_port}", flush=True)
-
-    if threading.current_thread() is threading.main_thread():
-        def _handle_sigterm(signum: int, _frame: object) -> None:
-            print(f"Received signal {signum}; shutting down gracefully", flush=True)
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, _handle_sigterm)
-
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    serve_http_with_graceful_shutdown(server, label="Massive Ingest Monitor")

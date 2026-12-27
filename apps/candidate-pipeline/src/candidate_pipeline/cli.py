@@ -24,7 +24,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from candidate_pipeline.bars import TRADES_1S_STAGE
-from candidate_pipeline.baselines import SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE
+from candidate_pipeline.baselines import SESSION_LEVELS_STAGE
 from candidate_pipeline.benchmarks import EW_BENCHMARK_STAGE
 from candidate_pipeline.candidates import LEVEL_TOUCHES_STAGE
 from candidate_pipeline.config import PipelineConfig, load_config
@@ -263,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_flags(parser, is_subparser=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_bars = sub.add_parser("build-bars", help="Stage 1A: Build derived/bars_1s/trades_1s/.")
+    p_bars = sub.add_parser("build-bars", help="Stage 1A: Build derived/bars/trades_1s/v=3/.")
     _add_global_flags(p_bars, is_subparser=True)
     _add_date_and_exec_flags(p_bars)
     p_bars.add_argument(
@@ -274,27 +274,27 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser(
         "build-benchmark",
-        help="Build causal 1s equal-weight benchmark (derived/benchmarks/ew_sp500_1s/).",
+        help="Build causal 1s equal-weight benchmark (derived/benchmarks/ew_sp500_1s/v=1/).",
     )
     _add_global_flags(p_bench, is_subparser=True)
     _add_date_and_exec_flags(p_bench)
 
     p_base = sub.add_parser(
         "build-baselines",
-        help="Stage 1B: Build derived/baselines/session_levels/ (+ optional tod_volume_profiles).",
+        help="Stage 1B: Build derived/baselines/session_levels/v=1/.",
     )
     _add_global_flags(p_base, is_subparser=True)
     _add_date_and_exec_flags(p_base)
     p_base.add_argument(
         "--only",
-        choices=("session_levels", "tod_volume_profiles", "both"),
+        choices=("session_levels",),
         default="session_levels",
-        help="Baseline table(s) to build (default: session_levels; TOD is scored on demand).",
+        help="Baseline table to build (session_levels; TOD is scored on demand).",
     )
 
     p_cand = sub.add_parser(
         "detect-candidates",
-        help="Stage 1C: Build derived/candidates/level_touches/v=1/.",
+        help="Stage 1C: Build derived/signals/level_touches/v=1/.",
     )
     _add_global_flags(p_cand, is_subparser=True)
     _add_date_and_exec_flags(p_cand)
@@ -361,13 +361,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "build-benchmark":
             return _run_stages_cmd([EW_BENCHMARK_STAGE], args, config)
         if args.command == "build-baselines":
-            if args.only == "session_levels":
-                stages = [SESSION_LEVELS_STAGE]
-            elif args.only == "tod_volume_profiles":
-                stages = [TOD_PROFILES_STAGE]
-            else:
-                stages = [SESSION_LEVELS_STAGE, TOD_PROFILES_STAGE]
-            return _run_stages_cmd(stages, args, config)
+            return _run_stages_cmd([SESSION_LEVELS_STAGE], args, config)
         if args.command == "detect-candidates":
             return _run_stages_cmd([LEVEL_TOUCHES_STAGE], args, config)
         if args.command == "enrich-features":

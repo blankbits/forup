@@ -10,6 +10,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${APP_DIR}/../.." && pwd)"
 METADATA_DIR="$(cd "${APP_DIR}/../market-metadata" && pwd)"
 
 PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID (e.g. export PROJECT_ID=blankbits)}"
@@ -59,13 +60,13 @@ if ! gcloud artifacts repositories describe "${AR_REPO}" \
 fi
 
 echo "==> 3. Build and push container image via Cloud Build: ${IMAGE}"
-CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit \
+CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit "${REPO_ROOT}" \
+  --config="${APP_DIR}/cloudbuild.deploy.yaml" \
+  --substitutions="_IMAGE=${IMAGE}" \
   --project="${PROJECT_ID}" \
   --billing-project="${PROJECT_ID}" \
   --region="${REGION}" \
   --default-buckets-behavior="regional-user-owned-bucket" \
-  --tag="${IMAGE}" \
-  "${APP_DIR}" \
   --quiet
 
 echo "==> 4. Ensure dedicated service account exists: ${SA_EMAIL}"
@@ -107,7 +108,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${JOB_NAME}" \
   --task-timeout="${JOB_TIMEOUT}" \
   --max-retries=1 \
   --parallelism="${JOB_PARALLELISM}" \
-  --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_KEEP_BRONZE=false,FORUP_DUCKDB_MEMORY_LIMIT=${DUCKDB_MEMORY_LIMIT},FORUP_DUCKDB_THREADS=${JOB_CPU}" \
+  --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME},FORUP_KEEP_BRONZE=false,FORUP_DUCKDB_MEMORY_LIMIT=${DUCKDB_MEMORY_LIMIT},FORUP_DUCKDB_THREADS=${JOB_CPU}" \
   --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
   --quiet
 
@@ -132,10 +133,11 @@ if [[ "${DEPLOY_WEB}" == "true" ]]; then
     --service-account="${SA_EMAIL}" \
     --cpu=1 \
     --memory=1Gi \
+    --min-instances=0 \
     --allow-unauthenticated \
     --labels=managed-by=antigravity \
     --domain="${DOMAIN}" \
-    --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME}/massive,FORUP_RUN_BACKEND=cloud_run,FORUP_GCP_PROJECT=${PROJECT_ID},FORUP_GCP_REGION=${REGION},FORUP_CLOUD_RUN_JOB=${JOB_NAME},FORUP_KEEP_BRONZE=false" \
+    --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME},FORUP_RUN_BACKEND=cloud_run,FORUP_GCP_PROJECT=${PROJECT_ID},FORUP_GCP_REGION=${REGION},FORUP_CLOUD_RUN_JOB=${JOB_NAME},FORUP_KEEP_BRONZE=false" \
     --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
     --quiet
 fi

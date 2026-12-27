@@ -22,6 +22,8 @@ from typing import Any
 
 import duckdb
 import numpy as np
+from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 
 from backtest_engine.calendar import SessionInfo, session_info, trading_days_in_range
 from backtest_engine.config import EngineConfig
@@ -45,8 +47,6 @@ class CausalityViolationError(RuntimeError):
     """Raised when an input feature row violates `timestamp <= signal_ts_ns` causality."""
 
 
-def _quote_sql_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def _configure_duckdb(
@@ -54,10 +54,13 @@ def _configure_duckdb(
     config: EngineConfig,
     temp_dir: Path,
 ) -> None:
-    con.execute(f"SET memory_limit = {_quote_sql_str(config.parquet.duckdb_memory_limit)}")
-    con.execute(f"SET threads = {max(1, int(config.parquet.duckdb_threads))}")
-    con.execute(f"SET temp_directory = {_quote_sql_str(str(temp_dir))}")
-    con.execute("SET preserve_insertion_order = false")
+    _forup_configure_duckdb(
+        con,
+        threads=config.parquet.duckdb_threads,
+        memory_limit=config.parquet.duckdb_memory_limit,
+        temp_dir=temp_dir,
+        preserve_insertion_order=False,
+    )
 
 
 def _is_finite_positive(val: float | None) -> bool:

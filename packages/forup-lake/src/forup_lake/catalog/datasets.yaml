@@ -1,0 +1,414 @@
+# Single source of truth for the `forup` GCS/local data lake.
+# Generate docs/data-catalog.md via:
+#   python3 -c "from pathlib import Path; from forup_lake.catalog import render_markdown_catalog; Path('docs/data-catalog.md').write_text(render_markdown_catalog())"
+#
+# All lake paths obey:
+# - FORUP_STORAGE_URI = lake root (e.g. gs://blankbits-forup-market-data)
+# - massive/            vendor-raw Massive data (read-only downstream)
+# - refdata/            canonical PIT universes & splits (read-only downstream)
+# - derived/<domain>/<dataset>/v=<N>/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+
+datasets:
+  - id: massive.bronze.reference.splits
+    tier: raw
+    owner: apps/massive-ingest
+    domain_prefix: massive
+    rel_path_template: bronze/reference/splits.json
+    schema_version: 1
+    format: json
+    partitioning: single_file
+    grain: vendor_envelope
+    causality: raw_vendor_snapshot
+    upstream: []
+    description: Untouched Massive REST stock splits JSON envelope used by market-metadata to build refdata/silver/splits.parquet offline.
+    columns: []
+
+  - id: massive.bronze.reference.tickers
+    tier: raw
+    owner: apps/massive-ingest
+    domain_prefix: massive
+    rel_path_template: bronze/reference/tickers.json
+    schema_version: 1
+    format: json
+    partitioning: single_file
+    grain: vendor_envelope
+    causality: raw_vendor_snapshot
+    upstream: []
+    description: Untouched Massive REST active and delisted tickers JSON envelope used as offline FIGI resolution fallback.
+    columns: []
+
+  - id: massive.silver.trades_v1
+    tier: raw
+    owner: apps/massive-ingest
+    domain_prefix: massive
+    rel_path_template: silver/us_stocks_sip/trades_v1/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: year/month/date
+    grain: (ticker, sip_timestamp, sequence_number, id)
+    causality: raw_sip_events
+    upstream: []
+    description: Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
+    columns:
+      - {name: ticker, type: VARCHAR, description: Exchange ticker symbol as reported on trade date}
+      - {name: sip_timestamp, type: BIGINT, description: Nanosecond UTC SIP timestamp}
+      - {name: price, type: DOUBLE, description: Trade execution price}
+      - {name: size, type: BIGINT, description: Trade share size}
+      - {name: conditions, type: VARCHAR, description: CTA/UTP condition codes}
+      - {name: correction, type: INTEGER, description: SIP correction indicator (0, 1, 7, 8, 10, 11, 12)}
+
+  - id: massive.silver.quotes_v1
+    tier: raw
+    owner: apps/massive-ingest
+    domain_prefix: massive
+    rel_path_template: silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: year/month/date
+    grain: (ticker, sip_timestamp, sequence_number)
+    causality: raw_sip_events
+    upstream: []
+    description: Sorted ZSTD Silver Parquet SIP NBBO quotes from Massive S3 flat files.
+    columns:
+      - {name: ticker, type: VARCHAR, description: Exchange ticker symbol}
+      - {name: sip_timestamp, type: BIGINT, description: Nanosecond UTC SIP timestamp}
+      - {name: bid_price, type: DOUBLE, description: National best bid price}
+      - {name: ask_price, type: DOUBLE, description: National best ask price}
+      - {name: bid_size, type: BIGINT, description: National best bid size}
+      - {name: ask_size, type: BIGINT, description: National best ask size}
+
+  - id: massive.silver.minute_aggs_v1
+    tier: raw
+    owner: apps/massive-ingest
+    domain_prefix: massive
+    rel_path_template: silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: year/month/date
+    grain: (ticker, window_start)
+    causality: raw_sip_aggs
+    upstream: []
+    description: Sorted ZSTD Silver Parquet 1-minute aggregates from Massive S3 flat files.
+    columns:
+      - {name: ticker, type: VARCHAR, description: Exchange ticker symbol}
+      - {name: window_start, type: BIGINT, description: Nanosecond UTC bar start timestamp}
+      - {name: open, type: DOUBLE, description: Bar open price}
+      - {name: high, type: DOUBLE, description: Bar high price}
+      - {name: low, type: DOUBLE, description: Bar low price}
+      - {name: close, type: DOUBLE, description: Bar close price}
+      - {name: volume, type: BIGINT, description: Bar share volume}
+
+  - id: massive.silver.day_aggs_v1
+    tier: raw
+    owner: apps/massive-ingest
+    domain_prefix: massive
+    rel_path_template: silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: year/month/date
+    grain: (ticker, window_start)
+    causality: raw_sip_aggs
+    upstream: []
+    description: Sorted ZSTD Silver Parquet daily aggregates used for split validation and charting.
+    columns:
+      - {name: ticker, type: VARCHAR, description: Exchange ticker symbol}
+      - {name: window_start, type: BIGINT, description: Nanosecond UTC day start timestamp}
+      - {name: open, type: DOUBLE, description: Session open price}
+      - {name: high, type: DOUBLE, description: Session high price}
+      - {name: low, type: DOUBLE, description: Session low price}
+      - {name: close, type: DOUBLE, description: Session close price}
+      - {name: volume, type: BIGINT, description: Session share volume}
+
+  - id: refdata.silver.universe_memberships
+    tier: refdata
+    owner: apps/market-metadata
+    domain_prefix: refdata
+    rel_path_template: silver/universe_memberships.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: single_file
+    grain: (universe_id, symbol, valid_from)
+    causality: point_in_time_half_open
+    upstream: []
+    description: Point-in-time universe constituent membership intervals keyed by composite_figi.
+    columns:
+      - {name: universe_id, type: VARCHAR, description: Universe identifier (e.g. SP500)}
+      - {name: symbol, type: VARCHAR, description: Active ticker symbol during interval}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: valid_from, type: DATE, description: Inclusive interval start date}
+      - {name: valid_to, type: DATE, description: Exclusive interval end date (NULL if still active)}
+
+  - id: refdata.silver.splits
+    tier: refdata
+    owner: apps/market-metadata
+    domain_prefix: refdata
+    rel_path_template: silver/splits.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: single_file
+    grain: (composite_figi, execution_date)
+    causality: point_in_time_execution_date
+    upstream:
+      - massive.bronze.reference.splits
+      - massive.bronze.reference.tickers
+      - massive.silver.day_aggs_v1
+      - refdata.silver.universe_memberships
+    description: Validated corporate stock splits with exact PIT price_factor and volume_factor adjustments.
+    columns:
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: ticker, type: VARCHAR, description: Ticker symbol at execution_date}
+      - {name: execution_date, type: DATE, description: Split effective date}
+      - {name: price_factor, type: DOUBLE, description: Multiplicative PIT price adjustment factor}
+      - {name: volume_factor, type: DOUBLE, description: Multiplicative PIT volume adjustment factor}
+
+  - id: derived.bars.trades_1s
+    tier: derived_core
+    owner: apps/candidate-pipeline
+    domain_prefix: derived
+    rel_path_template: bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 3
+    format: parquet
+    partitioning: v/year/month/date
+    grain: (composite_figi, bucket_end_ts)
+    causality: "<= bucket_end_ts (hybrid live replay + settled overrides)"
+    upstream:
+      - massive.silver.trades_v1
+      - refdata.silver.universe_memberships
+    description: Cleaned, causal right-closed 1-second sparse trade bars scoped to PIT universe + warmup symbols.
+    columns:
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: ticker, type: VARCHAR, description: Active ticker symbol on trade date}
+      - {name: bucket_end_ts, type: BIGINT, description: Right-closed 1s bucket end (UTC ns)}
+      - {name: sec_since_open, type: INTEGER, description: Seconds elapsed since RTH open (1..session_duration_s)}
+      - {name: is_rth, type: BOOLEAN, description: True if inside regular trading hours}
+      - {name: first_sip_offset_ns, type: UINTEGER, description: First trade offset inside bucket (ns)}
+      - {name: last_sip_offset_ns, type: UINTEGER, description: Last trade offset inside bucket (ns)}
+      - {name: open, type: DOUBLE, description: Live-tape open price}
+      - {name: high, type: DOUBLE, description: Live-tape high price}
+      - {name: low, type: DOUBLE, description: Live-tape low price}
+      - {name: close, type: DOUBLE, description: Live-tape close price}
+      - {name: volume, type: BIGINT, description: Live timely share volume}
+      - {name: dollar_volume, type: DOUBLE, description: Live timely dollar volume}
+      - {name: stale_volume, type: BIGINT, description: Late/stale excluded share volume}
+      - {name: trade_count, type: UINTEGER, description: Total eligible trade prints}
+      - {name: price_eligible_count, type: UINTEGER, description: Price-setting trade prints}
+      - {name: odd_lot_volume, type: BIGINT, description: Odd-lot share volume}
+      - {name: iso_volume, type: BIGINT, description: ISO share volume}
+      - {name: has_opening_print, type: BOOLEAN, description: True if bucket contains opening print}
+      - {name: has_closing_print, type: BOOLEAN, description: True if bucket contains closing print}
+      - {name: settled_high_override, type: DOUBLE, description: Populated only when has_later_corrected_trade is true}
+      - {name: settled_low_override, type: DOUBLE, description: Populated only when has_later_corrected_trade is true}
+      - {name: settled_close_override, type: DOUBLE, description: Populated only when has_later_corrected_trade is true}
+      - {name: settled_volume_override, type: BIGINT, description: Populated only when has_later_corrected_trade is true}
+      - {name: has_later_corrected_trade, type: BOOLEAN, description: True if bucket contains correction IN (1, 7, 8)}
+
+  - id: derived.rollups.rth_daily_summary
+    tier: derived_core
+    owner: apps/candidate-pipeline
+    domain_prefix: derived
+    rel_path_template: rollups/rth_daily_summary/v={version}/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: v/year/month/date
+    grain: (trading_date, composite_figi)
+    causality: end_of_day_settled
+    upstream:
+      - derived.bars.trades_1s
+    description: Lightweight settled RTH daily OHLCV rollup emitted alongside trades_1s for fast prior-td baselines.
+    columns:
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: ticker, type: VARCHAR, description: Last active ticker symbol}
+      - {name: is_early_close, type: BOOLEAN, description: True on NYSE early-close sessions}
+      - {name: settled_high, type: DOUBLE, description: Settled RTH high}
+      - {name: settled_low, type: DOUBLE, description: Settled RTH low}
+      - {name: settled_close, type: DOUBLE, description: Settled RTH close}
+      - {name: settled_rth_volume, type: BIGINT, description: Settled RTH share volume}
+      - {name: settled_rth_dollar_volume, type: DOUBLE, description: Settled RTH dollar volume}
+
+  - id: derived.rollups.tod_10s_daily
+    tier: derived_core
+    owner: apps/candidate-pipeline
+    domain_prefix: derived
+    rel_path_template: rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: v/year/month/date
+    grain: (trading_date, composite_figi, bin_idx)
+    causality: end_of_day_settled
+    upstream:
+      - derived.bars.trades_1s
+    description: Sparse 10s RTH settled volume rollup enabling lossless on-demand TOD volume baseline scoring.
+    columns:
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: bin_idx, type: SMALLINT, description: Zero-based 10s RTH bin index}
+      - {name: settled_volume, type: BIGINT, description: Settled share volume in bin}
+
+  - id: derived.benchmarks.ew_sp500_1s
+    tier: derived_core
+    owner: apps/candidate-pipeline
+    domain_prefix: derived
+    rel_path_template: benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: v/year/month/date
+    grain: (trading_date, bucket_end_ts)
+    causality: "<= bucket_end_ts (zero backward backfill)"
+    upstream:
+      - derived.bars.trades_1s
+      - refdata.silver.universe_memberships
+    description: Dense RTH 1-second equal-weight SP500 return index built strictly from active PIT constituents.
+    columns:
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: bucket_end_ts, type: BIGINT, description: Right-closed 1s bucket end (UTC ns)}
+      - {name: sec_since_open, type: INTEGER, description: Seconds elapsed since RTH open}
+      - {name: universe_constituents, type: UINTEGER, description: Active PIT universe size}
+      - {name: active_constituents, type: UINTEGER, description: Constituents with >=1 causal RTH print so far}
+      - {name: traded_constituents, type: UINTEGER, description: Constituents printing in this second}
+      - {name: ew_ret_1s, type: DOUBLE, description: Equal-weight 1s simple return}
+      - {name: ew_index, type: DOUBLE, description: Cumulative intraday index starting at 1.0}
+      - {name: ew_cum_log_ret, type: DOUBLE, description: Cumulative intraday log return}
+      - {name: ew_dollar_volume_1s, type: DOUBLE, description: Aggregate constituent dollar volume in second}
+
+  - id: derived.baselines.session_levels
+    tier: derived_core
+    owner: apps/candidate-pipeline
+    domain_prefix: derived
+    rel_path_template: baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: v/year/month/date
+    grain: (trading_date, composite_figi)
+    causality: "strictly d < trading_date (PIT split-adjusted)"
+    upstream:
+      - derived.rollups.rth_daily_summary
+      - refdata.silver.universe_memberships
+      - refdata.silver.splits
+    description: Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range volatility normalizer.
+    columns:
+      - {name: trading_date, type: DATE, description: Target session date}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: ticker, type: VARCHAR, description: Active ticker symbol on target date}
+      - {name: rth_open_ts_ns, type: BIGINT, description: RTH open UTC timestamp (ns)}
+      - {name: rth_close_ts_ns, type: BIGINT, description: RTH close UTC timestamp (ns)}
+      - {name: session_duration_s, type: INTEGER, description: RTH duration in seconds}
+      - {name: is_early_close, type: BOOLEAN, description: True on NYSE early-close sessions}
+      - {name: history_td_count, type: SMALLINT, description: Prior trading days available (max 60)}
+      - {name: prev_close, type: DOUBLE, description: Split-adjusted prior session close}
+      - {name: high_1td, type: DOUBLE, description: Split-adjusted prior 1td high}
+      - {name: low_1td, type: DOUBLE, description: Split-adjusted prior 1td low}
+      - {name: high_5td, type: DOUBLE, description: Split-adjusted prior 5td high}
+      - {name: low_5td, type: DOUBLE, description: Split-adjusted prior 5td low}
+      - {name: high_20td, type: DOUBLE, description: Split-adjusted prior 20td high}
+      - {name: low_20td, type: DOUBLE, description: Split-adjusted prior 20td low}
+      - {name: high_60td, type: DOUBLE, description: Split-adjusted prior 60td high}
+      - {name: low_60td, type: DOUBLE, description: Split-adjusted prior 60td low}
+      - {name: avg_range_pct_20td, type: DOUBLE, description: Mean (high-low)/close over prior 20td}
+      - {name: split_adjusted_any, type: BOOLEAN, description: True if any prior bar was split-adjusted}
+
+  - id: derived.signals.level_touches
+    tier: signals
+    owner: apps/candidate-pipeline
+    domain_prefix: derived
+    rel_path_template: signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 2
+    format: parquet
+    partitioning: v/year/month/date
+    grain: (event_id)
+    causality: "<= signal_ts_ns (zero forward data)"
+    upstream:
+      - derived.bars.trades_1s
+      - derived.baselines.session_levels
+      - derived.rollups.tod_10s_daily
+      - refdata.silver.splits
+    description: Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clock-second volume & TOD z-scores.
+    columns:
+      - {name: event_id, type: VARCHAR, description: "Unique ID (date:figi:bucket_end_ts:side)"}
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: ticker, type: VARCHAR, description: Active ticker symbol}
+      - {name: signal_ts_ns, type: BIGINT, description: Signal bucket end UTC timestamp (ns)}
+      - {name: sec_since_open, type: INTEGER, description: Seconds elapsed since RTH open}
+      - {name: level_side, type: VARCHAR, description: high or low}
+      - {name: approach_side, type: VARCHAR, description: from_below, from_above, or gapped_beyond}
+      - {name: levels_touched, type: "VARCHAR[]", description: All lookback levels touched at signal second}
+      - {name: max_window_td, type: SMALLINT, description: Widest lookback window touched}
+      - {name: primary_level_price, type: DOUBLE, description: Level price for widest window touched}
+      - {name: trigger_close, type: DOUBLE, description: Live-tape trigger bucket close}
+      - {name: vol_10s, type: BIGINT, description: Trailing 10s dense clock-second volume}
+      - {name: vol_60s, type: BIGINT, description: Trailing 60s dense clock-second volume}
+      - {name: vol_300s, type: BIGINT, description: Trailing 300s dense clock-second volume}
+      - {name: cum_vol, type: BIGINT, description: Cumulative RTH volume through signal second}
+      - {name: has_later_corrected_trade, type: BOOLEAN, description: Sensitivity flag for later-corrected SIP print}
+
+  - id: derived.features.level_touches_nbbo
+    tier: signals
+    owner: apps/candidate-pipeline
+    domain_prefix: derived
+    rel_path_template: features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: v/year/month/date
+    grain: (event_id)
+    causality: "<= signal_ts_ns (backward ASOF quotes_v1)"
+    upstream:
+      - derived.signals.level_touches
+      - massive.silver.quotes_v1
+    description: Causal NBBO microstructure snapshot attached to each level_touches event.
+    columns:
+      - {name: event_id, type: VARCHAR, description: Joins 1-to-1 to level_touches.event_id}
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: ticker, type: VARCHAR, description: Active ticker symbol}
+      - {name: signal_ts_ns, type: BIGINT, description: Signal UTC timestamp (ns)}
+      - {name: quote_bucket_end_ts, type: BIGINT, description: Matched NBBO quote bucket end (UTC ns)}
+      - {name: quote_age_ms, type: BIGINT, description: Quote staleness relative to signal_ts_ns (ms)}
+      - {name: bid_price, type: DOUBLE, description: Best bid price}
+      - {name: ask_price, type: DOUBLE, description: Best ask price}
+      - {name: mid_price, type: DOUBLE, description: Quote midpoint price}
+      - {name: spread_bps, type: DOUBLE, description: Relative spread in basis points}
+      - {name: bid_ask_imbalance, type: DOUBLE, description: (bid_size - ask_size) / (bid_size + ask_size)}
+      - {name: is_locked, type: BOOLEAN, description: True when quote is locked or crossed (ask <= bid)}
+
+  - id: derived.experiments.ledger_runs
+    tier: experiments
+    owner: apps/backtest-engine
+    domain_prefix: derived
+    rel_path_template: experiments/_ledger/runs/{year}/{month}/{run_id}.json
+    schema_version: 1
+    format: json
+    partitioning: year/month/run_id
+    grain: (run_id)
+    causality: append_only_immutable
+    upstream: []
+    description: Immutable append-only experiment ledger record per backtest run.
+    columns: []
+
+  - id: derived.experiments.lockbox_2025
+    tier: experiments
+    owner: apps/backtest-engine
+    domain_prefix: derived
+    rel_path_template: experiments/_ledger/lockbox_2025/{run_id}.json
+    schema_version: 1
+    format: json
+    partitioning: run_id
+    grain: (run_id)
+    causality: append_only_immutable
+    upstream: []
+    description: Permanent audit log written whenever the single-use 2025 OOS lockbox is unlocked.
+    columns: []
+
+  - id: derived.experiments.run_artifacts
+    tier: experiments
+    owner: apps/backtest-engine
+    domain_prefix: derived
+    rel_path_template: experiments/runs/{run_id}/{filename}
+    schema_version: 1
+    format: mixed
+    partitioning: run_id
+    grain: (run_id, filename)
+    causality: append_only_immutable
+    upstream: []
+    description: Per-run backtest report JSON and ZSTD Parquet artifacts (trades, daily_returns, cv_paths).
+    columns: []

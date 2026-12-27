@@ -1,0 +1,17 @@
+# Cloud Build image build config (submit from repo root) for apps/backtest-engine.
+steps:
+  - id: build-and-push
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - apps/backtest-engine/Dockerfile
+      - -t
+      - ${_IMAGE}
+      - .
+
+images:
+  - ${_IMAGE}
+
+options:
+  logging: CLOUD_LOGGING_ONLY

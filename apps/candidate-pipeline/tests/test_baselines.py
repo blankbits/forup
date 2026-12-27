@@ -10,14 +10,13 @@ import pytest
 
 from candidate_pipeline.baselines import (
     build_session_levels_for_date,
-    build_tod_volume_profiles_for_date,
+    compute_tod_baselines_for_points,
 )
 from candidate_pipeline.calendar import NS_PER_SECOND, prior_trading_days, session_info
 from candidate_pipeline.config import PipelineConfig
 from candidate_pipeline.storage import (
     LocalStorage,
     session_levels_rel_path,
-    tod_profiles_rel_path,
     trades_1s_rel_path,
 )
 from candidate_pipeline.universe import MembershipInterval, RefdataSnapshot, SplitEvent
@@ -229,7 +228,7 @@ def test_session_levels_split_adjustment_rename_continuity_and_settled_protectio
     assert rn["high_5td"] == pytest.approx(58.0)
 
 
-def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unpooled(
+def test_on_demand_tod_excludes_early_close_and_keeps_open_unpooled(
     tmp_path: Path,
 ) -> None:
     derived = LocalStorage(tmp_path / "derived")
@@ -239,8 +238,6 @@ def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unp
     early_day = dt.date(2024, 11, 29)
 
     for idx, d in enumerate(prior_full):
-        # Huge opening auction volume in bin 0 (sec=3 -> bin_end_s=10): 100_000 + idx*1000
-        # Small steady volume in bin 1..3 (sec=15, 25, 35 -> bin_end_s=20, 30, 40): 100 each
         rows = [
             _bar_row("BBG_AAPL", "AAPL", d, sec=3, price=200.0, vol=100_000 + idx * 1000),
             _bar_row("BBG_AAPL", "AAPL", d, sec=15, price=200.0, vol=100),
@@ -249,7 +246,6 @@ def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unp
         ]
         _write_trades_1s(derived, d, rows)
 
-    # Write absurd volume on the early-close day; it MUST be excluded from TOD baseline!
     _write_trades_1s(
         derived,
         early_day,
@@ -264,54 +260,28 @@ def test_tod_volume_profiles_uniform_10s_excludes_early_close_and_keeps_open_unp
         splits_sha256="s1",
     )
 
-    res = build_tod_volume_profiles_for_date(
+    lookup, hist_days = compute_tod_baselines_for_points(
         target_day,
+        {("BBG_AAPL", 10), ("BBG_AAPL", 20), ("BBG_AAPL", 40)},
         config=PipelineConfig(),
         derived_storage=derived,
         refdata=refdata,
     )
-    assert res.row_count == 2340  # Exact uniform 10s grid!
-    assert res.history_days_used == 5
-
-    tod_path = derived.uri_for(tod_profiles_rel_path(target_day))
-    con = duckdb.connect(":memory:")
-    try:
-        desc = {
-            r[0]: r[1]
-            for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{tod_path}')").fetchall()
-        }
-        rows = con.execute(
-            f"SELECT bin_end_s, v10s_mean_5td, v60s_mean_5td, vcum_mean_5td, sample_days_5td "
-            f"FROM read_parquet('{tod_path}') WHERE bin_end_s IN (10, 20, 40, 23400) "
-            f"ORDER BY bin_end_s"
-        ).fetchall()
-    finally:
-        con.close()
-
-    # Statistical summary columns persist as lossless DOUBLE (`float64`).
-    assert desc["v10s_mean_5td"] == "DOUBLE"
-    assert desc["v60s_log_std_20td"] == "DOUBLE"
-    assert desc["vcum_log_mad_60td"] == "DOUBLE"
-
-    by_bin = {int(r[0]): r for r in rows}
+    assert hist_days == 5
     # bin_end_s = 10 (opening auction): unpooled mean = 102,000; early-close 9,999,999 excluded!
-    assert by_bin[10][1] == pytest.approx(102_000.0)
-    assert by_bin[10][4] == 5
-
+    assert lookup[("BBG_AAPL", 10)]["v10s_mean_5td"] == pytest.approx(102_000.0)
+    assert lookup[("BBG_AAPL", 10)]["sample_days_5td"] == 5
     # bin_end_s = 20 (09:30:11-09:30:20): NEVER contaminated by bin 0 opening auction!
-    assert by_bin[20][1] == pytest.approx(100.0)
-
-    # bin_end_s = 40 (09:30:40, 40s partial window since open!):
-    # v60s_mean_5td & vcum_mean_5td both reflect exact 0..40s cumulative volume = 102,000 + 300!
-    assert by_bin[40][2] == pytest.approx(102_300.0)
-    assert by_bin[40][3] == pytest.approx(102_300.0)
+    assert lookup[("BBG_AAPL", 20)]["v10s_mean_5td"] == pytest.approx(100.0)
+    # bin_end_s = 40 (40s partial window since open): exact 0..40s cum volume = 102,000 + 300!
+    assert lookup[("BBG_AAPL", 40)]["v60s_mean_5td"] == pytest.approx(102_300.0)
+    assert lookup[("BBG_AAPL", 40)]["vcum_mean_5td"] == pytest.approx(102_300.0)
 
 
-def test_baselines_from_daily_rollups_and_on_demand_tod_match_full_grid_losslessly(
+def test_baselines_from_daily_rollups_and_on_demand_tod_match_fallback_losslessly(
     tmp_path: Path,
 ) -> None:
     from candidate_pipeline.bars import RAW_TRADES_DATASET, build_trades_1s_for_date
-    from candidate_pipeline.baselines import compute_tod_baselines_for_points
     from candidate_pipeline.storage import (
         massive_dataset_rel_path,
         rth_daily_summary_rel_path,
@@ -379,7 +349,6 @@ def test_baselines_from_daily_rollups_and_on_demand_tod_match_full_grid_lossless
         assert derived_rollup.exists(rth_daily_summary_rel_path(d))
         assert derived_rollup.exists(tod_10s_daily_rel_path(d))
 
-        # Copy ONLY trades_1s (no rollups) into derived_fallback to force fallback path.
         t1s_rel = trades_1s_rel_path(d)
         derived_fallback.upload_file(Path(derived_rollup.uri_for(t1s_rel)), t1s_rel)
 
@@ -390,23 +359,16 @@ def test_baselines_from_daily_rollups_and_on_demand_tod_match_full_grid_lossless
     build_session_levels_for_date(
         target_day, config=cfg, derived_storage=derived_fallback, refdata=refdata
     )
-    build_tod_volume_profiles_for_date(
-        target_day, config=cfg, derived_storage=derived_rollup, refdata=refdata
-    )
-    build_tod_volume_profiles_for_date(
-        target_day, config=cfg, derived_storage=derived_fallback, refdata=refdata
-    )
 
-    # On-demand point scorer must match full-grid DOUBLE TOD profiles to 1e-12 across edge bins!
     probe_bins = [10, 20, 40, 60, 80, 300, 23400]
-    on_demand_lookup, hist_days = compute_tod_baselines_for_points(
-        target_day,
-        {("BBG_NVDA", b) for b in probe_bins},
-        config=cfg,
-        derived_storage=derived_rollup,
-        refdata=refdata,
+    needed = {("BBG_NVDA", b) for b in probe_bins}
+    tod_rollup, hist_r = compute_tod_baselines_for_points(
+        target_day, needed, config=cfg, derived_storage=derived_rollup, refdata=refdata
     )
-    assert hist_days == 5
+    tod_fallback, hist_f = compute_tod_baselines_for_points(
+        target_day, needed, config=cfg, derived_storage=derived_fallback, refdata=refdata
+    )
+    assert hist_r == 5 and hist_f == 5
 
     con = duckdb.connect(":memory:")
     try:
@@ -421,34 +383,21 @@ def test_baselines_from_daily_rollups_and_on_demand_tod_match_full_grid_lossless
             f"'{derived_fallback.uri_for(session_levels_rel_path(target_day))}')"
         ).fetchone()
         assert lv_r == pytest.approx(lv_f, rel=1e-12)
-
-        stat_cols = [
-            "v10s_mean_5td", "v10s_log_mean_5td", "v10s_log_std_5td",
-            "v10s_log_med_5td", "v10s_log_mad_5td",
-            "v60s_mean_5td", "v60s_log_mean_5td", "v60s_log_std_5td",
-            "v60s_log_med_5td", "v60s_log_mad_5td",
-            "v300s_mean_5td", "v300s_log_mean_5td", "v300s_log_std_5td",
-            "v300s_log_med_5td", "v300s_log_mad_5td",
-            "vcum_mean_5td", "vcum_log_mean_5td", "vcum_log_std_5td",
-            "vcum_log_med_5td", "vcum_log_mad_5td",
-        ]
-        sel = ", ".join(["bin_end_s", *stat_cols])
-        bins_in = ", ".join(str(b) for b in probe_bins)
-        tod_r = con.execute(
-            f"SELECT {sel} FROM read_parquet("
-            f"'{derived_rollup.uri_for(tod_profiles_rel_path(target_day))}') "
-            f"WHERE bin_end_s IN ({bins_in}) ORDER BY bin_end_s"
-        ).fetchall()
-        tod_f = con.execute(
-            f"SELECT {sel} FROM read_parquet("
-            f"'{derived_fallback.uri_for(tod_profiles_rel_path(target_day))}') "
-            f"WHERE bin_end_s IN ({bins_in}) ORDER BY bin_end_s"
-        ).fetchall()
-        for r_row, f_row in zip(tod_r, tod_f, strict=True):
-            assert r_row[0] == f_row[0]
-            assert r_row[1:] == pytest.approx(f_row[1:], rel=1e-12)
-            od_stats = on_demand_lookup[("BBG_NVDA", int(r_row[0]))]
-            for c_idx, c_name in enumerate(stat_cols, start=1):
-                assert od_stats[c_name] == pytest.approx(r_row[c_idx], rel=1e-12)
     finally:
         con.close()
+
+    stat_cols = [
+        "v10s_mean_5td", "v10s_log_mean_5td", "v10s_log_std_5td",
+        "v10s_log_med_5td", "v10s_log_mad_5td",
+        "v60s_mean_5td", "v60s_log_mean_5td", "v60s_log_std_5td",
+        "v60s_log_med_5td", "v60s_log_mad_5td",
+        "v300s_mean_5td", "v300s_log_mean_5td", "v300s_log_std_5td",
+        "v300s_log_med_5td", "v300s_log_mad_5td",
+        "vcum_mean_5td", "vcum_log_mean_5td", "vcum_log_std_5td",
+        "vcum_log_med_5td", "vcum_log_mad_5td",
+    ]
+    for b in probe_bins:
+        r_stats = tod_rollup[("BBG_NVDA", b)]
+        f_stats = tod_fallback[("BBG_NVDA", b)]
+        for c_name in stat_cols:
+            assert r_stats[c_name] == pytest.approx(f_stats[c_name], rel=1e-12)

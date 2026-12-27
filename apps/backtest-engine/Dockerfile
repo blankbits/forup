@@ -4,13 +4,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-WORKDIR /app
+WORKDIR /workspace
 
-COPY pyproject.toml README.md main.py ./
-COPY config ./config
-COPY src ./src
+COPY packages/forup-lake ./packages/forup-lake
+COPY packages/forup-web ./packages/forup-web
+COPY apps/backtest-engine ./apps/backtest-engine
 
-RUN pip install --upgrade pip && pip install ".[gcs]"
+RUN pip install --upgrade pip \
+    && pip install "./packages/forup-lake[gcs]" "./packages/forup-web" "./apps/backtest-engine[gcs]"
+
+WORKDIR /workspace/apps/backtest-engine
 
 ENTRYPOINT ["backtest-engine"]
 CMD ["ledger", "list"]

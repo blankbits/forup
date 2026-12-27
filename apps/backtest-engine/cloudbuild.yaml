@@ -1,11 +1,5 @@
 # Cloud Build CI config for apps/backtest-engine.
-# Triggered on changes to `apps/backtest-engine/**`, or run manually from repo root:
-#   gcloud builds submit . \
-#     --config=apps/backtest-engine/cloudbuild.yaml \
-#     --region=us-east1 \
-#     --default-buckets-behavior=regional-user-owned-bucket \
-#     --project=blankbits
-
+# Triggered on changes to `apps/backtest-engine/**`, `packages/forup-lake/**`, or `packages/forup-web/**`.
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -15,7 +9,7 @@ steps:
       - -ceu
       - |
         uv venv .venv
-        uv pip install --python .venv/bin/python -e ".[dev]"
+        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim

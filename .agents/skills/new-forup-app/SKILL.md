@@ -2,9 +2,9 @@
 name: new-forup-app
 description: >-
   Use this skill when scaffolding, adding, wiring CI for, or deploying a new app
-  in the blankbits/forup monorepo so it matches all shared layout, Cloud Build,
-  Cloud Run scale-to-zero, favicon/UI, forup-hub registration, and documentation
-  conventions.
+  in the blankbits/forup monorepo so it matches shared packages/forup-lake and
+  packages/forup-web contracts, Cloud Build CI, Cloud Run scale-to-zero,
+  forup-hub registration, and mechanical repo-invariant checks.
 ---
 
 # Adding a New App to `forup`
@@ -13,44 +13,36 @@ Follow this runbook whenever creating or deploying an app under `apps/` in `blan
 
 ## 1. Scope & Boundary Check
 
-1. Read [`docs/architecture.md`](../../../docs/architecture.md) to verify the new app's responsibility does not overlap existing apps and follows the 3-layer separation (Candidate Generation vs. Backtesting & Validation Engine vs. Strategy Definitions).
-2. If the app touches backtesting, cross-validation, execution simulation, or strategy evaluation, read [`docs/research-methodology.md`](../../../docs/research-methodology.md) first (especially the strict `2025` OOS lockbox and `select_cpcv_params()` spec).
-3. Choose a `<kebab-case-name>` for `apps/<kebab-case-name>/` and a matching `<snake_case>` Python package name under `src/<snake_case>/` (never use top-level `forup`).
-4. Do **not** prematurely extract code into `packages/`—only promote shared helpers once a second app reuses them.
+1. Read [`docs/architecture.md`](../../../docs/architecture.md) and [`docs/data-catalog.md`](../../../docs/data-catalog.md) to verify single-writer ownership and prevent duplicating existing apps or datasets.
+2. For backtesting, CV, execution, or strategy work, read [`docs/research-methodology.md`](../../../docs/research-methodology.md) first.
+3. Use `<kebab-case-name>` for `apps/<kebab-case-name>/` and `<snake_case>` for its Python package (`src/<snake_case>/`).
+4. Reuse [`packages/forup-lake`](../../../packages/forup-lake) (`storage`, `paths`, `catalog`, `duckdb_utils`, `manifest`, `refdata`, `testing`) and [`packages/forup-web`](../../../packages/forup-web) (`theme.css`, `favicon.svg`, `compose_app_css`, `serve_http_with_graceful_shutdown`). **Do not** copy `storage.py`, `:root` CSS tokens, or `favicon.svg` into a new app.
+5. Land any new GCS dataset or shared contract change in `packages/forup-lake/src/forup_lake/catalog/datasets.yaml` first (and regenerate `docs/data-catalog.md`).
 
 ## 2. Standard Directory Skeleton
 
 ```text
 apps/<kebab-case-name>/
 ├── src/<snake_case>/          # Scoped Python package (or src/ for Node/TS)
-│   └── static/favicon.svg     # Web apps only: copied from ./assets/favicon.svg
-├── tests/                     # Unit & integration tests
+├── tests/                     # Fast offline unit tests (use forup_lake.testing.build_mini_lake)
+├── AGENTS.md                  # Optional 15–30 line local guide (only for non-trivial apps)
 ├── cloudbuild.yaml            # Path-filtered Google Cloud Build CI
-├── pyproject.toml             # Or package.json (+ bun.lock) for Node/TS
+├── cloudbuild.deploy.yaml     # Repo-root Docker build config (when deploying via image)
+├── Dockerfile                 # Builds from repo root copying packages/* + apps/<app>
+├── deploy/gcp/                # deploy.sh or setup_job.sh (FORUP_STORAGE_URI=gs://$BUCKET_NAME)
+├── pyproject.toml             # Or package.json (+ bun.lock)
 ├── .gitignore
 ├── .gcloudignore
-├── .env.example               # Optional: document FORUP_* overrides (no real secrets)
-├── README.md                  # Quickstart, CLI/API, deployment, tests
-├── Procfile                   # Optional: Cloud Run buildpack/source web server
-├── Dockerfile                 # Required for Cloud Run Jobs / custom runtime images
-└── deploy/gcp/                # Optional: setup_job.sh / schedule scripts
+└── README.md
 ```
 
 ## 3. Cloud Build CI (`apps/<kebab-case-name>/cloudbuild.yaml`)
 
-Do **not** add GitHub Actions workflows (`blankbits` has a GitHub Actions billing lock).
-
-**Python template:**
+Do **not** add GitHub Actions workflows (`blankbits` has an Actions billing lock).
 
 ```yaml
 # Cloud Build CI config for apps/<kebab-case-name>.
-# Triggered on changes to `apps/<kebab-case-name>/**`, or run manually from repo root:
-#   gcloud builds submit . \
-#     --config=apps/<kebab-case-name>/cloudbuild.yaml \
-#     --region=us-east1 \
-#     --default-buckets-behavior=regional-user-owned-bucket \
-#     --project=blankbits
-
+# Triggered on changes to `apps/<kebab-case-name>/**` or `packages/forup-*/**`.
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -60,7 +52,7 @@ steps:
       - -ceu
       - |
         uv venv .venv
-        uv pip install --python .venv/bin/python -e ".[dev]"
+        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -78,65 +70,22 @@ options:
   logging: CLOUD_LOGGING_ONLY
 ```
 
-**Node / TypeScript template:** Mirror `apps/price-ladder-viewer/cloudbuild.yaml` using `oven/bun:1` with `bun install --frozen-lockfile`, `bun run test`, and `bun run build`.
+For Node/TS apps, mirror `apps/price-chart/cloudbuild.yaml` (`oven/bun:1`).
 
-Run CI manually from the repo root to verify:
+## 4. Web Service & Cloud Run Checklist
 
-```bash
-gcloud builds submit . \
-  --config=apps/<kebab-case-name>/cloudbuild.yaml \
-  --region=us-east1 \
-  --default-buckets-behavior=regional-user-owned-bucket \
-  --project=blankbits
-```
+- **Shared assets:**
+  - Python apps: call `compose_app_css(...)`, `favicon_svg_bytes()`, and `serve_http_with_graceful_shutdown(...)` from `forup_web`.
+  - Node/Vite apps: `@import "../../../../packages/forup-web/src/forup_web/static/theme.css";` in `src/styles/app.css` and copy `packages/forup-web/src/forup_web/static/favicon.svg` to `public/favicon.svg` (enforced by `checks/test_repo_invariants.py`).
+- **Scale-to-zero:** `min-instances=0`, request-based CPU billing, `startup-cpu-boost`, graceful `SIGTERM` drain, client visibility/idle pause.
+- **Unified URI:** Always pass `FORUP_STORAGE_URI=gs://blankbits-forup-market-data` (lake root, no subfolder suffix).
+- **Custom domain:** `.cloud.run` subdomains must be 6–63 characters (`forup-<short>.cloud.run`).
+- **Register in `forup-hub`:** Add a concise, high-level entry to [`apps/forup-hub/src/forup_hub/apps.json`](../../../apps/forup-hub/src/forup_hub/apps.json) and redeploy `forup-hub`.
 
-## 4. Web Service Checklist (Cloud Run Service)
+## 5. Sync Docs, Verify & Deploy
 
-Apply all of the following when the app serves HTTP/WebSockets:
-
-- **Visual parity:** Match the dark trading-desk theme from `apps/forup-hub` / `apps/market-metadata` / `apps/massive-ingest` (`#0b1017` background, `#38bdf8` cyan accent, `#2c3b52` borders).
-- **Shared favicon:** Copy [`./assets/favicon.svg`](./assets/favicon.svg) to `static/favicon.svg` (or `public/favicon.svg` for Vite/Node), serve it at `GET /favicon.svg` with `image/svg+xml`, and include:
-  ```html
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  ```
-- **Scale-to-zero lifecycle:**
-  - `min-instances=0`, request-based CPU billing, `startup-cpu-boost`.
-  - Handle `SIGTERM` cleanly so the server drains and exits quickly.
-  - Client polling dashboards pause background fetches immediately when the tab is hidden; WebSocket apps pause after a `30s` hidden-tab grace period; sleep after `10m` idle when no active jobs exist; auto-resume on user interaction or tab focus.
-  - WebSocket relays enforce `30s` ping/pong dead-client reaping, `15s` unauthenticated-socket timeout, and `15s` upstream idle close.
-- **Custom `.cloud.run` domain:** Subdomains must be **6–63 characters** (e.g., `forup-<short>.cloud.run`). Note that 5-character `forup.cloud.run` is rejected by Cloud Run (`INVALID_ARGUMENT`).
-- **Deploy command template** (reference `apps/forup-hub/README.md` for live source-deploy flags):
-  ```bash
-  CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy <service-name> \
-    --project="blankbits" \
-    --billing-project="blankbits" \
-    --source . --no-build --base-image=python313 --run-upload \
-    --region="us-east1" \
-    --cpu=1 --memory=512Mi \
-    --allow-unauthenticated \
-    --labels=managed-by=antigravity \
-    --domain="forup-<short>.cloud.run" \
-    --quiet
-  ```
-- **Register in `forup-hub`:** Add an entry to [`apps/forup-hub/src/forup_hub/apps.json`](../../../apps/forup-hub/src/forup_hub/apps.json) with a concise, high-level use-case description (avoid implementation details like specific index names or file formats), run `forup-hub` tests, commit/push, and redeploy `forup-hub`.
-
-## 5. Batch Pipeline Checklist (Cloud Run Job)
-
-Apply when the app runs finite/scheduled compute (similar to `apps/candidate-pipeline` and `apps/massive-ingest`):
-
-- Include a `Dockerfile` and `deploy/gcp/setup_job.sh` targeting `PROJECT_ID=blankbits` and region `us-east1` (never touch `vibe-card` in `us-west1`).
-- Keep writes idempotent and emit per-day/run metadata receipts (e.g., `derived/_meta/<stage>/days/{YYYY}/{MM}/{YYYY-MM-DD}.json` or `derived/experiments/_ledger/` for backtests).
-- Read `massive/` and `refdata/` strictly read-only.
-
-## 6. Sync Docs, Push & Verify
-
-1. Run local lint and tests (`ruff check src tests && pytest -v`, or `bun run test && bun run build`).
-2. Update in the same commit:
-   - Root [`README.md`](../../../README.md) (directory tree, Apps table, Quickstart).
-   - [`docs/architecture.md`](../../../docs/architecture.md) (app inventory, Cloud Run service/job, any new GCS prefix).
-   - [`AGENTS.md`](../../../AGENTS.md) if any shared convention changed.
+1. Run local app lint + tests AND `packages/forup-lake/.venv/bin/pytest -v checks/test_repo_invariants.py`.
+2. Update root [`README.md`](../../../README.md), [`docs/architecture.md`](../../../docs/architecture.md), and (if datasets changed) regenerate [`docs/data-catalog.md`](../../../docs/data-catalog.md).
 3. Commit and push to `main`.
-4. Deploy the affected Cloud Run Service(s) or Job(s) to `blankbits` / `us-east1` (unless the user asked not to).
-5. Verify live state:
-   - For web services: confirm `Ready: True` and HTTP `200` on `/` and `/favicon.svg` (with `image/svg+xml`). Also verify `forup-hub` if registered.
-   - For jobs: verify the Cloud Build image succeeded and run a targeted smoke execution (respecting the `2025` OOS lockbox for research data).
+4. Deploy to `blankbits` / `us-east1` (never touch `vibe-card` in `us-west1`).
+5. Verify live `Ready: True` and HTTP `200` on `/`, `/favicon.svg` (`image/svg+xml`), and `/api/health`.

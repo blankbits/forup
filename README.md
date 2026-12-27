@@ -23,11 +23,18 @@ forup/
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (bun test + build)
 │   └── price-ladder-viewer/        # Low-latency browser MD Trader-style price ladder viewer
 │       └── cloudbuild.yaml         # Path-filtered Cloud Build CI (bun test + build)
-├── .agents/skills/new-forup-app/   # On-demand skill & canonical favicon for adding apps
+├── packages/
+│   ├── forup-lake/                 # Shared storage, catalog (datasets.yaml), paths, DuckDB utils, refdata, mini-lake
+│   └── forup-web/                  # Shared dark theme.css, canonical favicon.svg, HTTP/SIGTERM helpers
+├── checks/
+│   └── test_repo_invariants.py     # Mechanical CI guardrails (catalog sync, no dup storage, 2025 lint)
+├── .agents/skills/new-forup-app/   # On-demand skill for adding and deploying apps
 ├── docs/
-│   ├── architecture.md             # App inventory, GCS data lake, 3-layer separation, Cloud Run standards
+│   ├── architecture.md             # App inventory, packages, GCS data lake, 4-layer separation
+│   ├── data-catalog.md             # Auto-generated GCS dataset & schema catalog (do not edit manually)
 │   └── research-methodology.md     # Backtesting, execution, detrending, CPCV, and lockbox rules
-├── AGENTS.md                       # Always-on repo conventions & sync rules for coding agents
+├── AGENTS.md                       # Lean repo-wide invariants & parallel-agent rules
+├── cloudbuild.yaml                 # Root Cloud Build CI running checks/test_repo_invariants.py
 ├── .gcloudignore
 ├── .gitignore
 └── README.md
@@ -35,17 +42,18 @@ forup/
 
 ## Project Context & Documentation
 
-- **[`AGENTS.md`](AGENTS.md)** — Always-on repository conventions, GCP/CI rules, research guardrails, and the doc-sync rule.
-- **[`docs/architecture.md`](docs/architecture.md)** — App inventory, GCS data lake layout, 3-layer quant system separation, and Cloud Run scale-to-zero standards.
-- **[`docs/research-methodology.md`](docs/research-methodology.md)** — Locked-in backtesting, quote-based NBBO execution, detrending, `2025` OOS lockbox, and `select_cpcv_params()` spec.
-- **[`.agents/skills/new-forup-app/SKILL.md`](.agents/skills/new-forup-app/SKILL.md)** — Step-by-step runbook and canonical `/favicon.svg` asset for scaffolding and deploying new apps.
+- **[`AGENTS.md`](AGENTS.md)** — Repo-wide invariants (`FORUP_STORAGE_URI` lake root, shared packages, `2025` lockbox, parallel-agent discipline).
+- **[`docs/architecture.md`](docs/architecture.md)** — App inventory, shared packages, GCS layout, and Cloud Run/CI standards.
+- **[`docs/data-catalog.md`](docs/data-catalog.md)** — Auto-generated source-of-truth dataset catalog from [`datasets.yaml`](packages/forup-lake/src/forup_lake/catalog/datasets.yaml).
+- **[`docs/research-methodology.md`](docs/research-methodology.md)** — Locked-in backtesting, execution, detrending, `2025` OOS lockbox, and `select_cpcv_params()` spec.
+- **[`.agents/skills/new-forup-app/SKILL.md`](.agents/skills/new-forup-app/SKILL.md)** — Runbook for scaffolding and deploying new apps.
 
 ## Apps
 
 | App | Runtime / Stack | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
 | [`apps/backtest-engine`](apps/backtest-engine) | Python 3.11+, DuckDB, NumPy, SciPy | Strategy-agnostic backtesting engine with RTH-only T+1s NBBO execution, 3-view `ew_sp500_1s` benchmarking, generalized CPCV/walk-forward, PBO/DSR/SPA/Romano-Wolf stats, immutable experiment ledger, hard 2025 lockbox, and read-only Web UX (`forup-be.cloud.run`) | [README](apps/backtest-engine/README.md) |
-| [`apps/candidate-pipeline`](apps/candidate-pipeline) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Strictly-causal (`<= signal_ts_ns`) 1s trade bars (`trades_1s`), causal 1s `ew_sp500_1s` benchmark, PIT split-adjusted `session_levels` & uniform 10s `tod_volume_profiles`, `level_touches/v=1` candidates with dense clock-second volume z-scores, and optional causal NBBO enrichment | [README](apps/candidate-pipeline/README.md) |
+| [`apps/candidate-pipeline`](apps/candidate-pipeline) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Strictly-causal (`<= signal_ts_ns`) 1s trade bars (`bars/trades_1s/v=3`), daily rollups (`rollups/*/v=1`), causal 1s `benchmarks/ew_sp500_1s/v=1`, PIT split-adjusted `baselines/session_levels/v=1`, `signals/level_touches/v=1` with on-demand TOD scoring, and `features/level_touches_nbbo/v=1` | [README](apps/candidate-pipeline/README.md) |
 | [`apps/forup-hub`](apps/forup-hub) | Python 3.11+ (stdlib) | Lightweight two-column app index Web UX linking to all deployed `forup` web services (`https://forup-hub.cloud.run`) | [README](apps/forup-hub/README.md) |
 | [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) and validated splits (`refdata/silver/splits.parquet`) stored as ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validators, TSV export, and web viewer (`forup-mm.cloud.run`) | [README](apps/market-metadata/README.md) |
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |

@@ -59,7 +59,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy price-chart \
   --cpu=1 --memory=1Gi \
   --min-instances=0 --cpu-boost \
   --allow-unauthenticated \
-  --set-env-vars="FORUP_HISTORICAL_STORAGE_URI=gs://blankbits-forup-market-data/massive,FORUP_REFDATA_STORAGE_URI=gs://blankbits-forup-market-data/refdata" \
+  --set-env-vars="FORUP_STORAGE_URI=gs://blankbits-forup-market-data" \
   --set-secrets="MASSIVE_API_KEY=massive-api-key:latest" \
   --labels=managed-by=antigravity \
   --domain="forup-pc.cloud.run" \

@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import signal
-import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_CATALOG_PATH = PACKAGE_DIR / "apps.json"
@@ -193,8 +193,8 @@ def create_server(
 ) -> ThreadingHTTPServer:
     """Create a `ThreadingHTTPServer` serving the `forup` app index."""
     apps = load_apps(catalog_path)
-    css_bytes = (STATIC_DIR / "app.css").read_bytes()
-    favicon_bytes = (STATIC_DIR / "favicon.svg").read_bytes()
+    css_bytes = compose_app_css((STATIC_DIR / "app.css").read_bytes())
+    favicon_bytes = favicon_svg_bytes()
     handler = _make_handler(apps, css_bytes, favicon_bytes)
     return ThreadingHTTPServer((host, port), handler)
 
@@ -207,23 +207,7 @@ def serve(
 ) -> None:
     """Run the `forup` hub HTTP server until interrupted."""
     server = create_server(host=host, port=port, catalog_path=catalog_path)
-    bound_host, bound_port = server.server_address[:2]
-    print(f"forup Hub listening at http://{bound_host}:{bound_port}", flush=True)
-
-    if threading.current_thread() is threading.main_thread():
-
-        def _handle_sigterm(signum: int, _frame: object) -> None:
-            print(f"Received signal {signum}; shutting down gracefully", flush=True)
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, _handle_sigterm)
-
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    serve_http_with_graceful_shutdown(server, label="forup Hub")
 
 
 def main(argv: list[str] | None = None) -> None:

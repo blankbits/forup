@@ -3,19 +3,19 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    FORUP_CONFIG_PATH=/app/config/pipeline.yaml
+    FORUP_CONFIG_PATH=/workspace/apps/massive-ingest/config/pipeline.yaml
 
-WORKDIR /app
+WORKDIR /workspace
 
-# Install package with GCS support for Cloud Run Job execution.
-COPY pyproject.toml README.md ./
-COPY src ./src
-COPY config ./config
+COPY packages/forup-lake ./packages/forup-lake
+COPY packages/forup-web ./packages/forup-web
+COPY apps/massive-ingest ./apps/massive-ingest
 
-RUN pip install --upgrade pip && pip install ".[gcs]" \
+RUN pip install --upgrade pip \
+    && pip install "./packages/forup-lake[gcs]" "./packages/forup-web" "./apps/massive-ingest[gcs]" \
     && python3 -c "import duckdb; duckdb.sql('INSTALL httpfs')"
 
-# Default command runs the daily incremental sync.
-# Override args in Cloud Run Jobs (e.g. `backfill --start ... --end ... --universes SP500`).
+WORKDIR /workspace/apps/massive-ingest
+
 ENTRYPOINT ["massive-ingest"]
-CMD ["--config", "/app/config/pipeline.yaml", "sync"]
+CMD ["--config", "/workspace/apps/massive-ingest/config/pipeline.yaml", "sync"]

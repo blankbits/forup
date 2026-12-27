@@ -6,6 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+REPO_ROOT="$(cd "${APP_DIR}/../.." && pwd)"
 
 PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID (e.g. export PROJECT_ID=blankbits)}"
 REGION="${REGION:-us-east1}"
@@ -25,13 +26,13 @@ DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-4GB}"
 DEPLOY_WEB="${DEPLOY_WEB:-true}"
 
 echo "==> 1. Build and push container image via Cloud Build: ${IMAGE}"
-CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit \
+CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit "${REPO_ROOT}" \
+  --config="${APP_DIR}/cloudbuild.deploy.yaml" \
+  --substitutions="_IMAGE=${IMAGE}" \
   --project="${PROJECT_ID}" \
   --billing-project="${PROJECT_ID}" \
   --region="${REGION}" \
   --default-buckets-behavior="regional-user-owned-bucket" \
-  --tag="${IMAGE}" \
-  "${APP_DIR}" \
   --quiet
 
 echo "==> 2. Deploy Cloud Run Job: ${JOB_NAME} (${JOB_CPU} vCPU / ${JOB_MEMORY})"

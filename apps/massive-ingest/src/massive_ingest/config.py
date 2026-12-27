@@ -97,6 +97,8 @@ def resolve_refdata_uri(storage_root_uri: str, configured_refdata_uri: str | Non
 
 def load_config(config_path: str | Path | None = None) -> PipelineConfig:
     """Load pipeline configuration from YAML and apply `FORUP_*` env overrides."""
+    from forup_lake.paths import resolve_lake_uris
+
     raw: dict[str, Any] = {}
     if config_path is not None:
         path = Path(config_path)
@@ -126,13 +128,19 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         ),
     )
 
+    env_massive_uri = os.getenv("FORUP_MASSIVE_URI", "").strip()
+    env_storage_uri = os.getenv("FORUP_STORAGE_URI", "").strip()
+    if env_massive_uri:
+        resolved_root = env_massive_uri.rstrip("/")
+    elif env_storage_uri:
+        resolved_root = resolve_lake_uris(env_storage_uri).massive_uri
+    else:
+        resolved_root = str(storage_raw.get("root_uri", StorageConfig.root_uri))
+
     keep_bronze_default = bool(storage_raw.get("keep_bronze", StorageConfig.keep_bronze))
     keep_bronze_env = os.getenv("FORUP_KEEP_BRONZE")
     storage = StorageConfig(
-        root_uri=os.getenv(
-            "FORUP_STORAGE_URI",
-            storage_raw.get("root_uri", StorageConfig.root_uri),
-        ),
+        root_uri=resolved_root,
         keep_bronze=_parse_bool(keep_bronze_env)
         if keep_bronze_env is not None
         else keep_bronze_default,

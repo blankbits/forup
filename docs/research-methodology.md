@@ -15,7 +15,7 @@ This document captures the locked-in statistical rigor, simulated execution, ben
 
 | Responsibility | Layer |
 | :--- | :--- |
-| Causal (`<= signal_ts_ns`) 1s bars, `ew_sp500_1s` benchmark, PIT baselines, `level_touches/v=1` (with `approach_side` incl. `gapped_beyond`), `level_touches_nbbo/v=1` | Candidate Generation (`apps/candidate-pipeline`) |
+| Causal (`<= signal_ts_ns`) 1s bars, `ew_sp500_1s` benchmark, PIT baselines, `signals/level_touches/v=1` (with `approach_side` incl. `gapped_beyond`), `features/level_touches_nbbo/v=1` | Candidate Generation (`apps/candidate-pipeline`) |
 | Strategy protocol, quote-based NBBO execution & quote hygiene filters, tape-correction sensitivity audit, 3 side-by-side return views, long/short & equal-weighted-by-day slices, CPCV + chronological walk-forward, PBO/DSR/SPA/Romano-Wolf, immutable run ledger, `2025` lockbox | Backtesting & Validation Engine (future app) |
 | Declarative entry rules (v1) / optional ML meta-labeling (v2), session time filters (e.g., `09:30–09:35 ET`), `gapped_beyond` policy, same-symbol re-trigger policy, exit criteria, directionality, sizing, concurrency limits/ranking | Strategy Definitions (future separate app/modules) |
 
@@ -42,7 +42,7 @@ Every backtest report must report headline metrics both:
 
 ## 5. Empirical `2021–2024` Audit Baseline (`2025` untouched)
 
-Measured strictly on `2021–2024` (`level_touches/v=1` + `level_touches_nbbo/v=1`):
+Measured strictly on `2021–2024` (`signals/level_touches/v=1` + `features/level_touches_nbbo/v=1`):
 
 - **Coverage:** 1,004 trading days, 603,970 candidate rows, 0.0% missing `mid_price`.
 - **Tape corrections:** 815 rows (`0.135%`) have `has_later_corrected_trade = True`.
@@ -54,7 +54,7 @@ Measured strictly on `2021–2024` (`level_touches/v=1` + `level_touches_nbbo/v=
 
 ## 6. Three Side-by-Side Return Views (`ew_sp500_1s`)
 
-Use `derived/benchmarks/ew_sp500_1s/` as the market benchmark (zero `SPY` dependency). Every backtest report displays three return views side by side:
+Use `derived/benchmarks/ew_sp500_1s/v=1/` as the market benchmark (zero `SPY` dependency). Every backtest report displays three return views side by side:
 
 1. **Raw Returns:** Unadjusted trade PnL, Sharpe, Sortino, Max Drawdown, win rate, profit factor, turnover.
 2. **Constant-Mean Detrended (EBTA-style):** Subtract the in-fold mean drift of `ew_sp500_1s` matched to holding duration.

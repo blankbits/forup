@@ -1,0 +1,238 @@
+"""Execution backends (Cloud Run Jobs REST & local subprocess) for `massive-ingest`."""
+
+from __future__ import annotations
+
+import logging
+import os
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from massive_ingest.config import RunControlConfig
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LaunchResult:
+    execution_name: str | None = None
+    pid: int | None = None
+
+
+@dataclass(frozen=True)
+class BackendStatus:
+    state: str  # "running" | "succeeded" | "failed" | "cancelled" | "unknown"
+    error: str | None = None
+
+
+class ExecutionBackend(Protocol):
+    name: str
+
+    def launch(
+        self,
+        cli_args: list[str],
+        *,
+        tasks: int,
+        run_id: str,
+    ) -> LaunchResult: ...
+
+    def get_status(
+        self,
+        *,
+        execution_name: str | None,
+        pid: int | None,
+    ) -> BackendStatus: ...
+
+    def cancel(
+        self,
+        *,
+        execution_name: str | None,
+        pid: int | None,
+    ) -> None: ...
+
+
+class CloudRunJobBackend:
+    """Cloud Run Jobs v2 REST client using native ADC (`google.auth.default()`)."""
+
+    name = "cloud_run"
+
+    def __init__(self, project_id: str, region: str, job_name: str) -> None:
+        self._project_id = project_id
+        self._region = region
+        self._job_name = job_name
+        self._session: Any | None = None
+
+    def _get_session(self) -> Any:
+        if self._session is None:
+            import google.auth  # type: ignore[import-untyped]
+            from google.auth.transport.requests import (  # type: ignore[import-untyped]
+                AuthorizedSession,
+            )
+
+            creds, _ = google.auth.default(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            )
+            self._session = AuthorizedSession(creds)
+        return self._session
+
+    def launch(self, cli_args: list[str], *, tasks: int, run_id: str) -> LaunchResult:
+        del run_id
+        url = (
+            f"https://run.googleapis.com/v2/projects/{self._project_id}"
+            f"/locations/{self._region}/jobs/{self._job_name}:run"
+        )
+        body = {
+            "overrides": {
+                "taskCount": max(1, int(tasks)),
+                "containerOverrides": [{"args": cli_args}],
+            }
+        }
+        resp = self._get_session().post(url, json=body, timeout=30)
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Cloud Run Jobs API launch failed ({resp.status_code}): {resp.text[:500]}"
+            )
+        data = resp.json()
+        # LRO response contains metadata.name or response.name for the execution.
+        exec_name = (
+            (data.get("metadata") or {}).get("name")
+            or (data.get("response") or {}).get("name")
+            or data.get("name")
+        )
+        if exec_name and "/executions/" not in exec_name:
+            exec_name = None
+        return LaunchResult(execution_name=str(exec_name) if exec_name else None)
+
+    def get_status(
+        self,
+        *,
+        execution_name: str | None,
+        pid: int | None,
+    ) -> BackendStatus:
+        del pid
+        if not execution_name:
+            return BackendStatus(state="unknown")
+        url = f"https://run.googleapis.com/v2/{execution_name.lstrip('/')}"
+        resp = self._get_session().get(url, timeout=15)
+        if resp.status_code == 404:
+            return BackendStatus(state="unknown")
+        if resp.status_code >= 400:
+            return BackendStatus(
+                state="unknown",
+                error=f"status check HTTP {resp.status_code}",
+            )
+        data = resp.json()
+        if data.get("cancelledCount", 0) > 0:
+            return BackendStatus(state="cancelled")
+        if data.get("completionTime"):
+            failed = int(data.get("failedCount") or 0)
+            if failed > 0:
+                return BackendStatus(state="failed", error=f"{failed} task(s) failed")
+            return BackendStatus(state="succeeded")
+        if data.get("runningCount", 0) > 0 or not data.get("completionTime"):
+            return BackendStatus(state="running")
+        return BackendStatus(state="unknown")
+
+    def cancel(self, *, execution_name: str | None, pid: int | None) -> None:
+        del pid
+        if not execution_name:
+            return
+        url = f"https://run.googleapis.com/v2/{execution_name.lstrip('/')}:cancel"
+        try:
+            resp = self._get_session().post(url, json={}, timeout=20)
+            if resp.status_code >= 400 and resp.status_code not in {404, 409}:
+                logger.warning(
+                    "Cloud Run cancel returned %s for %s: %s",
+                    resp.status_code,
+                    execution_name,
+                    resp.text[:300],
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed cancelling Cloud Run execution %s: %s", execution_name, exc)
+
+
+class LocalProcessBackend:
+    """Detached local subprocess execution backend for dev/testing without GCP."""
+
+    name = "local"
+
+    def __init__(self, *, config_path: Path | None = None) -> None:
+        self._config_path = config_path
+
+    def launch(self, cli_args: list[str], *, tasks: int, run_id: str) -> LaunchResult:
+        del tasks, run_id
+        cmd = [sys.executable, "-m", "massive_ingest.cli"]
+        if self._config_path is not None:
+            cmd.extend(["--config", str(self._config_path)])
+        cmd.extend(cli_args)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return LaunchResult(pid=proc.pid)
+
+    def get_status(
+        self,
+        *,
+        execution_name: str | None,
+        pid: int | None,
+    ) -> BackendStatus:
+        del execution_name
+        if pid is None:
+            return BackendStatus(state="unknown")
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return BackendStatus(state="unknown")
+        except PermissionError:
+            return BackendStatus(state="running")
+        return BackendStatus(state="running")
+
+    def cancel(self, *, execution_name: str | None, pid: int | None) -> None:
+        del execution_name
+        if pid is None:
+            return
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except Exception:  # noqa: BLE001
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+
+def create_execution_backend(
+    rc_config: RunControlConfig,
+    *,
+    override: str | None = None,
+    config_path: Path | None = None,
+) -> ExecutionBackend:
+    mode = (override or rc_config.backend or "auto").strip().lower()
+    if mode == "auto":
+        if rc_config.gcp_project and rc_config.cloud_run_job:
+            mode = "cloud_run"
+        else:
+            mode = "local"
+    if mode == "cloud_run":
+        if not rc_config.gcp_project:
+            raise ValueError(
+                "FORUP_GCP_PROJECT is required when using the cloud_run execution backend."
+            )
+        return CloudRunJobBackend(
+            project_id=rc_config.gcp_project,
+            region=rc_config.gcp_region,
+            job_name=rc_config.cloud_run_job,
+        )
+    if mode == "local":
+        return LocalProcessBackend(config_path=config_path)
+    raise ValueError(f"Unknown execution backend: {mode!r}")
+
+

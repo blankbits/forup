@@ -1,0 +1,21 @@
+# Root Cloud Build CI: fast mechanical repo-invariant checks.
+# Run manually from repo root:
+#   gcloud builds submit . \
+#     --config=cloudbuild.yaml \
+#     --region=us-east1 \
+#     --default-buckets-behavior=regional-user-owned-bucket \
+#     --project=blankbits
+
+steps:
+  - id: repo-invariants
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv venv .venv-checks
+        uv pip install --python .venv-checks/bin/python -e packages/forup-lake pytest
+        .venv-checks/bin/pytest -v checks/test_repo_invariants.py
+
+options:
+  logging: CLOUD_LOGGING_ONLY

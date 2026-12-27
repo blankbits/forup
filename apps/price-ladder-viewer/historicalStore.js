@@ -1,103 +1,30 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { GoogleAuth } from 'google-auth-library';
+import {
+  NS_PER_MS,
+  encodeObjectPath,
+  nsToMs,
+  parseGsUri,
+  parseYearMonthDay,
+  resolveLakeDomainUri,
+  scanLocalParquetDates,
+  sqlString,
+  toBigIntOrNull,
+  toNum,
+} from './historicalUtils.js';
 
 export const DEFAULT_HISTORICAL_STORAGE_URI = 'gs://blankbits-forup-market-data/massive';
 const QUOTES_DATASET = 'us_stocks_sip/quotes_v1';
 const TRADES_DATASET = 'us_stocks_sip/trades_v1';
 const SYMBOL_RE = /^[A-Z0-9._:/-]{1,20}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const NS_PER_MS = 1_000_000n;
 const MAX_CHUNK_EVENTS = 12_000;
 const BOOTSTRAP_TRADES_LIMIT = 100;
 const AVAILABILITY_CACHE_MS = 5 * 60 * 1000;
 const TOKEN_REFRESH_BUFFER_MS = 60 * 1000;
 const TOKEN_FALLBACK_TTL_MS = 30 * 60 * 1000;
 const MAX_BOUNDS_CACHE_SIZE = 256;
-
-const DATE_PATH_RE = /\/date=(\d{4}-\d{2}-\d{2})\/[^/]+\.parquet$/i;
-
-function sqlString(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
-}
-
-function encodeObjectPath(objPath) {
-  return objPath
-    .split('/')
-    .map((seg) => encodeURIComponent(seg))
-    .join('/');
-}
-
-function parseGsUri(uri) {
-  const m = /^gs:\/\/([^/]+)\/?(.*)$/.exec(uri);
-  if (!m) return null;
-  return {
-    bucket: m[1],
-    prefix: m[2].replace(/^\/+|\/+$/g, ''),
-  };
-}
-
-function toBigIntOrNull(value) {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return null;
-    return BigInt(Math.trunc(value));
-  }
-  const s = String(value).trim();
-  if (!s) return null;
-  try {
-    return BigInt(s);
-  } catch {
-    return null;
-  }
-}
-
-function toNum(value, fallback = 0) {
-  if (value === null || value === undefined) return fallback;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function nsToMs(ns) {
-  return Number(ns / NS_PER_MS);
-}
-
-function parseYearMonthDay(dateStr) {
-  const [year, month] = dateStr.split('-');
-  return { year, month };
-}
-
-function scanLocalParquetDates(datasetDir) {
-  /** @type {Map<string, string>} */
-  const map = new Map();
-  if (!fs.existsSync(datasetDir)) return map;
-
-  const walk = (dir) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (entry.isFile() && entry.name.endsWith('.parquet')) {
-        const normalized = fullPath.split(path.sep).join('/');
-        const match = DATE_PATH_RE.exec(normalized);
-        if (match) {
-          map.set(match[1], fullPath);
-        }
-      }
-    }
-  };
-
-  walk(datasetDir);
-  return map;
-}
 
 /**
  * Provider-backed historical market data store reading `massive-ingest` Silver Parquet V2
@@ -116,9 +43,11 @@ function scanLocalParquetDates(datasetDir) {
 export function createHistoricalStore(options = {}) {
   const rawUri = String(
     options.storageUri ??
-      process.env.FORUP_HISTORICAL_STORAGE_URI ??
-      process.env.FORUP_STORAGE_URI ??
-      DEFAULT_HISTORICAL_STORAGE_URI
+      resolveLakeDomainUri(
+        'massive',
+        process.env.FORUP_HISTORICAL_STORAGE_URI,
+        DEFAULT_HISTORICAL_STORAGE_URI
+      )
   ).trim();
 
   const gsInfo = parseGsUri(rawUri);

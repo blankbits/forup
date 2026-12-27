@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import duckdb
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 
 from candidate_pipeline.calendar import session_info
 from candidate_pipeline.config import PipelineConfig
@@ -47,8 +48,6 @@ class PipelineValidationReport:
         }
 
 
-def _quote_sql_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def validate_derived_dates(

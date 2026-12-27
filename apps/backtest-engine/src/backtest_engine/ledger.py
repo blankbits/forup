@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 
 from backtest_engine.config import ParquetConfig
 from backtest_engine.metrics import sanitize_json
@@ -87,20 +89,15 @@ def detect_git_state(cwd: Path | None = None) -> tuple[str, bool]:
         return "unknown", False
 
 
-def _quote_sql_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def _parquet_copy_options(parquet_cfg: ParquetConfig) -> str:
-    opts = [
-        "FORMAT PARQUET",
-        f"PARQUET_VERSION {parquet_cfg.parquet_version.upper()}",
-        f"COMPRESSION {_quote_sql_str(parquet_cfg.compression.upper())}",
-        f"ROW_GROUP_SIZE {int(parquet_cfg.row_group_size)}",
-    ]
-    if parquet_cfg.compression.upper() == "ZSTD":
-        opts.append(f"COMPRESSION_LEVEL {int(parquet_cfg.compression_level)}")
-    return ", ".join(opts)
+    return _forup_parquet_copy_options(
+        compression=parquet_cfg.compression,
+        compression_level=parquet_cfg.compression_level,
+        parquet_version=parquet_cfg.parquet_version,
+        row_group_size=parquet_cfg.row_group_size,
+    )
 
 
 @dataclass(frozen=True)

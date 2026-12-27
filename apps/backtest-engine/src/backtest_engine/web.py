@@ -7,13 +7,13 @@ zero background polling, graceful SIGTERM shutdown, and safe run_id validation.
 from __future__ import annotations
 
 import json
-import signal
-import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+
+from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
 
 from backtest_engine.config import ParquetConfig, load_config
 from backtest_engine.ledger import ExperimentLedger, validate_run_id
@@ -47,8 +47,10 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
         "/assets/favicon.svg": ("favicon.svg", "image/svg+xml", "public, max-age=86400"),
     }
     static_bytes = {
-        name: (STATIC_DIR / name).read_bytes()
-        for name in {entry[0] for entry in static_files.values()}
+        "index.html": (STATIC_DIR / "index.html").read_bytes(),
+        "app.css": compose_app_css((STATIC_DIR / "app.css").read_bytes()),
+        "app.js": (STATIC_DIR / "app.js").read_bytes(),
+        "favicon.svg": favicon_svg_bytes(),
     }
 
     class BacktestLedgerHandler(BaseHTTPRequestHandler):
@@ -210,20 +212,4 @@ def serve(
         derived_uri=derived_uri,
         parquet_config=parquet_config,
     )
-    bound_host, bound_port = server.server_address[:2]
-    print(f"forup Backtest Engine Ledger listening at http://{bound_host}:{bound_port}", flush=True)
-
-    if threading.current_thread() is threading.main_thread():
-
-        def _handle_sigterm(signum: int, _frame: object) -> None:
-            print(f"Received signal {signum}; shutting down gracefully", flush=True)
-            threading.Thread(target=server.shutdown, daemon=True).start()
-
-        signal.signal(signal.SIGTERM, _handle_sigterm)
-
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    serve_http_with_graceful_shutdown(server, label="forup Backtest Engine Ledger")

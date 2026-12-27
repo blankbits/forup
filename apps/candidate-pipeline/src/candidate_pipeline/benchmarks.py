@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
+from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
+from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 
 from candidate_pipeline.bars import TRADES_1S_STAGE
 from candidate_pipeline.calendar import NS_PER_SECOND, session_info
@@ -44,29 +47,26 @@ class BenchmarkBuildResult:
     receipt: StageReceipt
 
 
-def _quote_sql_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
 
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: PipelineConfig, temp_dir: Path
 ) -> None:
-    con.execute(f"SET memory_limit = {_quote_sql_str(config.parquet.duckdb_memory_limit)}")
-    con.execute(f"SET threads = {max(1, int(config.parquet.duckdb_threads))}")
-    con.execute(f"SET temp_directory = {_quote_sql_str(str(temp_dir))}")
-    con.execute("SET preserve_insertion_order = false")
+    _forup_configure_duckdb(
+        con,
+        threads=config.parquet.duckdb_threads,
+        memory_limit=config.parquet.duckdb_memory_limit,
+        temp_dir=temp_dir,
+        preserve_insertion_order=False,
+    )
 
 
 def _parquet_copy_options(config: PipelineConfig) -> str:
-    opts = [
-        "FORMAT PARQUET",
-        f"PARQUET_VERSION {config.parquet.parquet_version.upper()}",
-        f"COMPRESSION {_quote_sql_str(config.parquet.compression.upper())}",
-        f"ROW_GROUP_SIZE {int(config.parquet.row_group_size)}",
-    ]
-    if config.parquet.compression.upper() == "ZSTD":
-        opts.append(f"COMPRESSION_LEVEL {int(config.parquet.compression_level)}")
-    return ", ".join(opts)
+    return _forup_parquet_copy_options(
+        compression=config.parquet.compression,
+        compression_level=config.parquet.compression_level,
+        parquet_version=config.parquet.parquet_version,
+        row_group_size=config.parquet.row_group_size,
+    )
 
 
 def build_ew_benchmark_1s_for_date(

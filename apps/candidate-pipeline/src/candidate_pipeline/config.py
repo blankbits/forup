@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from forup_lake.paths import resolve_lake_uris
 
 
 @dataclass(frozen=True)
@@ -20,29 +21,22 @@ class StorageConfig:
     derived_uri: str | None = None
     scratch_dir: str | None = None
 
+    def _uris(self):
+        return resolve_lake_uris(
+            self.root_uri,
+            massive_uri=self.massive_uri,
+            refdata_uri=self.refdata_uri,
+            derived_uri=self.derived_uri,
+        )
+
     def resolved_massive_uri(self) -> str:
-        if self.massive_uri:
-            return self.massive_uri.rstrip("/")
-        clean = self.root_uri.rstrip("/")
-        if clean.endswith("/massive"):
-            return clean
-        return f"{clean}/massive"
+        return self._uris().massive_uri
 
     def resolved_refdata_uri(self) -> str:
-        if self.refdata_uri:
-            return self.refdata_uri.rstrip("/")
-        clean = self.root_uri.rstrip("/")
-        if clean.endswith("/massive"):
-            clean = clean[: -len("/massive")]
-        return f"{clean}/refdata"
+        return self._uris().refdata_uri
 
     def resolved_derived_uri(self) -> str:
-        if self.derived_uri:
-            return self.derived_uri.rstrip("/")
-        clean = self.root_uri.rstrip("/")
-        if clean.endswith("/massive"):
-            clean = clean[: -len("/massive")]
-        return f"{clean}/derived"
+        return self._uris().derived_uri
 
 
 @dataclass(frozen=True)
@@ -95,7 +89,7 @@ class PipelineConfig:
                 "universe": asdict(self.universe),
                 "correction_mode": "hybrid_live_and_settled",
             }
-        elif stage in {"session_levels", "tod_volume_profiles"}:
+        elif stage == "session_levels":
             payload = {
                 "universe": asdict(self.universe),
                 "baselines": asdict(self.baselines),
