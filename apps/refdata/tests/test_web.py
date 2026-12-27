@@ -11,7 +11,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from market_metadata import MarketMetadata, build_refdata, create_server
+from refdata import RefdataClient, build_refdata, create_server
 
 SEEDS_ROOT = Path(__file__).resolve().parents[1] / "seeds"
 
@@ -136,7 +136,7 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     status, headers, body = _http_get(f"{base_url}/")
     assert status == 200
     assert "text/html" in headers["content-type"]
-    assert b"MARKET METADATA" in body
+    assert b"REFDATA" in body
     assert b'href="/favicon.svg"' in body
     assert b'data-view="universes"' in body
     assert b'data-view="splits"' in body
@@ -238,7 +238,7 @@ def test_members_validation_and_defaults(web_server: tuple[str, Path]) -> None:
 
 def test_export_tsv_matches_python_api_exactly(web_server: tuple[str, Path]) -> None:
     base_url, refdata_dir = web_server
-    meta = MarketMetadata(refdata_dir)
+    meta = RefdataClient(refdata_dir)
     expected = str(meta.export_universe_tsv("SP500", "2020-01-01")).encode("utf-8")
 
     status, headers, body = _http_get(f"{base_url}/api/universes/SP500/export.tsv?date=2020-01-01")
@@ -281,7 +281,7 @@ def test_symbol_history_and_pit_splits_summary(web_server: tuple[str, Path]) -> 
 
 def test_splits_endpoints_and_export(web_server: tuple[str, Path]) -> None:
     base_url, refdata_dir = web_server
-    meta = MarketMetadata(refdata_dir)
+    meta = RefdataClient(refdata_dir)
 
     status, _headers, body = _http_get(f"{base_url}/api/splits?scope=SP500")
     assert status == 200
@@ -336,7 +336,7 @@ def test_graceful_behavior_without_splits_table(web_server_no_splits: tuple[str,
 
 def test_changes_endpoints_and_export(web_server: tuple[str, Path]) -> None:
     base_url, refdata_dir = web_server
-    meta = MarketMetadata(refdata_dir)
+    meta = RefdataClient(refdata_dir)
 
     status, _headers, body = _http_get(f"{base_url}/api/universes/SP500/changes")
     assert status == 200

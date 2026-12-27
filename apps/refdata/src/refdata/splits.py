@@ -34,13 +34,13 @@ from typing import Any
 
 import duckdb
 
-from market_metadata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
-from market_metadata.figi import (
+from refdata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
+from refdata.figi import (
     TICKERS_BRONZE_REL_PATH,
     load_bronze_tickers_index,
     match_bronze_ticker,
 )
-from market_metadata.storage import (
+from refdata.storage import (
     StorageBackend,
     create_storage_backend,
     default_massive_storage_uri,
@@ -169,7 +169,7 @@ def _load_memberships_for_resolution(
     if not refdata_storage.exists(MEMBERSHIPS_REL_PATH):
         raise FileNotFoundError(
             f"Missing universe memberships at {refdata_storage.uri_for(MEMBERSHIPS_REL_PATH)}. "
-            "Run `market-metadata build` first."
+            "Run `refdata build` first."
         )
     with tempfile.TemporaryDirectory(prefix="mm_splits_ref_") as tmpdir:
         local_parquet = Path(tmpdir) / "universe_memberships.parquet"
@@ -932,7 +932,7 @@ def validate_splits(
     if not refdata_storage.exists(SPLITS_SILVER_REL_PATH):
         raise FileNotFoundError(
             f"Silver splits not found at {refdata_storage.uri_for(SPLITS_SILVER_REL_PATH)}. "
-            "Run `market-metadata sync-splits` first."
+            "Run `refdata sync-splits` first."
         )
 
     membership_rows = _load_memberships_for_resolution(refdata_storage)

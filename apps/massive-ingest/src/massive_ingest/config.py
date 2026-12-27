@@ -82,7 +82,7 @@ def _parse_bool(value: str) -> bool:
 
 
 def resolve_refdata_uri(storage_root_uri: str, configured_refdata_uri: str | None = None) -> str:
-    """Resolve market-metadata refdata root URI for query-time universe joins."""
+    """Resolve refdata refdata root URI for query-time universe joins."""
     if configured_refdata_uri and configured_refdata_uri.strip():
         return configured_refdata_uri.strip().rstrip("/")
     env_uri = os.getenv("FORUP_REFDATA_URI", "").strip()

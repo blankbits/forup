@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from pathlib import Path
 
-from market_metadata.validate import classify_interval_gaps
+from refdata.validate import classify_interval_gaps
 
 CAL = [
     "2024-01-02",
@@ -145,8 +145,8 @@ def test_validate_universe_offline_duckdb_with_minute_halt_check(tmp_path: Path)
 
     import duckdb
 
-    from market_metadata.build import build_refdata
-    from market_metadata.validate import validate_universe
+    from refdata.build import build_refdata
+    from refdata.validate import validate_universe
 
     seeds_root = tmp_path / "seeds"
     u_dir = seeds_root / "testu"
@@ -215,7 +215,7 @@ def test_validate_universe_offline_duckdb_with_minute_halt_check(tmp_path: Path)
     assert report.errors[0].kind == "trailing_gap"
 
 
-def test_no_massive_api_references_in_market_metadata_src() -> None:
+def test_no_massive_api_references_in_refdata_src() -> None:
     src_root = Path(__file__).resolve().parents[1] / "src"
     hits: list[str] = []
     for py_file in sorted(src_root.rglob("*.py")):
@@ -233,8 +233,8 @@ def test_validate_universe_case_sensitive_preferred_does_not_mask_missing_common
 
     import duckdb
 
-    from market_metadata.build import build_refdata
-    from market_metadata.validate import validate_universe
+    from refdata.build import build_refdata
+    from refdata.validate import validate_universe
 
     seeds_root = tmp_path / "seeds"
     u_dir = seeds_root / "casetest"

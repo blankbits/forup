@@ -9,9 +9,9 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from market_metadata.build import build_refdata
-from market_metadata.client import MarketMetadata
-from market_metadata.splits import (
+from refdata.build import build_refdata
+from refdata.client import RefdataClient
+from refdata.splits import (
     SPLITS_BRONZE_REL_PATH,
     SPLITS_SILVER_REL_PATH,
     normalize_and_resolve_splits,
@@ -197,8 +197,8 @@ def test_sync_splits_from_bronze_and_two_way_day_aggs_validation(tmp_path: Path)
     assert len(res.validation.unexplained_jumps) == 1
     assert res.validation.unexplained_jumps[0].ticker == "MSFT"
 
-    # MarketMetadata client registers `splits` view automatically and exposes splits_relation.
-    meta = MarketMetadata(refdata_dir)
+    # RefdataClient client registers `splits` view automatically and exposes splits_relation.
+    meta = RefdataClient(refdata_dir)
     manifest = meta.manifest()
     assert manifest["tables"]["splits"] == SPLITS_SILVER_REL_PATH
     assert manifest["splits"]["row_count"] == 2
@@ -220,7 +220,7 @@ def test_sync_splits_from_bronze_and_two_way_day_aggs_validation(tmp_path: Path)
 
     # Rebuilding universe_memberships preserves splits metadata in manifest.json.
     build_refdata(seeds_root=SEEDS_ROOT, storage_uri=refdata_dir)
-    manifest_after = MarketMetadata(refdata_dir).manifest()
+    manifest_after = RefdataClient(refdata_dir).manifest()
     assert manifest_after["tables"]["splits"] == SPLITS_SILVER_REL_PATH
     assert manifest_after["splits"]["row_count"] == 2
 

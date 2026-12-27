@@ -22,7 +22,7 @@ All Cloud Run Services and Jobs run in GCP project `blankbits`, region `us-east1
 | `apps/backtest-engine` | Python 3.11+, DuckDB, NumPy, SciPy | Cloud Run Service + Job | `https://forup-be.cloud.run`; job `forup-backtest-engine` | Strategy-agnostic backtesting, purged CV, statistical validation, immutable experiment ledger, and read-only Ledger Web UX |
 | `apps/derived-market-data` | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Cloud Run Jobs | `forup-derived-market-data`, `forup-derived-market-data-lite` | Strategy-agnostic foundational derived data: causal 1s bars (`bars/trades_1s/v=3`), daily rollups (`rollups/*/v=1`), `benchmarks/ew_sp500_1s/v=1`, PIT split-adjusted `baselines/session_levels/v=1`, and on-demand TOD scoring |
 | `apps/forup-hub` | Python 3.11+ (stdlib) | Cloud Run Service | `https://forup-hub.cloud.run` | Minimal two-column app index linking to all deployed `forup` web services |
-| `apps/market-metadata` | Python 3.11+, DuckDB, Parquet, OpenFIGI | Cloud Run Service | `https://forup-mm.cloud.run` | Point-in-time universe memberships and offline-validated corporate splits (`refdata/`) plus web viewer |
+| `apps/refdata` | Python 3.11+, DuckDB, Parquet, OpenFIGI | Cloud Run Service | `https://forup-refdata.cloud.run` | Point-in-time universe memberships and offline-validated corporate splits (`refdata/`) plus web viewer |
 | `apps/massive-ingest` | Python 3.11+, DuckDB, boto3, GCS | Cloud Run Service + Jobs | `https://forup-mi.cloud.run`; jobs `forup-massive-ingest`, `forup-massive-ingest-queue` | Sole writer of `massive/` (`bronze/reference/*.json` + sorted ZSTD Silver Parquet) with idempotent manifests and Monitor Web UX |
 | `apps/price-chart` | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Cloud Run Service | `https://forup-pc.cloud.run` | Live Massive and historical GCS price/volume charting SPA across flexible trading-day windows |
 | `apps/price-ladder-viewer` | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Cloud Run Service | `https://forup-plv.cloud.run` | Low-latency browser MD Trader-style static price ladder viewer with Web Worker and pluggable feed adapters |
@@ -38,7 +38,7 @@ gs://blankbits-forup-market-data/
 │   ├── bronze/reference/{splits,tickers}.json                  # Untouched Massive REST reference JSON envelopes
 │   ├── silver/us_stocks_sip/{trades,quotes,minute_aggs,day_aggs}_v1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
 │   └── _meta/                                                  # Ingestion receipts & ETag manifests
-├── refdata/                                                    # Owned by apps/market-metadata (read-only downstream)
+├── refdata/                                                    # Owned by apps/refdata (read-only downstream)
 │   ├── silver/{universe_memberships,splits}.parquet
 │   └── _meta/manifest.json
 ├── derived/                                                    # Owned by apps/derived-market-data (rebuildable)

@@ -1,11 +1,11 @@
-# Cloud Build image build config (submit from repo root) for apps/market-metadata.
+# Cloud Build image build config (submit from repo root) for apps/refdata.
 steps:
   - id: build-and-push
     name: gcr.io/cloud-builders/docker
     args:
       - build
       - -f
-      - apps/market-metadata/Dockerfile
+      - apps/refdata/Dockerfile
       - -t
       - ${_IMAGE}
       - .

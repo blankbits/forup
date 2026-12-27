@@ -1,4 +1,4 @@
-"""Cloud Run entrypoint for the `forup` Market Metadata web viewer."""
+"""Cloud Run entrypoint for the `forup` Refdata web viewer."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ import sys
 from pathlib import Path
 
 try:
-    from market_metadata.web import serve
+    from refdata.web import serve
 except ModuleNotFoundError:
     sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
-    from market_metadata.web import serve
+    from refdata.web import serve
 
 
 def main() -> None:

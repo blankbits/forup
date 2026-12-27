@@ -159,7 +159,7 @@ class RefdataSnapshot:
                     raise FileNotFoundError(
                         f"Missing canonical splits table at "
                         f"{refdata_storage.uri_for(SPLITS_REL_PATH)}. "
-                        "Run `market-metadata sync-splits` first."
+                        "Run `refdata sync-splits` first."
                     )
             finally:
                 con.close()

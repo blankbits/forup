@@ -15,7 +15,7 @@ forup/
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── forup-hub/                  # Lightweight app index Web UX (forup-hub.cloud.run)
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
-│   ├── market-metadata/            # Point-in-time market metadata + splits (DuckDB + ZSTD Parquet + FIGIs)
+│   ├── refdata/            # Point-in-time refdata + splits (DuckDB + ZSTD Parquet + FIGIs)
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── massive-ingest/             # Daily Massive S3 flat-files -> Bronze/Silver Parquet pipeline
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
@@ -57,7 +57,7 @@ forup/
 | [`apps/backtest-engine`](apps/backtest-engine) | Python 3.11+, DuckDB, NumPy, SciPy | Strategy-agnostic backtesting engine with RTH-only T+1s NBBO execution, 3-view `ew_sp500_1s` benchmarking, generalized CPCV/walk-forward, PBO/DSR/SPA/Romano-Wolf stats, immutable experiment ledger, hard 2025 lockbox, and read-only Web UX (`forup-be.cloud.run`) | [README](apps/backtest-engine/README.md) |
 | [`apps/derived-market-data`](apps/derived-market-data) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Strategy-agnostic foundational derived data: causal 1s trade bars (`bars/trades_1s/v=3`), daily rollups (`rollups/{rth_daily_summary,tod_10s_daily}/v=1`), causal 1s `benchmarks/ew_sp500_1s/v=1`, PIT split-adjusted `baselines/session_levels/v=1`, and on-demand TOD scoring | [README](apps/derived-market-data/README.md) |
 | [`apps/forup-hub`](apps/forup-hub) | Python 3.11+ (stdlib) | Lightweight two-column app index Web UX linking to all deployed `forup` web services (`https://forup-hub.cloud.run`) | [README](apps/forup-hub/README.md) |
-| [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) and validated splits (`refdata/silver/splits.parquet`) stored as ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validators, TSV export, and web viewer (`forup-mm.cloud.run`) | [README](apps/market-metadata/README.md) |
+| [`apps/refdata`](apps/refdata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) and validated splits (`refdata/silver/splits.parquet`) stored as ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validators, TSV export, and web viewer (`forup-refdata.cloud.run`) | [README](apps/refdata/README.md) |
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |
 | [`apps/price-chart`](apps/price-chart) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D, DuckDB | Minimalist live (Massive REST/WS) and historical (GCS Silver Parquet) price and volume chart with auto bar scaling and optional H/L lines (`forup-pc.cloud.run`) | [README](apps/price-chart/README.md) |
 | [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
@@ -105,17 +105,17 @@ signals run --start 2024-06-13 --end 2024-06-14 --dry-run
 signals validate --start 2024-06-13 --end 2024-06-14
 ```
 
-### Market Metadata (`apps/market-metadata`)
+### Refdata (`apps/refdata`)
 
 ```bash
-cd apps/market-metadata
+cd apps/refdata
 uv venv .venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
-market-metadata build
-market-metadata sync-splits
-market-metadata members SP500 --date 2026-12-22
-market-metadata export SP500 --date 2026-12-22
-market-metadata serve
+refdata build
+refdata sync-splits
+refdata members SP500 --date 2026-12-22
+refdata export SP500 --date 2026-12-22
+refdata serve
 ```
 
 ### Massive Flat-File Ingestion (`apps/massive-ingest`)

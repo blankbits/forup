@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy `market-metadata` Cloud Run Service (`forup-mm.cloud.run`).
+# Deploy `refdata` Cloud Run Service (`forup-refdata.cloud.run`).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,11 +10,11 @@ PROJECT_ID="${PROJECT_ID:-blankbits}"
 REGION="${REGION:-us-east1}"
 BUCKET_NAME="${BUCKET_NAME:-${PROJECT_ID}-forup-market-data}"
 AR_REPO="${AR_REPO:-forup}"
-SERVICE_NAME="${SERVICE_NAME:-market-metadata}"
-DOMAIN="${DOMAIN:-forup-mm.cloud.run}"
+SERVICE_NAME="${SERVICE_NAME:-refdata}"
+DOMAIN="${DOMAIN:-forup-refdata.cloud.run}"
 SA_NAME="${SA_NAME:-forup-massive-ingest}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
-IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/market-metadata:latest"
+IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/refdata:latest"
 
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit "${REPO_ROOT}" \
   --config="${APP_DIR}/cloudbuild.deploy.yaml" \

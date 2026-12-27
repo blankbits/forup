@@ -1,14 +1,14 @@
-"""Streamlined point-in-time market metadata utility for `forup`."""
+"""Streamlined point-in-time refdata utility for `forup`."""
 
-from market_metadata.build import BuildResult, MembershipInterval, build_refdata, load_universe_seed
-from market_metadata.client import (
+from refdata.build import BuildResult, MembershipInterval, build_refdata, load_universe_seed
+from refdata.client import (
     DEFAULT_CHANGES_EXPORT_COLUMNS,
     DEFAULT_EXPORT_COLUMNS,
     DEFAULT_SPLITS_EXPORT_COLUMNS,
     CoverageError,
-    MarketMetadata,
+    RefdataClient,
 )
-from market_metadata.splits import (
+from refdata.splits import (
     NormalizedSplit,
     SplitsSyncResult,
     SplitsValidationReport,
@@ -16,8 +16,8 @@ from market_metadata.splits import (
     sync_splits,
     validate_splits,
 )
-from market_metadata.validate import IntervalFinding, ValidationReport, validate_universe
-from market_metadata.web import create_server, serve
+from refdata.validate import IntervalFinding, ValidationReport, validate_universe
+from refdata.web import create_server, serve
 
 __all__ = [
     "BuildResult",
@@ -26,7 +26,7 @@ __all__ = [
     "DEFAULT_EXPORT_COLUMNS",
     "DEFAULT_SPLITS_EXPORT_COLUMNS",
     "IntervalFinding",
-    "MarketMetadata",
+    "RefdataClient",
     "MembershipInterval",
     "NormalizedSplit",
     "SplitValidationFinding",

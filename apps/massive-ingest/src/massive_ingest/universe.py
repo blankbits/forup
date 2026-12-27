@@ -167,7 +167,7 @@ def compute_universe_hash(universes: Sequence[str], symbols: Sequence[str]) -> s
 
 
 class UniverseCatalog:
-    """In-memory point-in-time index constituent catalog backed by market-metadata Parquet."""
+    """In-memory point-in-time index constituent catalog backed by refdata Parquet."""
 
     def __init__(
         self,
@@ -226,14 +226,14 @@ class UniverseCatalog:
         manifest_raw = backend.read_text(MANIFEST_REL_PATH)
         if not manifest_raw:
             raise FileNotFoundError(
-                f"market-metadata manifest not found at {backend.uri_for(MANIFEST_REL_PATH)}. "
-                "Run `market-metadata build` first."
+                f"refdata manifest not found at {backend.uri_for(MANIFEST_REL_PATH)}. "
+                "Run `refdata build` first."
             )
         manifest_payload = json.loads(manifest_raw)
         raw_universes = manifest_payload.get("universes", {})
         if not isinstance(raw_universes, dict) or not raw_universes:
             raise ValueError(
-                f"market-metadata manifest at {backend.uri_for(MANIFEST_REL_PATH)} "
+                f"refdata manifest at {backend.uri_for(MANIFEST_REL_PATH)} "
                 "contains no universes."
             )
 
@@ -275,7 +275,7 @@ class UniverseCatalog:
             )
 
         logger.info(
-            "Loaded market-metadata catalog | uri=%s universes=%s intervals=%d",
+            "Loaded refdata catalog | uri=%s universes=%s intervals=%d",
             backend.root_uri,
             ",".join(sorted(coverage_by_universe)),
             sum(len(items) for items in intervals_by_universe.values()),

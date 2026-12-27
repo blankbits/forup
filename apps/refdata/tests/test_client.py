@@ -1,4 +1,4 @@
-"""Unit tests for the MarketMetadata DuckDB read client."""
+"""Unit tests for the RefdataClient DuckDB read client."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from market_metadata import CoverageError, MarketMetadata, build_refdata
+from refdata import CoverageError, RefdataClient, build_refdata
 
 SEEDS_ROOT = Path(__file__).resolve().parents[1] / "seeds"
 
@@ -21,7 +21,7 @@ def built_refdata(tmp_path: Path) -> Path:
 
 
 def test_universe_members_across_key_dates(built_refdata: Path) -> None:
-    meta = MarketMetadata(built_refdata)
+    meta = RefdataClient(built_refdata)
     assert meta.universe_coverage("SP500") == (dt.date(2015, 12, 29), dt.date(2026, 12, 22))
 
     # Start date
@@ -69,7 +69,7 @@ def test_universe_members_across_key_dates(built_refdata: Path) -> None:
 
 
 def test_coverage_bounds_enforced(built_refdata: Path) -> None:
-    meta = MarketMetadata(built_refdata)
+    meta = RefdataClient(built_refdata)
 
     with pytest.raises(CoverageError, match="outside SP500 coverage"):
         meta.universe_members("SP500", as_of=dt.date(2015, 12, 28))
@@ -139,7 +139,7 @@ def test_id_type_figi_strict_and_non_strict(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    meta = MarketMetadata(refdata_dir)
+    meta = RefdataClient(refdata_dir)
     with pytest.raises(ValueError, match="Missing FIGI.*UNKN"):
         meta.universe_members("SP500", as_of="2020-01-05", id_type="figi", strict_figi=True)
 
@@ -167,7 +167,7 @@ def test_register_views_joins_with_silver_day_aggs(built_refdata: Path, tmp_path
         """
     )
 
-    meta = MarketMetadata(built_refdata)
+    meta = RefdataClient(built_refdata)
     meta.register_views(con)
     joined = con.sql(
         f"""
@@ -190,7 +190,7 @@ def test_register_views_joins_with_silver_day_aggs(built_refdata: Path, tmp_path
 
 
 def test_export_universe_tsv_string_and_file(built_refdata: Path, tmp_path: Path) -> None:
-    meta = MarketMetadata(built_refdata)
+    meta = RefdataClient(built_refdata)
 
     tsv_text = meta.export_universe_tsv("SP500", as_of="2026-12-22")
     assert isinstance(tsv_text, str)
@@ -227,7 +227,7 @@ def test_export_universe_tsv_string_and_file(built_refdata: Path, tmp_path: Path
 
 
 def test_list_universes_rows_and_symbol_history(built_refdata: Path) -> None:
-    meta = MarketMetadata(built_refdata)
+    meta = RefdataClient(built_refdata)
 
     universes = meta.list_universes()
     assert len(universes) == 1
@@ -330,7 +330,7 @@ def _write_synthetic_splits(refdata_dir: Path) -> None:
 
 
 def test_splits_queries_and_export_tsv(built_refdata: Path) -> None:
-    meta = MarketMetadata(built_refdata)
+    meta = RefdataClient(built_refdata)
     assert meta.has_splits() is False
     assert meta.splits_summary()["available"] is False
     assert meta.splits_rows() == ([], 0)
@@ -392,7 +392,7 @@ def test_gcs_storage_uses_local_parquet_cache(built_refdata: Path) -> None:
             local_path.write_bytes((built_refdata / rel).read_bytes())
             return local_path
 
-    meta = MarketMetadata(built_refdata, cache_ttl_seconds=60.0)
+    meta = RefdataClient(built_refdata, cache_ttl_seconds=60.0)
     meta._storage = FakeGCSStorage()  # type: ignore[assignment]
     meta._is_gcs = True
 
@@ -405,7 +405,7 @@ def test_gcs_storage_uses_local_parquet_cache(built_refdata: Path) -> None:
 
 
 def test_universe_changes_and_export_tsv(built_refdata: Path) -> None:
-    meta = MarketMetadata(built_refdata)
+    meta = RefdataClient(built_refdata)
 
     all_events = meta.universe_changes_rows("SP500")
     counts = {"ADDED": 0, "REMOVED": 0, "RENAMED": 0}

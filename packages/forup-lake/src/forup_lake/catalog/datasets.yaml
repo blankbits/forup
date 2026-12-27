@@ -5,7 +5,7 @@
 # All lake paths obey:
 # - FORUP_STORAGE_URI = lake root (e.g. gs://blankbits-forup-market-data)
 # - massive/            vendor-raw Massive data (owned by apps/massive-ingest; read-only downstream)
-# - refdata/            canonical PIT universes & splits (owned by apps/market-metadata; read-only downstream)
+# - refdata/            canonical PIT universes & splits (owned by apps/refdata; read-only downstream)
 # - derived/            foundational bars, rollups, benchmarks, baselines (owned by apps/derived-market-data)
 # - signals/            versioned signal & signal-feature tables (owned by apps/signals)
 # - experiments/        append-only experiment ledger, 2025 lockbox audit & run artifacts (owned by apps/backtest-engine)
@@ -22,7 +22,7 @@ datasets:
     grain: vendor_envelope
     causality: raw_vendor_snapshot
     upstream: []
-    description: Untouched Massive REST stock splits JSON envelope used by market-metadata to build refdata/silver/splits.parquet offline.
+    description: Untouched Massive REST stock splits JSON envelope used by refdata to build refdata/silver/splits.parquet offline.
     columns: []
 
   - id: massive.bronze.reference.tickers
@@ -123,7 +123,7 @@ datasets:
 
   - id: refdata.silver.universe_memberships
     tier: refdata
-    owner: apps/market-metadata
+    owner: apps/refdata
     domain_prefix: refdata
     rel_path_template: silver/universe_memberships.parquet
     schema_version: 1
@@ -142,7 +142,7 @@ datasets:
 
   - id: refdata.silver.splits
     tier: refdata
-    owner: apps/market-metadata
+    owner: apps/refdata
     domain_prefix: refdata
     rel_path_template: silver/splits.parquet
     schema_version: 1

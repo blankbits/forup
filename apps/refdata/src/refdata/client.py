@@ -1,4 +1,4 @@
-"""DuckDB-backed read API for point-in-time market metadata."""
+"""DuckDB-backed read API for point-in-time refdata."""
 
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ from typing import Literal
 
 import duckdb
 
-from market_metadata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
-from market_metadata.splits import SPLITS_SILVER_REL_PATH
-from market_metadata.storage import create_storage_backend, default_storage_uri
+from refdata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
+from refdata.splits import SPLITS_SILVER_REL_PATH
+from refdata.storage import create_storage_backend, default_storage_uri
 
 DEFAULT_GCS_CACHE_TTL_SECONDS = 300.0
 
@@ -127,8 +127,8 @@ def _row_to_interval_dict(row: tuple[object, ...]) -> dict[str, str | None]:
     }
 
 
-class MarketMetadata:
-    """Read-only client for Silver Parquet market metadata tables.
+class RefdataClient:
+    """Read-only client for Silver Parquet refdata tables.
 
     Works identically against local disk (`./data/refdata`) or GCS
     (`gs://<bucket>/refdata`). On GCS, Parquet tables are cached on local disk
@@ -185,7 +185,7 @@ class MarketMetadata:
                 if raw is None:
                     raise FileNotFoundError(
                         f"Manifest not found at {self._storage.uri_for(MANIFEST_REL_PATH)}. "
-                        "Run `market-metadata build` first."
+                        "Run `refdata build` first."
                     )
                 self._manifest_cache = json.loads(raw)
                 self._manifest_loaded_at = time.monotonic()
@@ -215,7 +215,7 @@ class MarketMetadata:
             if cached is not None and cached[0] == version_key and cached[1].is_file():
                 return str(cached[1])
             if self._local_cache_dir is None:
-                self._local_cache_dir = Path(tempfile.mkdtemp(prefix="market_metadata_cache_"))
+                self._local_cache_dir = Path(tempfile.mkdtemp(prefix="refdata_cache_"))
             dest = self._local_cache_dir / f"{table}.parquet"
             tmp = self._local_cache_dir / f".{table}.{os.getpid()}.{time.monotonic_ns()}.tmp"
             try:
@@ -339,7 +339,7 @@ class MarketMetadata:
         if not self.has_splits():
             raise FileNotFoundError(
                 f"Splits table not found at {self.table_uri('splits')}. "
-                "Run `market-metadata sync-splits` first."
+                "Run `refdata sync-splits` first."
             )
         clauses: list[str] = []
         params: dict[str, object] = {"parquet_path": self._local_table_path("splits")}

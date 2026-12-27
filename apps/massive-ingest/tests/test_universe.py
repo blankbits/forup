@@ -21,7 +21,7 @@ from massive_ingest.universe import (
 
 
 def write_test_refdata(refdata_dir: Path) -> Path:
-    """Create a minimal market-metadata Parquet + manifest layout with SP500 and NDX."""
+    """Create a minimal refdata Parquet + manifest layout with SP500 and NDX."""
     silver_dir = refdata_dir / "silver"
     meta_dir = refdata_dir / "_meta"
     silver_dir.mkdir(parents=True, exist_ok=True)

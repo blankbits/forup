@@ -46,14 +46,14 @@ def test_load_apps_returns_deployed_web_apps() -> None:
     apps = load_apps()
     assert [a["name"] for a in apps] == [
         "Backtest Engine",
-        "Market Metadata",
+        "Refdata",
         "Massive Ingest",
         "Price Ladder Viewer",
         "Price Chart",
     ]
     assert [a["url"] for a in apps] == [
         "https://forup-be.cloud.run",
-        "https://forup-mm.cloud.run",
+        "https://forup-refdata.cloud.run",
         "https://forup-mi.cloud.run",
         "https://forup-plv.cloud.run",
         "https://forup-pc.cloud.run",

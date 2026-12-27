@@ -1,4 +1,4 @@
-"""Stdlib HTTP server and JSON/TSV API for browsing `forup` market metadata."""
+"""Stdlib HTTP server and JSON/TSV API for browsing `forup` refdata."""
 
 from __future__ import annotations
 
@@ -14,13 +14,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
 
-from market_metadata.build import MANIFEST_REL_PATH, build_refdata
-from market_metadata.client import (
+from refdata.build import MANIFEST_REL_PATH, build_refdata
+from refdata.client import (
     DEFAULT_CHANGES_EXPORT_COLUMNS,
     DEFAULT_EXPORT_COLUMNS,
     DEFAULT_SPLITS_EXPORT_COLUMNS,
     CoverageError,
-    MarketMetadata,
+    RefdataClient,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -42,8 +42,8 @@ def _resolve_metadata(
     storage_uri: str | Path | None,
     *,
     auto_build: bool,
-) -> MarketMetadata:
-    meta = MarketMetadata(storage_uri)
+) -> RefdataClient:
+    meta = RefdataClient(storage_uri)
     try:
         meta.manifest()
         return meta
@@ -53,11 +53,11 @@ def _resolve_metadata(
 
     try:
         build_refdata(storage_uri=meta.storage_uri)
-        return MarketMetadata(meta.storage_uri)
+        return RefdataClient(meta.storage_uri)
     except OSError:
-        fallback_dir = Path(tempfile.mkdtemp(prefix="market_metadata_refdata_"))
+        fallback_dir = Path(tempfile.mkdtemp(prefix="refdata_fallback_"))
         build_refdata(storage_uri=fallback_dir)
-        return MarketMetadata(fallback_dir)
+        return RefdataClient(fallback_dir)
 
 
 def _parse_as_of_param(raw_date: str | None, default_date: dt.date) -> dt.date:
@@ -128,11 +128,11 @@ def _compute_pit_summary(
     }
 
 
-def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
+def _make_handler(meta: RefdataClient) -> type[BaseHTTPRequestHandler]:
     static_root = STATIC_DIR.resolve()
 
-    class MarketMetadataHandler(BaseHTTPRequestHandler):
-        server_version = "forup-market-metadata/0.1"
+    class RefdataHandler(BaseHTTPRequestHandler):
+        server_version = "forup-refdata/0.1"
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
@@ -233,7 +233,7 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "service": "market-metadata",
+                    "service": "refdata",
                     "built_at_utc": manifest.get("built_at_utc"),
                     "universe_count": len(universes),
                     "has_splits": meta.has_splits(),
@@ -682,7 +682,7 @@ def _make_handler(meta: MarketMetadata) -> type[BaseHTTPRequestHandler]:
         do_DELETE = _method_not_allowed  # noqa: N815
         do_PATCH = _method_not_allowed  # noqa: N815
 
-    return MarketMetadataHandler
+    return RefdataHandler
 
 
 def create_server(
@@ -692,7 +692,7 @@ def create_server(
     port: int = 8080,
     auto_build: bool = True,
 ) -> ThreadingHTTPServer:
-    """Create a `ThreadingHTTPServer` serving the market metadata web viewer and API."""
+    """Create a `ThreadingHTTPServer` serving the refdata web viewer and API."""
     meta = _resolve_metadata(storage_uri, auto_build=auto_build)
     handler = _make_handler(meta)
     return ThreadingHTTPServer((host, port), handler)
@@ -705,6 +705,6 @@ def serve(
     port: int = 8080,
     auto_build: bool = True,
 ) -> None:
-    """Run the market metadata HTTP server until interrupted."""
+    """Run the refdata HTTP server until interrupted."""
     server = create_server(storage_uri=storage_uri, host=host, port=port, auto_build=auto_build)
-    serve_http_with_graceful_shutdown(server, label="Market Metadata Viewer")
+    serve_http_with_graceful_shutdown(server, label="Refdata Viewer")

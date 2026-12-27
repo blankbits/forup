@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "forup-market-metadata"
+name = "forup-refdata"
 version = "0.1.0"
-description = "Streamlined point-in-time market metadata utility backed by DuckDB and ZSTD Parquet."
+description = "Streamlined point-in-time refdata utility backed by DuckDB and ZSTD Parquet."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -22,10 +22,10 @@ dev = [
 ]
 
 [project.scripts]
-market-metadata = "market_metadata.cli:main"
+refdata = "refdata.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/market_metadata"]
+packages = ["src/refdata"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

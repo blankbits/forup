@@ -3,7 +3,7 @@
 Minimal app index Web UX for deployed `forup` services on Google Cloud Run (`blankbits`, `us-east1`), hosted at **https://forup-hub.cloud.run**.
 
 - **Zero external runtime dependencies:** Pure Python 3 stdlib HTTP server (`main.py` / `forup-hub`).
-- **Matches the `forup` dark trading-desk visual style:** Shares the exact palette, typography, compact top toolbar, and dense table layout used by `apps/market-metadata` and `apps/massive-ingest`.
+- **Matches the `forup` dark trading-desk visual style:** Shares the exact palette, typography, compact top toolbar, and dense table layout used by `apps/refdata` and `apps/massive-ingest`.
 - **Clean scale-to-zero:** Server-side rendered HTML with zero client JS, zero background polling, and graceful `SIGTERM` shutdown.
 
 ## Adding or Updating Apps

@@ -67,7 +67,7 @@ def query_universe_ticks(
     *,
     refdata_uri: str | Path | None = None,
 ) -> duckdb.DuckDBPyRelation:
-    """Filter full-market Silver Parquet to point-in-time `market-metadata` constituents."""
+    """Filter full-market Silver Parquet to point-in-time `refdata` constituents."""
     glob_path = silver_glob(storage_root, dataset)
     resolved_refdata = resolve_refdata_uri(
         str(storage_root),

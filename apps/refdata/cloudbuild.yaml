@@ -1,9 +1,9 @@
-# Cloud Build CI config for apps/market-metadata.
-# Triggered on changes to `apps/market-metadata/**`, `packages/forup-lake/**`, or `packages/forup-web/**`.
+# Cloud Build CI config for apps/refdata.
+# Triggered on changes to `apps/refdata/**`, `packages/forup-lake/**`, or `packages/forup-web/**`.
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/market-metadata
+    dir: apps/refdata
     entrypoint: bash
     args:
       - -ceu
@@ -13,13 +13,13 @@ steps:
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/market-metadata
+    dir: apps/refdata
     entrypoint: .venv/bin/ruff
     args: ["check", "src", "tests", "main.py"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/market-metadata
+    dir: apps/refdata
     entrypoint: .venv/bin/pytest
     args: ["-v"]
 

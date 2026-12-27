@@ -11,7 +11,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 REPO_ROOT="$(cd "${APP_DIR}/../.." && pwd)"
-METADATA_DIR="$(cd "${APP_DIR}/../market-metadata" && pwd)"
 
 PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID (e.g. export PROJECT_ID=blankbits)}"
 REGION="${REGION:-us-east1}"

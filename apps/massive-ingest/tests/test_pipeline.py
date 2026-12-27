@@ -288,7 +288,7 @@ def test_full_market_sharded_backfill_and_query_time_universe_join(tmp_path: Pat
         ]
         assert d1_tickers == ["AAPL", "JUNK", "NEW", "OLD", "QQQX"]
 
-        # Query-time point-in-time join against market-metadata filters SP500 accurately.
+        # Query-time point-in-time join against refdata filters SP500 accurately.
         rel = query_universe_ticks(
             con,
             storage.root_uri,

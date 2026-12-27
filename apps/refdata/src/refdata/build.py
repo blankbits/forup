@@ -23,7 +23,7 @@ from pathlib import Path
 
 import duckdb
 
-from market_metadata.storage import create_storage_backend, default_storage_uri
+from refdata.storage import create_storage_backend, default_storage_uri
 
 FORMAT_VERSION = 2
 SCHEMA_VERSION = 1
@@ -282,7 +282,7 @@ def _write_memberships_parquet(intervals: list[MembershipInterval], dest_path: P
 
 
 def default_seeds_root() -> Path:
-    """Locate `apps/market-metadata/seeds` relative to the package or cwd."""
+    """Locate `apps/refdata/seeds` relative to the package or cwd."""
     cwd_candidate = Path("seeds")
     if cwd_candidate.is_dir() and any(
         (child / "memberships.csv").is_file() for child in cwd_candidate.iterdir() if child.is_dir()
@@ -359,7 +359,7 @@ def build_refdata(
             },
         }
 
-    with tempfile.TemporaryDirectory(prefix="market_metadata_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="refdata_") as tmpdir:
         local_parquet = Path(tmpdir) / "universe_memberships.parquet"
         _write_memberships_parquet(all_intervals, local_parquet)
         parquet_uri = storage.upload_file(local_parquet, MEMBERSHIPS_REL_PATH)

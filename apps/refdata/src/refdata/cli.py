@@ -1,14 +1,14 @@
-"""Command-line interface for the `forup` market metadata utility.
+"""Command-line interface for the `forup` refdata utility.
 
 Examples:
-    market-metadata build
-    market-metadata members SP500 --date 2026-12-22
-    market-metadata members SP500 --date 2026-12-22 --format tsv
-    market-metadata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
-    market-metadata status
-    market-metadata serve --host 127.0.0.1 --port 8080
-    market-metadata resolve-figi --source openfigi
-    market-metadata validate SP500
+    refdata build
+    refdata members SP500 --date 2026-12-22
+    refdata members SP500 --date 2026-12-22 --format tsv
+    refdata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
+    refdata status
+    refdata serve --host 127.0.0.1 --port 8080
+    refdata resolve-figi --source openfigi
+    refdata validate SP500
 """
 
 from __future__ import annotations
@@ -20,12 +20,12 @@ import json
 import sys
 from pathlib import Path
 
-from market_metadata.build import build_refdata, default_seeds_root
-from market_metadata.client import DEFAULT_EXPORT_COLUMNS, CoverageError, MarketMetadata
-from market_metadata.figi import resolve_universe_figis
-from market_metadata.splits import SplitsValidationReport, sync_splits, validate_splits
-from market_metadata.validate import validate_universe
-from market_metadata.web import serve
+from refdata.build import build_refdata, default_seeds_root
+from refdata.client import DEFAULT_EXPORT_COLUMNS, CoverageError, RefdataClient
+from refdata.figi import resolve_universe_figis
+from refdata.splits import SplitsValidationReport, sync_splits, validate_splits
+from refdata.validate import validate_universe
+from refdata.web import serve
 
 
 def _parse_date(value: str) -> dt.date:
@@ -65,7 +65,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 
 def _cmd_members(args: argparse.Namespace) -> int:
-    meta = MarketMetadata(args.storage_uri)
+    meta = RefdataClient(args.storage_uri)
     try:
         if args.format == "tsv":
             tsv = meta.export_universe_tsv(
@@ -100,7 +100,7 @@ def _cmd_members(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    meta = MarketMetadata(args.storage_uri)
+    meta = RefdataClient(args.storage_uri)
     try:
         result = meta.export_universe_tsv(
             args.universe,
@@ -121,7 +121,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    meta = MarketMetadata(args.storage_uri)
+    meta = RefdataClient(args.storage_uri)
     try:
         manifest = meta.manifest()
     except FileNotFoundError as exc:
@@ -313,8 +313,8 @@ def _cmd_validate_splits(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="market-metadata",
-        description="Point-in-time market metadata utility (DuckDB + ZSTD Parquet).",
+        prog="refdata",
+        description="Point-in-time refdata utility (DuckDB + ZSTD Parquet).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

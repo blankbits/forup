@@ -34,8 +34,8 @@ from typing import Literal
 
 import duckdb
 
-from market_metadata.client import MarketMetadata
-from market_metadata.storage import (
+from refdata.client import RefdataClient
+from refdata.storage import (
     StorageBackend,
     create_storage_backend,
     default_massive_storage_uri,
@@ -365,7 +365,7 @@ def validate_universe(
 ) -> ValidationReport:
     """Validate compiled intervals of `universe_id` offline against `day_aggs_v1` Parquet."""
     uid = universe_id.upper()
-    meta = MarketMetadata(storage_uri)
+    meta = RefdataClient(storage_uri)
     cov_start, cov_end = meta.universe_coverage(uid)
     eff_start = max(cov_start, start_date) if start_date is not None else cov_start
     eff_end = min(cov_end, end_date) if end_date is not None else cov_end

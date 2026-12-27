@@ -1,6 +1,6 @@
-# Market Metadata (`apps/market-metadata`)
+# Refdata (`apps/refdata`)
 
-Streamlined, point-in-time market metadata utility for `forup`, backed by **DuckDB** and **ZSTD Parquet**.
+Streamlined, point-in-time refdata utility for `forup`, backed by **DuckDB** and **ZSTD Parquet**.
 
 Provides canonical **S&P 500 historical universe constituents (`2015-12-29` .. `2026-12-22`)** aligned strictly to **Massive trading availability**, with **OpenFIGI / Massive `composite_figi` and `cik`** identifiers (`503/503` active constituents have `composite_figi`; `782/782` total intervals have `composite_figi` or `cik`), in a strictly additive schema ready for additional universes, futures, and options later.
 
@@ -17,7 +17,7 @@ Built artifacts default to `./data/refdata` (overridable via `FORUP_REFDATA_URI`
     └── manifest.json                  # Coverage bounds, splits stats, row/FIGI counts, source SHA-256 hashes
 ```
 
-All **Massive API interactions** (`MASSIVE_API_KEY`, `api.massive.com`, S3 flat files) are strictly centralized in [`apps/massive-ingest`](../massive-ingest). `market-metadata` consumes `<FORUP_STORAGE_URI>/massive/bronze/reference/{splits,tickers}.json` and `silver/us_stocks_sip/{day_aggs_v1,minute_aggs_v1}` **100% offline**.
+All **Massive API interactions** (`MASSIVE_API_KEY`, `api.massive.com`, S3 flat files) are strictly centralized in [`apps/massive-ingest`](../massive-ingest). `refdata` consumes `<FORUP_STORAGE_URI>/massive/bronze/reference/{splits,tickers}.json` and `silver/us_stocks_sip/{day_aggs_v1,minute_aggs_v1}` **100% offline**.
 
 Git-versioned canonical seed files live under `seeds/<universe>/` (auto-discovered on `build`):
 
@@ -40,46 +40,46 @@ seeds/sp500/
 ## Quickstart
 
 ```bash
-cd apps/market-metadata
+cd apps/refdata
 uv venv .venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
 
 # Compile canonical seed CSVs -> Silver ZSTD Parquet + manifest (100% offline)
-market-metadata build
+refdata build
 
 # Compile Silver splits.parquet strictly offline from massive/bronze/reference/splits.json
 # (run `massive-ingest sync-reference` first to refresh Bronze JSONs)
-market-metadata sync-splits --massive-uri gs://blankbits-forup-market-data/massive
-market-metadata validate-splits SP500 --massive-uri gs://blankbits-forup-market-data/massive
+refdata sync-splits --massive-uri gs://blankbits-forup-market-data/massive
+refdata validate-splits SP500 --massive-uri gs://blankbits-forup-market-data/massive
 
 # Query constituents on any covered date (tickers, FIGIs, or TSV)
-market-metadata members SP500 --date 2026-12-22
-market-metadata members SP500 --date 2026-12-22 --id-type figi
-market-metadata members SP500 --date 2026-12-22 --format tsv
+refdata members SP500 --date 2026-12-22
+refdata members SP500 --date 2026-12-22 --id-type figi
+refdata members SP500 --date 2026-12-22 --format tsv
 
 # Export a structured TSV for external validation (stdout or --out file)
-market-metadata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
-market-metadata export SP500 --date 2026-12-22 --columns symbol,instrument_id,cik,name
+refdata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
+refdata export SP500 --date 2026-12-22 --columns symbol,instrument_id,cik,name
 
 # Launch the web viewer locally (defaults to http://127.0.0.1:8080)
-market-metadata serve
+refdata serve
 
 # Inspect coverage bounds and FIGI coverage
-market-metadata status
+refdata status
 
 # Validate every interval strictly offline against Silver day_aggs_v1 + minute_aggs_v1 Parquet
-market-metadata validate SP500 --massive-uri gs://blankbits-forup-market-data/massive
+refdata validate SP500 --massive-uri gs://blankbits-forup-market-data/massive
 
 # Resolve missing FIGIs / CIKs directly into memberships.csv
-market-metadata resolve-figi --source openfigi
-market-metadata resolve-figi --source massive --massive-uri gs://blankbits-forup-market-data/massive
+refdata resolve-figi --source openfigi
+refdata resolve-figi --source massive --massive-uri gs://blankbits-forup-market-data/massive
 ```
 
 ## Web Viewer & HTTP API
 
-The built-in stdlib HTTP server (`market-metadata serve` / `python3 main.py`) serves a responsive dark trading-desk UI (matching `apps/price-ladder-viewer`) to browse all defined universes, filter and sort constituents for any covered date, inspect per-symbol membership history, and copy or download the canonical TSV.
+The built-in stdlib HTTP server (`refdata serve` / `python3 main.py`) serves a responsive dark trading-desk UI (matching `apps/price-ladder-viewer`) to browse all defined universes, filter and sort constituents for any covered date, inspect per-symbol membership history, and copy or download the canonical TSV.
 
-Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-mm.cloud.run**.
+Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-refdata.cloud.run**.
 
 | Endpoint | Description |
 | :--- | :--- |
@@ -100,9 +100,9 @@ Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-mm.cloud
 
 ```python
 import datetime as dt
-from market_metadata import MarketMetadata
+from refdata import RefdataClient
 
-meta = MarketMetadata("./data/refdata")  # or "gs://<bucket>/refdata"
+meta = RefdataClient("./data/refdata")  # or "gs://<bucket>/refdata"
 
 # List all defined universes
 universes = meta.list_universes()
@@ -139,7 +139,7 @@ rel = con.sql("""
 ## Running Tests & Lint
 
 ```bash
-cd apps/market-metadata
+cd apps/refdata
 .venv/bin/ruff check src tests main.py
 .venv/bin/pytest -v
 ```

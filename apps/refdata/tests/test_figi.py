@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from market_metadata.figi import (
+from refdata.figi import (
     TICKERS_BRONZE_REL_PATH,
     extract_share_class,
     load_bronze_tickers_index,
@@ -20,7 +20,7 @@ from market_metadata.figi import (
     select_best_openfigi_candidate,
     to_openfigi_ticker,
 )
-from market_metadata.storage import LocalStorage
+from refdata.storage import LocalStorage
 
 
 class _FakeHTTPResponse:

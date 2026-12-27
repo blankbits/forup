@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from market_metadata.build import (
+from refdata.build import (
     MembershipInterval,
     build_refdata,
     discover_seed_dirs,

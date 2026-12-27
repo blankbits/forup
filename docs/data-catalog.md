@@ -20,8 +20,8 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `massive.silver.quotes_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, sip_timestamp, sequence_number)` | raw_sip_events |
 | `massive.silver.minute_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `massive.silver.day_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
-| `refdata.silver.universe_memberships` | `refdata` | `apps/market-metadata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, symbol, valid_from)` | point_in_time_half_open |
-| `refdata.silver.splits` | `refdata` | `apps/market-metadata` | `v=1` | `refdata/silver/splits.parquet` | `(composite_figi, execution_date)` | point_in_time_execution_date |
+| `refdata.silver.universe_memberships` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, symbol, valid_from)` | point_in_time_half_open |
+| `refdata.silver.splits` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/splits.parquet` | `(composite_figi, execution_date)` | point_in_time_execution_date |
 | `derived.bars.trades_1s` | `derived_core` | `apps/derived-market-data` | `v=3` | `derived/bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(composite_figi, bucket_end_ts)` | <= bucket_end_ts (hybrid live replay + settled overrides) |
 | `derived.rollups.rth_daily_summary` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/rth_daily_summary/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | end_of_day_settled |
 | `derived.rollups.tod_10s_daily` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi, bin_idx)` | end_of_day_settled |
@@ -37,7 +37,7 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 
 ### `massive.bronze.reference.splits`
 
-Untouched Massive REST stock splits JSON envelope used by market-metadata to build refdata/silver/splits.parquet offline.
+Untouched Massive REST stock splits JSON envelope used by refdata to build refdata/silver/splits.parquet offline.
 
 - **Path:** `massive/bronze/reference/splits.json`
 - **Owner:** `apps/massive-ingest`
@@ -144,7 +144,7 @@ Sorted ZSTD Silver Parquet daily aggregates used for split validation and charti
 Point-in-time universe constituent membership intervals keyed by composite_figi.
 
 - **Path:** `refdata/silver/universe_memberships.parquet`
-- **Owner:** `apps/market-metadata`
+- **Owner:** `apps/refdata`
 - **Tier:** `refdata` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `single_file` | **Grain:** `(universe_id, symbol, valid_from)`
 - **Causality:** point_in_time_half_open
@@ -163,7 +163,7 @@ Point-in-time universe constituent membership intervals keyed by composite_figi.
 Validated corporate stock splits with exact PIT price_factor and volume_factor adjustments.
 
 - **Path:** `refdata/silver/splits.parquet`
-- **Owner:** `apps/market-metadata`
+- **Owner:** `apps/refdata`
 - **Tier:** `refdata` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `single_file` | **Grain:** `(composite_figi, execution_date)`
 - **Causality:** point_in_time_execution_date

@@ -1,6 +1,6 @@
 """FIGI resolution helpers backed by OpenFIGI or offline Massive Bronze tickers.
 
-Resolution runs strictly offline from `market-metadata build`: `resolve_universe_figis`
+Resolution runs strictly offline from `refdata build`: `resolve_universe_figis`
 populates missing `instrument_id`, `share_class_figi`, and `cik` columns directly inside
 `seeds/<universe>/memberships.csv` so builds remain fast, reproducible, and free of
 runtime API calls. All Massive API access is centralized in `apps/massive-ingest`;
@@ -23,8 +23,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from market_metadata.build import MEMBERSHIPS_CSV_COLUMNS, load_universe_seed
-from market_metadata.storage import (
+from refdata.build import MEMBERSHIPS_CSV_COLUMNS, load_universe_seed
+from refdata.storage import (
     StorageBackend,
     create_storage_backend,
     default_massive_storage_uri,
