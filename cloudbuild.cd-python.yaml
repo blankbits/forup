@@ -1,0 +1,80 @@
+# Parameterized Cloud Build CD config for Python apps (test-gated auto-deploy on main).
+# Required trigger substitutions:
+#   _APP:          app directory & Artifact Registry image name (e.g. backtest-engine)
+#   _UV_PACKAGE:   workspace package name (e.g. forup-backtest-engine)
+#   _RUFF_PATHS:   space-separated lint targets under apps/${_APP} (default: "src tests")
+#   _RUN_SERVICES: space-separated Cloud Run Service names to update (may be empty)
+#   _RUN_JOBS:     space-separated Cloud Run Job names to update (may be empty)
+substitutions:
+  _REGION: us-east1
+  _RUFF_PATHS: "src tests"
+  _RUN_SERVICES: ""
+  _RUN_JOBS: ""
+
+steps:
+  - id: install
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv lock --check
+        uv sync --frozen --package "${_UV_PACKAGE}" --extra dev
+
+  - id: lint
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/${_APP}
+    entrypoint: bash
+    args:
+      - -ceu
+      - /workspace/.venv/bin/ruff check ${_RUFF_PATHS}
+
+  - id: test
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/${_APP}
+    entrypoint: /workspace/.venv/bin/pytest
+    args: ["-v"]
+
+  - id: build-image
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - apps/${_APP}/Dockerfile
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/forup/${_APP}:$SHORT_SHA
+      - .
+
+  - id: push-image
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/forup/${_APP}:$SHORT_SHA
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        IMAGE="${_REGION}-docker.pkg.dev/$PROJECT_ID/forup/${_APP}:$SHORT_SHA"
+        for svc in ${_RUN_SERVICES}; do
+          echo "Updating Cloud Run Service: $$svc -> $$IMAGE"
+          gcloud run services update "$$svc" \
+            --image="$$IMAGE" \
+            --region="${_REGION}" \
+            --project="$PROJECT_ID" \
+            --quiet
+        done
+        for job in ${_RUN_JOBS}; do
+          echo "Updating Cloud Run Job: $$job -> $$IMAGE"
+          gcloud run jobs update "$$job" \
+            --image="$$IMAGE" \
+            --region="${_REGION}" \
+            --project="$PROJECT_ID" \
+            --quiet
+        done
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY

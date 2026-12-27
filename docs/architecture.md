@@ -67,6 +67,9 @@ gs://blankbits-forup-market-data/
 ## Cloud Run Scale-to-Zero, Branding & CI/CD
 
 - **Scale-to-zero:** Web services use `min-instances=0`, request-based CPU billing, `startup-cpu-boost`, graceful `SIGTERM` drain, and hidden-tab/idle pausing. Batch jobs run on Cloud Run Jobs.
-- **CI/CD (Cloud Build only):** GitHub Actions is disabled on `blankbits`. Each app/package owns a path-filtered `cloudbuild.yaml`, and root `cloudbuild.yaml` runs `checks/test_repo_invariants.py`.
+- **CI/CD (Cloud Build only):** GitHub Actions is disabled on `blankbits`. The repo is linked via Cloud Build 2nd-gen connection `github-blankbits` (`us-east1`) running as least-privilege SA `forup-ci-deployer@blankbits.iam.gserviceaccount.com` (scoped strictly to `forup` Artifact Registry, Cloud Run services/jobs, and runtime SAs):
+  - **PR CI (12 path-filtered triggers):** Run root `cloudbuild.yaml`, package `packages/*/cloudbuild.yaml`, and app `apps/*/cloudbuild.yaml` on PRs targeting `main`.
+  - **Main CI (4 triggers):** Run `cloudbuild.yaml` and `packages/*/cloudbuild.yaml` on pushes to `main`.
+  - **Main CD (8 path-filtered triggers):** Test-gated auto-deploy via root [`cloudbuild.cd-python.yaml`](../cloudbuild.cd-python.yaml) and [`cloudbuild.cd-node.yaml`](../cloudbuild.cd-node.yaml) (ignoring `**/*.md`), updating each app's Artifact Registry image and Cloud Run Service(s)/Job(s).
 - **Docker deploys:** All services and jobs (Python and Node/Vite) build from the **repo root** so shared packages (`packages/forup-lake`, `packages/forup-node-lake`, `packages/forup-web`) and `theme.css` are bundled cleanly into Artifact Registry images.
 - **Secrets:** GCP Secret Manager names `massive-api-key`, `massive-s3-access-key-id`, `massive-s3-secret-access-key`.

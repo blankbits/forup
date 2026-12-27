@@ -1,0 +1,58 @@
+# Parameterized Cloud Build CD config for Node/Vite apps (test-gated auto-deploy on main).
+# Required trigger substitutions:
+#   _APP:         app directory & Artifact Registry image name (e.g. price-chart)
+#   _RUN_SERVICE: Cloud Run Service name to update (e.g. price-chart)
+substitutions:
+  _REGION: us-east1
+
+steps:
+  - id: install
+    name: oven/bun:1
+    dir: apps/${_APP}
+    entrypoint: bun
+    args: ["install", "--frozen-lockfile"]
+
+  - id: test
+    name: oven/bun:1
+    dir: apps/${_APP}
+    entrypoint: bun
+    args: ["run", "test"]
+
+  - id: build-frontend
+    name: oven/bun:1
+    dir: apps/${_APP}
+    entrypoint: bun
+    args: ["run", "build"]
+
+  - id: build-image
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - apps/${_APP}/Dockerfile
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/forup/${_APP}:$SHORT_SHA
+      - .
+
+  - id: push-image
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/forup/${_APP}:$SHORT_SHA
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update
+      - ${_RUN_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/forup/${_APP}:$SHORT_SHA
+      - --region=${_REGION}
+      - --project=$PROJECT_ID
+      - --quiet
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
