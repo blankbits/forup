@@ -12,12 +12,6 @@ const COLUMN_DEFS = [
       'Recent executed trade volume at each price level split by aggressor side: TRD B shows prints hitting the bid, and TRD A shows prints lifting the ask.',
   },
   {
-    badge: 'VAP',
-    title: 'VAP / LTQ — Volume-at-Price & Last Traded Quantity',
-    description:
-      'Horizontal volume profile histogram per price row. Green bars show buy-aggressor volume, red bars show sell-aggressor volume, and the pill badge shows the Last Traded Quantity (LTQ).',
-  },
-  {
     badge: 'Trail',
     title: 'Touched BBO Trail',
     description:

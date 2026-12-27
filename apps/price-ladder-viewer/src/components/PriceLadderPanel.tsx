@@ -70,7 +70,6 @@ const MIN_CANVAS_HEIGHT_PX = 120;
 
 const DEFAULT_DISPLAY: LadderDisplayConfig = {
   showTradeCols: true,
-  showVapCol: true,
   showDepthBars: true,
   showGhostTrail: true,
   autoCenter: true,
@@ -1138,14 +1137,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             title="Toggle Inside Trade Print columns"
           >
             Trd
-          </button>
-          <button
-            type="button"
-            className={`btn btn-xs ${display.showVapCol ? 'btn-toggle-on' : ''}`}
-            onClick={() => setDisplay((d) => ({ ...d, showVapCol: !d.showVapCol }))}
-            title="Toggle Volume-at-Price histogram"
-          >
-            VAP
           </button>
           <button
             type="button"

@@ -466,9 +466,9 @@ select {
 
 /* Individual Ladder Card */
 .ladder-panel {
-  flex: 0 0 420px;
-  width: 420px;
-  min-width: 340px;
+  flex: 0 0 336px;
+  width: 336px;
+  min-width: 300px;
   max-width: 100%;
   min-height: 0;
   display: flex;
@@ -1330,8 +1330,8 @@ select {
 
 @media (max-width: 960px) {
   .ladder-panel {
-    flex: 0 0 380px;
-    width: 380px;
+    flex: 0 0 320px;
+    width: 320px;
   }
 }
 
