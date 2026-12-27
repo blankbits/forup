@@ -760,6 +760,7 @@ select {
     order: 1;
     flex: 1 1 auto;
     min-width: 0;
+    flex-wrap: wrap;
     gap: 6px;
   }
 
@@ -843,8 +844,7 @@ select {
   }
 
   .top-clock {
-    margin-left: auto;
-    height: 24px;
+    height: 26px;
     padding: 0 6px;
     font-size: 10px;
   }

@@ -624,6 +624,10 @@ export const App: React.FC = () => {
               Historical
             </button>
           </div>
+
+          {mode === 'live' && (
+            <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+          )}
         </div>
 
         <div className="tb-query">
@@ -821,8 +825,6 @@ export const App: React.FC = () => {
               PAUSED · Resume
             </button>
           )}
-
-          <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
         </div>
 
         <button
