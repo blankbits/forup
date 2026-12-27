@@ -20,11 +20,11 @@ const COLORS = {
   volAxisText: '#91a4be',
   axisTextStrong: '#d6e1f0',
 
-  // Purple line chart
-  lineStroke: '#a855f7',
-  lineFillTop: 'rgba(168, 85, 247, 0.22)',
-  lineFillBottom: 'rgba(168, 85, 247, 0.0)',
-  lineGlow: 'rgba(168, 85, 247, 0.38)',
+  // White line chart
+  lineStroke: '#ffffff',
+  lineFillTop: 'rgba(255, 255, 255, 0.14)',
+  lineFillBottom: 'rgba(255, 255, 255, 0.0)',
+  lineGlow: 'rgba(255, 255, 255, 0.32)',
 
   // Candles
   upFill: '#10b981',
@@ -89,7 +89,7 @@ export function computeChartGeometry(
   viewRange: ViewRange
 ): ChartGeometry {
   const isCompact = cssWidth < 520;
-  const rightAxisW = isCompact ? 60 : 72;
+  const rightAxisW = isCompact ? 68 : 78;
   const plotLeft = isCompact ? 4 : 8;
   const plotRight = Math.max(plotLeft + 40, cssWidth - rightAxisW);
   const plotWidth = plotRight - plotLeft;
@@ -328,16 +328,21 @@ export class ChartCanvasRenderer {
     // Optional right-side Volume-at-Price (VAP) horizontal histogram (behind price & lines)
     if (showVolumeProfile && volumeProfile && volumeProfile.maxBinVolume > 0) {
       const maxProfileW = Math.min(140, Math.round(g.plotWidth * 0.24));
+      const gapDev = Math.max(1, Math.round(dpr));
+      const rightDev = Math.round(g.plotRight * dpr);
       ctx.save();
       ctx.shadowBlur = 0;
       ctx.fillStyle = COLORS.volumeBar;
       for (const bin of volumeProfile.bins) {
         if (!(bin.volume > 0)) continue;
-        const yTop = priceToY(bin.priceHigh);
-        const yBot = priceToY(bin.priceLow);
-        const h = Math.max(1, yBot - yTop - 1);
-        const w = Math.max(1, Math.round((bin.volume / volumeProfile.maxBinVolume) * maxProfileW));
-        ctx.fillRect(g.plotRight - w, Math.round(yTop), w, h);
+        const topDev = Math.round(priceToY(bin.priceHigh) * dpr);
+        const botDev = Math.round(priceToY(bin.priceLow) * dpr);
+        const hDev = Math.max(1, botDev - topDev - gapDev);
+        const wDev = Math.max(
+          1,
+          Math.round((bin.volume / volumeProfile.maxBinVolume) * maxProfileW * dpr)
+        );
+        ctx.fillRect((rightDev - wDev) / dpr, topDev / dpr, wDev / dpr, hDev / dpr);
       }
       ctx.restore();
     }
@@ -505,11 +510,12 @@ export class ChartCanvasRenderer {
     // Right-axis High / POC / Low pills with vertical separation so they never collide
     if (showHighLow) {
       const drawMarkerPill = (y: number, text: string, color: string, bg: string) => {
-        ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
         const pillW = g.rightAxisW - 6;
         const pillH = 16;
         const pillX = g.plotRight + 3;
         const pillY = Math.round(y - pillH / 2);
+        const padX = 4;
+        const maxTextW = pillW - padX * 2;
         drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 3);
         ctx.fillStyle = bg;
         ctx.fill();
@@ -519,7 +525,12 @@ export class ChartCanvasRenderer {
         ctx.fillStyle = color;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(text, pillX + 5, pillY + pillH / 2 + 0.5);
+        const fontSizes = [10, 9.5, 9, 8.5, 8, 7.5];
+        for (const sz of fontSizes) {
+          ctx.font = `700 ${sz}px "JetBrains Mono", ui-monospace, monospace`;
+          if (ctx.measureText(text).width <= maxTextW) break;
+        }
+        ctx.fillText(text, pillX + padX, pillY + pillH / 2 + 0.5, maxTextW);
       };
 
       const pills: Array<{ y: number; text: string; color: string; bg: string }> = [
@@ -528,7 +539,7 @@ export class ChartCanvasRenderer {
       if (volumeProfile && pocY !== null) {
         pills.push({
           y: pocY,
-          text: `P ${formatPrice(volumeProfile.pocPrice)}`,
+          text: `POC ${formatPrice(volumeProfile.pocPrice)}`,
           color: COLORS.markerPoc,
           bg: COLORS.markerPocBg,
         });
