@@ -79,7 +79,7 @@ refdata resolve-figi --source massive --massive-uri gs://blankbits-forup-market-
 
 The built-in stdlib HTTP server (`refdata serve` / `python3 main.py`) serves a responsive dark trading-desk UI (matching `apps/price-ladder-viewer`) to browse all defined universes, filter and sort constituents for any covered date, inspect per-symbol membership history, and copy or download the canonical TSV.
 
-Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-refdata.cloud.run**.
+Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-r.cloud.run**.
 
 | Endpoint | Description |
 | :--- | :--- |

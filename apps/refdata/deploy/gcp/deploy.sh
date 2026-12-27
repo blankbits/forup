@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy `refdata` Cloud Run Service (`forup-refdata.cloud.run`).
+# Deploy `refdata` Cloud Run Service (`forup-r.cloud.run`).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,7 +11,7 @@ REGION="${REGION:-us-east1}"
 BUCKET_NAME="${BUCKET_NAME:-${PROJECT_ID}-forup-market-data}"
 AR_REPO="${AR_REPO:-forup}"
 SERVICE_NAME="${SERVICE_NAME:-refdata}"
-DOMAIN="${DOMAIN:-forup-refdata.cloud.run}"
+DOMAIN="${DOMAIN:-forup-r.cloud.run}"
 SA_NAME="${SA_NAME:-forup-massive-ingest}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/refdata:latest"

@@ -53,7 +53,7 @@ def test_load_apps_returns_deployed_web_apps() -> None:
     ]
     assert [a["url"] for a in apps] == [
         "https://forup-be.cloud.run",
-        "https://forup-refdata.cloud.run",
+        "https://forup-r.cloud.run",
         "https://forup-mi.cloud.run",
         "https://forup-plv.cloud.run",
         "https://forup-pc.cloud.run",
