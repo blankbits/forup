@@ -45,6 +45,7 @@ class DetectorContext:
         massive_storage: StorageBackend,
         refdata_storage: StorageBackend,
         derived_storage: StorageBackend,
+        signals_storage: StorageBackend | None = None,
         refdata_loader: Callable[[bool], RefdataSnapshot] | None = None,
         known_derived_sizes: dict[str, int] | None = None,
         rollup_cache_dir: Path | None = None,
@@ -54,6 +55,7 @@ class DetectorContext:
         self.massive_storage = massive_storage
         self.refdata_storage = refdata_storage
         self.derived_storage = derived_storage
+        self.signals_storage = signals_storage if signals_storage is not None else derived_storage
         self._refdata_loader = refdata_loader
         self._refdata_cache: RefdataSnapshot | None = None
         self.known_derived_sizes = known_derived_sizes
@@ -99,7 +101,7 @@ class SignalDetector(Protocol):
         trading_date: dt.date,
         *,
         config: SignalsConfig,
-        derived_storage: StorageBackend,
+        signals_storage: StorageBackend,
         con: duckdb.DuckDBPyConnection,
         tmp_dir: Path,
     ) -> list[ValidationIssue]: ...

@@ -39,7 +39,7 @@ def validate_signals_dates(
     dates: list[dt.date],
     *,
     config: SignalsConfig,
-    derived_storage: StorageBackend,
+    signals_storage: StorageBackend,
     detectors: Iterable[str] | None = None,
     registry: DetectorRegistry | None = None,
     require_exists: bool = True,
@@ -58,14 +58,14 @@ def validate_signals_dates(
                 day_iso = day.isoformat()
                 for det in resolved:
                     rel = det.output_rel_path(day, config)
-                    if not derived_storage.exists(rel):
+                    if not signals_storage.exists(rel):
                         if require_exists:
                             issues.append(
                                 ValidationIssue(
                                     det.name,
                                     day_iso,
                                     "missing_output",
-                                    f"Missing output file: {derived_storage.uri_for(rel)}",
+                                    f"Missing output file: {signals_storage.uri_for(rel)}",
                                 )
                             )
                         continue
@@ -73,7 +73,7 @@ def validate_signals_dates(
                         det.validate_date(
                             day,
                             config=config,
-                            derived_storage=derived_storage,
+                            signals_storage=signals_storage,
                             con=con,
                             tmp_dir=tmp,
                         )

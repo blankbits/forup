@@ -67,7 +67,7 @@ Additional required slices:
 
 ## 7. Multiple-Testing Control & Experiment Ledger
 
-- **Immutable append-only run ledger:** `gs://blankbits-forup-market-data/derived/experiments/_ledger/`
+- **Immutable append-only run ledger:** `gs://blankbits-forup-market-data/experiments/_ledger/`
   - Record every backtest run: git SHA, config hash, strategy ID, date range, CV plan, headline metrics across all 3 return views, and cumulative trial count `M`.
 - **Overfitting & multiple-testing statistics:**
   - **PBO** (Probability of Backtest Overfitting) across CPCV paths.

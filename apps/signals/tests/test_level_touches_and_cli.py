@@ -338,7 +338,7 @@ def test_end_to_end_level_touches_collapse_tod_nbbo_and_cli(
     rerun = runner.run_detectors(["all"], [target_day])
     assert all(s.built == 0 and s.skipped == 1 and s.failed == 0 for s in rerun)
 
-    cand_path = runner.derived_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    cand_path = runner.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
     con = duckdb.connect(":memory:")
     try:
         rows = con.sql(
@@ -380,7 +380,7 @@ def test_end_to_end_level_touches_collapse_tod_nbbo_and_cli(
     assert m["levels_touched"] == ["1td_high", "5td_high"]
     assert m["has_later_corrected_trade"] is True
 
-    nbbo_path = runner.derived_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
+    nbbo_path = runner.signals_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
     con = duckdb.connect(":memory:")
     try:
         nb_rows = con.sql(
@@ -401,14 +401,14 @@ def test_end_to_end_level_touches_collapse_tod_nbbo_and_cli(
 
     # Validation passes on built day, and catches missing day when require_exists=True.
     ok_report = validate_signals_dates(
-        [target_day], config=config, derived_storage=runner.derived_storage
+        [target_day], config=config, signals_storage=runner.signals_storage
     )
     assert ok_report.ok, f"Unexpected validation issues: {ok_report.issues}"
 
     missing_report = validate_signals_dates(
         [dt.date(2024, 6, 13)],
         config=config,
-        derived_storage=runner.derived_storage,
+        signals_storage=runner.signals_storage,
         require_exists=True,
     )
     assert not missing_report.ok
@@ -494,7 +494,7 @@ def test_cooldown_retouch_and_from_above_pullback(tmp_path: Path) -> None:
     summary = runner.run_detector("level_touches", [target_day])
     assert summary.failed == 0 and summary.built == 1
 
-    cand_path = runner.derived_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    cand_path = runner.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
     con = duckdb.connect(":memory:")
     try:
         rows = con.sql(

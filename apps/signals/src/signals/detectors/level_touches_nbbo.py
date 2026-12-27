@@ -1,6 +1,6 @@
 """Detector: Causal NBBO microstructure enrichment (`<= signal_ts_ns`) for `level_touches`.
 
-Performs a strict backward ASOF join from `derived/signals/level_touches/v={version}/`
+Performs a strict backward ASOF join from `signals/level_touches/v={version}/`
 onto `massive/silver/us_stocks_sip/quotes_v1/` (`q.bucket_end_ts <= c.signal_ts_ns`) so every
 attached quote snapshot was completely observed on or before `signal_ts_ns`.
 """
@@ -30,7 +30,7 @@ from signals.config import SignalsConfig
 from signals.registry import DetectorBuildResult, DetectorContext, ValidationIssue
 
 NBBO_FEATURES_STAGE = "level_touches_nbbo"
-NBBO_FEATURES_DATASET_ID = "derived.features.level_touches_nbbo"
+NBBO_FEATURES_DATASET_ID = "signals.features.level_touches_nbbo"
 NBBO_FEATURES_SCHEMA_VERSION = 1
 RAW_QUOTES_DATASET = "us_stocks_sip/quotes_v1"
 
@@ -74,13 +74,13 @@ def nbbo_features_input_fingerprints(
     *,
     config: SignalsConfig,
     massive_storage: StorageBackend,
-    derived_storage: StorageBackend,
+    signals_storage: StorageBackend,
 ) -> dict[str, str]:
     """Compute consistent upstream input fingerprints for `level_touches_nbbo`."""
     version = int(config.level_touches.version)
     return {
         "level_touches_size": str(
-            derived_storage.file_size(level_touches_rel_path(trading_date, version=version)) or 0
+            signals_storage.file_size(level_touches_rel_path(trading_date, version=version)) or 0
         ),
         "quotes_v1_size": str(
             massive_storage.file_size(massive_dataset_rel_path(RAW_QUOTES_DATASET, trading_date))
@@ -94,17 +94,17 @@ def enrich_level_touches_nbbo_for_date(
     *,
     config: SignalsConfig,
     massive_storage: StorageBackend,
-    derived_storage: StorageBackend,
+    signals_storage: StorageBackend,
     scratch_root: Path | None = None,
 ) -> DetectorBuildResult:
     """Attach strictly-causal NBBO features (`<= signal_ts_ns`) to `level_touches`."""
     version = int(config.level_touches.version)
     cand_rel = level_touches_rel_path(trading_date, version=version)
     quotes_rel = massive_dataset_rel_path(RAW_QUOTES_DATASET, trading_date)
-    if not derived_storage.exists(cand_rel):
+    if not signals_storage.exists(cand_rel):
         raise FileNotFoundError(
             f"Missing level_touches for {trading_date.isoformat()}: "
-            f"{derived_storage.uri_for(cand_rel)}"
+            f"{signals_storage.uri_for(cand_rel)}"
         )
     if not massive_storage.exists(quotes_rel):
         raise FileNotFoundError(
@@ -117,7 +117,7 @@ def enrich_level_touches_nbbo_for_date(
         trading_date,
         config=config,
         massive_storage=massive_storage,
-        derived_storage=derived_storage,
+        signals_storage=signals_storage,
     )
     inputs_hash = hash_input_fingerprints(input_fps)
     config_hash = nbbo_features_config_hash(config)
@@ -127,7 +127,7 @@ def enrich_level_touches_nbbo_for_date(
     )
     with tempfile.TemporaryDirectory(prefix="sig_nbbo_", dir=base_scratch) as tmpdir:
         tmp = Path(tmpdir)
-        cand_local = stage_local_input(derived_storage, cand_rel, tmp / "in")
+        cand_local = stage_local_input(signals_storage, cand_rel, tmp / "in")
         quotes_local = stage_local_input(massive_storage, quotes_rel, tmp / "in")
         out_local = tmp / "level_touches_nbbo.parquet"
         duck_tmp = tmp / "ducktmp"
@@ -250,7 +250,7 @@ def enrich_level_touches_nbbo_for_date(
             con.close()
 
         out_size = os.path.getsize(out_local)
-        output_uri = derived_storage.upload_file(out_local, out_rel)
+        output_uri = signals_storage.upload_file(out_local, out_rel)
 
     receipt = StageReceipt(
         stage=NBBO_FEATURES_STAGE,
@@ -278,7 +278,7 @@ def enrich_level_touches_nbbo_for_date(
 
 
 class LevelTouchesNbboDetector:
-    """Built-in detector plugin emitting `derived.features.level_touches_nbbo`."""
+    """Built-in detector plugin emitting `signals.features.level_touches_nbbo`."""
 
     name = NBBO_FEATURES_STAGE
     dataset_id = NBBO_FEATURES_DATASET_ID
@@ -302,7 +302,7 @@ class LevelTouchesNbboDetector:
             trading_date,
             config=ctx.config,
             massive_storage=ctx.massive_storage,
-            derived_storage=ctx.derived_storage,
+            signals_storage=ctx.signals_storage,
         )
 
     def build_date(self, trading_date: dt.date, ctx: DetectorContext) -> DetectorBuildResult:
@@ -310,7 +310,7 @@ class LevelTouchesNbboDetector:
             trading_date,
             config=ctx.config,
             massive_storage=ctx.massive_storage,
-            derived_storage=ctx.derived_storage,
+            signals_storage=ctx.signals_storage,
             scratch_root=ctx.scratch_root,
         )
 
@@ -319,14 +319,14 @@ class LevelTouchesNbboDetector:
         trading_date: dt.date,
         *,
         config: SignalsConfig,
-        derived_storage: StorageBackend,
+        signals_storage: StorageBackend,
         con: duckdb.DuckDBPyConnection,
         tmp_dir: Path,
     ) -> list[ValidationIssue]:
         issues: list[ValidationIssue] = []
         day_iso = trading_date.isoformat()
         rel = self.output_rel_path(trading_date, config)
-        local = stage_local_input(derived_storage, rel, tmp_dir)
+        local = stage_local_input(signals_storage, rel, tmp_dir)
         sql_path = _quote_sql_str(str(local))
 
         (dup_ev,) = con.execute(

@@ -1,12 +1,12 @@
 """Read-only market data loader with hard 2025 lockbox and causality checks.
 
-Loads strictly partitioned Parquet files emitted by `apps/candidate-pipeline` and
-`apps/massive-ingest`:
-- `derived/candidates/level_touches/v={v}/...`
-- `derived/features/level_touches_nbbo/v={v}/...` (optional join on `event_id`)
+Loads strictly partitioned Parquet files emitted by `apps/signals`, `apps/derived-market-data`,
+and `apps/massive-ingest`:
+- `signals/level_touches/v={v}/...`
+- `signals/features/level_touches_nbbo/v={v}/...` (optional join on `event_id`)
 - `massive/silver/us_stocks_sip/quotes_v1/...` (RTH-only when `rth_quotes_only=True`)
 - `derived/benchmarks/ew_{universe}_1s/...`
-- `derived/bars_1s/trades_1s/...` (on-demand exit fallback only)
+- `derived/bars/trades_1s/...` (on-demand exit fallback only)
 """
 
 from __future__ import annotations
@@ -253,6 +253,7 @@ class MarketDataLoader:
         config: EngineConfig,
         massive_storage: StorageBackend,
         derived_storage: StorageBackend,
+        signals_storage: StorageBackend | None = None,
         *,
         lockbox_auth: LockboxAuthorization | None = None,
         lockbox_audit_recorded: bool = False,
@@ -260,6 +261,7 @@ class MarketDataLoader:
         self.config = config
         self.massive_storage = massive_storage
         self.derived_storage = derived_storage
+        self.signals_storage = signals_storage if signals_storage is not None else derived_storage
         self._lockbox_auth = lockbox_auth
         self._lockbox_audit_recorded = lockbox_audit_recorded
 
@@ -300,22 +302,22 @@ class MarketDataLoader:
         cand_rel = level_touches_rel_path(
             trading_date, version=self.config.universe.candidates_version
         )
-        if not self.derived_storage.exists(cand_rel):
+        if not self.signals_storage.exists(cand_rel):
             raise FileNotFoundError(
                 f"Missing level_touches for {trading_date.isoformat()}: "
-                f"{self.derived_storage.uri_for(cand_rel)}"
+                f"{self.signals_storage.uri_for(cand_rel)}"
             )
 
         nbbo_rel = nbbo_features_rel_path(
             trading_date, version=self.config.universe.nbbo_features_version
         )
-        use_nbbo = include_nbbo and self.derived_storage.exists(nbbo_rel)
+        use_nbbo = include_nbbo and self.signals_storage.exists(nbbo_rel)
 
         with tempfile.TemporaryDirectory(prefix="be_cand_", dir=self._base_scratch()) as tmpdir:
             tmp = Path(tmpdir)
-            cand_local = stage_local_input(self.derived_storage, cand_rel, tmp)
+            cand_local = stage_local_input(self.signals_storage, cand_rel, tmp)
             nbbo_local = (
-                stage_local_input(self.derived_storage, nbbo_rel, tmp) if use_nbbo else None
+                stage_local_input(self.signals_storage, nbbo_rel, tmp) if use_nbbo else None
             )
             duck_tmp = tmp / "ducktmp"
             duck_tmp.mkdir(parents=True, exist_ok=True)

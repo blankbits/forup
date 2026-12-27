@@ -50,7 +50,8 @@ def test_loader_blocks_2025_without_audit_record(
     _, cfg = synthetic_lake
     massive = create_storage_backend(cfg.storage.resolved_massive_uri())
     derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    loader = MarketDataLoader(cfg, massive, derived)
+    signals = create_storage_backend(cfg.storage.resolved_signals_uri())
+    loader = MarketDataLoader(cfg, massive, derived, signals)
 
     with pytest.raises(LockboxViolationError):
         loader.load_day_slice(dt.date(2025, 1, 2))
@@ -64,7 +65,7 @@ def test_loader_blocks_2025_without_audit_record(
     # Even with a valid token, direct MarketDataLoader read requires lockbox_audit_recorded=True.
     monkeypatch.setenv(LOCKBOX_ENV_VAR, LOCKBOX_ENV_ACK)
     auth = LockboxAuthorization.authorize("unit test")
-    loader_no_audit = MarketDataLoader(cfg, massive, derived, lockbox_auth=auth)
+    loader_no_audit = MarketDataLoader(cfg, massive, derived, signals, lockbox_auth=auth)
     with pytest.raises(LockboxViolationError):
         loader_no_audit.load_day_slice(dt.date(2025, 1, 2))
 
@@ -76,8 +77,10 @@ def test_runner_records_audit_before_2025_and_blocks_repeat_family(
     _, cfg = synthetic_lake
     massive = create_storage_backend(cfg.storage.resolved_massive_uri())
     derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    loader = MarketDataLoader(cfg, massive, derived)
-    ledger = ExperimentLedger(derived, cfg.parquet)
+    signals = create_storage_backend(cfg.storage.resolved_signals_uri())
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    loader = MarketDataLoader(cfg, massive, derived, signals)
+    ledger = ExperimentLedger(experiments, cfg.parquet)
     runner = BacktestRunner(cfg, loader, ledger=ledger)
 
     stub = FixedSideStub(strategy_id="lb_strat", family_id="lb_family")

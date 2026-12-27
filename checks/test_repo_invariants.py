@@ -51,9 +51,21 @@ def test_no_duplicate_storage_classes_in_apps() -> None:
     )
 
 
+def test_catalog_domain_prefix_has_single_owner() -> None:
+    from forup_lake.catalog import load_catalog
+
+    owners_by_prefix: dict[str, set[str]] = {}
+    for spec in load_catalog():
+        owners_by_prefix.setdefault(spec.domain_prefix, set()).add(spec.owner)
+    shared = {p: sorted(owners) for p, owners in owners_by_prefix.items() if len(owners) > 1}
+    assert not shared, f"Top-level GCS domain_prefix must map 1-to-1 to a single owner: {shared}"
+
+
 def test_no_hardcoded_lake_paths_in_python_app_src() -> None:
     forbidden = (
         "gs://blankbits-forup-market-data/derived/",
+        "gs://blankbits-forup-market-data/signals/",
+        "gs://blankbits-forup-market-data/experiments/",
         "gs://blankbits-forup-market-data/massive/silver/",
     )
     violations: list[str] = []

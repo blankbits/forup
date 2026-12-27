@@ -42,24 +42,26 @@ gs://blankbits-forup-market-data/
 ├── refdata/                                                    # Owned by apps/market-metadata (read-only downstream)
 │   ├── silver/{universe_memberships,splits}.parquet
 │   └── _meta/manifest.json
-└── derived/                                                    # Rebuildable, versioned: <domain>/<dataset>/v=<N>/
-    ├── bars/trades_1s/v=3/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
-    ├── rollups/{rth_daily_summary,tod_10s_daily}/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
-    ├── benchmarks/ew_sp500_1s/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
-    ├── baselines/session_levels/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
-    ├── signals/level_touches/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
-    ├── features/level_touches_nbbo/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
-    ├── _meta/{stage}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json
-    └── experiments/                                            # Owned by apps/backtest-engine
-        ├── _ledger/{runs,lockbox_2025}/
-        └── runs/{run_id}/
+├── derived/                                                    # Owned by apps/derived-market-data (rebuildable)
+│   ├── bars/trades_1s/v=3/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+│   ├── rollups/{rth_daily_summary,tod_10s_daily}/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+│   ├── benchmarks/ew_sp500_1s/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+│   ├── baselines/session_levels/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+│   └── _meta/{trades_1s,ew_sp500_1s,session_levels}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json
+├── signals/                                                    # Owned by apps/signals (rebuildable)
+│   ├── level_touches/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+│   ├── features/level_touches_nbbo/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+│   └── _meta/{level_touches,level_touches_nbbo}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json
+└── experiments/                                                # Owned by apps/backtest-engine (append-only immutable)
+    ├── _ledger/{runs,lockbox_2025}/
+    └── runs/{run_id}/
 ```
 
 ## Target 4-Layer Quant System Separation
 
-1. **Foundational Derived Market Data** (`apps/derived-market-data`) — Strategy-agnostic causal `bars/trades_1s`, `rollups/*`, `benchmarks/ew_sp500_1s`, and `baselines/session_levels`.
-2. **Signals / Candidate Generation** (`apps/signals`) — Modular, versioned signal detectors (`signals/level_touches/v=1`, `features/level_touches_nbbo/v=1`).
-3. **Backtesting & Statistical Validation** (`apps/backtest-engine`) — Strategy-agnostic execution simulation, 3-view `ew_sp500_1s` reporting, CPCV/walk-forward, PBO/DSR/SPA/Romano-Wolf, immutable ledger, and `2025` OOS lockbox.
+1. **Foundational Derived Market Data** (`apps/derived-market-data`, writes `derived/`) — Strategy-agnostic causal `bars/trades_1s`, `rollups/*`, `benchmarks/ew_sp500_1s`, and `baselines/session_levels`.
+2. **Signals / Candidate Generation** (`apps/signals`, writes `signals/`) — Modular, versioned signal detectors (`level_touches/v=1`, `features/level_touches_nbbo/v=1`).
+3. **Backtesting & Statistical Validation** (`apps/backtest-engine`, writes `experiments/`) — Strategy-agnostic execution simulation, 3-view `ew_sp500_1s` reporting, CPCV/walk-forward, PBO/DSR/SPA/Romano-Wolf, immutable ledger, and `2025` OOS lockbox.
 4. **Strategy Definitions** *(future separate app/modules)* — Declarative rules, time filters, `gapped_beyond` policy, exits, directionality, sizing, and concurrency limits.
 
 ## Cloud Run Scale-to-Zero, Branding & CI/CD

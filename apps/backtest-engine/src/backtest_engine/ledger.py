@@ -1,6 +1,6 @@
 """Append-only immutable experiment ledger & 2025 OOS lockbox audit trail.
 
-Storage layout under `derived/experiments/`:
+Storage layout under `experiments/`:
 - `_ledger/runs/{YYYY}/{MM}/{run_id}.json`       (exclusive write; never overwritten)
 - `_ledger/lockbox_2025/{run_id}.json`            (permanent 2025 unlock audit log)
 - `runs/{run_id}/report.json`                     (full multi-view report)
@@ -326,7 +326,7 @@ class ExperimentLedger:
 
     def list_lockbox_audits(self, family_id: str | None = None) -> list[LockboxAuditEntry]:
         """List permanent 2025 lockbox audit entries (newest first)."""
-        listed = self.storage.list_metadata("experiments/_ledger/lockbox_2025/")
+        listed = self.storage.list_metadata("_ledger/lockbox_2025/")
         entries: list[LockboxAuditEntry] = []
         for rel in sorted(listed.keys()):
             if not rel.endswith(".json"):
@@ -349,7 +349,7 @@ class ExperimentLedger:
         limit: int | None = None,
     ) -> list[LedgerEntry]:
         """List recorded ledger entries sorted newest first."""
-        listed = self.storage.list_metadata("experiments/_ledger/runs/")
+        listed = self.storage.list_metadata("_ledger/runs/")
         entries: list[LedgerEntry] = []
         for rel, meta in listed.items():
             if not rel.endswith(".json"):
@@ -383,7 +383,7 @@ class ExperimentLedger:
     def get_run(self, run_id: str) -> tuple[LedgerEntry, dict[str, Any] | None] | None:
         """Fetch `(LedgerEntry, report_dict)` for `run_id`, or `None` if absent."""
         clean_id = validate_run_id(run_id)
-        listed = self.storage.list_metadata("experiments/_ledger/runs/")
+        listed = self.storage.list_metadata("_ledger/runs/")
         target_suffix = f"/{clean_id}.json"
         for rel in listed:
             if rel.endswith(target_suffix):

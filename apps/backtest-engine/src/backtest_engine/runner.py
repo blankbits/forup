@@ -55,6 +55,7 @@ from backtest_engine.stats import (
     compute_romano_wolf_stepdown,
     estimate_effective_trials,
 )
+from backtest_engine.storage import create_storage_backend
 from backtest_engine.strategy import FoldContext, Strategy
 
 
@@ -229,7 +230,7 @@ class BacktestRunner:
             config.execution
         )
         self.ledger = ledger or ExperimentLedger(
-            loader.derived_storage, config.parquet
+            create_storage_backend(config.storage.resolved_experiments_uri()), config.parquet
         )
 
     def _prepare_lockbox_and_loader(
@@ -279,6 +280,7 @@ class BacktestRunner:
             self.config,
             self.loader.massive_storage,
             self.loader.derived_storage,
+            self.loader.signals_storage,
             lockbox_auth=lockbox_auth,
             lockbox_audit_recorded=True,
         )

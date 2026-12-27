@@ -9,7 +9,13 @@ from dataclasses import dataclass
 from forup_lake.catalog import get_dataset, render_dataset_path
 
 DEFAULT_LAKE_URI = "./data"
-_FORBIDDEN_ROOT_SUFFIXES: tuple[str, ...] = ("/massive", "/refdata", "/derived")
+_FORBIDDEN_ROOT_SUFFIXES: tuple[str, ...] = (
+    "/massive",
+    "/refdata",
+    "/derived",
+    "/signals",
+    "/experiments",
+)
 
 
 def normalize_lake_root_uri(raw_uri: str, *, env_name: str = "FORUP_STORAGE_URI") -> str:
@@ -36,6 +42,8 @@ class LakeURIs:
     massive_uri: str
     refdata_uri: str
     derived_uri: str
+    signals_uri: str
+    experiments_uri: str
 
 
 def resolve_lake_uris(
@@ -44,12 +52,14 @@ def resolve_lake_uris(
     massive_uri: str | None = None,
     refdata_uri: str | None = None,
     derived_uri: str | None = None,
+    signals_uri: str | None = None,
+    experiments_uri: str | None = None,
 ) -> LakeURIs:
     """Resolve lake root and domain URIs from arguments and environment variables.
 
     `FORUP_STORAGE_URI` ALWAYS denotes the lake root (`gs://<bucket>` or `./data`).
-    Sub-domain overrides (`FORUP_MASSIVE_URI`, `FORUP_REFDATA_URI`, `FORUP_DERIVED_URI`)
-    take precedence when explicitly provided.
+    Sub-domain overrides (`FORUP_MASSIVE_URI`, `FORUP_REFDATA_URI`, `FORUP_DERIVED_URI`,
+    `FORUP_SIGNALS_URI`, `FORUP_EXPERIMENTS_URI`) take precedence when explicitly provided.
     """
     raw_root = (
         storage_uri
@@ -71,6 +81,8 @@ def resolve_lake_uris(
         massive_uri=_pick(massive_uri, "FORUP_MASSIVE_URI", "massive"),
         refdata_uri=_pick(refdata_uri, "FORUP_REFDATA_URI", "refdata"),
         derived_uri=_pick(derived_uri, "FORUP_DERIVED_URI", "derived"),
+        signals_uri=_pick(signals_uri, "FORUP_SIGNALS_URI", "signals"),
+        experiments_uri=_pick(experiments_uri, "FORUP_EXPERIMENTS_URI", "experiments"),
     )
 
 
@@ -158,13 +170,13 @@ def session_levels_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
 
 def level_touches_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
     return render_dataset_path(
-        "derived.signals.level_touches", version=int(version), **_date_kwargs(trading_date)
+        "signals.level_touches", version=int(version), **_date_kwargs(trading_date)
     )
 
 
 def nbbo_features_rel_path(trading_date: dt.date, *, version: int = 1) -> str:
     return render_dataset_path(
-        "derived.features.level_touches_nbbo", version=int(version), **_date_kwargs(trading_date)
+        "signals.features.level_touches_nbbo", version=int(version), **_date_kwargs(trading_date)
     )
 
 
@@ -175,7 +187,7 @@ def ledger_run_rel_path(run_id: str, created_at_utc: dt.datetime | str) -> str:
         else dt.datetime.fromisoformat(created_at_utc)
     )
     return render_dataset_path(
-        "derived.experiments.ledger_runs",
+        "experiments.ledger_runs",
         year=f"{ts:%Y}",
         month=f"{ts:%m}",
         run_id=run_id,
@@ -183,9 +195,9 @@ def ledger_run_rel_path(run_id: str, created_at_utc: dt.datetime | str) -> str:
 
 
 def ledger_lockbox_rel_path(run_id: str) -> str:
-    return render_dataset_path("derived.experiments.lockbox_2025", run_id=run_id)
+    return render_dataset_path("experiments.lockbox_2025", run_id=run_id)
 
 
 def run_artifact_rel_path(run_id: str, filename: str) -> str:
     clean = filename.lstrip("/")
-    return render_dataset_path("derived.experiments.run_artifacts", run_id=run_id, filename=clean)
+    return render_dataset_path("experiments.run_artifacts", run_id=run_id, filename=clean)

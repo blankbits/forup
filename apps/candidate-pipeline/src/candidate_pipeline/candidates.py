@@ -301,6 +301,7 @@ def detect_level_touches_for_date(
     *,
     config: PipelineConfig,
     derived_storage: StorageBackend,
+    signals_storage: StorageBackend | None = None,
     refdata: RefdataSnapshot | None = None,
     known_bars_sizes: dict[str, int] | None = None,
     rollup_cache_dir: Path | None = None,
@@ -313,6 +314,7 @@ def detect_level_touches_for_date(
     `trading_date` (avoiding materialized daily `tod_volume_profiles`). Falls back to a
     pre-built `tod_volume_profiles` file when `refdata` is omitted.
     """
+    out_storage = signals_storage if signals_storage is not None else derived_storage
     bars_rel = trades_1s_rel_path(trading_date)
     levels_rel = session_levels_rel_path(trading_date)
     required: list[tuple[str, str]] = [
@@ -1257,7 +1259,7 @@ def detect_level_touches_for_date(
             out_con.close()
 
         out_size = os.path.getsize(out_local)
-        output_uri = derived_storage.upload_file(out_local, out_rel)
+        output_uri = out_storage.upload_file(out_local, out_rel)
 
     receipt = StageReceipt(
         stage=LEVEL_TOUCHES_STAGE,

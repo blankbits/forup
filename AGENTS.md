@@ -11,7 +11,7 @@ Read deeper references on demand:
 
 ## Non-Negotiable Invariants
 
-- **Unified `FORUP_STORAGE_URI`:** Always points to the **lake root** (`gs://blankbits-forup-market-data` or `./data`). Never pass `/massive`, `/refdata`, or `/derived` suffixes; resolve domain paths through `forup_lake.paths.resolve_lake_uris()` (or `FORUP_MASSIVE_URI` / `FORUP_REFDATA_URI` / `FORUP_DERIVED_URI` overrides).
+- **Unified `FORUP_STORAGE_URI`:** Always points to the **lake root** (`gs://blankbits-forup-market-data` or `./data`). Never pass `/massive`, `/refdata`, `/derived`, `/signals`, or `/experiments` suffixes; resolve domain paths through `forup_lake.paths.resolve_lake_uris()` (or `FORUP_MASSIVE_URI` / `FORUP_REFDATA_URI` / `FORUP_DERIVED_URI` / `FORUP_SIGNALS_URI` / `FORUP_EXPERIMENTS_URI` overrides).
 - **Single source of truth for storage & catalog:**
   - Use [`packages/forup-lake`](packages/forup-lake) (`forup_lake.storage`, `forup_lake.paths`, `forup_lake.catalog`, `forup_lake.duckdb_utils`, `forup_lake.manifest`, `forup_lake.refdata`). Do not duplicate `GCSStorage` / `LocalStorage` or hardcode GCS paths in apps.
   - Use [`packages/forup-web`](packages/forup-web) for shared dark-theme CSS tokens (`theme.css`), canonical `/favicon.svg`, and graceful `SIGTERM` HTTP shutdown.

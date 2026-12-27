@@ -200,7 +200,7 @@ def test_end_to_end_level_touches_range_windows_collapse_and_causal_nbbo(tmp_pat
     assert all(s.built == 0 and s.skipped == 1 and s.failed == 0 for s in rerun)
 
     # Inspect candidates Parquet.
-    cand_path = pipe.derived_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    cand_path = pipe.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
     con = duckdb.connect(":memory:")
     try:
         rows = con.sql(
@@ -245,7 +245,7 @@ def test_end_to_end_level_touches_range_windows_collapse_and_causal_nbbo(tmp_pat
     assert m["has_later_corrected_trade"] is True
 
     # Inspect Stage 2 NBBO features: strictly causal (joined sec=200, NEVER future sec=201!).
-    nbbo_path = pipe.derived_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
+    nbbo_path = pipe.signals_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
     con = duckdb.connect(":memory:")
     try:
         nb_rows = con.sql(
@@ -266,7 +266,10 @@ def test_end_to_end_level_touches_range_windows_collapse_and_causal_nbbo(tmp_pat
 
     # Cross-table QA validator passes with zero issues.
     report = validate_derived_dates(
-        [target_day], config=config, derived_storage=pipe.derived_storage
+        [target_day],
+        config=config,
+        derived_storage=pipe.derived_storage,
+        signals_storage=pipe.signals_storage,
     )
     assert report.ok, f"Unexpected validation issues: {report.issues}"
 
@@ -338,7 +341,7 @@ def test_sharding_and_cooldown_retouch_with_from_above_pullback(tmp_path: Path) 
     summaries = pipe.run_stages(["baselines", "candidates"], [target_day])
     assert all(s.failed == 0 and s.built == 1 for s in summaries)
 
-    cand_path = pipe.derived_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    cand_path = pipe.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
     con = duckdb.connect(":memory:")
     try:
         rows = con.sql(

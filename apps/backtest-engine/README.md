@@ -4,13 +4,13 @@ Strategy-agnostic **Backtesting & Statistical Validation Engine** for `forup`, p
 
 ## 3-Layer Scope Boundary
 
-1. **Candidate Generation (`apps/candidate-pipeline`, read-only):** Strictly causal (`<= signal_ts_ns`) `level_touches/v=1/`, `level_touches_nbbo/v=1/`, `bars_1s/trades_1s/`, and `benchmarks/ew_sp500_1s/` (`2021–2025`), plus `massive/silver/us_stocks_sip/quotes_v1/`.
+1. **Foundational Data & Signals (`apps/derived-market-data`, `apps/signals`, read-only):** Strictly causal (`<= signal_ts_ns`) `signals/level_touches/v=1/`, `signals/features/level_touches_nbbo/v=1/`, `derived/bars/trades_1s/`, and `derived/benchmarks/ew_sp500_1s/` (`2021–2025`), plus `massive/silver/us_stocks_sip/quotes_v1/`.
 2. **Backtesting & Validation Engine (`apps/backtest-engine` — this app):** Strategy protocol, RTH-only `T + 1s` NBBO execution simulator, 3-view `ew_sp500_1s` benchmarking, tape-correction sensitivity audit, generalized CPCV + chronological walk-forward splitters, multiple-testing statistics (PBO, DSR, Hansen SPA, Romano-Wolf), append-only immutable experiment ledger, hard single-use `2025` OOS lockbox, and read-only Ledger Web UX.
 3. **Strategy Definitions (external Layer 3 modules):** Declarative rules, time-of-day filters (e.g., skipping `09:30–09:35 ET`), `gapped_beyond` policies, exit choices, directionality, position sizing, risk controls, and portfolio/concurrency limits. Zero production strategies live in this package (only synthetic test stubs in `tests/stubs.py`).
 
 ## Key Design Decisions
 
-- **Hard Single-Use `2025` OOS Lockbox:** Default research/CV ceiling is `2024-12-31` enforced inside `MarketDataLoader` (`LockboxViolationError`). Accessing any date `>= 2025-01-01` requires `LockboxAuthorization.authorize(reason=...)` with `FORUP_ALLOW_OOS_LOCKBOX_2025=I_UNDERSTAND_SINGLE_USE` and records an immutable audit entry in `derived/experiments/_ledger/lockbox_2025/{run_id}.json` *before* reading any `2025` partition. Re-running the same `family_id` is blocked unless `allow_reuse=True` is passed explicitly.
+- **Hard Single-Use `2025` OOS Lockbox:** Default research/CV ceiling is `2024-12-31` enforced inside `MarketDataLoader` (`LockboxViolationError`). Accessing any date `>= 2025-01-01` requires `LockboxAuthorization.authorize(reason=...)` with `FORUP_ALLOW_OOS_LOCKBOX_2025=I_UNDERSTAND_SINGLE_USE` and records an immutable audit entry in `experiments/_ledger/lockbox_2025/{run_id}.json` *before* reading any `2025` partition. Re-running the same `family_id` is blocked unless `allow_reuse=True` is passed explicitly.
 - **RTH-Only Quote-Based NBBO Execution (`v1`):**
   - Entry simulates against the prevailing **RTH-only** (`bucket_end_ts >= rth_open_ts_ns`) NBBO snapshot at `T + 1s` (long buys ask, short sells bid). Pre-market quotes are excluded so signals near `09:30 ET` never fill on stale pre-market quotes (`entry_no_rth_quote`).
   - Entry hygiene skips & counts: `entry_locked_crossed`, `entry_stale_quote` (`> 15s`), `entry_wide_spread` (`> 30 bps`), `entry_no_rth_quote`, `entry_after_exit_cutoff`.
@@ -19,7 +19,7 @@ Strategy-agnostic **Backtesting & Statistical Validation Engine** for `forup`, p
 - **Strict Backtesting Scope:** Position sizing, risk controls, and portfolio/concurrency limits belong exclusively to external Layer 3 strategies. The engine has no risk/sizing subsystem and accepts optional per-intent `weight` as a plain input for trade-weighted aggregation.
 - **3-View Returns & Slices (Zero `SPY` Dependency):** Every report computes `raw`, `ebta_detrended` (in-fold `ew_sp500_1s` drift matched to holding duration), and `market_residual` (contemporaneous `ew_sp500_1s` return over `[entry_sec, exit_sec]`), across `combined`/`long`/`short`, `trade_weighted` and `equal_weight_by_day`, and `all_rows` vs `excl_corrected` (`has_later_corrected_trade = False`).
 - **Terminology:** `"td"` for trading-day windows (`1td`, `5td`, `20td`, `60td`), `"s"` for intraday seconds (`10s`, `60s`, `300s`).
-- **Immutable Experiment Ledger:** Uses `os.O_EXCL` locally and GCS `if_generation_match=0` under `derived/experiments/_ledger/runs/{YYYY}/{MM}/{run_id}.json`, storing `trades.parquet`, `daily_returns.parquet`, optional `cv_paths.parquet`, and `report.json` under `derived/experiments/runs/{run_id}/`.
+- **Immutable Experiment Ledger:** Uses `os.O_EXCL` locally and GCS `if_generation_match=0` under `experiments/_ledger/runs/{YYYY}/{MM}/{run_id}.json`, storing `trades.parquet`, `daily_returns.parquet`, optional `cv_paths.parquet`, and `report.json` under `experiments/runs/{run_id}/`.
 
 ## Quickstart
 

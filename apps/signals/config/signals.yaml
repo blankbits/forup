@@ -2,12 +2,13 @@
 # All GCS/local prefixes can be overridden via FORUP_* environment variables.
 
 storage:
-  # Lake root containing massive/, refdata/, and derived/ (e.g. gs://blankbits-forup-market-data).
-  # Overridable via FORUP_STORAGE_URI (or per-prefix FORUP_MASSIVE_URI / FORUP_REFDATA_URI / FORUP_DERIVED_URI).
+  # Lake root containing massive/, refdata/, derived/, signals/ (e.g. gs://blankbits-forup-market-data).
+  # Overridable via FORUP_STORAGE_URI (or per-prefix FORUP_MASSIVE_URI / FORUP_REFDATA_URI / FORUP_DERIVED_URI / FORUP_SIGNALS_URI).
   root_uri: "./data"
   massive_uri: null
   refdata_uri: null
   derived_uri: null
+  signals_uri: null
   scratch_dir: null
 
 universe:
@@ -35,7 +36,7 @@ tod:
   tod_v10s_pool_radius_bins: 2
 
 level_touches:
-  # Schema/version partition for level_touches output (derived/signals/level_touches/v=1/).
+  # Schema/version partition for level_touches output (signals/level_touches/v=1/).
   version: 1
   # Optional touch tolerance in basis points (0.0 = exact price touch/cross).
   touch_epsilon_bps: 0.0

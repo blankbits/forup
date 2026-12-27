@@ -2,14 +2,14 @@
 
 Modular, versioned trading signal and candidate detectors for `forup` (DuckDB + ZSTD Parquet).
 
-Reads foundational market data (`derived/bars`, `derived/rollups`, `derived/baselines`, `massive/`, and `refdata/`) **strictly read-only** via `packages/forup-lake` and writes versioned signal and feature tables under `derived/signals/` and `derived/features/`.
+Reads foundational market data (`derived/bars`, `derived/rollups`, `derived/baselines`, `massive/`, and `refdata/`) **strictly read-only** via `packages/forup-lake` and writes versioned signal and feature tables under `signals/`.
 
 ## Built-in Detectors
 
 | Detector | Dataset ID | Path | Dependencies |
 | :--- | :--- | :--- | :--- |
-| `level_touches` | `derived.signals.level_touches` | `derived/signals/level_touches/v=1/` | `trades_1s`, `session_levels`, `tod_10s_daily` (on-demand TOD) |
-| `level_touches_nbbo` | `derived.features.level_touches_nbbo` | `derived/features/level_touches_nbbo/v=1/` | `level_touches`, `massive/silver/us_stocks_sip/quotes_v1` |
+| `level_touches` | `signals.level_touches` | `signals/level_touches/v=1/` | `trades_1s`, `session_levels`, `tod_10s_daily` (on-demand TOD) |
+| `level_touches_nbbo` | `signals.features.level_touches_nbbo` | `signals/features/level_touches_nbbo/v=1/` | `level_touches`, `massive/silver/us_stocks_sip/quotes_v1` |
 
 `tod_volume_profiles` is intentionally **not** materialized; time-of-day volume baselines are computed losslessly on demand via `signals.tod.compute_tod_baselines_for_points` only for touched `(composite_figi, bin_end_s)` points.
 

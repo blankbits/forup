@@ -42,15 +42,27 @@ def test_catalog_loads_and_renders_markdown() -> None:
     specs = load_catalog()
     assert len(specs) >= 15
     assert get_dataset("derived.bars.trades_1s").schema_version == 3
+    assert get_dataset("signals.level_touches").domain_prefix == "signals"
+    assert get_dataset("signals.features.level_touches_nbbo").domain_prefix == "signals"
     assert len(list_datasets(tier="experiments")) == 3
+    assert all(s.domain_prefix == "experiments" for s in list_datasets(tier="experiments"))
     md = render_markdown_catalog()
     assert "# `forup` Data Catalog" in md
-    assert "derived/signals/level_touches/v={version}/" in md
+    assert "signals/level_touches/v={version}/" in md
+    assert "signals/features/level_touches_nbbo/v={version}/" in md
+    assert "experiments/_ledger/runs/{year}/{month}/{run_id}.json" in md
     assert "massive/bronze/reference/splits.json" in md
 
 
 def test_resolve_lake_uris_rejects_subfolder_root(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("FORUP_STORAGE_URI", "FORUP_MASSIVE_URI", "FORUP_REFDATA_URI", "FORUP_DERIVED_URI"):
+    for var in (
+        "FORUP_STORAGE_URI",
+        "FORUP_MASSIVE_URI",
+        "FORUP_REFDATA_URI",
+        "FORUP_DERIVED_URI",
+        "FORUP_SIGNALS_URI",
+        "FORUP_EXPERIMENTS_URI",
+    ):
         monkeypatch.delenv(var, raising=False)
 
     uris = resolve_lake_uris("gs://blankbits-forup-market-data/")
@@ -58,17 +70,27 @@ def test_resolve_lake_uris_rejects_subfolder_root(monkeypatch: pytest.MonkeyPatc
     assert uris.massive_uri == "gs://blankbits-forup-market-data/massive"
     assert uris.refdata_uri == "gs://blankbits-forup-market-data/refdata"
     assert uris.derived_uri == "gs://blankbits-forup-market-data/derived"
+    assert uris.signals_uri == "gs://blankbits-forup-market-data/signals"
+    assert uris.experiments_uri == "gs://blankbits-forup-market-data/experiments"
 
     for bad in (
         "gs://blankbits-forup-market-data/massive",
         "gs://blankbits-forup-market-data/refdata/",
         "./data/derived",
+        "gs://blankbits-forup-market-data/signals",
+        "./data/experiments/",
     ):
         with pytest.raises(ValueError, match="lake root"):
             normalize_lake_root_uri(bad)
 
 
 def test_canonical_derived_paths() -> None:
+    from forup_lake.paths import (
+        ledger_lockbox_rel_path,
+        ledger_run_rel_path,
+        run_artifact_rel_path,
+    )
+
     day = dt.date(2024, 6, 14)
     suf = "year=2024/month=06/date=2024-06-14/data.parquet"
     assert trades_1s_rel_path(day) == f"bars/trades_1s/v=3/{suf}"
@@ -76,8 +98,14 @@ def test_canonical_derived_paths() -> None:
     assert tod_10s_daily_rel_path(day) == f"rollups/tod_10s_daily/v=1/{suf}"
     assert ew_benchmark_rel_path(day) == f"benchmarks/ew_sp500_1s/v=1/{suf}"
     assert session_levels_rel_path(day) == f"baselines/session_levels/v=1/{suf}"
-    assert level_touches_rel_path(day) == f"signals/level_touches/v=1/{suf}"
+    assert level_touches_rel_path(day) == f"level_touches/v=1/{suf}"
     assert nbbo_features_rel_path(day) == f"features/level_touches_nbbo/v=1/{suf}"
+    assert (
+        ledger_run_rel_path("run-1", "2024-06-14T12:00:00+00:00")
+        == "_ledger/runs/2024/06/run-1.json"
+    )
+    assert ledger_lockbox_rel_path("run-1") == "_ledger/lockbox_2025/run-1.json"
+    assert run_artifact_rel_path("run-1", "report.json") == "runs/run-1/report.json"
 
 
 def test_local_storage_and_exclusive_write(tmp_path: Path) -> None:
@@ -113,14 +141,15 @@ def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
     day = MINI_LAKE_DATES[-1]
     assert day.year == 2024
     der = lake / "derived"
+    sig = lake / "signals"
     checks = [
         (der / trades_1s_rel_path(day), "derived.bars.trades_1s"),
         (der / rth_daily_summary_rel_path(day), "derived.rollups.rth_daily_summary"),
         (der / tod_10s_daily_rel_path(day), "derived.rollups.tod_10s_daily"),
         (der / ew_benchmark_rel_path(day), "derived.benchmarks.ew_sp500_1s"),
         (der / session_levels_rel_path(day), "derived.baselines.session_levels"),
-        (der / level_touches_rel_path(day), "derived.signals.level_touches"),
-        (der / nbbo_features_rel_path(day), "derived.features.level_touches_nbbo"),
+        (sig / level_touches_rel_path(day), "signals.level_touches"),
+        (sig / nbbo_features_rel_path(day), "signals.features.level_touches_nbbo"),
     ]
     for path, ds_id in checks:
         ok, reason = verify_local_parquet(path)

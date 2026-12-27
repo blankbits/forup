@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy `forup-signals` Cloud Run Job (4 vCPU / 8Gi, `--parallelism=20`).
 # Reads `derived/bars`, `derived/rollups`, `derived/baselines`, `massive/`, and `refdata/`
-# strictly read-only from GCS and writes `derived/signals/` and `derived/features/` idempotently.
+# strictly read-only from GCS and writes `signals/` idempotently.
 
 set -euo pipefail
 

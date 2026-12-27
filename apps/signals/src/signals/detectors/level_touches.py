@@ -7,7 +7,7 @@ Reads (strictly read-only via `forup_lake`):
 - `refdata/silver/splits.parquet` (causal split adjustments)
 
 Writes:
-- `derived/signals/level_touches/v={version}/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet`
+- `signals/level_touches/v={version}/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet`
 
 Key guarantees:
 - **Strictly causal (`<= signal_ts_ns`)**: zero forward returns or future data.
@@ -55,7 +55,7 @@ from signals.tod import (
 )
 
 LEVEL_TOUCHES_STAGE = "level_touches"
-LEVEL_TOUCHES_DATASET_ID = "derived.signals.level_touches"
+LEVEL_TOUCHES_DATASET_ID = "signals.level_touches"
 LEVEL_TOUCHES_SCHEMA_VERSION = 2
 
 _LEVEL_WINDOWS = (1, 5, 20, 60)
@@ -265,11 +265,13 @@ def detect_level_touches_for_date(
     config: SignalsConfig,
     derived_storage: StorageBackend,
     refdata: RefdataSnapshot,
+    signals_storage: StorageBackend | None = None,
     known_bars_sizes: dict[str, int] | None = None,
     rollup_cache_dir: Path | None = None,
     scratch_root: Path | None = None,
 ) -> DetectorBuildResult:
     """Detect structural level-touch signals + attach causal on-demand TOD z-scores."""
+    out_storage = signals_storage if signals_storage is not None else derived_storage
     bars_rel = trades_1s_rel_path(trading_date)
     levels_rel = session_levels_rel_path(trading_date)
     for label, rel in (("trades_1s", bars_rel), ("session_levels", levels_rel)):
@@ -1178,7 +1180,7 @@ def detect_level_touches_for_date(
             out_con.close()
 
         out_size = os.path.getsize(out_local)
-        output_uri = derived_storage.upload_file(out_local, out_rel)
+        output_uri = out_storage.upload_file(out_local, out_rel)
 
     receipt = StageReceipt(
         stage=LEVEL_TOUCHES_STAGE,
@@ -1209,7 +1211,7 @@ def detect_level_touches_for_date(
 
 
 class LevelTouchesDetector:
-    """Built-in detector plugin emitting `derived.signals.level_touches`."""
+    """Built-in detector plugin emitting `signals.level_touches`."""
 
     name = LEVEL_TOUCHES_STAGE
     dataset_id = LEVEL_TOUCHES_DATASET_ID
@@ -1223,7 +1225,7 @@ class LevelTouchesDetector:
     )
 
     def output_prefix(self, config: SignalsConfig) -> str:
-        return f"signals/level_touches/v={int(config.level_touches.version)}/"
+        return f"level_touches/v={int(config.level_touches.version)}/"
 
     def output_rel_path(self, trading_date: dt.date, config: SignalsConfig) -> str:
         return level_touches_rel_path(trading_date, version=int(config.level_touches.version))
@@ -1245,6 +1247,7 @@ class LevelTouchesDetector:
             trading_date,
             config=ctx.config,
             derived_storage=ctx.derived_storage,
+            signals_storage=ctx.signals_storage,
             refdata=ctx.refdata(require_splits=False),
             known_bars_sizes=ctx.known_derived_sizes,
             rollup_cache_dir=ctx.rollup_cache_dir,
@@ -1256,14 +1259,14 @@ class LevelTouchesDetector:
         trading_date: dt.date,
         *,
         config: SignalsConfig,
-        derived_storage: StorageBackend,
+        signals_storage: StorageBackend,
         con: duckdb.DuckDBPyConnection,
         tmp_dir: Path,
     ) -> list[ValidationIssue]:
         issues: list[ValidationIssue] = []
         day_iso = trading_date.isoformat()
         rel = self.output_rel_path(trading_date, config)
-        local = stage_local_input(derived_storage, rel, tmp_dir)
+        local = stage_local_input(signals_storage, rel, tmp_dir)
         sql_path = _quote_sql_str(str(local))
 
         (dup_ev,) = con.execute(

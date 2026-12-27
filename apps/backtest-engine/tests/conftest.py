@@ -49,6 +49,7 @@ def populate_synthetic_day(
     """Populate minimal Parquet partitions matching `candidate-pipeline` & `massive-ingest`."""
     massive_root = lake_root / "massive"
     derived_root = lake_root / "derived"
+    signals_root = lake_root / "signals"
     sess = session_info(trading_date)
 
     # 1. level_touches/v=1
@@ -85,7 +86,7 @@ def populate_synthetic_day(
         for c in candidates
     ]
     write_parquet(
-        derived_root / level_touches_rel_path(trading_date, version=1), c_ddl, c_rows, c_types
+        signals_root / level_touches_rel_path(trading_date, version=1), c_ddl, c_rows, c_types
     )
 
     # 2. level_touches_nbbo/v=1
@@ -135,7 +136,7 @@ def populate_synthetic_day(
         "BOOLEAN",
     ]
     write_parquet(
-        derived_root / nbbo_features_rel_path(trading_date, version=1), n_ddl, nbbo_rows, n_types
+        signals_root / nbbo_features_rel_path(trading_date, version=1), n_ddl, nbbo_rows, n_types
     )
 
     # 3. massive/silver/us_stocks_sip/quotes_v1
@@ -241,6 +242,8 @@ def synthetic_lake(tmp_path: Path) -> tuple[Path, EngineConfig]:
             root_uri=str(lake_root),
             massive_uri=str(lake_root / "massive"),
             derived_uri=str(lake_root / "derived"),
+            signals_uri=str(lake_root / "signals"),
+            experiments_uri=str(lake_root / "experiments"),
         )
     )
     return lake_root, cfg

@@ -156,6 +156,7 @@ class CandidatePipeline:
         massive_storage: StorageBackend | None = None,
         refdata_storage: StorageBackend | None = None,
         derived_storage: StorageBackend | None = None,
+        signals_storage: StorageBackend | None = None,
     ) -> None:
         self.config = config
         self.massive_storage = massive_storage or create_storage_backend(
@@ -167,7 +168,15 @@ class CandidatePipeline:
         self.derived_storage = derived_storage or create_storage_backend(
             config.storage.resolved_derived_uri()
         )
+        self.signals_storage = signals_storage or create_storage_backend(
+            config.storage.resolved_signals_uri()
+        )
         self._refdata_cache: RefdataSnapshot | None = None
+
+    def _stage_storage(self, stage: str) -> StorageBackend:
+        if stage in (LEVEL_TOUCHES_STAGE, NBBO_FEATURES_STAGE):
+            return self.signals_storage
+        return self.derived_storage
 
     def refdata(self, *, require_splits: bool = False) -> RefdataSnapshot:
         if self._refdata_cache is None or (require_splits and not self._refdata_cache.splits):
@@ -208,7 +217,7 @@ class CandidatePipeline:
             TRADES_1S_STAGE: "bars/trades_1s/v=3/",
             EW_BENCHMARK_STAGE: f"benchmarks/ew_{uid}_1s/v=1/",
             SESSION_LEVELS_STAGE: "baselines/session_levels/v=1/",
-            LEVEL_TOUCHES_STAGE: f"signals/level_touches/v={ver}/",
+            LEVEL_TOUCHES_STAGE: f"level_touches/v={ver}/",
             NBBO_FEATURES_STAGE: f"features/level_touches_nbbo/v={ver}/",
         }[stage]
 
@@ -284,7 +293,7 @@ class CandidatePipeline:
             return hash_input_fingerprints(
                 {
                     "level_touches_size": str(
-                        self.derived_storage.file_size(
+                        self.signals_storage.file_size(
                             level_touches_rel_path(day, version=ver)
                         )
                         or 0
@@ -325,8 +334,9 @@ class CandidatePipeline:
         end_idx = start_idx + q + (1 if shard_index < rem else 0)
         shard_dates = ordered_dates[start_idx:end_idx]
 
-        manifest = StageManifest.load(stage, self.derived_storage)
-        output_sizes = self.derived_storage.list_files_with_sizes(
+        stage_storage = self._stage_storage(stage)
+        manifest = StageManifest.load(stage, stage_storage)
+        output_sizes = stage_storage.list_files_with_sizes(
             self._stage_output_prefix(stage)
         )
         bars_file_sizes: dict[str, int] | None = None
@@ -430,6 +440,7 @@ class CandidatePipeline:
                             day,
                             config=self.config,
                             derived_storage=self.derived_storage,
+                            signals_storage=self.signals_storage,
                             refdata=self.refdata(require_splits=False),
                             known_bars_sizes=bars_file_sizes,
                             rollup_cache_dir=active_cache_dir,
@@ -441,6 +452,7 @@ class CandidatePipeline:
                             config=self.config,
                             massive_storage=self.massive_storage,
                             derived_storage=self.derived_storage,
+                            signals_storage=self.signals_storage,
                             scratch_root=scratch_root,
                         )
                     else:

@@ -164,10 +164,17 @@ def _run_stages_cmd(
 
 def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
     derived_storage = create_storage_backend(config.storage.resolved_derived_uri())
+    signals_storage = create_storage_backend(config.storage.resolved_signals_uri())
     stages = expand_stage_names(args.stages) if args.stages else list(ALL_STAGE_IDS)
     print(f"Derived storage: {derived_storage.root_uri}")
+    print(f"Signals storage: {signals_storage.root_uri}")
     for stage in stages:
-        manifest = StageManifest.load(stage, derived_storage)
+        st = (
+            signals_storage
+            if stage in ("level_touches", "level_touches_nbbo")
+            else derived_storage
+        )
+        manifest = StageManifest.load(stage, st)
         if not manifest.fingerprints:
             print(f"  {stage:<20} 0 trading days")
             continue
@@ -184,7 +191,13 @@ def _cmd_status(args: argparse.Namespace, config: PipelineConfig) -> int:
 def _cmd_validate(args: argparse.Namespace, config: PipelineConfig) -> int:
     dates = parse_trading_dates(dates=args.dates, start=args.start, end=args.end)
     derived_storage = create_storage_backend(config.storage.resolved_derived_uri())
-    report = validate_derived_dates(dates, config=config, derived_storage=derived_storage)
+    signals_storage = create_storage_backend(config.storage.resolved_signals_uri())
+    report = validate_derived_dates(
+        dates,
+        config=config,
+        derived_storage=derived_storage,
+        signals_storage=signals_storage,
+    )
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
     else:
@@ -294,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cand = sub.add_parser(
         "detect-candidates",
-        help="Stage 1C: Build derived/signals/level_touches/v=1/.",
+        help="Stage 1C: Build signals/level_touches/v=1/.",
     )
     _add_global_flags(p_cand, is_subparser=True)
     _add_date_and_exec_flags(p_cand)

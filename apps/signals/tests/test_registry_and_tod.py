@@ -35,7 +35,7 @@ class _MockOrbDetector:
     """Minimal synthetic plugin proving new detectors plug in without touching existing code."""
 
     name = "orb"
-    dataset_id = "derived.signals.orb"
+    dataset_id = "signals.orb"
     schema_version = 1
     depends_on: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ("opening_range_breakout",)
@@ -43,11 +43,11 @@ class _MockOrbDetector:
     description = "Synthetic opening range breakout detector plugin."
 
     def output_prefix(self, config: SignalsConfig) -> str:
-        return "signals/orb/v=1/"
+        return "orb/v=1/"
 
     def output_rel_path(self, trading_date: dt.date, config: SignalsConfig) -> str:
         return (
-            f"signals/orb/v=1/year={trading_date:%Y}/month={trading_date:%m}/"
+            f"orb/v=1/year={trading_date:%Y}/month={trading_date:%m}/"
             f"date={trading_date:%Y-%m-%d}/data.parquet"
         )
 
@@ -59,7 +59,7 @@ class _MockOrbDetector:
 
     def build_date(self, trading_date: dt.date, ctx: DetectorContext) -> DetectorBuildResult:
         rel = self.output_rel_path(trading_date, ctx.config)
-        dest = Path(ctx.derived_storage.uri_for(rel))
+        dest = Path(ctx.signals_storage.uri_for(rel))
         dest.parent.mkdir(parents=True, exist_ok=True)
         con = duckdb.connect(":memory:")
         try:
@@ -83,7 +83,7 @@ class _MockOrbDetector:
             config_hash=self.config_hash(ctx.config),
             inputs_hash=hash_input_fingerprints(fps),
             input_fingerprints=fps,
-            output_uri=ctx.derived_storage.uri_for(rel),
+            output_uri=ctx.signals_storage.uri_for(rel),
             output_size_bytes=size,
             row_count=1,
             distinct_instruments=1,
@@ -104,7 +104,7 @@ class _MockOrbDetector:
         trading_date: dt.date,
         *,
         config: SignalsConfig,
-        derived_storage: LocalStorage,
+        signals_storage: LocalStorage,
         con: duckdb.DuckDBPyConnection,
         tmp_dir: Path,
     ) -> list[ValidationIssue]:
@@ -187,7 +187,7 @@ def test_plugin_extensibility_via_runner_and_validator(tmp_path: Path) -> None:
     report = validate_signals_dates(
         target_days,
         config=cfg,
-        derived_storage=runner.derived_storage,
+        signals_storage=runner.signals_storage,
         detectors=["orb"],
         registry=reg,
     )
@@ -206,7 +206,7 @@ def test_validate_mini_lake_nbbo_compatibility(tmp_path: Path) -> None:
     report = validate_signals_dates(
         [MINI_LAKE_DATES[-1]],
         config=cfg,
-        derived_storage=LocalStorage(lake / "derived"),
+        signals_storage=LocalStorage(lake / "signals"),
         detectors=["level_touches_nbbo"],
     )
     assert report.ok, f"Unexpected issues on mini-lake NBBO: {report.issues}"

@@ -53,6 +53,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
     root = Path(root_dir).resolve()
     ref_dir = root / "refdata"
     der_dir = root / "derived"
+    sig_dir = root / "signals"
     copy_opts = parquet_copy_options(compression="zstd", compression_level=1, parquet_version="v2")
 
     con = duckdb.connect(database=":memory:")
@@ -236,7 +237,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
             # level_touches (1 synthetic event per day)
             sig_ts = open_ns + 60 * _NS_PER_SEC
             eid = f"{day.isoformat()}:BBG000000001:{sig_ts}:high"
-            sig_path = der_dir / level_touches_rel_path(day)
+            sig_path = sig_dir / level_touches_rel_path(day)
             sig_path.parent.mkdir(parents=True, exist_ok=True)
             con.execute(
                 f"""
@@ -264,7 +265,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
             )
 
             # level_touches_nbbo
-            nbbo_path = der_dir / nbbo_features_rel_path(day)
+            nbbo_path = sig_dir / nbbo_features_rel_path(day)
             nbbo_path.parent.mkdir(parents=True, exist_ok=True)
             con.execute(
                 f"""

@@ -4,9 +4,11 @@
 #
 # All lake paths obey:
 # - FORUP_STORAGE_URI = lake root (e.g. gs://blankbits-forup-market-data)
-# - massive/            vendor-raw Massive data (read-only downstream)
-# - refdata/            canonical PIT universes & splits (read-only downstream)
-# - derived/<domain>/<dataset>/v=<N>/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
+# - massive/            vendor-raw Massive data (owned by apps/massive-ingest; read-only downstream)
+# - refdata/            canonical PIT universes & splits (owned by apps/market-metadata; read-only downstream)
+# - derived/            foundational bars, rollups, benchmarks, baselines (owned by apps/derived-market-data)
+# - signals/            versioned signal & signal-feature tables (owned by apps/signals)
+# - experiments/        append-only experiment ledger, 2025 lockbox audit & run artifacts (owned by apps/backtest-engine)
 
 datasets:
   - id: massive.bronze.reference.splits
@@ -307,11 +309,11 @@ datasets:
       - {name: avg_range_pct_20td, type: DOUBLE, description: Mean (high-low)/close over prior 20td}
       - {name: split_adjusted_any, type: BOOLEAN, description: True if any prior bar was split-adjusted}
 
-  - id: derived.signals.level_touches
+  - id: signals.level_touches
     tier: signals
     owner: apps/signals
-    domain_prefix: derived
-    rel_path_template: signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet
+    domain_prefix: signals
+    rel_path_template: level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 2
     format: parquet
     partitioning: v/year/month/date
@@ -342,10 +344,10 @@ datasets:
       - {name: cum_vol, type: BIGINT, description: Cumulative RTH volume through signal second}
       - {name: has_later_corrected_trade, type: BOOLEAN, description: Sensitivity flag for later-corrected SIP print}
 
-  - id: derived.features.level_touches_nbbo
+  - id: signals.features.level_touches_nbbo
     tier: signals
     owner: apps/signals
-    domain_prefix: derived
+    domain_prefix: signals
     rel_path_template: features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 1
     format: parquet
@@ -353,7 +355,7 @@ datasets:
     grain: (event_id)
     causality: "<= signal_ts_ns (backward ASOF quotes_v1)"
     upstream:
-      - derived.signals.level_touches
+      - signals.level_touches
       - massive.silver.quotes_v1
     description: Causal NBBO microstructure snapshot attached to each level_touches event.
     columns:
@@ -371,11 +373,11 @@ datasets:
       - {name: bid_ask_imbalance, type: DOUBLE, description: (bid_size - ask_size) / (bid_size + ask_size)}
       - {name: is_locked, type: BOOLEAN, description: True when quote is locked or crossed (ask <= bid)}
 
-  - id: derived.experiments.ledger_runs
+  - id: experiments.ledger_runs
     tier: experiments
     owner: apps/backtest-engine
-    domain_prefix: derived
-    rel_path_template: experiments/_ledger/runs/{year}/{month}/{run_id}.json
+    domain_prefix: experiments
+    rel_path_template: _ledger/runs/{year}/{month}/{run_id}.json
     schema_version: 1
     format: json
     partitioning: year/month/run_id
@@ -385,11 +387,11 @@ datasets:
     description: Immutable append-only experiment ledger record per backtest run.
     columns: []
 
-  - id: derived.experiments.lockbox_2025
+  - id: experiments.lockbox_2025
     tier: experiments
     owner: apps/backtest-engine
-    domain_prefix: derived
-    rel_path_template: experiments/_ledger/lockbox_2025/{run_id}.json
+    domain_prefix: experiments
+    rel_path_template: _ledger/lockbox_2025/{run_id}.json
     schema_version: 1
     format: json
     partitioning: run_id
@@ -399,11 +401,11 @@ datasets:
     description: Permanent audit log written whenever the single-use 2025 OOS lockbox is unlocked.
     columns: []
 
-  - id: derived.experiments.run_artifacts
+  - id: experiments.run_artifacts
     tier: experiments
     owner: apps/backtest-engine
-    domain_prefix: derived
-    rel_path_template: experiments/runs/{run_id}/{filename}
+    domain_prefix: experiments
+    rel_path_template: runs/{run_id}/{filename}
     schema_version: 1
     format: mixed
     partitioning: run_id

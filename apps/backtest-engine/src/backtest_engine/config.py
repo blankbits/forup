@@ -19,6 +19,8 @@ class StorageConfig:
     massive_uri: str | None = None
     refdata_uri: str | None = None
     derived_uri: str | None = None
+    signals_uri: str | None = None
+    experiments_uri: str | None = None
     scratch_dir: str | None = None
 
     def _uris(self):
@@ -29,6 +31,8 @@ class StorageConfig:
             massive_uri=self.massive_uri,
             refdata_uri=self.refdata_uri,
             derived_uri=self.derived_uri,
+            signals_uri=self.signals_uri,
+            experiments_uri=self.experiments_uri,
         )
 
     def resolved_massive_uri(self) -> str:
@@ -39,6 +43,12 @@ class StorageConfig:
 
     def resolved_derived_uri(self) -> str:
         return self._uris().derived_uri
+
+    def resolved_signals_uri(self) -> str:
+        return self._uris().signals_uri
+
+    def resolved_experiments_uri(self) -> str:
+        return self._uris().experiments_uri
 
 
 @dataclass(frozen=True)
@@ -123,6 +133,8 @@ def load_config(config_path: Path | None = None) -> EngineConfig:
         massive_uri=_env_str("FORUP_MASSIVE_URI", s_raw.get("massive_uri")),
         refdata_uri=_env_str("FORUP_REFDATA_URI", s_raw.get("refdata_uri")),
         derived_uri=_env_str("FORUP_DERIVED_URI", s_raw.get("derived_uri")),
+        signals_uri=_env_str("FORUP_SIGNALS_URI", s_raw.get("signals_uri")),
+        experiments_uri=_env_str("FORUP_EXPERIMENTS_URI", s_raw.get("experiments_uri")),
         scratch_dir=_env_str("FORUP_SCRATCH_DIR", s_raw.get("scratch_dir")),
     )
     universe = UniverseConfig(

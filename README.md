@@ -64,7 +64,7 @@ forup/
 | [`apps/massive-ingest`](apps/massive-ingest) | Python 3.11+, DuckDB, boto3, GCS | Daily Massive S3 Flat Files ingestion (`files.massive.com`) into Bronze `.csv.gz` and sorted ZSTD Silver Parquet with idempotent ETag manifests | [README](apps/massive-ingest/README.md) |
 | [`apps/price-chart`](apps/price-chart) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D, DuckDB | Minimalist live (Massive REST/WS) and historical (GCS Silver Parquet) price and volume chart with auto bar scaling and optional H/L lines (`forup-pc.cloud.run`) | [README](apps/price-chart/README.md) |
 | [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
-| [`apps/signals`](apps/signals) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Modular plugin/registry app owning versioned signal and feature detectors: `signals/level_touches/v=1` (with lossless on-demand TOD scoring) and `features/level_touches_nbbo/v=1` (`forup-signals` Cloud Run Job) | [README](apps/signals/README.md) |
+| [`apps/signals`](apps/signals) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Modular plugin/registry app owning versioned signal and feature detectors: `signals/level_touches/v=1` (with lossless on-demand TOD scoring) and `signals/features/level_touches_nbbo/v=1` (`forup-signals` Cloud Run Job) | [README](apps/signals/README.md) |
 
 ## Quickstart
 
@@ -163,7 +163,7 @@ MASSIVE_API_KEY=your_key npm start
 - **Scoped package names:** Keep Python package names scoped to the app (e.g., `massive_ingest`, not top-level `forup`) so multiple Python apps can coexist without import collisions.
 - **Extract shared code only when reused:** Keep vendor-agnostic helpers cleanly decoupled inside an app (for example, `storage.py`, `manifest.py`, `convert.py`, and `query.py` in `apps/massive-ingest`) and promote them into `packages/<pkg-name>/` only once a second app needs them.
 - **Shared cloud data & secret conventions:**
-  - Market-data lake on GCS: `gs://<bucket>/{massive,refdata,derived}/`
+  - Market-data lake on GCS: `gs://<bucket>/{massive,refdata,derived,signals,experiments}/`
   - GCP Secret Manager names: `massive-api-key`, `massive-s3-access-key-id`, `massive-s3-secret-access-key`
   - Environment overrides: `FORUP_*` (e.g. `FORUP_STORAGE_URI`, `FORUP_LOG_LEVEL`)
 - **Cloud Run scale-to-zero standard:** All web services share consistent infrastructure defaults (`min-instances=0`, request-based CPU billing, `startup-cpu-boost`) and offload batch work to Cloud Run Jobs. Apps follow a unified lifecycle:

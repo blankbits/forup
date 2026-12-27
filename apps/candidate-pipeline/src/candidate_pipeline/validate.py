@@ -55,8 +55,10 @@ def validate_derived_dates(
     *,
     config: PipelineConfig,
     derived_storage: StorageBackend,
+    signals_storage: StorageBackend | None = None,
 ) -> PipelineValidationReport:
     """Run strict causality and structural invariants over built derived tables."""
+    sig_storage = signals_storage if signals_storage is not None else derived_storage
     issues: list[ValidationIssue] = []
     ver = config.candidates.version
 
@@ -144,8 +146,8 @@ def validate_derived_dates(
 
                 # 2. level_touches checks
                 cand_rel = level_touches_rel_path(day, version=ver)
-                if derived_storage.exists(cand_rel):
-                    cand_local = stage_local_input(derived_storage, cand_rel, tmp)
+                if sig_storage.exists(cand_rel):
+                    cand_local = stage_local_input(sig_storage, cand_rel, tmp)
                     cand_sql = _quote_sql_str(str(cand_local))
 
                     (dup_ev,) = con.execute(
@@ -188,8 +190,8 @@ def validate_derived_dates(
 
                 # 3. level_touches_nbbo checks (optional Stage 2)
                 nbbo_rel = nbbo_features_rel_path(day, version=ver)
-                if derived_storage.exists(nbbo_rel):
-                    nbbo_local = stage_local_input(derived_storage, nbbo_rel, tmp)
+                if sig_storage.exists(nbbo_rel):
+                    nbbo_local = stage_local_input(sig_storage, nbbo_rel, tmp)
                     nbbo_sql = _quote_sql_str(str(nbbo_local))
 
                     (bad_nbbo,) = con.execute(

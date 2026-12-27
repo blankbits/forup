@@ -83,6 +83,7 @@ class SignalsRunner:
         massive_storage: StorageBackend | None = None,
         refdata_storage: StorageBackend | None = None,
         derived_storage: StorageBackend | None = None,
+        signals_storage: StorageBackend | None = None,
     ) -> None:
         self.config = config
         self.registry = registry if registry is not None else DEFAULT_REGISTRY
@@ -94,6 +95,9 @@ class SignalsRunner:
         )
         self.derived_storage = derived_storage or create_storage_backend(
             config.storage.resolved_derived_uri()
+        )
+        self.signals_storage = signals_storage or create_storage_backend(
+            config.storage.resolved_signals_uri()
         )
         self._refdata_cache: RefdataSnapshot | None = None
 
@@ -133,8 +137,8 @@ class SignalsRunner:
         end_idx = start_idx + q + (1 if shard_index < rem else 0)
         shard_dates = ordered_dates[start_idx:end_idx]
 
-        manifest = StageManifest.load(detector.name, self.derived_storage)
-        output_sizes = self.derived_storage.list_files_with_sizes(
+        manifest = StageManifest.load(detector.name, self.signals_storage)
+        output_sizes = self.signals_storage.list_files_with_sizes(
             detector.output_prefix(self.config)
         )
         derived_sizes: dict[str, int] | None = None
@@ -171,6 +175,7 @@ class SignalsRunner:
             massive_storage=self.massive_storage,
             refdata_storage=self.refdata_storage,
             derived_storage=self.derived_storage,
+            signals_storage=self.signals_storage,
             refdata_loader=lambda req: self.refdata(require_splits=req),
             known_derived_sizes=derived_sizes,
             rollup_cache_dir=active_cache_dir,

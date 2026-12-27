@@ -173,11 +173,11 @@ def _cmd_run(args: argparse.Namespace, config: SignalsConfig) -> int:
 
 
 def _cmd_status(args: argparse.Namespace, config: SignalsConfig) -> int:
-    derived_storage = create_storage_backend(config.storage.resolved_derived_uri())
+    signals_storage = create_storage_backend(config.storage.resolved_signals_uri())
     detectors = DEFAULT_REGISTRY.resolve(args.detectors)
-    print(f"Derived storage: {derived_storage.root_uri}")
+    print(f"Signals storage: {signals_storage.root_uri}")
     for det in detectors:
-        manifest = StageManifest.load(det.name, derived_storage)
+        manifest = StageManifest.load(det.name, signals_storage)
         if not manifest.fingerprints:
             print(f"  {det.name:<22} 0 trading days")
             continue
@@ -193,11 +193,11 @@ def _cmd_status(args: argparse.Namespace, config: SignalsConfig) -> int:
 
 def _cmd_validate(args: argparse.Namespace, config: SignalsConfig) -> int:
     dates = parse_trading_dates(dates=args.dates, start=args.start, end=args.end)
-    derived_storage = create_storage_backend(config.storage.resolved_derived_uri())
+    signals_storage = create_storage_backend(config.storage.resolved_signals_uri())
     report = validate_signals_dates(
         dates,
         config=config,
-        derived_storage=derived_storage,
+        signals_storage=signals_storage,
         detectors=args.detectors,
         registry=DEFAULT_REGISTRY,
         require_exists=not bool(args.allow_missing),
@@ -225,7 +225,10 @@ def _add_global_flags(target: argparse.ArgumentParser, *, is_subparser: bool) ->
     target.add_argument(
         "--storage-uri",
         default=default_uri,
-        help="Lake root URI containing massive/, refdata/, derived/ (overrides FORUP_STORAGE_URI).",
+        help=(
+            "Lake root URI containing massive/, refdata/, derived/, signals/ "
+            "(overrides FORUP_STORAGE_URI)."
+        ),
     )
     target.add_argument(
         "--universe",

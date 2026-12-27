@@ -99,8 +99,8 @@ def _cmd_plan_cv(args: argparse.Namespace) -> int:
 
 def _cmd_ledger_list(args: argparse.Namespace) -> int:
     cfg = _resolve_config(args)
-    derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    ledger = ExperimentLedger(derived, cfg.parquet)
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    ledger = ExperimentLedger(experiments, cfg.parquet)
     runs = ledger.list_runs(family_id=args.family, strategy_id=args.strategy, limit=args.limit)
     if args.json:
         print(json.dumps(sanitize_json([r.to_dict() for r in runs]), indent=2))
@@ -120,8 +120,8 @@ def _cmd_ledger_list(args: argparse.Namespace) -> int:
 
 def _cmd_ledger_show(args: argparse.Namespace) -> int:
     cfg = _resolve_config(args)
-    derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    ledger = ExperimentLedger(derived, cfg.parquet)
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    ledger = ExperimentLedger(experiments, cfg.parquet)
     found = ledger.get_run(args.run_id)
     if found is None:
         print(f"Run not found: {args.run_id}", file=sys.stderr)
@@ -134,8 +134,8 @@ def _cmd_ledger_show(args: argparse.Namespace) -> int:
 
 def _cmd_ledger_lockbox(args: argparse.Namespace) -> int:
     cfg = _resolve_config(args)
-    derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    ledger = ExperimentLedger(derived, cfg.parquet)
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    ledger = ExperimentLedger(experiments, cfg.parquet)
     audits = ledger.list_lockbox_audits(family_id=args.family)
     if args.json:
         print(json.dumps(sanitize_json([a.to_dict() for a in audits]), indent=2))
@@ -155,7 +155,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     cfg = _resolve_config(args)
     massive = create_storage_backend(cfg.storage.resolved_massive_uri())
     derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    loader = MarketDataLoader(cfg, massive, derived)
+    signals = create_storage_backend(cfg.storage.resolved_signals_uri())
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    loader = MarketDataLoader(cfg, massive, derived, signals)
     try:
         days = loader.available_trading_days(args.start, args.end)
     except LockboxViolationError as exc:
@@ -165,6 +167,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         "status": "ok",
         "storage_root": cfg.storage.root_uri,
         "derived_uri": derived.root_uri,
+        "signals_uri": signals.root_uri,
+        "experiments_uri": experiments.root_uri,
         "research_max_date": cfg.lockbox.research_max_date.isoformat(),
         "lockbox_ceiling": DEFAULT_RESEARCH_END_DATE.isoformat(),
         "trading_days_checked": len(days),
@@ -182,7 +186,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     serve(
         host=args.host,
         port=args.port,
-        derived_uri=cfg.storage.resolved_derived_uri(),
+        experiments_uri=cfg.storage.resolved_experiments_uri(),
         parquet_config=cfg.parquet,
     )
     return 0

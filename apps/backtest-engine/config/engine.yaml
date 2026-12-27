@@ -2,12 +2,14 @@
 # All GCS/local prefixes and resource limits can be overridden via FORUP_* env vars.
 
 storage:
-  # Lake root containing massive/, refdata/, and derived/ (e.g. gs://blankbits-forup-market-data).
-  # Overridable via FORUP_STORAGE_URI (or per-prefix FORUP_MASSIVE_URI / FORUP_REFDATA_URI / FORUP_DERIVED_URI).
+  # Lake root containing massive/, refdata/, derived/, signals/, experiments/ (e.g. gs://blankbits-forup-market-data).
+  # Overridable via FORUP_STORAGE_URI (or per-prefix FORUP_MASSIVE_URI / FORUP_REFDATA_URI / FORUP_DERIVED_URI / FORUP_SIGNALS_URI / FORUP_EXPERIMENTS_URI).
   root_uri: "./data"
   massive_uri: null
   refdata_uri: null
   derived_uri: null
+  signals_uri: null
+  experiments_uri: null
   scratch_dir: null
 
 universe:

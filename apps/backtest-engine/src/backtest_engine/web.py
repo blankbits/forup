@@ -181,16 +181,16 @@ def create_server(
     *,
     host: str = "127.0.0.1",
     port: int = 8080,
-    derived_uri: str | None = None,
+    experiments_uri: str | None = None,
     parquet_config: ParquetConfig | None = None,
 ) -> ThreadingHTTPServer:
     """Create a read-only `ThreadingHTTPServer` backed by `ExperimentLedger`."""
-    if derived_uri is None:
+    if experiments_uri is None:
         cfg = load_config()
-        resolved_uri = cfg.storage.resolved_derived_uri()
+        resolved_uri = cfg.storage.resolved_experiments_uri()
         p_cfg = parquet_config or cfg.parquet
     else:
-        resolved_uri = derived_uri
+        resolved_uri = experiments_uri
         p_cfg = parquet_config or ParquetConfig()
     storage = create_storage_backend(resolved_uri)
     ledger = ExperimentLedger(storage, p_cfg)
@@ -202,14 +202,14 @@ def serve(
     *,
     host: str = "127.0.0.1",
     port: int = 8080,
-    derived_uri: str | None = None,
+    experiments_uri: str | None = None,
     parquet_config: ParquetConfig | None = None,
 ) -> None:
     """Run the read-only Backtest Ledger HTTP server until interrupted."""
     server = create_server(
         host=host,
         port=port,
-        derived_uri=derived_uri,
+        experiments_uri=experiments_uri,
         parquet_config=parquet_config,
     )
     serve_http_with_graceful_shutdown(server, label="forup Backtest Engine Ledger")

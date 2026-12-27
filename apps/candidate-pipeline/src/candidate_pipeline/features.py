@@ -72,16 +72,18 @@ def enrich_level_touches_nbbo_for_date(
     config: PipelineConfig,
     massive_storage: StorageBackend,
     derived_storage: StorageBackend,
+    signals_storage: StorageBackend | None = None,
     scratch_root: Path | None = None,
 ) -> FeaturesBuildResult:
     """Attach strictly-causal NBBO features (`<= signal_ts_ns`) to `level_touches`."""
+    sig_storage = signals_storage if signals_storage is not None else derived_storage
     version = int(config.candidates.version)
     cand_rel = level_touches_rel_path(trading_date, version=version)
     quotes_rel = massive_dataset_rel_path(RAW_QUOTES_DATASET, trading_date)
-    if not derived_storage.exists(cand_rel):
+    if not sig_storage.exists(cand_rel):
         raise FileNotFoundError(
             f"Missing level_touches for {trading_date.isoformat()}: "
-            f"{derived_storage.uri_for(cand_rel)}"
+            f"{sig_storage.uri_for(cand_rel)}"
         )
     if not massive_storage.exists(quotes_rel):
         raise FileNotFoundError(
@@ -91,7 +93,7 @@ def enrich_level_touches_nbbo_for_date(
 
     out_rel = nbbo_features_rel_path(trading_date, version=version)
     input_fps = {
-        "level_touches_size": str(derived_storage.file_size(cand_rel) or 0),
+        "level_touches_size": str(sig_storage.file_size(cand_rel) or 0),
         "quotes_v1_size": str(massive_storage.file_size(quotes_rel) or 0),
     }
     inputs_hash = hash_input_fingerprints(input_fps)
@@ -102,7 +104,7 @@ def enrich_level_touches_nbbo_for_date(
     )
     with tempfile.TemporaryDirectory(prefix="cp_feat_", dir=base_scratch) as tmpdir:
         tmp = Path(tmpdir)
-        cand_local = stage_local_input(derived_storage, cand_rel, tmp / "in")
+        cand_local = stage_local_input(sig_storage, cand_rel, tmp / "in")
         quotes_local = stage_local_input(massive_storage, quotes_rel, tmp / "in")
         out_local = tmp / "level_touches_nbbo.parquet"
         duck_tmp = tmp / "ducktmp"
@@ -225,7 +227,7 @@ def enrich_level_touches_nbbo_for_date(
             con.close()
 
         out_size = os.path.getsize(out_local)
-        output_uri = derived_storage.upload_file(out_local, out_rel)
+        output_uri = sig_storage.upload_file(out_local, out_rel)
 
     receipt = StageReceipt(
         stage=NBBO_FEATURES_STAGE,

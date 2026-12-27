@@ -43,8 +43,10 @@ def test_ledger_immutability_runner_e2e_and_trial_counting(
     _, cfg = synthetic_lake
     massive = create_storage_backend(cfg.storage.resolved_massive_uri())
     derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    loader = MarketDataLoader(cfg, massive, derived)
-    ledger = ExperimentLedger(derived, cfg.parquet)
+    signals = create_storage_backend(cfg.storage.resolved_signals_uri())
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    loader = MarketDataLoader(cfg, massive, derived, signals)
+    ledger = ExperimentLedger(experiments, cfg.parquet)
     runner = BacktestRunner(cfg, loader, ledger=ledger)
 
     r1 = runner.run_single(
@@ -62,8 +64,8 @@ def test_ledger_immutability_runner_e2e_and_trial_counting(
     assert r1.trial_count_m == 1
     assert r2.trial_count_m == 2
     assert r1.ledger_entry is not None
-    assert derived.exists(r1.ledger_entry.trades_rel_path)
-    assert derived.exists(r1.ledger_entry.daily_returns_rel_path)
+    assert experiments.exists(r1.ledger_entry.trades_rel_path)
+    assert experiments.exists(r1.ledger_entry.daily_returns_rel_path)
 
     # Duplicate write of the same run_id must raise FileExistsError.
     with pytest.raises(FileExistsError):
@@ -88,8 +90,10 @@ def test_read_only_ledger_web_server(synthetic_lake: tuple[Path, EngineConfig]) 
     _, cfg = synthetic_lake
     massive = create_storage_backend(cfg.storage.resolved_massive_uri())
     derived = create_storage_backend(cfg.storage.resolved_derived_uri())
-    loader = MarketDataLoader(cfg, massive, derived)
-    ledger = ExperimentLedger(derived, cfg.parquet)
+    signals = create_storage_backend(cfg.storage.resolved_signals_uri())
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    loader = MarketDataLoader(cfg, massive, derived, signals)
+    ledger = ExperimentLedger(experiments, cfg.parquet)
     runner = BacktestRunner(cfg, loader, ledger=ledger)
     rep = runner.run_single(
         FixedSideStub(strategy_id="web_s1", family_id="web_fam"),
@@ -104,7 +108,7 @@ def test_read_only_ledger_web_server(synthetic_lake: tuple[Path, EngineConfig]) 
     server = create_server(
         host="127.0.0.1",
         port=0,
-        derived_uri=cfg.storage.resolved_derived_uri(),
+        experiments_uri=cfg.storage.resolved_experiments_uri(),
         parquet_config=cfg.parquet,
     )
     port = server.server_address[1]

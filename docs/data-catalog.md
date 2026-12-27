@@ -27,11 +27,11 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `derived.rollups.tod_10s_daily` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi, bin_idx)` | end_of_day_settled |
 | `derived.benchmarks.ew_sp500_1s` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, bucket_end_ts)` | <= bucket_end_ts (zero backward backfill) |
 | `derived.baselines.session_levels` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | strictly d < trading_date (PIT split-adjusted) |
-| `derived.signals.level_touches` | `signals` | `apps/signals` | `v=2` | `derived/signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (zero forward data) |
-| `derived.features.level_touches_nbbo` | `signals` | `apps/signals` | `v=1` | `derived/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (backward ASOF quotes_v1) |
-| `derived.experiments.ledger_runs` | `experiments` | `apps/backtest-engine` | `v=1` | `derived/experiments/_ledger/runs/{year}/{month}/{run_id}.json` | `(run_id)` | append_only_immutable |
-| `derived.experiments.lockbox_2025` | `experiments` | `apps/backtest-engine` | `v=1` | `derived/experiments/_ledger/lockbox_2025/{run_id}.json` | `(run_id)` | append_only_immutable |
-| `derived.experiments.run_artifacts` | `experiments` | `apps/backtest-engine` | `v=1` | `derived/experiments/runs/{run_id}/{filename}` | `(run_id, filename)` | append_only_immutable |
+| `signals.level_touches` | `signals` | `apps/signals` | `v=2` | `signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (zero forward data) |
+| `signals.features.level_touches_nbbo` | `signals` | `apps/signals` | `v=1` | `signals/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (backward ASOF quotes_v1) |
+| `experiments.ledger_runs` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/runs/{year}/{month}/{run_id}.json` | `(run_id)` | append_only_immutable |
+| `experiments.lockbox_2025` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/lockbox_2025/{run_id}.json` | `(run_id)` | append_only_immutable |
+| `experiments.run_artifacts` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/{filename}` | `(run_id, filename)` | append_only_immutable |
 
 ## Dataset Details
 
@@ -314,11 +314,11 @@ Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range
 | `avg_range_pct_20td` | `DOUBLE` | Mean (high-low)/close over prior 20td |
 | `split_adjusted_any` | `BOOLEAN` | True if any prior bar was split-adjusted |
 
-### `derived.signals.level_touches`
+### `signals.level_touches`
 
 Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clock-second volume & TOD z-scores.
 
-- **Path:** `derived/signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet`
+- **Path:** `signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/signals`
 - **Tier:** `signals` | **Format:** `parquet` | **Version:** `v=2`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(event_id)`
@@ -345,16 +345,16 @@ Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clo
 | `cum_vol` | `BIGINT` | Cumulative RTH volume through signal second |
 | `has_later_corrected_trade` | `BOOLEAN` | Sensitivity flag for later-corrected SIP print |
 
-### `derived.features.level_touches_nbbo`
+### `signals.features.level_touches_nbbo`
 
 Causal NBBO microstructure snapshot attached to each level_touches event.
 
-- **Path:** `derived/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet`
+- **Path:** `signals/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/signals`
 - **Tier:** `signals` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(event_id)`
 - **Causality:** <= signal_ts_ns (backward ASOF quotes_v1)
-- **Upstream:** `derived.signals.level_touches`, `massive.silver.quotes_v1`
+- **Upstream:** `signals.level_touches`, `massive.silver.quotes_v1`
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
@@ -372,33 +372,33 @@ Causal NBBO microstructure snapshot attached to each level_touches event.
 | `bid_ask_imbalance` | `DOUBLE` | (bid_size - ask_size) / (bid_size + ask_size) |
 | `is_locked` | `BOOLEAN` | True when quote is locked or crossed (ask <= bid) |
 
-### `derived.experiments.ledger_runs`
+### `experiments.ledger_runs`
 
 Immutable append-only experiment ledger record per backtest run.
 
-- **Path:** `derived/experiments/_ledger/runs/{year}/{month}/{run_id}.json`
+- **Path:** `experiments/_ledger/runs/{year}/{month}/{run_id}.json`
 - **Owner:** `apps/backtest-engine`
 - **Tier:** `experiments` | **Format:** `json` | **Version:** `v=1`
 - **Partitioning:** `year/month/run_id` | **Grain:** `(run_id)`
 - **Causality:** append_only_immutable
 - **Upstream:** none
 
-### `derived.experiments.lockbox_2025`
+### `experiments.lockbox_2025`
 
 Permanent audit log written whenever the single-use 2025 OOS lockbox is unlocked.
 
-- **Path:** `derived/experiments/_ledger/lockbox_2025/{run_id}.json`
+- **Path:** `experiments/_ledger/lockbox_2025/{run_id}.json`
 - **Owner:** `apps/backtest-engine`
 - **Tier:** `experiments` | **Format:** `json` | **Version:** `v=1`
 - **Partitioning:** `run_id` | **Grain:** `(run_id)`
 - **Causality:** append_only_immutable
 - **Upstream:** none
 
-### `derived.experiments.run_artifacts`
+### `experiments.run_artifacts`
 
 Per-run backtest report JSON and ZSTD Parquet artifacts (trades, daily_returns, cv_paths).
 
-- **Path:** `derived/experiments/runs/{run_id}/{filename}`
+- **Path:** `experiments/runs/{run_id}/{filename}`
 - **Owner:** `apps/backtest-engine`
 - **Tier:** `experiments` | **Format:** `mixed` | **Version:** `v=1`
 - **Partitioning:** `run_id` | **Grain:** `(run_id, filename)`
