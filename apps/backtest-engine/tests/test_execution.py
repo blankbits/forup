@@ -1,0 +1,175 @@
+"""Tests for RTH-only T+1s NBBO execution, hygiene skips, early-close exits, and v2 hooks."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+from backtest_engine.calendar import NS_PER_SECOND, session_info
+from backtest_engine.config import QuoteHygieneConfig
+from backtest_engine.data import DayQuotes, DayTradesClose, QuoteSnapshot
+from backtest_engine.execution import ExecutionHooks, NBBOQuoteExecutionModel
+from backtest_engine.strategy import EodExit, FixedHorizonExit, OrderIntent
+
+
+def _intent(
+    day: dt.date,
+    sec_since_open: int,
+    *,
+    event_id: str = "e1",
+    ticker: str = "AAA",
+    figi: str = "BBG000AAA",
+    side: int = 1,
+    horizon_s: int | None = 60,
+) -> OrderIntent:
+    sess = session_info(day)
+    exit_spec = FixedHorizonExit(horizon_s) if horizon_s is not None else EodExit()
+    return OrderIntent(
+        event_id=event_id,
+        trading_date=day,
+        composite_figi=figi,
+        ticker=ticker,
+        signal_ts_ns=sess.rth_open_ts_ns + sec_since_open * NS_PER_SECOND,
+        side=side,  # type: ignore[arg-type]
+        exit_spec=exit_spec,
+    )
+
+
+def test_rth_only_blocks_premarket_quote_near_open() -> None:
+    day = dt.date(2024, 1, 2)
+    sess = session_info(day)
+    pre_ts = sess.rth_open_ts_ns - 5 * NS_PER_SECOND  # 09:29:55 ET
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                QuoteSnapshot(pre_ts, pre_ts, 99.99, 100.01, 100, 100, False),
+            ]
+        },
+        rth_only=True,
+    )
+    model = NBBOQuoteExecutionModel(QuoteHygieneConfig())
+    res = model.simulate_day([_intent(day, sec_since_open=1)], quotes, sess)
+    assert len(res.fills) == 0
+    assert res.skip_counts == {"entry_no_rth_quote": 1}
+
+
+def test_entry_hygiene_skips_locked_stale_and_wide() -> None:
+    day = dt.date(2024, 1, 2)
+    sess = session_info(day)
+    t_open = sess.rth_open_ts_ns
+    def _q(
+        offset_s: int,
+        sip_offset_s: int,
+        bid: float,
+        ask: float,
+        is_locked: bool = False,
+    ) -> QuoteSnapshot:
+        return QuoteSnapshot(
+            t_open + offset_s * NS_PER_SECOND,
+            t_open + sip_offset_s * NS_PER_SECOND,
+            bid,
+            ask,
+            100,
+            100,
+            is_locked,
+        )
+
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "LOCK": [_q(101, 101, 100.0, 100.0, is_locked=True)],
+            "STALE": [_q(100, 80, 99.99, 100.01)],
+            "WIDE": [_q(101, 101, 99.80, 100.20)],
+            "OK": [_q(101, 101, 99.98, 100.02), _q(161, 161, 100.98, 101.02)],
+        },
+    )
+    intents = [
+        _intent(day, 100, event_id="lock", ticker="LOCK"),
+        _intent(day, 100, event_id="stale", ticker="STALE"),
+        _intent(day, 100, event_id="wide", ticker="WIDE"),
+        _intent(day, 100, event_id="ok_long", ticker="OK", side=1),
+        _intent(day, 100, event_id="ok_short", ticker="OK", side=-1),
+    ]
+    model = NBBOQuoteExecutionModel()
+    res = model.simulate_day(intents, quotes, sess)
+    assert res.skip_counts == {
+        "entry_locked_crossed": 1,
+        "entry_stale_quote": 1,
+        "entry_wide_spread": 1,
+    }
+    assert len(res.fills) == 2
+    by_id = {f.event_id: f for f in res.fills}
+    # Long buys ask (100.02), sells bid (100.98). Short sells bid (99.98), covers ask (101.02).
+    assert by_id["ok_long"].entry_price == pytest.approx(100.02)
+    assert by_id["ok_long"].exit_price == pytest.approx(100.98)
+    assert by_id["ok_short"].entry_price == pytest.approx(99.98)
+    assert by_id["ok_short"].exit_price == pytest.approx(101.02)
+
+
+def test_exit_roll_forward_trades_fallback_and_early_close_eod() -> None:
+    # 2024-07-03 is an NYSE 13:00 ET early close (EOD cutoff = 12:55 ET).
+    day = dt.date(2024, 7, 3)
+    sess = session_info(day)
+    assert sess.is_early_close is True
+    eod_ns = sess.eod_cutoff_ts_ns(300)
+    assert sess.sec_since_open(eod_ns) == 12_300
+
+    entry_ts = sess.rth_open_ts_ns + 12_001 * NS_PER_SECOND
+    rolled_ts = eod_ns + 10 * NS_PER_SECOND
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            # Exit at EOD is locked -> must roll forward to clean quote 10s later.
+            "ROLL": [
+                QuoteSnapshot(entry_ts, entry_ts, 99.98, 100.02, 100, 100, False),
+                QuoteSnapshot(eod_ns, eod_ns, 101.0, 101.0, 100, 100, True),
+                QuoteSnapshot(rolled_ts, rolled_ts, 101.20, 101.24, 100, 100, False),
+            ],
+            # Exit at EOD is locked and no later clean quote -> fallback to trades_1s close.
+            "FB": [
+                QuoteSnapshot(entry_ts, entry_ts, 49.99, 50.01, 100, 100, False),
+                QuoteSnapshot(eod_ns, eod_ns, 50.0, 50.0, 100, 100, True),
+            ],
+        },
+    )
+    fallback = DayTradesClose(
+        trading_date=day,
+        _secs={"BBG_FB": [12_295]},
+        _closes={"BBG_FB": [50.75]},
+    )
+    model = NBBOQuoteExecutionModel()
+    hooks = ExecutionHooks(
+        fee_hook=lambda _fill: 1.5,
+        borrow_cost_hook=lambda f: 0.5 if f.side == -1 else 0.0,
+    )
+    res = model.simulate_day(
+        [
+            _intent(day, 12_000, event_id="roll", ticker="ROLL", figi="BBG_ROLL", horizon_s=None),
+            _intent(
+                day, 12_000, event_id="fb", ticker="FB", figi="BBG_FB", side=-1, horizon_s=None
+            ),
+        ],
+        quotes,
+        sess,
+        trades_close_fallback=fallback,
+        hooks=hooks,
+    )
+    assert len(res.fills) == 2
+    by_id = {f.event_id: f for f in res.fills}
+    assert by_id["roll"].exit_price == pytest.approx(101.20)
+    assert "exit_rolled_forward_quote" in by_id["roll"].exit_anomalies
+    assert by_id["roll"].fee_bps == pytest.approx(1.5)
+    assert by_id["roll"].borrow_bps == pytest.approx(0.0)
+
+    assert by_id["fb"].exit_price == pytest.approx(50.75)
+    assert "exit_fallback_trades_1s" in by_id["fb"].exit_anomalies
+    assert by_id["fb"].borrow_bps == pytest.approx(0.5)
+    assert res.exit_anomaly_counts == {
+        "exit_rolled_forward_quote": 1,
+        "exit_fallback_trades_1s": 1,
+    }

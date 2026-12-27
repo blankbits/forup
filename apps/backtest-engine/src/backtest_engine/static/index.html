@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>forup · Backtest Engine Ledger</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/assets/app.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="brand-mark">
+          <span>FORUP</span>
+          <span class="brand-sep">/</span>
+          <span class="brand-sub">BACKTEST LEDGER</span>
+          <span class="pill pill-muted">READ-ONLY</span>
+        </div>
+        <div class="toolbar-controls">
+          <input id="filter-family" class="input" type="text" placeholder="Filter family_id..." aria-label="Filter by family_id" />
+          <input id="filter-strategy" class="input" type="text" placeholder="Filter strategy_id..." aria-label="Filter by strategy_id" />
+          <button id="btn-refresh" class="btn" type="button">Refresh</button>
+          <span id="lockbox-status" class="pill pill-green" title="2025 OOS lockbox audit status">2025 LOCKBOX: CHECKING</span>
+        </div>
+      </header>
+
+      <main class="workspace-grid">
+        <section class="panel runs-panel" aria-label="Experiment ledger runs">
+          <div class="panel-header">
+            <span>EXPERIMENT RUNS</span>
+            <span id="runs-count" class="mono muted">0 runs</span>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>RUN ID</th>
+                  <th>FAMILY</th>
+                  <th>STRATEGY</th>
+                  <th>MODE</th>
+                  <th>DATES</th>
+                  <th class="num">M</th>
+                  <th class="num">RAW SR</th>
+                  <th class="num">RESID SR</th>
+                </tr>
+              </thead>
+              <tbody id="runs-tbody">
+                <tr>
+                  <td colspan="8" class="empty-cell">Loading ledger…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel detail-panel" aria-label="Run inspection details">
+          <div class="panel-header">
+            <span>RUN DETAILS</span>
+            <div class="agg-toggle" role="group" aria-label="Aggregation mode">
+              <button id="agg-tw" class="toggle-btn active" type="button">Trade-Weighted</button>
+              <button id="agg-ew" class="toggle-btn" type="button">EW-by-Day</button>
+            </div>
+          </div>
+          <div id="detail-content" class="detail-body">
+            <div class="empty-cell">Select a run from the ledger to inspect 3-view metrics, long/short slices, tape-correction sensitivity, and statistical tests.</div>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script src="/assets/app.js"></script>
+  </body>
+</html>

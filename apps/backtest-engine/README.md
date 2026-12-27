@@ -1,0 +1,59 @@
+# Backtest Engine (`apps/backtest-engine`)
+
+Strategy-agnostic **Backtesting & Statistical Validation Engine** for `forup`, plus a minimal read-only, scale-to-zero **Experiment Ledger Web UX** (`https://forup-be.cloud.run`).
+
+## 3-Layer Scope Boundary
+
+1. **Candidate Generation (`apps/candidate-pipeline`, read-only):** Strictly causal (`<= signal_ts_ns`) `level_touches/v=1/`, `level_touches_nbbo/v=1/`, `bars_1s/trades_1s/`, and `benchmarks/ew_sp500_1s/` (`2021–2025`), plus `massive/silver/us_stocks_sip/quotes_v1/`.
+2. **Backtesting & Validation Engine (`apps/backtest-engine` — this app):** Strategy protocol, RTH-only `T + 1s` NBBO execution simulator, 3-view `ew_sp500_1s` benchmarking, tape-correction sensitivity audit, generalized CPCV + chronological walk-forward splitters, multiple-testing statistics (PBO, DSR, Hansen SPA, Romano-Wolf), append-only immutable experiment ledger, hard single-use `2025` OOS lockbox, and read-only Ledger Web UX.
+3. **Strategy Definitions (external Layer 3 modules):** Declarative rules, time-of-day filters (e.g., skipping `09:30–09:35 ET`), `gapped_beyond` policies, exit choices, directionality, position sizing, risk controls, and portfolio/concurrency limits. Zero production strategies live in this package (only synthetic test stubs in `tests/stubs.py`).
+
+## Key Design Decisions
+
+- **Hard Single-Use `2025` OOS Lockbox:** Default research/CV ceiling is `2024-12-31` enforced inside `MarketDataLoader` (`LockboxViolationError`). Accessing any date `>= 2025-01-01` requires `LockboxAuthorization.authorize(reason=...)` with `FORUP_ALLOW_OOS_LOCKBOX_2025=I_UNDERSTAND_SINGLE_USE` and records an immutable audit entry in `derived/experiments/_ledger/lockbox_2025/{run_id}.json` *before* reading any `2025` partition. Re-running the same `family_id` is blocked unless `allow_reuse=True` is passed explicitly.
+- **RTH-Only Quote-Based NBBO Execution (`v1`):**
+  - Entry simulates against the prevailing **RTH-only** (`bucket_end_ts >= rth_open_ts_ns`) NBBO snapshot at `T + 1s` (long buys ask, short sells bid). Pre-market quotes are excluded so signals near `09:30 ET` never fill on stale pre-market quotes (`entry_no_rth_quote`).
+  - Entry hygiene skips & counts: `entry_locked_crossed`, `entry_stale_quote` (`> 15s`), `entry_wide_spread` (`> 30 bps`), `entry_no_rth_quote`, `entry_after_exit_cutoff`.
+  - Exit never silently drops an entered trade: if locked/crossed or missing at `exit_target_ts_ns`, rolls forward to the earliest clean RTH quote up to `rth_close_ts_ns` (`exit_rolled_forward_quote`), or falls back to the last RTH `trades_1s` close (`exit_fallback_trades_1s`). Stale/wide exit quotes are filled and flagged.
+  - Typed `ExecutionHooks` (`tick_replay_hook`, `depth_cap_hook`, `fee_hook`, `borrow_cost_hook`, `ssr_hook`) are ready for v2.
+- **Strict Backtesting Scope:** Position sizing, risk controls, and portfolio/concurrency limits belong exclusively to external Layer 3 strategies. The engine has no risk/sizing subsystem and accepts optional per-intent `weight` as a plain input for trade-weighted aggregation.
+- **3-View Returns & Slices (Zero `SPY` Dependency):** Every report computes `raw`, `ebta_detrended` (in-fold `ew_sp500_1s` drift matched to holding duration), and `market_residual` (contemporaneous `ew_sp500_1s` return over `[entry_sec, exit_sec]`), across `combined`/`long`/`short`, `trade_weighted` and `equal_weight_by_day`, and `all_rows` vs `excl_corrected` (`has_later_corrected_trade = False`).
+- **Terminology:** `"td"` for trading-day windows (`1td`, `5td`, `20td`, `60td`), `"s"` for intraday seconds (`10s`, `60s`, `300s`).
+- **Immutable Experiment Ledger:** Uses `os.O_EXCL` locally and GCS `if_generation_match=0` under `derived/experiments/_ledger/runs/{YYYY}/{MM}/{run_id}.json`, storing `trades.parquet`, `daily_returns.parquet`, optional `cv_paths.parquet`, and `report.json` under `derived/experiments/runs/{run_id}/`.
+
+## Quickstart
+
+```bash
+cd apps/backtest-engine
+uv venv .venv && source .venv/bin/activate
+uv pip install -e ".[gcs,dev]"
+
+# Plan optimal leak-free CPCV (N, k)
+backtest-engine plan-cv --total-td 1004 --max-lookback-td 60 --mode rules
+
+# Validate storage & 2025 lockbox ceiling
+backtest-engine validate --start 2024-01-02 --end 2024-12-31
+
+# Inspect immutable ledger
+backtest-engine ledger list
+backtest-engine ledger lockbox
+
+# Launch read-only scale-to-zero Ledger Web UX (http://127.0.0.1:8080)
+backtest-engine serve --host 127.0.0.1 --port 8080
+```
+
+## Read-Only Ledger Web UX (`forup-be.cloud.run`)
+
+- Pure Python stdlib `ThreadingHTTPServer`, `GET`/`HEAD` only (`405` on mutations), graceful `SIGTERM` shutdown.
+- **Zero background polling** (`setInterval` absent) so Cloud Run scales immediately to zero.
+- Matches the `forup` dark trading-desk visual tokens and double-chevron favicon from `apps/forup-hub`.
+- Indexed on [`https://forup-hub.cloud.run`](https://forup-hub.cloud.run) via [`apps/forup-hub/src/forup_hub/apps.json`](../forup-hub/src/forup_hub/apps.json).
+
+## Running Tests & Lint
+
+```bash
+cd apps/backtest-engine
+.venv/bin/ruff check src tests
+.venv/bin/pytest -v
+node --check src/backtest_engine/static/app.js
+```

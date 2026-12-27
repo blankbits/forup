@@ -1,0 +1,46 @@
+# Backtest Engine configuration.
+# All GCS/local prefixes and resource limits can be overridden via FORUP_* env vars.
+
+storage:
+  # Lake root containing massive/, refdata/, and derived/ (e.g. gs://blankbits-forup-market-data).
+  # Overridable via FORUP_STORAGE_URI (or per-prefix FORUP_MASSIVE_URI / FORUP_REFDATA_URI / FORUP_DERIVED_URI).
+  root_uri: "./data"
+  massive_uri: null
+  refdata_uri: null
+  derived_uri: null
+  scratch_dir: null
+
+universe:
+  universe_id: "SP500"
+  candidates_version: 1
+  nbbo_features_version: 1
+
+parquet:
+  parquet_version: "V2"
+  compression: "ZSTD"
+  compression_level: 9
+  row_group_size: 500000
+  duckdb_memory_limit: "8GB"
+  duckdb_threads: 4
+
+lockbox:
+  # Default research/CV date ceiling. Dates >= 2025-01-01 require explicit audited unlock.
+  research_max_date: "2024-12-31"
+
+execution:
+  # Simulate entry on the prevailing RTH NBBO quote snapshot at T + entry_delay_s.
+  entry_delay_s: 1
+  max_quote_age_s: 15.0
+  max_spread_bps: 30.0
+  reject_locked_or_crossed: true
+  rth_quotes_only: true
+  # Default EOD exit buffer before RTH close (15:55 ET regular, 12:55 ET early close).
+  eod_buffer_before_close_s: 300
+
+cv:
+  mode: "rules"
+  min_block_td: 60
+  min_block_survival: 0.50
+  vol_embargo_floor_td: 5
+  walk_forward_test_block_td: 60
+  walk_forward_expanding: true

@@ -10,6 +10,7 @@ All Cloud Run Services and Jobs run in GCP project `blankbits`, region `us-east1
 
 | App | Runtime / Stack | Deployment Type | Custom Domain / Job Names | Role | Docs |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `apps/backtest-engine` | Python 3.11+, DuckDB, NumPy, SciPy | Cloud Run Service + Job | `https://forup-be.cloud.run`; job `forup-backtest-engine` | Strategy-agnostic backtesting engine with RTH-only T+1s NBBO execution, 3-view `ew_sp500_1s` benchmarking, generalized CPCV/walk-forward, PBO/DSR/SPA/Romano-Wolf stats, immutable ledger, hard 2025 lockbox, and read-only Web UX | [`README.md`](../apps/backtest-engine/README.md) |
 | `apps/candidate-pipeline` | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Cloud Run Jobs | `forup-candidate-pipeline`, `forup-candidate-pipeline-lite` | Strictly causal (`<= signal_ts_ns`) 1s bars, `ew_sp500_1s` benchmark, PIT baselines, level-touch candidates, and NBBO features | [`README.md`](../apps/candidate-pipeline/README.md) |
 | `apps/forup-hub` | Python 3.11+ (stdlib) | Cloud Run Service | `https://forup-hub.cloud.run` | Minimal two-column app index linking to all deployed `forup` web services | [`README.md`](../apps/forup-hub/README.md) |
 | `apps/market-metadata` | Python 3.11+, DuckDB, Parquet, OpenFIGI | Cloud Run Service | `https://forup-mm.cloud.run` | Point-in-time universe memberships and validated corporate splits stored as ZSTD Parquet, plus web viewer | [`README.md`](../apps/market-metadata/README.md) |
@@ -48,7 +49,9 @@ gs://blankbits-forup-market-data/
     ├── features/                                               # Owned by apps/candidate-pipeline
     │   └── level_touches_nbbo/v=1/year=YYYY/month=MM/date=YYYY-MM-DD/data.parquet
     ├── _meta/{stage}/days/{YYYY}/{MM}/{YYYY-MM-DD}.json        # Idempotent per-day stage receipts
-    └── experiments/_ledger/                                    # Planned: append-only backtest run ledger
+    └── experiments/                                            # Owned by apps/backtest-engine
+        ├── _ledger/{runs,lockbox_2025}/                        # Append-only immutable run & lockbox logs
+        └── runs/{run_id}/                                      # report.json, trades/daily_returns/cv_paths Parquet
 ```
 
 Data ownership rules:
@@ -66,7 +69,7 @@ Keep responsibilities strictly separated across three layers so research infrast
     level-touch candidates, and NBBO snapshot features.
                  │
                  ▼
-[2. Backtesting & Validation]      Future app (strategy-agnostic)
+[2. Backtesting & Validation]      apps/backtest-engine (built, strategy-agnostic)
     Strategy protocol, quote-based NBBO execution simulation,
     3-view return/benchmark reporting (ew_sp500_1s), CV splitting
     (CPCV + walk-forward), PBO/DSR/SPA/Romano-Wolf, immutable run

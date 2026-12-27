@@ -1,0 +1,33 @@
+# Cloud Build CI config for apps/backtest-engine.
+# Triggered on changes to `apps/backtest-engine/**`, or run manually from repo root:
+#   gcloud builds submit . \
+#     --config=apps/backtest-engine/cloudbuild.yaml \
+#     --region=us-east1 \
+#     --default-buckets-behavior=regional-user-owned-bucket \
+#     --project=blankbits
+
+steps:
+  - id: install
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/backtest-engine
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        uv venv .venv
+        uv pip install --python .venv/bin/python -e ".[dev]"
+
+  - id: lint
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/backtest-engine
+    entrypoint: .venv/bin/ruff
+    args: ["check", "src", "tests"]
+
+  - id: test
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/backtest-engine
+    entrypoint: .venv/bin/pytest
+    args: ["-v"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

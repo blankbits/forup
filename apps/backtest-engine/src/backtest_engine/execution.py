@@ -1,0 +1,377 @@
+"""Quote-based NBBO execution simulator with hygiene filters and v2 plugin hooks.
+
+v1 model:
+- Simulates entry against the prevailing RTH NBBO quote snapshot at `T + entry_delay_s`
+  (default `T + 1s`, long buys ask, short sells bid).
+- Pre-market quotes (`bucket_end_ts < rth_open_ts_ns`) are excluded by default so signals
+  near `09:30 ET` never fill on stale pre-market quotes (`entry_no_rth_quote`).
+- Skips and logs entry intents failing quote hygiene: locked/crossed, stale (`> 15s`),
+  or wide spread (`> 30 bps`).
+- On exit, never silently drops an already-entered trade: if the exit quote is missing
+  or locked/crossed, rolls forward to the earliest clean RTH quote up to `rth_close_ts_ns`
+  (`exit_rolled_forward_quote`); if none exists, falls back to the last RTH `trades_1s`
+  close (`exit_fallback_trades_1s`). Stale/wide exit quotes are filled and flagged.
+
+Deferred v2 plugin hooks are typed and wired as no-ops on `ExecutionHooks`:
+`tick_replay_hook`, `depth_cap_hook`, `fee_hook`, `borrow_cost_hook`, `ssr_hook`.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from backtest_engine.calendar import NS_PER_SECOND, SessionInfo
+from backtest_engine.config import QuoteHygieneConfig
+from backtest_engine.data import DayQuotes, DayTradesClose, QuoteSnapshot
+from backtest_engine.strategy import OrderIntent
+
+
+@dataclass(frozen=True)
+class TradeFill:
+    """Simulated executed trade with full entry/exit quote metadata and anomalies."""
+
+    event_id: str
+    trading_date: dt.date
+    composite_figi: str
+    ticker: str
+    side: Literal[1, -1]
+    exit_label: str
+    signal_ts_ns: int
+    entry_ts_ns: int
+    exit_ts_ns: int
+    entry_sec_since_open: int
+    exit_sec_since_open: int
+    holding_s: float
+    entry_price: float
+    exit_price: float
+    entry_bid: float | None
+    entry_ask: float | None
+    entry_spread_bps: float | None
+    entry_quote_age_s: float | None
+    exit_bid: float | None
+    exit_ask: float | None
+    exit_spread_bps: float | None
+    exit_quote_age_s: float | None
+    weight: float
+    has_later_corrected_trade: bool
+    exit_anomalies: tuple[str, ...] = ()
+    fee_bps: float = 0.0
+    borrow_bps: float = 0.0
+    tags: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def gross_return(self) -> float:
+        return self.side * ((self.exit_price / self.entry_price) - 1.0)
+
+
+@dataclass(frozen=True)
+class SkippedIntent:
+    """Entry (or unresolved exit) intent rejected by execution hygiene rules."""
+
+    event_id: str
+    trading_date: dt.date
+    composite_figi: str
+    ticker: str
+    signal_ts_ns: int
+    side: Literal[1, -1]
+    reason: str
+    detail: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ExecutionDayResult:
+    fills: list[TradeFill]
+    skips: list[SkippedIntent]
+    skip_counts: dict[str, int]
+    exit_anomaly_counts: dict[str, int]
+
+
+@dataclass(frozen=True)
+class ExecutionHooks:
+    """Typed v2 extension hooks (all no-op `None` in v1)."""
+
+    tick_replay_hook: Callable[[OrderIntent, SessionInfo], tuple[float, float] | None] | None = (
+        None
+    )
+    depth_cap_hook: Callable[[OrderIntent, QuoteSnapshot], float] | None = None
+    fee_hook: Callable[[TradeFill], float] | None = None
+    borrow_cost_hook: Callable[[TradeFill], float] | None = None
+    ssr_hook: Callable[[OrderIntent, SessionInfo], bool] | None = None
+
+
+class ExecutionModel(Protocol):
+    """Protocol for simulating daily order execution."""
+
+    def simulate_day(
+        self,
+        intents: Sequence[OrderIntent],
+        quotes: DayQuotes,
+        session: SessionInfo,
+        *,
+        trades_close_fallback: DayTradesClose | None = None,
+        hooks: ExecutionHooks | None = None,
+    ) -> ExecutionDayResult: ...
+
+
+class NBBOQuoteExecutionModel:
+    """Quote-based NBBO execution simulator (`T + entry_delay_s` ASOF snapshot)."""
+
+    def __init__(self, hygiene: QuoteHygieneConfig | None = None) -> None:
+        self.hygiene = hygiene or QuoteHygieneConfig()
+
+    def simulate_day(
+        self,
+        intents: Sequence[OrderIntent],
+        quotes: DayQuotes,
+        session: SessionInfo,
+        *,
+        trades_close_fallback: DayTradesClose | None = None,
+        hooks: ExecutionHooks | None = None,
+    ) -> ExecutionDayResult:
+        active_hooks = hooks or ExecutionHooks()
+        fills: list[TradeFill] = []
+        skips: list[SkippedIntent] = []
+        skip_counter: Counter[str] = Counter()
+        anomaly_counter: Counter[str] = Counter()
+        h = self.hygiene
+
+        for intent in intents:
+            entry_target_ts_ns = int(intent.signal_ts_ns) + int(h.entry_delay_s) * NS_PER_SECOND
+            exit_target_ts_ns = int(
+                intent.exit_spec.resolve_exit_ts_ns(entry_target_ts_ns, session)
+            )
+            if entry_target_ts_ns >= exit_target_ts_ns:
+                skip_counter["entry_after_exit_cutoff"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="entry_after_exit_cutoff",
+                        detail={
+                            "entry_target_ts_ns": entry_target_ts_ns,
+                            "exit_target_ts_ns": exit_target_ts_ns,
+                        },
+                    )
+                )
+                continue
+
+            if active_hooks.ssr_hook is not None and active_hooks.ssr_hook(intent, session):
+                skip_counter["entry_ssr_blocked"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="entry_ssr_blocked",
+                    )
+                )
+                continue
+
+            entry_q = quotes.asof_quote(intent.ticker, entry_target_ts_ns)
+            if entry_q is None:
+                skip_counter["entry_no_rth_quote"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="entry_no_rth_quote",
+                        detail={"entry_target_ts_ns": entry_target_ts_ns},
+                    )
+                )
+                continue
+
+            if not entry_q.is_clean(reject_locked_or_crossed=h.reject_locked_or_crossed):
+                skip_counter["entry_locked_crossed"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="entry_locked_crossed",
+                        detail={
+                            "bid_price": entry_q.bid_price,
+                            "ask_price": entry_q.ask_price,
+                            "is_locked": entry_q.is_locked,
+                        },
+                    )
+                )
+                continue
+
+            entry_age_s = entry_q.age_s(entry_target_ts_ns)
+            if entry_age_s > h.max_quote_age_s:
+                skip_counter["entry_stale_quote"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="entry_stale_quote",
+                        detail={"quote_age_s": round(entry_age_s, 4)},
+                    )
+                )
+                continue
+
+            entry_spread_bps = entry_q.spread_bps()
+            if entry_spread_bps is None or entry_spread_bps > h.max_spread_bps:
+                skip_counter["entry_wide_spread"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="entry_wide_spread",
+                        detail={"spread_bps": entry_spread_bps},
+                    )
+                )
+                continue
+
+            assert entry_q.bid_price is not None and entry_q.ask_price is not None
+            entry_price = entry_q.ask_price if intent.side == 1 else entry_q.bid_price
+            weight = float(intent.weight)
+            if active_hooks.depth_cap_hook is not None:
+                weight = float(active_hooks.depth_cap_hook(intent, entry_q))
+
+            # Exit resolution: never silently drop an already-entered trade.
+            exit_anomalies: list[str] = []
+            exit_ts_ns = exit_target_ts_ns
+            exit_q = quotes.asof_quote(intent.ticker, exit_target_ts_ns)
+            exit_price: float | None = None
+            exit_bid: float | None = None
+            exit_ask: float | None = None
+            exit_spread_bps: float | None = None
+            exit_age_s: float | None = None
+
+            if exit_q is not None and exit_q.is_clean(
+                reject_locked_or_crossed=h.reject_locked_or_crossed
+            ):
+                assert exit_q.bid_price is not None and exit_q.ask_price is not None
+                exit_bid = exit_q.bid_price
+                exit_ask = exit_q.ask_price
+                exit_price = exit_bid if intent.side == 1 else exit_ask
+                exit_spread_bps = exit_q.spread_bps()
+                exit_age_s = exit_q.age_s(exit_target_ts_ns)
+                if exit_age_s > h.max_quote_age_s:
+                    exit_anomalies.append("exit_stale_quote")
+                if exit_spread_bps is not None and exit_spread_bps > h.max_spread_bps:
+                    exit_anomalies.append("exit_wide_spread")
+            else:
+                rolled = quotes.next_clean_quote_after(
+                    intent.ticker,
+                    exit_target_ts_ns,
+                    session.rth_close_ts_ns,
+                    reject_locked_or_crossed=h.reject_locked_or_crossed,
+                )
+                if rolled is not None:
+                    assert rolled.bid_price is not None and rolled.ask_price is not None
+                    exit_ts_ns = int(rolled.bucket_end_ts)
+                    exit_bid = rolled.bid_price
+                    exit_ask = rolled.ask_price
+                    exit_price = exit_bid if intent.side == 1 else exit_ask
+                    exit_spread_bps = rolled.spread_bps()
+                    exit_age_s = rolled.age_s(exit_ts_ns)
+                    exit_anomalies.append("exit_rolled_forward_quote")
+                    if exit_spread_bps is not None and exit_spread_bps > h.max_spread_bps:
+                        exit_anomalies.append("exit_wide_spread")
+                elif trades_close_fallback is not None:
+                    raw_max_sec = session.sec_since_open(exit_target_ts_ns)
+                    max_sec = max(1, min(session.session_duration_s, raw_max_sec))
+                    fb = trades_close_fallback.asof_close(intent.composite_figi, max_sec)
+                    if fb is not None:
+                        fb_sec, fb_close = fb
+                        exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
+                        exit_price = float(fb_close)
+                        exit_anomalies.append("exit_fallback_trades_1s")
+
+            if exit_price is None:
+                skip_counter["exit_unresolved"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="exit_unresolved",
+                        detail={"exit_target_ts_ns": exit_target_ts_ns},
+                    )
+                )
+                continue
+
+            for anomaly in exit_anomalies:
+                anomaly_counter[anomaly] += 1
+
+            raw_e_sec = session.sec_since_open(entry_target_ts_ns)
+            raw_x_sec = session.sec_since_open(exit_ts_ns)
+            entry_sec = max(1, min(session.session_duration_s, raw_e_sec))
+            exit_sec = max(entry_sec, min(session.session_duration_s, raw_x_sec))
+            holding_s = max(0.0, (exit_ts_ns - entry_target_ts_ns) / float(NS_PER_SECOND))
+
+            fill = TradeFill(
+                event_id=intent.event_id,
+                trading_date=intent.trading_date,
+                composite_figi=intent.composite_figi,
+                ticker=intent.ticker,
+                side=intent.side,
+                exit_label=intent.exit_spec.label(),
+                signal_ts_ns=intent.signal_ts_ns,
+                entry_ts_ns=entry_target_ts_ns,
+                exit_ts_ns=exit_ts_ns,
+                entry_sec_since_open=entry_sec,
+                exit_sec_since_open=exit_sec,
+                holding_s=holding_s,
+                entry_price=entry_price,
+                exit_price=exit_price,
+                entry_bid=entry_q.bid_price,
+                entry_ask=entry_q.ask_price,
+                entry_spread_bps=entry_spread_bps,
+                entry_quote_age_s=entry_age_s,
+                exit_bid=exit_bid,
+                exit_ask=exit_ask,
+                exit_spread_bps=exit_spread_bps,
+                exit_quote_age_s=exit_age_s,
+                weight=weight,
+                has_later_corrected_trade=bool(intent.has_later_corrected_trade),
+                exit_anomalies=tuple(exit_anomalies),
+                tags=dict(intent.tags),
+            )
+            if active_hooks.fee_hook is not None or active_hooks.borrow_cost_hook is not None:
+                fee_bps = float(active_hooks.fee_hook(fill)) if active_hooks.fee_hook else 0.0
+                borrow_bps = (
+                    float(active_hooks.borrow_cost_hook(fill))
+                    if active_hooks.borrow_cost_hook
+                    else 0.0
+                )
+                fill = TradeFill(**{**fill.__dict__, "fee_bps": fee_bps, "borrow_bps": borrow_bps})
+            fills.append(fill)
+
+        return ExecutionDayResult(
+            fills=fills,
+            skips=skips,
+            skip_counts=dict(skip_counter),
+            exit_anomaly_counts=dict(anomaly_counter),
+        )

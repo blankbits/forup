@@ -9,6 +9,8 @@ AI-powered quantitative finance exploration.
 ```text
 forup/
 ├── apps/
+│   ├── backtest-engine/            # Strategy-agnostic backtester, purged CV, stats & read-only ledger UX
+│   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── candidate-pipeline/         # Causal 1s bars, PIT baselines, level-touch candidates & NBBO features
 │   │   └── cloudbuild.yaml         # Path-filtered Cloud Build CI (ruff + pytest)
 │   ├── forup-hub/                  # Lightweight app index Web UX (forup-hub.cloud.run)
@@ -42,6 +44,7 @@ forup/
 
 | App | Runtime / Stack | Purpose | Docs |
 | :--- | :--- | :--- | :--- |
+| [`apps/backtest-engine`](apps/backtest-engine) | Python 3.11+, DuckDB, NumPy, SciPy | Strategy-agnostic backtesting engine with RTH-only T+1s NBBO execution, 3-view `ew_sp500_1s` benchmarking, generalized CPCV/walk-forward, PBO/DSR/SPA/Romano-Wolf stats, immutable experiment ledger, hard 2025 lockbox, and read-only Web UX (`forup-be.cloud.run`) | [README](apps/backtest-engine/README.md) |
 | [`apps/candidate-pipeline`](apps/candidate-pipeline) | Python 3.11+, DuckDB, Parquet, `exchange-calendars` | Strictly-causal (`<= signal_ts_ns`) 1s trade bars (`trades_1s`), causal 1s `ew_sp500_1s` benchmark, PIT split-adjusted `session_levels` & uniform 10s `tod_volume_profiles`, `level_touches/v=1` candidates with dense clock-second volume z-scores, and optional causal NBBO enrichment | [README](apps/candidate-pipeline/README.md) |
 | [`apps/forup-hub`](apps/forup-hub) | Python 3.11+ (stdlib) | Lightweight two-column app index Web UX linking to all deployed `forup` web services (`https://forup-hub.cloud.run`) | [README](apps/forup-hub/README.md) |
 | [`apps/market-metadata`](apps/market-metadata) | Python 3.11+, DuckDB, Parquet, OpenFIGI | Point-in-time universe constituents (`SP500` 2015–2026) and validated splits (`refdata/silver/splits.parquet`) stored as ZSTD Parquet with `composite_figi`/`cik` identifiers, Massive daily-bar validators, TSV export, and web viewer (`forup-mm.cloud.run`) | [README](apps/market-metadata/README.md) |
@@ -50,6 +53,16 @@ forup/
 | [`apps/price-ladder-viewer`](apps/price-ladder-viewer) | Node.js, Bun, React, TypeScript, Vite, Canvas 2D | Provider-agnostic, responsive cross-asset static price ladder viewer with Web Worker, pluggable feed adapters (`/ws/feed`), and REST snapshot bootstrap (`/api/bootstrap`) | [README](apps/price-ladder-viewer/README.md) |
 
 ## Quickstart
+
+### Backtest Engine (`apps/backtest-engine`)
+
+```bash
+cd apps/backtest-engine
+uv venv .venv && source .venv/bin/activate
+uv pip install -e ".[gcs,dev]"
+backtest-engine plan-cv --total-td 1004 --max-lookback-td 60 --mode rules
+backtest-engine serve
+```
 
 ### forup Hub (`apps/forup-hub`)
 

@@ -45,12 +45,14 @@ def _request(
 def test_load_apps_returns_deployed_web_apps() -> None:
     apps = load_apps()
     assert [a["name"] for a in apps] == [
+        "Backtest Engine",
         "Market Metadata",
         "Massive Ingest",
         "Price Ladder Viewer",
         "Price Chart",
     ]
     assert [a["url"] for a in apps] == [
+        "https://forup-be.cloud.run",
         "https://forup-mm.cloud.run",
         "https://forup-mi.cloud.run",
         "https://forup-plv.cloud.run",
@@ -122,13 +124,13 @@ def test_assets_and_api_endpoints(live_server) -> None:
     assert status == 200
     assert headers["content-type"].startswith("application/json")
     data = json.loads(body)
-    assert len(data["apps"]) == 4
+    assert len(data["apps"]) == 5
 
     status, headers, body = _request(host, port, "GET", "/api/health")
     assert status == 200
     assert headers["content-type"].startswith("application/json")
     health = json.loads(body)
-    assert health == {"status": "ok", "service": "forup-hub", "app_count": 4}
+    assert health == {"status": "ok", "service": "forup-hub", "app_count": 5}
 
 
 def test_head_404_and_405(live_server) -> None:

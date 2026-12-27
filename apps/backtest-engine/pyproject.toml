@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "forup-backtest-engine"
+version = "0.1.0"
+description = "Strategy-agnostic backtesting, purged CV, statistical validation, and immutable experiment ledger for forup."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1.0",
+    "exchange-calendars>=4.5.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.2",
+    "scipy>=1.13.0",
+]
+
+[project.optional-dependencies]
+gcs = [
+    "google-cloud-storage>=2.18.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
+]
+
+[project.scripts]
+backtest-engine = "backtest_engine.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/backtest_engine"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]

@@ -1,5 +1,10 @@
 [
   {
+    "name": "Backtest Engine",
+    "url": "https://forup-be.cloud.run",
+    "description": "Inspect immutable backtest runs, multi-view performance metrics, cross-validation statistics, and holdout audit logs."
+  },
+  {
     "name": "Market Metadata",
     "url": "https://forup-mm.cloud.run",
     "description": "Browse and export historical market universes, security identifiers, and corporate actions."
