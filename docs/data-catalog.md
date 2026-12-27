@@ -22,11 +22,11 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `massive.silver.day_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `refdata.silver.universe_memberships` | `refdata` | `apps/market-metadata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, symbol, valid_from)` | point_in_time_half_open |
 | `refdata.silver.splits` | `refdata` | `apps/market-metadata` | `v=1` | `refdata/silver/splits.parquet` | `(composite_figi, execution_date)` | point_in_time_execution_date |
-| `derived.bars.trades_1s` | `derived_core` | `apps/candidate-pipeline` | `v=3` | `derived/bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(composite_figi, bucket_end_ts)` | <= bucket_end_ts (hybrid live replay + settled overrides) |
-| `derived.rollups.rth_daily_summary` | `derived_core` | `apps/candidate-pipeline` | `v=1` | `derived/rollups/rth_daily_summary/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | end_of_day_settled |
-| `derived.rollups.tod_10s_daily` | `derived_core` | `apps/candidate-pipeline` | `v=1` | `derived/rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi, bin_idx)` | end_of_day_settled |
-| `derived.benchmarks.ew_sp500_1s` | `derived_core` | `apps/candidate-pipeline` | `v=1` | `derived/benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, bucket_end_ts)` | <= bucket_end_ts (zero backward backfill) |
-| `derived.baselines.session_levels` | `derived_core` | `apps/candidate-pipeline` | `v=1` | `derived/baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | strictly d < trading_date (PIT split-adjusted) |
+| `derived.bars.trades_1s` | `derived_core` | `apps/derived-market-data` | `v=3` | `derived/bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(composite_figi, bucket_end_ts)` | <= bucket_end_ts (hybrid live replay + settled overrides) |
+| `derived.rollups.rth_daily_summary` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/rth_daily_summary/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | end_of_day_settled |
+| `derived.rollups.tod_10s_daily` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi, bin_idx)` | end_of_day_settled |
+| `derived.benchmarks.ew_sp500_1s` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, bucket_end_ts)` | <= bucket_end_ts (zero backward backfill) |
+| `derived.baselines.session_levels` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | strictly d < trading_date (PIT split-adjusted) |
 | `derived.signals.level_touches` | `signals` | `apps/candidate-pipeline` | `v=2` | `derived/signals/level_touches/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (zero forward data) |
 | `derived.features.level_touches_nbbo` | `signals` | `apps/candidate-pipeline` | `v=1` | `derived/features/level_touches_nbbo/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(event_id)` | <= signal_ts_ns (backward ASOF quotes_v1) |
 | `derived.experiments.ledger_runs` | `experiments` | `apps/backtest-engine` | `v=1` | `derived/experiments/_ledger/runs/{year}/{month}/{run_id}.json` | `(run_id)` | append_only_immutable |
@@ -182,7 +182,7 @@ Validated corporate stock splits with exact PIT price_factor and volume_factor a
 Cleaned, causal right-closed 1-second sparse trade bars scoped to PIT universe + warmup symbols.
 
 - **Path:** `derived/bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet`
-- **Owner:** `apps/candidate-pipeline`
+- **Owner:** `apps/derived-market-data`
 - **Tier:** `derived_core` | **Format:** `parquet` | **Version:** `v=3`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(composite_figi, bucket_end_ts)`
 - **Causality:** <= bucket_end_ts (hybrid live replay + settled overrides)
@@ -221,7 +221,7 @@ Cleaned, causal right-closed 1-second sparse trade bars scoped to PIT universe +
 Lightweight settled RTH daily OHLCV rollup emitted alongside trades_1s for fast prior-td baselines.
 
 - **Path:** `derived/rollups/rth_daily_summary/v={version}/year={year}/month={month}/date={date}/data.parquet`
-- **Owner:** `apps/candidate-pipeline`
+- **Owner:** `apps/derived-market-data`
 - **Tier:** `derived_core` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(trading_date, composite_figi)`
 - **Causality:** end_of_day_settled
@@ -244,7 +244,7 @@ Lightweight settled RTH daily OHLCV rollup emitted alongside trades_1s for fast 
 Sparse 10s RTH settled volume rollup enabling lossless on-demand TOD volume baseline scoring.
 
 - **Path:** `derived/rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet`
-- **Owner:** `apps/candidate-pipeline`
+- **Owner:** `apps/derived-market-data`
 - **Tier:** `derived_core` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(trading_date, composite_figi, bin_idx)`
 - **Causality:** end_of_day_settled
@@ -262,7 +262,7 @@ Sparse 10s RTH settled volume rollup enabling lossless on-demand TOD volume base
 Dense RTH 1-second equal-weight SP500 return index built strictly from active PIT constituents.
 
 - **Path:** `derived/benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet`
-- **Owner:** `apps/candidate-pipeline`
+- **Owner:** `apps/derived-market-data`
 - **Tier:** `derived_core` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(trading_date, bucket_end_ts)`
 - **Causality:** <= bucket_end_ts (zero backward backfill)
@@ -286,7 +286,7 @@ Dense RTH 1-second equal-weight SP500 return index built strictly from active PI
 Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range volatility normalizer.
 
 - **Path:** `derived/baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet`
-- **Owner:** `apps/candidate-pipeline`
+- **Owner:** `apps/derived-market-data`
 - **Tier:** `derived_core` | **Format:** `parquet` | **Version:** `v=1`
 - **Partitioning:** `v/year/month/date` | **Grain:** `(trading_date, composite_figi)`
 - **Causality:** strictly d < trading_date (PIT split-adjusted)

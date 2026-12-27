@@ -1,0 +1,428 @@
+"""Schema, causality, monotonicity, and uniqueness QA validator for foundational derived data."""
+
+from __future__ import annotations
+
+import datetime as dt
+import tempfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import duckdb
+from forup_lake.catalog import validate_parquet_columns
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
+from forup_lake.paths import (
+    ew_benchmark_rel_path,
+    rth_daily_summary_rel_path,
+    session_levels_rel_path,
+    tod_10s_daily_rel_path,
+    trades_1s_rel_path,
+)
+from forup_lake.storage import StorageBackend, stage_local_input
+
+from derived_market_data.bars import TOD_10S_ROLLUP_BIN_WIDTH_S
+from derived_market_data.calendar import STANDARD_RTH_DURATION_S, session_info
+from derived_market_data.config import DerivedMarketDataConfig
+
+_SESSION_LEVEL_DATE_COLS: tuple[str, ...] = (
+    "high_1td_date",
+    "low_1td_date",
+    "high_5td_date",
+    "low_5td_date",
+    "high_20td_date",
+    "low_20td_date",
+    "high_60td_date",
+    "low_60td_date",
+)
+_MAX_TOD_10S_BINS = STANDARD_RTH_DURATION_S // TOD_10S_ROLLUP_BIN_WIDTH_S
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    stage: str
+    trading_date: str
+    rule: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ValidationReport:
+    dates_checked: int
+    tables_checked: int
+    issues: list[ValidationIssue]
+
+    @property
+    def ok(self) -> bool:
+        return not self.issues
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "ok": self.ok,
+            "dates_checked": self.dates_checked,
+            "tables_checked": self.tables_checked,
+            "issue_count": len(self.issues),
+            "issues": [asdict(i) for i in self.issues],
+        }
+
+
+def _stage_unique(derived_storage: StorageBackend, rel_path: str, tmp: Path) -> Path:
+    return stage_local_input(
+        derived_storage,
+        rel_path,
+        tmp,
+        filename=rel_path.replace("/", "__"),
+    )
+
+
+def validate_derived_dates(
+    dates: list[dt.date],
+    *,
+    config: DerivedMarketDataConfig,
+    derived_storage: StorageBackend,
+) -> ValidationReport:
+    """Run catalog, uniqueness, causality, and monotonicity invariants across all 5 tables."""
+    issues: list[ValidationIssue] = []
+    tables_checked = 0
+    unique_dates = sorted(set(dates))
+
+    with tempfile.TemporaryDirectory(prefix="dmd_val_") as tmpdir:
+        tmp = Path(tmpdir)
+        con = duckdb.connect(database=":memory:")
+        try:
+            for day in unique_dates:
+                day_iso = day.isoformat()
+
+                # 1. trades_1s checks
+                bars_rel = trades_1s_rel_path(day)
+                if derived_storage.exists(bars_rel):
+                    tables_checked += 1
+                    bars_local = _stage_unique(derived_storage, bars_rel, tmp)
+                    bars_sql = _quote_sql_str(str(bars_local))
+                    missing = validate_parquet_columns(bars_local, "derived.bars.trades_1s")
+                    if missing:
+                        issues.append(
+                            ValidationIssue(
+                                "trades_1s",
+                                day_iso,
+                                "catalog_columns",
+                                f"Missing catalog columns: {missing}",
+                            )
+                        )
+                    else:
+                        (dup_bars,) = con.execute(
+                            f"""
+                            SELECT COUNT(*) - COUNT(DISTINCT (composite_figi, bucket_end_ts))
+                            FROM read_parquet({bars_sql})
+                            """
+                        ).fetchone()
+                        if dup_bars > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "trades_1s",
+                                    day_iso,
+                                    "unique_figi_ts",
+                                    f"Found {dup_bars} duplicate (composite_figi, bucket_end_ts) "
+                                    "rows.",
+                                )
+                            )
+                        (bad_bars,) = con.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM read_parquet({bars_sql})
+                            WHERE (high IS NOT NULL AND low IS NOT NULL AND low > high + 1e-9)
+                               OR volume < 0
+                               OR stale_volume < 0
+                               OR dollar_volume < 0
+                            """
+                        ).fetchone()
+                        if bad_bars > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "trades_1s",
+                                    day_iso,
+                                    "ohlcv_invariants",
+                                    f"Found {bad_bars} rows violating OHLCV bounds.",
+                                )
+                            )
+
+                # 2. rth_daily_summary checks
+                sum_rel = rth_daily_summary_rel_path(day)
+                if derived_storage.exists(sum_rel):
+                    tables_checked += 1
+                    sum_local = _stage_unique(derived_storage, sum_rel, tmp)
+                    sum_sql = _quote_sql_str(str(sum_local))
+                    missing = validate_parquet_columns(
+                        sum_local, "derived.rollups.rth_daily_summary"
+                    )
+                    if missing:
+                        issues.append(
+                            ValidationIssue(
+                                "rth_daily_summary",
+                                day_iso,
+                                "catalog_columns",
+                                f"Missing catalog columns: {missing}",
+                            )
+                        )
+                    else:
+                        (dup_sum,) = con.execute(
+                            f"SELECT COUNT(*) - COUNT(DISTINCT composite_figi) "
+                            f"FROM read_parquet({sum_sql})"
+                        ).fetchone()
+                        if dup_sum > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "rth_daily_summary",
+                                    day_iso,
+                                    "unique_figi",
+                                    f"Found {dup_sum} duplicate composite_figi rows.",
+                                )
+                            )
+                        (bad_sum,) = con.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM read_parquet({sum_sql})
+                            WHERE settled_low > settled_high + 1e-9
+                               OR settled_rth_volume < 0
+                               OR settled_rth_dollar_volume < 0
+                            """
+                        ).fetchone()
+                        if bad_sum > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "rth_daily_summary",
+                                    day_iso,
+                                    "ohlcv_invariants",
+                                    f"Found {bad_sum} rows violating settled daily OHLCV bounds.",
+                                )
+                            )
+
+                # 3. tod_10s_daily checks
+                tod_rel = tod_10s_daily_rel_path(day)
+                if derived_storage.exists(tod_rel):
+                    tables_checked += 1
+                    tod_local = _stage_unique(derived_storage, tod_rel, tmp)
+                    tod_sql = _quote_sql_str(str(tod_local))
+                    missing = validate_parquet_columns(tod_local, "derived.rollups.tod_10s_daily")
+                    if missing:
+                        issues.append(
+                            ValidationIssue(
+                                "tod_10s_daily",
+                                day_iso,
+                                "catalog_columns",
+                                f"Missing catalog columns: {missing}",
+                            )
+                        )
+                    else:
+                        (dup_tod,) = con.execute(
+                            f"""
+                            SELECT COUNT(*) - COUNT(DISTINCT (composite_figi, bin_idx))
+                            FROM read_parquet({tod_sql})
+                            """
+                        ).fetchone()
+                        if dup_tod > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "tod_10s_daily",
+                                    day_iso,
+                                    "unique_figi_bin",
+                                    f"Found {dup_tod} duplicate (composite_figi, bin_idx) rows.",
+                                )
+                            )
+                        (bad_tod,) = con.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM read_parquet({tod_sql})
+                            WHERE bin_idx < 0
+                               OR bin_idx >= {_MAX_TOD_10S_BINS}
+                               OR settled_volume < 0
+                            """
+                        ).fetchone()
+                        if bad_tod > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "tod_10s_daily",
+                                    day_iso,
+                                    "bin_bounds",
+                                    f"Found {bad_tod} rows violating bin_idx or volume bounds.",
+                                )
+                            )
+
+                # 4. ew_sp500_1s benchmark checks
+                bench_rel = ew_benchmark_rel_path(day, universe_id=config.universe.universe_id)
+                if derived_storage.exists(bench_rel):
+                    tables_checked += 1
+                    bench_local = _stage_unique(derived_storage, bench_rel, tmp)
+                    bench_sql = _quote_sql_str(str(bench_local))
+                    missing = validate_parquet_columns(
+                        bench_local, "derived.benchmarks.ew_sp500_1s"
+                    )
+                    if missing:
+                        issues.append(
+                            ValidationIssue(
+                                "ew_sp500_1s",
+                                day_iso,
+                                "catalog_columns",
+                                f"Missing catalog columns: {missing}",
+                            )
+                        )
+                    else:
+                        expected_rows = session_info(day).session_duration_s
+                        row_cnt, bad_ts, bad_active, bad_idx = con.execute(
+                            f"""
+                            WITH ordered AS (
+                                SELECT
+                                    bucket_end_ts,
+                                    LAG(bucket_end_ts) OVER (ORDER BY sec_since_open) AS prev_ts,
+                                    active_constituents,
+                                    LAG(active_constituents) OVER (ORDER BY sec_since_open)
+                                        AS prev_active,
+                                    ew_index
+                                FROM read_parquet({bench_sql})
+                            )
+                            SELECT
+                                COUNT(*),
+                                COUNT(*) FILTER (
+                                    WHERE prev_ts IS NOT NULL AND bucket_end_ts <= prev_ts
+                                ),
+                                COUNT(*) FILTER (
+                                    WHERE prev_active IS NOT NULL
+                                      AND active_constituents < prev_active
+                                ),
+                                COUNT(*) FILTER (
+                                    WHERE ew_index IS NULL
+                                       OR NOT isfinite(ew_index)
+                                       OR ew_index <= 0
+                                )
+                            FROM ordered
+                            """
+                        ).fetchone()
+                        if row_cnt != expected_rows:
+                            issues.append(
+                                ValidationIssue(
+                                    "ew_sp500_1s",
+                                    day_iso,
+                                    "dense_grid_rows",
+                                    f"Expected {expected_rows} rows, found {row_cnt}.",
+                                )
+                            )
+                        if bad_ts > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "ew_sp500_1s",
+                                    day_iso,
+                                    "monotonic_ts",
+                                    f"Found {bad_ts} non-increasing bucket_end_ts rows.",
+                                )
+                            )
+                        if bad_active > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "ew_sp500_1s",
+                                    day_iso,
+                                    "monotonic_active_constituents",
+                                    f"Found {bad_active} decreasing active_constituents rows.",
+                                )
+                            )
+                        if bad_idx > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "ew_sp500_1s",
+                                    day_iso,
+                                    "finite_positive_index",
+                                    f"Found {bad_idx} non-finite or non-positive ew_index rows.",
+                                )
+                            )
+
+                # 5. session_levels checks
+                lv_rel = session_levels_rel_path(day)
+                if derived_storage.exists(lv_rel):
+                    tables_checked += 1
+                    lv_local = _stage_unique(derived_storage, lv_rel, tmp)
+                    lv_sql = _quote_sql_str(str(lv_local))
+                    missing = validate_parquet_columns(
+                        lv_local, "derived.baselines.session_levels"
+                    )
+                    if missing:
+                        issues.append(
+                            ValidationIssue(
+                                "session_levels",
+                                day_iso,
+                                "catalog_columns",
+                                f"Missing catalog columns: {missing}",
+                            )
+                        )
+                    else:
+                        (dup_count,) = con.execute(
+                            f"SELECT COUNT(*) - COUNT(DISTINCT composite_figi) "
+                            f"FROM read_parquet({lv_sql})"
+                        ).fetchone()
+                        if dup_count > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "session_levels",
+                                    day_iso,
+                                    "unique_figi",
+                                    f"Found {dup_count} duplicate composite_figi rows.",
+                                )
+                            )
+
+                        lv_cols = {
+                            str(r[0])
+                            for r in con.execute(
+                                f"DESCRIBE SELECT * FROM read_parquet({lv_sql})"
+                            ).fetchall()
+                        }
+                        present_date_cols = [c for c in _SESSION_LEVEL_DATE_COLS if c in lv_cols]
+                        if present_date_cols:
+                            pred = " OR ".join(
+                                f"({col} IS NOT NULL AND {col} >= trading_date)"
+                                for col in present_date_cols
+                            )
+                            (future_lv,) = con.execute(
+                                f"SELECT COUNT(*) FROM read_parquet({lv_sql}) WHERE {pred}"
+                            ).fetchone()
+                            if future_lv > 0:
+                                issues.append(
+                                    ValidationIssue(
+                                        "session_levels",
+                                        day_iso,
+                                        "strict_causality",
+                                        f"Found {future_lv} rows with level date >= trading_date.",
+                                    )
+                                )
+
+                        (mono_bad,) = con.execute(
+                            f"""
+                            SELECT COUNT(*)
+                            FROM read_parquet({lv_sql})
+                            WHERE (high_1td IS NOT NULL AND high_5td IS NOT NULL
+                                   AND high_1td > high_5td + 1e-9)
+                               OR (high_5td IS NOT NULL AND high_20td IS NOT NULL
+                                   AND high_5td > high_20td + 1e-9)
+                               OR (high_20td IS NOT NULL AND high_60td IS NOT NULL
+                                   AND high_20td > high_60td + 1e-9)
+                               OR (low_1td IS NOT NULL AND low_5td IS NOT NULL
+                                   AND low_1td + 1e-9 < low_5td)
+                               OR (low_5td IS NOT NULL AND low_20td IS NOT NULL
+                                   AND low_5td + 1e-9 < low_20td)
+                               OR (low_20td IS NOT NULL AND low_60td IS NOT NULL
+                                   AND low_20td + 1e-9 < low_60td)
+                            """
+                        ).fetchone()
+                        if mono_bad > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "session_levels",
+                                    day_iso,
+                                    "monotone_nesting",
+                                    f"Found {mono_bad} rows violating nested high/low "
+                                    "monotonicity.",
+                                )
+                            )
+        finally:
+            con.close()
+
+    return ValidationReport(
+        dates_checked=len(unique_dates),
+        tables_checked=tables_checked,
+        issues=issues,
+    )

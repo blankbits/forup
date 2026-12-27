@@ -1,0 +1,17 @@
+# `derived-market-data` Local Guide
+
+Owns the 5 strategy-agnostic foundational derived datasets under `derived/`:
+- `bars/trades_1s/v=3/` (`derived.bars.trades_1s`)
+- `rollups/rth_daily_summary/v=1/` (`derived.rollups.rth_daily_summary`)
+- `rollups/tod_10s_daily/v=1/` (`derived.rollups.tod_10s_daily`)
+- `benchmarks/ew_sp500_1s/v=1/` (`derived.benchmarks.ew_sp500_1s`)
+- `baselines/session_levels/v=1/` (`derived.baselines.session_levels`)
+
+- **Module map:** `bars.py` (`trades_1s` + daily rollups), `benchmarks.py` (`ew_sp500_1s`), `baselines.py` (`session_levels` + on-demand `compute_tod_baselines_for_points`), `calendar.py` (XNYS DST/early closes), `config.py`, `pipeline.py` (orchestrator/sharding), `validate.py` (5-table QA), `cli.py`.
+- **Invariants:** Reuse `packages/forup-lake` directly (no local `storage.py`/`manifest.py`/`universe.py` wrappers); strictly causal (`<= bucket_end_ts`, prior `d < trading_date`); read `massive/` and `refdata/` read-only; keep stage names and `stage_config_hash()` compatible with existing `_meta/{stage}/days/*.json` receipts; TOD baselines are scored on demand; research/validation uses `2021–2024` only (never touch `2025` Parquet).
+- **Verify:**
+  ```bash
+  uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ".[dev]"
+  .venv/bin/ruff check src tests && .venv/bin/pytest -v
+  ```
+- **Deploy:** `PROJECT_ID=blankbits ./deploy/gcp/setup_job.sh` (Cloud Run Jobs `forup-derived-market-data` 8 vCPU/16Gi and `forup-derived-market-data-lite` 4 vCPU/8Gi in `blankbits`/`us-east1`).

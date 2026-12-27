@@ -163,7 +163,7 @@ datasets:
 
   - id: derived.bars.trades_1s
     tier: derived_core
-    owner: apps/candidate-pipeline
+    owner: apps/derived-market-data
     domain_prefix: derived
     rel_path_template: bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 3
@@ -204,7 +204,7 @@ datasets:
 
   - id: derived.rollups.rth_daily_summary
     tier: derived_core
-    owner: apps/candidate-pipeline
+    owner: apps/derived-market-data
     domain_prefix: derived
     rel_path_template: rollups/rth_daily_summary/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 1
@@ -228,7 +228,7 @@ datasets:
 
   - id: derived.rollups.tod_10s_daily
     tier: derived_core
-    owner: apps/candidate-pipeline
+    owner: apps/derived-market-data
     domain_prefix: derived
     rel_path_template: rollups/tod_10s_daily/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 1
@@ -247,7 +247,7 @@ datasets:
 
   - id: derived.benchmarks.ew_sp500_1s
     tier: derived_core
-    owner: apps/candidate-pipeline
+    owner: apps/derived-market-data
     domain_prefix: derived
     rel_path_template: benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 1
@@ -273,7 +273,7 @@ datasets:
 
   - id: derived.baselines.session_levels
     tier: derived_core
-    owner: apps/candidate-pipeline
+    owner: apps/derived-market-data
     domain_prefix: derived
     rel_path_template: baselines/session_levels/v={version}/year={year}/month={month}/date={date}/data.parquet
     schema_version: 1

@@ -1,0 +1,238 @@
+"""Unit tests for the causal 1-second equal-weight benchmark (`ew_sp500_1s`)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from pathlib import Path
+
+import duckdb
+import pytest
+from forup_lake.paths import ew_benchmark_rel_path, trades_1s_rel_path
+from forup_lake.refdata import MembershipInterval, RefdataSnapshot
+from forup_lake.storage import LocalStorage
+
+from derived_market_data.benchmarks import EW_BENCHMARK_STAGE, build_ew_benchmark_1s_for_date
+from derived_market_data.calendar import NS_PER_SECOND, session_info
+from derived_market_data.config import DerivedMarketDataConfig, StorageConfig
+from derived_market_data.pipeline import DerivedMarketDataPipeline
+from derived_market_data.validate import validate_derived_dates
+
+
+def _make_refdata(
+    *,
+    day: dt.date,
+    active_figis: list[tuple[str, str]],
+    warmup_only: list[tuple[str, str]] | None = None,
+) -> RefdataSnapshot:
+    memberships = [
+        MembershipInterval(
+            universe_id="SP500",
+            symbol=ticker,
+            valid_from=day - dt.timedelta(days=30),
+            valid_to=None,
+            composite_figi=figi,
+        )
+        for figi, ticker in active_figis
+    ]
+    for figi, ticker in warmup_only or []:
+        memberships.append(
+            MembershipInterval(
+                universe_id="SP500",
+                symbol=ticker,
+                valid_from=day + dt.timedelta(days=10),
+                valid_to=None,
+                composite_figi=figi,
+            )
+        )
+    return RefdataSnapshot(
+        universe_id="SP500",
+        memberships=memberships,
+        splits=[],
+        memberships_sha256="a" * 64,
+        splits_sha256="b" * 64,
+    )
+
+
+def _write_trades_1s(
+    derived_storage: LocalStorage,
+    day: dt.date,
+    rows: list[tuple[str, str, int, bool, float, float, int]],
+) -> None:
+    """Write catalog-compliant trades_1s rows: (figi, ticker, sec, is_rth, close, dvol, pe_cnt)."""
+    sess = session_info(day)
+    rel = trades_1s_rel_path(day)
+    path = Path(derived_storage.uri_for(rel))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    con.execute(
+        """
+        CREATE TABLE bars (
+            composite_figi VARCHAR,
+            ticker VARCHAR,
+            bucket_end_ts BIGINT,
+            sec_since_open INTEGER,
+            is_rth BOOLEAN,
+            first_sip_offset_ns UINTEGER,
+            last_sip_offset_ns UINTEGER,
+            open DOUBLE,
+            high DOUBLE,
+            low DOUBLE,
+            close DOUBLE,
+            volume BIGINT,
+            dollar_volume DOUBLE,
+            stale_volume BIGINT,
+            trade_count UINTEGER,
+            price_eligible_count UINTEGER,
+            odd_lot_volume BIGINT,
+            iso_volume BIGINT,
+            has_opening_print BOOLEAN,
+            has_closing_print BOOLEAN,
+            settled_high_override DOUBLE,
+            settled_low_override DOUBLE,
+            settled_close_override DOUBLE,
+            settled_volume_override BIGINT,
+            has_later_corrected_trade BOOLEAN
+        )
+        """
+    )
+    con.executemany(
+        "INSERT INTO bars VALUES (" + ", ".join("?" for _ in range(25)) + ")",
+        [
+            (
+                figi,
+                ticker,
+                sess.rth_open_ts_ns + sec * NS_PER_SECOND,
+                sec,
+                is_rth,
+                0,
+                0,
+                close,
+                close,
+                close,
+                close,
+                100,
+                dvol,
+                0,
+                1,
+                pe,
+                0,
+                0,
+                sec == 1,
+                False,
+                None,
+                None,
+                None,
+                None,
+                False,
+            )
+            for figi, ticker, sec, is_rth, close, dvol, pe in rows
+        ],
+    )
+    con.execute(f"COPY bars TO '{path}' (FORMAT PARQUET)")
+    con.close()
+
+
+def test_ew_benchmark_staggered_entry_carry_forward_and_warmup_exclusion(tmp_path: Path) -> None:
+    day = dt.date(2024, 6, 14)
+    derived = LocalStorage(tmp_path / "derived")
+    config = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    refdata = _make_refdata(
+        day=day,
+        active_figis=[("FIGI_A", "AAA"), ("FIGI_B", "BBB")],
+        warmup_only=[("FIGI_W", "WWW")],
+    )
+    _write_trades_1s(
+        derived,
+        day,
+        [
+            ("FIGI_A", "AAA", 0, False, 50.0, 500.0, 1),
+            ("FIGI_A", "AAA", 1, True, 100.0, 1000.0, 1),
+            ("FIGI_A", "AAA", 2, True, 110.0, 2200.0, 1),
+            ("FIGI_B", "BBB", 2, True, 200.0, 4000.0, 1),
+            ("FIGI_B", "BBB", 3, True, 196.0, 1960.0, 1),
+            ("FIGI_A", "AAA", 4, True, 999.0, 999.0, 0),
+            ("FIGI_W", "WWW", 1, True, 10.0, 100.0, 1),
+            ("FIGI_W", "WWW", 2, True, 20.0, 200.0, 1),
+        ],
+    )
+
+    res = build_ew_benchmark_1s_for_date(
+        day,
+        config=config,
+        derived_storage=derived,
+        refdata=refdata,
+    )
+    assert res.row_count == 23_400
+    assert res.distinct_instruments == 2
+
+    out_path = derived.uri_for(ew_benchmark_rel_path(day, universe_id="SP500"))
+    con = duckdb.connect(":memory:")
+    rows = con.execute(
+        f"""
+        SELECT sec_since_open, universe_constituents, active_constituents,
+               traded_constituents, ew_ret_1s, ew_index, ew_cum_log_ret, ew_dollar_volume_1s
+        FROM read_parquet('{out_path}')
+        WHERE sec_since_open <= 5
+        ORDER BY sec_since_open
+        """
+    ).fetchall()
+    con.close()
+
+    assert len(rows) == 5
+    assert rows[0][1:4] == (2, 1, 1)
+    assert rows[0][4] == pytest.approx(0.0)
+    assert rows[0][5] == pytest.approx(1.0)
+    assert rows[0][7] == pytest.approx(1000.0)
+    assert rows[1][1:4] == (2, 2, 2)
+    assert rows[1][4] == pytest.approx(0.05)
+    assert rows[1][5] == pytest.approx(1.05)
+    assert rows[1][6] == pytest.approx(math.log(1.05))
+    assert rows[1][7] == pytest.approx(6200.0)
+    assert rows[2][1:4] == (2, 2, 1)
+    assert rows[2][4] == pytest.approx(-0.01)
+    assert rows[2][5] == pytest.approx(1.05 * 0.99)
+    assert rows[2][7] == pytest.approx(1960.0)
+    assert rows[3][1:4] == (2, 2, 0)
+    assert rows[3][4] == pytest.approx(0.0)
+    assert rows[3][5] == pytest.approx(1.05 * 0.99)
+    assert rows[3][7] == pytest.approx(0.0)
+
+    report = validate_derived_dates([day], config=config, derived_storage=derived)
+    assert report.ok, report.issues
+    assert report.tables_checked == 2
+
+
+def test_ew_benchmark_early_close_and_idempotent_pipeline_skip(tmp_path: Path) -> None:
+    day = dt.date(2024, 11, 29)  # Black Friday early close (12,600s)
+    derived = LocalStorage(tmp_path / "derived")
+    config = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    refdata = _make_refdata(day=day, active_figis=[("FIGI_A", "AAA")])
+    _write_trades_1s(
+        derived,
+        day,
+        [
+            ("FIGI_A", "AAA", 1, True, 100.0, 1000.0, 1),
+            ("FIGI_A", "AAA", 12_600, True, 101.0, 1010.0, 1),
+        ],
+    )
+
+    pipe = DerivedMarketDataPipeline(
+        config,
+        massive_storage=LocalStorage(tmp_path / "massive"),
+        refdata_storage=LocalStorage(tmp_path / "refdata"),
+        derived_storage=derived,
+    )
+    pipe._refdata_cache = refdata
+
+    s1 = pipe.run_stage(EW_BENCHMARK_STAGE, [day])
+    assert s1.built == 1
+    assert s1.skipped == 0
+    assert s1.total_rows == 12_600
+
+    s2 = pipe.run_stage(EW_BENCHMARK_STAGE, [day])
+    assert s2.built == 0
+    assert s2.skipped == 1
+
+    report = validate_derived_dates([day], config=config, derived_storage=derived)
+    assert report.ok, report.issues
