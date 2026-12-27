@@ -899,10 +899,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const highPrice = hud?.highPrice ?? 0;
   const lowPrice = hud?.lowPrice ?? 0;
   const vwapPrice = hud?.vwap ?? 0;
-
-  const bidVenue = hud ? getExchangeLabel(hud.bestBidExchange, spec.assetClass) : '';
-  const askVenue = hud ? getExchangeLabel(hud.bestAskExchange, spec.assetClass) : '';
-  const hasBboVenue = Boolean(bidVenue || askVenue);
   const showSessionStats = Boolean(hud?.hasFullSessionStats);
 
   const isHistNoData = appMode === 'historical' && histStatus === 'no-data';
@@ -1048,52 +1044,37 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         )}
 
         {/* Session Markers (consistent with M column) & Summary Stats */}
-        {(showSessionStats || hasBboVenue) && (
+        {showSessionStats && (
           <div className="stats-ribbon">
             <div className="mini-stats session-markers-row">
-              {showSessionStats && (
-                <>
-                  <div className="mini-stat" title="Session Open">
-                    <span className="mini-stat-label marker-label-open">O</span>
-                    <span className="mini-stat-val">
-                      {openPrice > 0 ? formatPrice(openPrice, spec.decimals, spec.priceFormat) : '—'}
-                    </span>
-                  </div>
-                  <div className="mini-stat" title="Session High">
-                    <span className="mini-stat-label marker-label-high">H</span>
-                    <span className="mini-stat-val">
-                      {highPrice > 0 ? formatPrice(highPrice, spec.decimals, spec.priceFormat) : '—'}
-                    </span>
-                  </div>
-                  <div className="mini-stat" title="Session Low">
-                    <span className="mini-stat-label marker-label-low">L</span>
-                    <span className="mini-stat-val">
-                      {lowPrice > 0 ? formatPrice(lowPrice, spec.decimals, spec.priceFormat) : '—'}
-                    </span>
-                  </div>
-                  <div className="mini-stat" title="Session VWAP">
-                    <span className="mini-stat-label marker-label-vwap">VWAP</span>
-                    <span className="mini-stat-val">
-                      {vwapPrice > 0 ? formatPrice(vwapPrice, spec.decimals, spec.priceFormat) : '—'}
-                    </span>
-                  </div>
-                  <div className="mini-stat">
-                    <span className="mini-stat-label">VOL</span>
-                    <span className="mini-stat-val">{formatCompactNumber(hud?.totalVolume ?? 0)}</span>
-                  </div>
-                </>
-              )}
-              {hasBboVenue && (
-                <div className="mini-stat">
-                  <span className="mini-stat-label">BBO</span>
-                  <span
-                    className="mini-stat-val mini-stat-bbo"
-                    title={`${bidVenue || '—'}/${askVenue || '—'}`}
-                  >
-                    {bidVenue || '—'}/{askVenue || '—'}
-                  </span>
-                </div>
-              )}
+              <div className="mini-stat" title="Session Open">
+                <span className="mini-stat-label marker-label-open">O</span>
+                <span className="mini-stat-val">
+                  {openPrice > 0 ? formatPrice(openPrice, spec.decimals, spec.priceFormat) : '—'}
+                </span>
+              </div>
+              <div className="mini-stat" title="Session High">
+                <span className="mini-stat-label marker-label-high">H</span>
+                <span className="mini-stat-val">
+                  {highPrice > 0 ? formatPrice(highPrice, spec.decimals, spec.priceFormat) : '—'}
+                </span>
+              </div>
+              <div className="mini-stat" title="Session Low">
+                <span className="mini-stat-label marker-label-low">L</span>
+                <span className="mini-stat-val">
+                  {lowPrice > 0 ? formatPrice(lowPrice, spec.decimals, spec.priceFormat) : '—'}
+                </span>
+              </div>
+              <div className="mini-stat" title="Session VWAP">
+                <span className="mini-stat-label marker-label-vwap">VWAP</span>
+                <span className="mini-stat-val">
+                  {vwapPrice > 0 ? formatPrice(vwapPrice, spec.decimals, spec.priceFormat) : '—'}
+                </span>
+              </div>
+              <div className="mini-stat">
+                <span className="mini-stat-label">VOL</span>
+                <span className="mini-stat-val">{formatCompactNumber(hud?.totalVolume ?? 0)}</span>
+              </div>
             </div>
           </div>
         )}

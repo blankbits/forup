@@ -858,13 +858,18 @@ select {
 .mini-stats {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  row-gap: 3px;
-  column-gap: 6px;
+  flex-wrap: nowrap;
+  gap: 6px;
   min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 10px;
+}
+
+.mini-stats::-webkit-scrollbar {
+  display: none;
 }
 
 .mini-stat {
@@ -872,6 +877,8 @@ select {
   align-items: center;
   gap: 2px;
   min-width: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .mini-stat-label {
@@ -882,13 +889,6 @@ select {
 .mini-stat-val {
   color: var(--text-primary);
   font-weight: 600;
-}
-
-.mini-stat-bbo {
-  max-width: 112px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Ladder Controls Strip */
