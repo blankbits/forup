@@ -142,7 +142,7 @@ datasets:
     columns:
       - {name: universe_id, type: VARCHAR, description: Universe identifier (e.g. SP500)}
       - {name: symbol, type: VARCHAR, description: Active ticker symbol during interval}
-      - {name: instrument_id, type: VARCHAR, description: Canonical OpenFIGI composite identifier (stored as instrument_id in refdata memberships)}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
       - {name: valid_from, type: DATE, description: Inclusive interval start date}
       - {name: valid_to, type: DATE, description: Exclusive interval end date (NULL if still active)}
 

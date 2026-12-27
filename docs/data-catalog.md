@@ -160,7 +160,7 @@ Point-in-time universe constituent membership intervals keyed by composite_figi.
 | :--- | :--- | :--- |
 | `universe_id` | `VARCHAR` | Universe identifier (e.g. SP500) |
 | `symbol` | `VARCHAR` | Active ticker symbol during interval |
-| `instrument_id` | `VARCHAR` | Canonical OpenFIGI composite identifier (stored as instrument_id in refdata memberships) |
+| `composite_figi` | `VARCHAR` | Canonical OpenFIGI composite identifier |
 | `valid_from` | `DATE` | Inclusive interval start date |
 | `valid_to` | `DATE` | Exclusive interval end date (NULL if still active) |
 

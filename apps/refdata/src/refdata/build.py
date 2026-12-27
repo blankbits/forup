@@ -4,7 +4,7 @@ Each universe lives under `seeds/<universe>/` with two files:
 - `coverage.json`: `universe_id`, `coverage_start`, `coverage_end`, optional `count_bounds`,
   `description`, and `reference_sources`.
 - `memberships.csv`: flat half-open `[valid_from, valid_to)` intervals with columns
-  `symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name`.
+  `symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name`.
 
 `build_refdata` automatically discovers every subdirectory containing both files, so
 adding a new universe (`seeds/ndx/`, `seeds/rut/`, etc.) requires zero code changes.
@@ -34,7 +34,7 @@ MEMBERSHIPS_CSV_COLUMNS = [
     "symbol",
     "valid_from",
     "valid_to",
-    "instrument_id",
+    "composite_figi",
     "share_class_figi",
     "cik",
     "name",
@@ -50,7 +50,7 @@ class MembershipInterval:
     valid_from: dt.date
     valid_to: dt.date | None
     name: str
-    instrument_id: str | None = None
+    composite_figi: str | None = None
     share_class_figi: str | None = None
     cik: str | None = None
 
@@ -217,7 +217,7 @@ def load_universe_seed(
                     valid_from=valid_from,
                     valid_to=valid_to,
                     name=name,
-                    instrument_id=(row.get("instrument_id") or "").strip() or None,
+                    composite_figi=(row.get("composite_figi") or "").strip() or None,
                     share_class_figi=(row.get("share_class_figi") or "").strip() or None,
                     cik=(row.get("cik") or "").strip() or None,
                 )
@@ -240,7 +240,7 @@ def _write_memberships_parquet(intervals: list[MembershipInterval], dest_path: P
                 valid_from DATE NOT NULL,
                 valid_to DATE,
                 name VARCHAR NOT NULL,
-                instrument_id VARCHAR,
+                composite_figi VARCHAR,
                 share_class_figi VARCHAR,
                 cik VARCHAR
             )
@@ -253,7 +253,7 @@ def _write_memberships_parquet(intervals: list[MembershipInterval], dest_path: P
                 iv.valid_from,
                 iv.valid_to,
                 iv.name,
-                iv.instrument_id,
+                iv.composite_figi,
                 iv.share_class_figi,
                 iv.cik,
             )
@@ -331,7 +331,7 @@ def build_refdata(
 
         active_count = sum(1 for iv in intervals if iv.valid_to is None)
         distinct_symbols = len({iv.symbol for iv in intervals})
-        figi_resolved = sum(1 for iv in intervals if iv.instrument_id is not None)
+        figi_resolved = sum(1 for iv in intervals if iv.composite_figi is not None)
         stats = UniverseBuildStats(
             universe_id=universe_id,
             coverage_start=cov_start.isoformat(),

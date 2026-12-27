@@ -1,0 +1,58 @@
+[
+  {
+    "ticker": "AIV",
+    "composite_figi": "BBG000DD3510",
+    "date": "2020-12-15",
+    "category": "spin_off",
+    "reason": "AIRC spin-off",
+    "reviewed_date": "2026-12-27"
+  },
+  {
+    "ticker": "FANG",
+    "composite_figi": "BBG002PHSYX9",
+    "date": "2020-03-09",
+    "category": "market_shock",
+    "reason": "OPEC+/COVID oil price crash",
+    "reviewed_date": "2026-12-27"
+  },
+  {
+    "ticker": "FRC",
+    "composite_figi": "BBG0019LSQ49",
+    "date": "2023-03-13",
+    "category": "distress",
+    "reason": "First Republic Bank distress/collapse",
+    "reviewed_date": "2026-12-27"
+  },
+  {
+    "ticker": "IR",
+    "composite_figi": "BBG002R1CW27",
+    "date": "2020-03-02",
+    "category": "spin_off",
+    "reason": "Gardner Denver Reverse Morris Trust spin-off",
+    "reviewed_date": "2026-12-27"
+  },
+  {
+    "ticker": "NLOK",
+    "composite_figi": "BBG000BH2JM1",
+    "date": "2020-02-03",
+    "category": "special_dividend",
+    "reason": "$12/share special cash dividend",
+    "reviewed_date": "2026-12-27"
+  },
+  {
+    "ticker": "OXY",
+    "composite_figi": "BBG000BQQ2S6",
+    "date": "2020-03-09",
+    "category": "market_shock",
+    "reason": "OPEC+/COVID oil price crash",
+    "reviewed_date": "2026-12-27"
+  },
+  {
+    "ticker": "PCG",
+    "composite_figi": "BBG000BQWPC5",
+    "date": "2019-01-14",
+    "category": "distress",
+    "reason": "PG&E Chapter 11 bankruptcy filing",
+    "reviewed_date": "2026-12-27"
+  }
+]

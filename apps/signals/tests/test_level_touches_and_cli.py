@@ -35,7 +35,7 @@ def _seed_refdata(refdata_root: Path) -> None:
             """
             CREATE TABLE universe_memberships (
                 universe_id VARCHAR, symbol VARCHAR, valid_from DATE, valid_to DATE,
-                name VARCHAR, instrument_id VARCHAR, share_class_figi VARCHAR, cik VARCHAR
+                name VARCHAR, composite_figi VARCHAR, share_class_figi VARCHAR, cik VARCHAR
             );
             INSERT INTO universe_memberships VALUES
                 ('SP500', 'AAPL', DATE '2015-12-29', NULL, 'Apple', 'BBG_AAPL', 'SC_A', NULL),

@@ -363,3 +363,75 @@ def test_validate_splits_ignores_preferred_case_and_stale_prev_close(tmp_path: P
     assert res.validation.mismatch_count == 0
     assert res.validation.unverified_no_bars_count == 1
     assert not any(j.ticker == "AAP" for j in res.validation.unexplained_jumps)
+
+
+def test_known_non_split_jumps_allowlist_marks_reviewed_events_ok(tmp_path: Path) -> None:
+    from forup_lake.storage import LocalStorage
+
+    from refdata.splits import (
+        KnownNonSplitJump,
+        load_known_non_split_jumps,
+        validate_splits_against_day_aggs,
+    )
+
+    # Default reviewed allowlist contains all 7 pre-2025 entries and zero 2025+ entries.
+    default_entries = load_known_non_split_jumps()
+    assert len(default_entries) == 7
+    assert all(day.year <= 2024 for (_tkr, day) in default_entries)
+
+    massive_dir = tmp_path / "massive"
+    _write_day_agg(
+        massive_dir,
+        dt.date(2024, 6, 7),
+        [("AIV", 100.0, 100.0), ("MSFT", 400.0, 400.0)],
+    )
+    _write_day_agg(
+        massive_dir,
+        dt.date(2024, 6, 10),
+        [("AIV", 14.0, 14.2), ("MSFT", 200.0, 202.0)],
+    )
+    memberships = [
+        ("SP500", "AIV", dt.date(2015, 1, 1), None, "BBG000DD3510", None),
+        ("SP500", "MSFT", dt.date(2015, 1, 1), None, "BBG000BPH459", None),
+    ]
+    allowlist = {
+        ("AIV", dt.date(2024, 6, 10)): KnownNonSplitJump(
+            ticker="AIV",
+            composite_figi="BBG000DD3510",
+            date=dt.date(2024, 6, 10),
+            category="spin_off",
+            reason="Test spin-off",
+            reviewed_date="2026-12-27",
+        )
+    }
+    _updated, report_mixed = validate_splits_against_day_aggs(
+        [],
+        memberships,
+        LocalStorage(massive_dir),
+        known_non_split_jumps=allowlist,
+    )
+    assert report_mixed.ok is False
+    assert [f.ticker for f in report_mixed.allowlisted_jumps] == ["AIV"]
+    assert report_mixed.allowlisted_jumps[0].kind == "allowlisted_non_split_jump"
+    assert [f.ticker for f in report_mixed.unexplained_jumps] == ["MSFT"]
+
+    allowlist[("MSFT", dt.date(2024, 6, 10))] = KnownNonSplitJump(
+        ticker="MSFT",
+        composite_figi="BBG000BPH459",
+        date=dt.date(2024, 6, 10),
+        category="special_dividend",
+        reason="Test special dividend",
+        reviewed_date="2026-12-27",
+    )
+    _updated, report_ok = validate_splits_against_day_aggs(
+        [],
+        memberships,
+        LocalStorage(massive_dir),
+        known_non_split_jumps=allowlist,
+    )
+    assert report_ok.ok is True
+    assert len(report_ok.allowlisted_jumps) == 2
+    assert report_ok.unexplained_jumps == []
+    d = report_ok.to_dict()
+    assert d["allowlisted_jump_count"] == 2
+    assert len(d["allowlisted_jumps"]) == 2

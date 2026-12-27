@@ -24,7 +24,7 @@ Git-versioned canonical seed files live under `seeds/<universe>/` (auto-discover
 ```text
 seeds/sp500/
 ├── coverage.json      # universe_id, coverage_start, coverage_end, count_bounds, description, reference_sources
-└── memberships.csv    # symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name
+└── memberships.csv    # symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name
 ```
 
 ### Invariants Enforced on `build`
@@ -59,7 +59,7 @@ refdata members SP500 --date 2026-12-22 --format tsv
 
 # Export a structured TSV for external validation (stdout or --out file)
 refdata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
-refdata export SP500 --date 2026-12-22 --columns symbol,instrument_id,cik,name
+refdata export SP500 --date 2026-12-22 --columns symbol,composite_figi,cik,name
 
 # Launch the web viewer locally (defaults to http://127.0.0.1:8080)
 refdata serve

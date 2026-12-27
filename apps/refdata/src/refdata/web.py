@@ -107,7 +107,7 @@ def _parse_int_param(raw_value: str | None, *, default: int, minimum: int, maxim
 def _canonical_keys_from_intervals(intervals: list[dict[str, str | None]]) -> list[str]:
     keys: set[str] = set()
     for iv in intervals:
-        iid = iv.get("instrument_id")
+        iid = iv.get("composite_figi")
         cik = iv.get("cik")
         if iid:
             keys.add(iid)
@@ -305,7 +305,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
             return
         query_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        figi_count = sum(1 for row in rows if row["instrument_id"])
+        figi_count = sum(1 for row in rows if row["composite_figi"])
         cik_count = sum(1 for row in rows if row["cik"])
         self._send_json(
             HTTPStatus.OK,

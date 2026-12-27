@@ -33,7 +33,7 @@ DEFAULT_EXPORT_COLUMNS: tuple[str, ...] = (
     "as_of_date",
     "universe_id",
     "symbol",
-    "instrument_id",
+    "composite_figi",
     "share_class_figi",
     "cik",
     "name",
@@ -63,7 +63,7 @@ DEFAULT_CHANGES_EXPORT_COLUMNS: tuple[str, ...] = (
     "symbol",
     "prev_symbol",
     "name",
-    "instrument_id",
+    "composite_figi",
     "share_class_figi",
     "cik",
 )
@@ -115,7 +115,7 @@ def _row_to_interval_dict(row: tuple[object, ...]) -> dict[str, str | None]:
     return {
         "universe_id": str(row[0]),
         "symbol": str(row[1]),
-        "instrument_id": str(row[2]) if row[2] is not None else None,
+        "composite_figi": str(row[2]) if row[2] is not None else None,
         "share_class_figi": str(row[3]) if row[3] is not None else None,
         "cik": str(row[4]) if row[4] is not None else None,
         "name": str(row[5]),
@@ -556,10 +556,10 @@ class RefdataClient:
         try:
             fetched = con.execute(
                 """
-                SELECT universe_id, symbol, instrument_id, share_class_figi, cik, name,
+                SELECT universe_id, symbol, composite_figi, share_class_figi, cik, name,
                        valid_from, valid_to
                 FROM read_parquet(?)
-                WHERE instrument_id = ?
+                WHERE composite_figi = ?
                    OR ('CIK:' || coalesce(cik, '')) = ?
                 ORDER BY universe_id, valid_from
                 """,
@@ -625,7 +625,7 @@ class RefdataClient:
                 rows = rel.project("symbol").fetchall()
                 return [str(row[0]) for row in rows]
 
-            rows = rel.project("symbol, instrument_id").fetchall()
+            rows = rel.project("symbol, composite_figi").fetchall()
             missing = [str(sym) for sym, figi in rows if not figi]
             if missing and strict_figi:
                 sample = ", ".join(missing[:10])
@@ -794,7 +794,7 @@ class RefdataClient:
                 con=con,
             )
             fetched = rel.project(
-                "universe_id, symbol, instrument_id, share_class_figi, cik, name, "
+                "universe_id, symbol, composite_figi, share_class_figi, cik, name, "
                 "valid_from, valid_to"
             ).fetchall()
         finally:
@@ -805,7 +805,7 @@ class RefdataClient:
                 "as_of_date": as_of_iso,
                 "universe_id": str(row[0]),
                 "symbol": str(row[1]),
-                "instrument_id": str(row[2]) if row[2] is not None else None,
+                "composite_figi": str(row[2]) if row[2] is not None else None,
                 "share_class_figi": str(row[3]) if row[3] is not None else None,
                 "cik": str(row[4]) if row[4] is not None else None,
                 "name": str(row[5]),
@@ -835,7 +835,7 @@ class RefdataClient:
         try:
             fetched = con.sql(
                 """
-                SELECT universe_id, symbol, instrument_id, share_class_figi, cik, name,
+                SELECT universe_id, symbol, composite_figi, share_class_figi, cik, name,
                        valid_from, valid_to
                 FROM read_parquet($parquet_path)
                 WHERE universe_id = $universe_id
@@ -885,7 +885,7 @@ class RefdataClient:
         try:
             rows = con.execute(
                 """
-                SELECT symbol, valid_from, valid_to, name, instrument_id, share_class_figi, cik
+                SELECT symbol, valid_from, valid_to, name, composite_figi, share_class_figi, cik
                 FROM read_parquet(?)
                 WHERE universe_id = ?
                 ORDER BY valid_from, symbol
@@ -952,7 +952,7 @@ class RefdataClient:
                         "symbol": new_sym,
                         "prev_symbol": old_sym,
                         "name": new_name,
-                        "instrument_id": iid,
+                        "composite_figi": iid,
                         "share_class_figi": sc_figi,
                         "cik": cik,
                     }
@@ -967,7 +967,7 @@ class RefdataClient:
                             "symbol": sym,
                             "prev_symbol": None,
                             "name": name,
-                            "instrument_id": iid,
+                            "composite_figi": iid,
                             "share_class_figi": sc_figi,
                             "cik": cik,
                         }
@@ -985,7 +985,7 @@ class RefdataClient:
                         "symbol": sym,
                         "prev_symbol": None,
                         "name": name,
-                        "instrument_id": iid,
+                        "composite_figi": iid,
                         "share_class_figi": sc_figi,
                         "cik": cik,
                     }
@@ -1005,7 +1005,7 @@ class RefdataClient:
                     ev["symbol"],
                     ev["prev_symbol"],
                     ev["name"],
-                    ev["instrument_id"],
+                    ev["composite_figi"],
                     ev["share_class_figi"],
                     ev["cik"],
                     ev["action"],

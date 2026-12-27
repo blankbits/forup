@@ -38,7 +38,7 @@ def write_test_refdata(refdata_dir: Path) -> Path:
                 valid_from DATE NOT NULL,
                 valid_to DATE,
                 name VARCHAR NOT NULL,
-                instrument_id VARCHAR,
+                composite_figi VARCHAR,
                 share_class_figi VARCHAR,
                 cik VARCHAR
             )

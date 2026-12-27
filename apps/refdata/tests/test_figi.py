@@ -262,7 +262,7 @@ def test_resolve_universe_figis_massive_reads_offline_bronze(tmp_path: Path) -> 
         encoding="utf-8",
     )
     (seed_dir / "memberships.csv").write_text(
-        "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+        "symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name\n"
         "FB,2020-01-01,2022-06-09,,,,Meta Platforms Inc.\n",
         encoding="utf-8",
     )

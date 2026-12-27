@@ -1,7 +1,7 @@
 """FIGI resolution helpers backed by OpenFIGI or offline Massive Bronze tickers.
 
 Resolution runs strictly offline from `refdata build`: `resolve_universe_figis`
-populates missing `instrument_id`, `share_class_figi`, and `cik` columns directly inside
+populates missing `composite_figi`, `share_class_figi`, and `cik` columns directly inside
 `seeds/<universe>/memberships.csv` so builds remain fast, reproducible, and free of
 runtime API calls. All Massive API access is centralized in `apps/massive-ingest`;
 `--source massive` consumes `<massive_uri>/bronze/reference/tickers.json` offline.
@@ -462,12 +462,12 @@ def resolve_universe_figis(
             "symbol": iv.symbol,
             "valid_from": iv.valid_from.isoformat(),
             "valid_to": iv.valid_to.isoformat() if iv.valid_to is not None else "",
-            "instrument_id": iv.instrument_id or "",
+            "composite_figi": iv.composite_figi or "",
             "share_class_figi": iv.share_class_figi or "",
             "cik": iv.cik or "",
             "name": iv.name,
         }
-        if resume and (iv.instrument_id or iv.cik):
+        if resume and (iv.composite_figi or iv.cik):
             skipped_existing += 1
             continue
         pending.append(iv)
@@ -505,7 +505,7 @@ def resolve_universe_figis(
                     else None
                 )
                 if match is not None:
-                    rows_by_key[key]["instrument_id"] = str(match.get("compositeFIGI") or "")
+                    rows_by_key[key]["composite_figi"] = str(match.get("compositeFIGI") or "")
                     rows_by_key[key]["share_class_figi"] = str(match.get("shareClassFIGI") or "")
             _write_memberships_csv(csv_path, list(rows_by_key.values()))
             if batch_start + batch_size < len(pending) and delay > 0:
@@ -522,17 +522,17 @@ def resolve_universe_figis(
             match = match_bronze_ticker(iv.symbol, mid, iv.name, tickers_index)
             if match is not None:
                 if match["composite_figi"]:
-                    rows_by_key[key]["instrument_id"] = match["composite_figi"]
+                    rows_by_key[key]["composite_figi"] = match["composite_figi"]
                     rows_by_key[key]["share_class_figi"] = match["share_class_figi"]
                 if match["cik"]:
                     rows_by_key[key]["cik"] = match["cik"]
         _write_memberships_csv(csv_path, list(rows_by_key.values()))
 
-    resolved_count = sum(1 for r in rows_by_key.values() if r["instrument_id"])
+    resolved_count = sum(1 for r in rows_by_key.values() if r["composite_figi"])
     unresolved_sample = [
         (r["symbol"], r["valid_from"], r["name"])
         for r in sorted(rows_by_key.values(), key=lambda x: (x["symbol"], x["valid_from"]))
-        if not r["instrument_id"]
+        if not r["composite_figi"]
     ][:25]
 
     return ResolutionSummary(

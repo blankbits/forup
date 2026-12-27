@@ -103,7 +103,7 @@ class RefdataSnapshot:
             try:
                 mem_rows = con.execute(
                     """
-                    SELECT universe_id, symbol, valid_from, valid_to, instrument_id, cik
+                    SELECT universe_id, symbol, valid_from, valid_to, composite_figi, cik
                     FROM read_parquet(?)
                     WHERE upper(universe_id) = ?
                     ORDER BY symbol, valid_from

@@ -1,4 +1,4 @@
-symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name
+symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name
 A,2015-12-29,,BBG000C2V3D6,BBG001SCTQY4,,Agilent Technologies
 AA,2015-12-29,2016-11-01,BBG00B3T3HD3,BBG00B3T3HF1,,Alcoa Inc
 AAL,2015-12-29,2024-09-23,BBG005P7Q881,BBG005P7Q907,,American Airlines Group

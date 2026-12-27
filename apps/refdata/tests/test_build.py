@@ -41,7 +41,7 @@ def test_real_sp500_canonical_seed_loads_cleanly() -> None:
     assert len(start_active) == 504
     assert len(end_active) == 503
     # Every active constituent has a verified composite_figi.
-    assert all(iv.instrument_id for iv in end_active)
+    assert all(iv.composite_figi for iv in end_active)
 
 
 def test_ua_swap_and_post_2021_renames_preserved() -> None:
@@ -53,18 +53,18 @@ def test_ua_swap_and_post_2021_renames_preserved() -> None:
     # Under Armour same-day swap on 2016-12-07 and exit on 2022-06-21.
     ua = by_sym["UA"]
     assert len(ua) == 2
-    assert (ua[0].valid_from, ua[0].valid_to, ua[0].instrument_id) == (
+    assert (ua[0].valid_from, ua[0].valid_to, ua[0].composite_figi) == (
         dt.date(2015, 12, 29),
         dt.date(2016, 12, 7),
         "BBG000BXM6V2",
     )
-    assert (ua[1].valid_from, ua[1].valid_to, ua[1].instrument_id) == (
+    assert (ua[1].valid_from, ua[1].valid_to, ua[1].composite_figi) == (
         dt.date(2016, 12, 7),
         dt.date(2022, 6, 21),
         "BBG009DTD8H2",
     )
-    assert by_sym["UA.C"][0].instrument_id == "BBG009DTD8H2"
-    assert by_sym["UAA"][0].instrument_id == "BBG000BXM6V2"
+    assert by_sym["UA.C"][0].composite_figi == "BBG009DTD8H2"
+    assert by_sym["UAA"][0].composite_figi == "BBG000BXM6V2"
 
     # Round-trip rename: FISV -> FI -> FISV.
     assert [(iv.valid_from, iv.valid_to) for iv in by_sym["FISV"]] == [
@@ -107,7 +107,7 @@ def test_delist_lag_adjustments_tel_figi_and_name_cleanups() -> None:
     assert by_sym["ESV"][0].name == "Ensco plc"
 
     # TEL OpenFIGI verified & populated.
-    assert by_sym["TEL"][0].instrument_id == "BBG01Q08MMR1"
+    assert by_sym["TEL"][0].composite_figi == "BBG01Q08MMR1"
     assert by_sym["TEL"][0].share_class_figi == "BBG01Q08MMX4"
 
     # Sample trimmed delist-lag valid_to dates aligned to Massive last bar + 1 trading day.
@@ -133,7 +133,7 @@ def test_discover_seed_dirs_supports_multiple_universes(tmp_path: Path) -> None:
             encoding="utf-8",
         )
         (d / "memberships.csv").write_text(
-            "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+            "symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name\n"
             "AAPL,2024-01-02,,BBG000B9XRY4,BBG001S5N8V8,,Apple Inc.\n",
             encoding="utf-8",
         )
@@ -162,7 +162,7 @@ def test_load_universe_seed_rejects_overlap_and_count_bounds(tmp_path: Path) -> 
         encoding="utf-8",
     )
     (seed_dir / "memberships.csv").write_text(
-        "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+        "symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name\n"
         "AAPL,2024-01-02,,,,,Apple Inc.\n",
         encoding="utf-8",
     )

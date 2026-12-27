@@ -333,7 +333,7 @@ function getFilteredAndSortedUniverseRows() {
   const filtered = !query
     ? indexed
     : indexed.filter((row) =>
-        [row.symbol, row.name, row.instrument_id, row.share_class_figi, row.cik]
+        [row.symbol, row.name, row.composite_figi, row.share_class_figi, row.cik]
           .filter(Boolean)
           .some((val) => String(val).toLowerCase().includes(query))
       );
@@ -380,8 +380,8 @@ function renderUniversesTable() {
     tdName.title = row.name;
     const tdFigi = createEl(
       'td',
-      row.instrument_id ? 'cell-mono' : 'cell-missing',
-      row.instrument_id || '—'
+      row.composite_figi ? 'cell-mono' : 'cell-missing',
+      row.composite_figi || '—'
     );
     const tdScFigi = createEl(
       'td',
@@ -493,7 +493,7 @@ function getFilteredAndSortedChangesRows() {
           row.symbol,
           row.prev_symbol,
           row.name,
-          row.instrument_id,
+          row.composite_figi,
           row.share_class_figi,
           row.cik,
           row.action,
@@ -531,8 +531,8 @@ function renderChangesTable() {
     const tr = createEl('tr');
     tr.title = `Click to inspect ${row.symbol} intervals and splits`;
     tr.addEventListener('click', () => {
-      if (row.instrument_id) {
-        openInstrumentFromSplit(row.instrument_id, row.symbol);
+      if (row.composite_figi) {
+        openInstrumentFromSplit(row.composite_figi, row.symbol);
       } else {
         openSymbolHistory(row.symbol, state.changesUniverseId);
       }
@@ -552,8 +552,8 @@ function renderChangesTable() {
     tdName.title = row.name;
     const tdFigi = createEl(
       'td',
-      row.instrument_id ? 'cell-mono' : 'cell-missing',
-      row.instrument_id || '—'
+      row.composite_figi ? 'cell-mono' : 'cell-missing',
+      row.composite_figi || '—'
     );
     const tdCik = createEl('td', row.cik ? 'cell-mono' : 'cell-missing', row.cik || '—');
 
@@ -867,7 +867,7 @@ function buildIntervalsSection(intervals) {
     tr.append(
       tdTo,
       createEl('td', 'cell-name', iv.name),
-      createEl('td', iv.instrument_id ? 'cell-mono' : 'cell-missing', iv.instrument_id || '—'),
+      createEl('td', iv.composite_figi ? 'cell-mono' : 'cell-missing', iv.composite_figi || '—'),
       createEl('td', iv.cik ? 'cell-mono' : 'cell-missing', iv.cik || '—')
     );
     tbody.append(tr);

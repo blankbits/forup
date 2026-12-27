@@ -163,7 +163,7 @@ def test_validate_universe_offline_duckdb_with_minute_halt_check(tmp_path: Path)
         encoding="utf-8",
     )
     (u_dir / "memberships.csv").write_text(
-        "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+        "symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name\n"
         "AAPL,2024-01-02,,BBG000B9XRY4,,,Apple Inc.\n"
         "BIIB,2024-01-02,,BBG000BJHV11,,,Biogen Inc.\n"
         "MISS,2024-01-02,,BBG000MISS01,,,Missing Corp.\n",
@@ -251,7 +251,7 @@ def test_validate_universe_case_sensitive_preferred_does_not_mask_missing_common
         encoding="utf-8",
     )
     (u_dir / "memberships.csv").write_text(
-        "symbol,valid_from,valid_to,instrument_id,share_class_figi,cik,name\n"
+        "symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name\n"
         "AAP,2016-01-06,,BBG000AAP001,,,Advance Auto Parts\n",
         encoding="utf-8",
     )

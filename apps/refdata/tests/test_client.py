@@ -100,7 +100,7 @@ def test_id_type_figi_strict_and_non_strict(tmp_path: Path) -> None:
             valid_from DATE,
             valid_to DATE,
             name VARCHAR,
-            instrument_id VARCHAR,
+            composite_figi VARCHAR,
             share_class_figi VARCHAR,
             cik VARCHAR
         );
@@ -196,7 +196,7 @@ def test_export_universe_tsv_string_and_file(built_refdata: Path, tmp_path: Path
     assert isinstance(tsv_text, str)
     lines = tsv_text.strip().split("\n")
     assert lines[0] == (
-        "as_of_date\tuniverse_id\tsymbol\tinstrument_id\t"
+        "as_of_date\tuniverse_id\tsymbol\tcomposite_figi\t"
         "share_class_figi\tcik\tname\tvalid_from\tvalid_to"
     )
     assert len(lines) == 504  # 1 header + 503 constituents
@@ -212,11 +212,11 @@ def test_export_universe_tsv_string_and_file(built_refdata: Path, tmp_path: Path
         "SP500",
         as_of=dt.date(2026, 12, 22),
         output_path=out_path,
-        columns=("symbol", "instrument_id", "as_of_date"),
+        columns=("symbol", "composite_figi", "as_of_date"),
     )
     assert written == out_path
     file_lines = out_path.read_text(encoding="utf-8").strip().split("\n")
-    assert file_lines[0] == "symbol\tinstrument_id\tas_of_date"
+    assert file_lines[0] == "symbol\tcomposite_figi\tas_of_date"
     assert len(file_lines) == 504
 
     with pytest.raises(ValueError, match="Unknown export column"):
@@ -243,7 +243,7 @@ def test_list_universes_rows_and_symbol_history(built_refdata: Path) -> None:
     assert len(rows) == 503
     aapl = next(row for row in rows if row["symbol"] == "AAPL")
     assert aapl["as_of_date"] == "2026-12-22"
-    assert aapl["instrument_id"] == "BBG000B9XRY4"
+    assert aapl["composite_figi"] == "BBG000B9XRY4"
     assert aapl["valid_to"] is None
 
     history = meta.symbol_history_rows("sp500", "fisv")
@@ -438,7 +438,7 @@ def test_universe_changes_and_export_tsv(built_refdata: Path) -> None:
     assert len(lines) == 27  # 1 header + 26 renames
     assert lines[0] == (
         "date\tuniverse_id\taction\tsymbol\tprev_symbol\tname\t"
-        "instrument_id\tshare_class_figi\tcik"
+        "composite_figi\tshare_class_figi\tcik"
     )
 
 

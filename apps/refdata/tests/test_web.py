@@ -215,7 +215,7 @@ def test_members_validation_and_defaults(web_server: tuple[str, Path]) -> None:
     assert data["as_of_date"] == "2020-01-01"
     assert len(data["rows"]) == 505
     assert "symbol" in data["rows"][0]
-    assert "instrument_id" in data["rows"][0]
+    assert "composite_figi" in data["rows"][0]
 
     # Omitted date defaults to coverage_end.
     status, _headers, body = _http_get(f"{base_url}/api/universes/sp500/members")

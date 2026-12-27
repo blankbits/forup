@@ -28,7 +28,7 @@ import re
 import tempfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,49 @@ DEFAULT_UNEXPLAINED_JUMP = 1.80
 DEFAULT_WARMUP_CALENDAR_DAYS = 120
 MAX_OVERNIGHT_GAP_CALENDAR_DAYS = 10
 
+DEFAULT_KNOWN_NON_SPLIT_JUMPS_PATH = (
+    Path(__file__).resolve().parents[2] / "seeds" / "known_non_split_jumps.json"
+)
+
 _DATE_IN_PATH_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})/")
+
+
+@dataclass(frozen=True)
+class KnownNonSplitJump:
+    """Reviewed corporate event or market shock that explains a large overnight price move."""
+
+    ticker: str
+    composite_figi: str
+    date: dt.date
+    category: str
+    reason: str
+    reviewed_date: str
+
+
+def load_known_non_split_jumps(
+    path: Path | None = None,
+) -> dict[tuple[str, dt.date], KnownNonSplitJump]:
+    """Load reviewed non-split jump events keyed by `(TICKER, date)`."""
+    target = path if path is not None else DEFAULT_KNOWN_NON_SPLIT_JUMPS_PATH
+    if not target.is_file():
+        return {}
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"Expected JSON list in {target}")
+    entries: dict[tuple[str, dt.date], KnownNonSplitJump] = {}
+    for item in raw:
+        ticker = str(item["ticker"]).strip().upper()
+        day = dt.date.fromisoformat(str(item["date"]).strip())
+        figi = str(item.get("composite_figi") or "").strip()
+        entries[(ticker, day)] = KnownNonSplitJump(
+            ticker=ticker,
+            composite_figi=figi,
+            date=day,
+            category=str(item["category"]).strip(),
+            reason=str(item["reason"]).strip(),
+            reviewed_date=str(item.get("reviewed_date") or "").strip(),
+        )
+    return entries
 
 
 @dataclass(frozen=True)
@@ -84,7 +126,8 @@ class NormalizedSplit:
 class SplitValidationFinding:
     """Discrepancy identified during two-way validation against unadjusted `day_aggs_v1`."""
 
-    kind: str  # "ratio_mismatch" | "off_by_one_date" | "unexplained_jump" | "unresolved_figi"
+    # "ratio_mismatch" | "off_by_one_date" | "unexplained_jump" | "allowlisted_non_split_jump"
+    kind: str
     is_error: bool
     ticker: str
     composite_figi: str | None
@@ -109,6 +152,7 @@ class SplitsValidationReport:
     mismatch_count: int
     unexplained_jumps: list[SplitValidationFinding]
     mismatches: list[SplitValidationFinding]
+    allowlisted_jumps: list[SplitValidationFinding] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -126,8 +170,10 @@ class SplitsValidationReport:
             "verified_small_ratio_count": self.verified_small_ratio_count,
             "unverified_no_bars_count": self.unverified_no_bars_count,
             "mismatch_count": self.mismatch_count,
+            "allowlisted_jump_count": len(self.allowlisted_jumps),
             "mismatches": [asdict(f) for f in self.mismatches],
             "unexplained_jumps": [asdict(f) for f in self.unexplained_jumps],
+            "allowlisted_jumps": [asdict(f) for f in self.allowlisted_jumps],
         }
 
 
@@ -161,7 +207,7 @@ def _parse_optional_float(value: object) -> float | None:
 def _load_memberships_for_resolution(
     refdata_storage: StorageBackend,
 ) -> list[tuple[str, str, dt.date, dt.date | None, str | None, str | None]]:
-    """Read `(universe_id, symbol, valid_from, valid_to, instrument_id, cik)` rows."""
+    """Read `(universe_id, symbol, valid_from, valid_to, composite_figi, cik)` rows."""
     if not refdata_storage.exists(MEMBERSHIPS_REL_PATH):
         raise FileNotFoundError(
             f"Missing universe memberships at {refdata_storage.uri_for(MEMBERSHIPS_REL_PATH)}. "
@@ -174,7 +220,7 @@ def _load_memberships_for_resolution(
         try:
             rows = con.execute(
                 """
-                SELECT universe_id, symbol, valid_from, valid_to, instrument_id, cik
+                SELECT universe_id, symbol, valid_from, valid_to, composite_figi, cik
                 FROM read_parquet(?)
                 ORDER BY universe_id, symbol, valid_from
                 """,
@@ -199,9 +245,9 @@ def _load_memberships_for_resolution(
     ]
 
 
-def _canonical_key(instrument_id: str | None, cik: str | None) -> str | None:
-    if instrument_id:
-        return instrument_id
+def _canonical_key(composite_figi: str | None, cik: str | None) -> str | None:
+    if composite_figi:
+        return composite_figi
     if cik:
         return f"CIK:{cik}"
     return None
@@ -438,6 +484,7 @@ def validate_splits_against_day_aggs(
     jump_tolerance: float = DEFAULT_JUMP_TOLERANCE,
     unexplained_drop_threshold: float = DEFAULT_UNEXPLAINED_DROP,
     unexplained_jump_threshold: float = DEFAULT_UNEXPLAINED_JUMP,
+    known_non_split_jumps: dict[tuple[str, dt.date], KnownNonSplitJump] | None = None,
 ) -> tuple[list[NormalizedSplit], SplitsValidationReport]:
     """Run two-way validation of splits against unadjusted `day_aggs_v1` bars.
 
@@ -445,6 +492,11 @@ def validate_splits_against_day_aggs(
     and `observed_price_jump_ratio` are populated.
     """
     uid = universe_id.upper()
+    allowlist = (
+        known_non_split_jumps
+        if known_non_split_jumps is not None
+        else load_known_non_split_jumps()
+    )
     resolver = _MembershipResolver(membership_rows, universe_id=uid)
     day_files = _list_day_aggs_files(massive_storage, start_date=start_date, end_date=end_date)
 
@@ -662,6 +714,7 @@ def validate_splits_against_day_aggs(
 
     # Reverse check: flag large unexplained overnight jumps for active universe constituents.
     unexplained: list[SplitValidationFinding] = []
+    allowlisted: list[SplitValidationFinding] = []
     for (ticker, day), obs in sorted(jump_ratio_map.items()):
         if not resolver.is_active_member(ticker, day):
             continue
@@ -675,6 +728,26 @@ def validate_splits_against_day_aggs(
         prev_figi, _prev_src = resolver.resolve(ticker, prev_day)
         figi, _src = resolver.resolve(ticker, day)
         if prev_figi and figi and prev_figi != figi:
+            continue
+        known = allowlist.get((ticker, day))
+        if known is not None and (
+            not known.composite_figi or not figi or known.composite_figi == figi
+        ):
+            allowlisted.append(
+                SplitValidationFinding(
+                    kind="allowlisted_non_split_jump",
+                    is_error=False,
+                    ticker=ticker,
+                    composite_figi=figi,
+                    date=day.isoformat(),
+                    expected_price_factor=None,
+                    observed_ratio=obs,
+                    detail=(
+                        f"Reviewed non-split event ({known.category}): {known.reason} "
+                        f"(reviewed {known.reviewed_date}; open/prev_close={obs:.4f})."
+                    ),
+                )
+            )
             continue
         unexplained.append(
             SplitValidationFinding(
@@ -705,6 +778,7 @@ def validate_splits_against_day_aggs(
         mismatch_count=len(mismatches),
         unexplained_jumps=unexplained,
         mismatches=mismatches,
+        allowlisted_jumps=allowlisted,
     )
     return updated_splits, report
 
@@ -812,6 +886,7 @@ def _update_manifest_with_splits(
                 "verified_count": validation.verified_count,
                 "verified_small_ratio_count": validation.verified_small_ratio_count,
                 "mismatch_count": validation.mismatch_count,
+                "allowlisted_jump_count": len(validation.allowlisted_jumps),
                 "unexplained_jump_count": len(validation.unexplained_jumps),
             }
             if validation is not None
