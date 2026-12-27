@@ -114,7 +114,8 @@ def test_read_only_ledger_web_server(synthetic_lake: tuple[Path, EngineConfig]) 
         base = f"http://127.0.0.1:{port}"
         st, body = _http_get(f"{base}/")
         assert st == 200
-        assert b"BACKTEST LEDGER" in body
+        assert b"BACKTEST ENGINE" in body
+        assert b"FORUP /" not in body
 
         st, health_raw = _http_get(f"{base}/api/health")
         assert st == 200
