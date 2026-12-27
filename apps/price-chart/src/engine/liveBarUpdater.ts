@@ -27,7 +27,7 @@ const nyHmFmt = new Intl.DateTimeFormat('en-US', {
   hourCycle: 'h23',
 });
 
-function isNyRth(epochMs: number): boolean {
+function isNyRth(epochMs: number, bucketSec = 60): boolean {
   const parts = nyHmFmt.formatToParts(new Date(epochMs));
   let hour = 0;
   let minute = 0;
@@ -35,8 +35,9 @@ function isNyRth(epochMs: number): boolean {
     if (p.type === 'hour') hour = p.value === '24' ? 0 : Number(p.value);
     else if (p.type === 'minute') minute = Number(p.value);
   }
-  const mins = hour * 60 + minute;
-  return mins >= 9 * 60 + 30 && mins < 16 * 60;
+  const barStartMin = hour * 60 + minute;
+  const durationMin = Math.max(1, Math.round(bucketSec / 60));
+  return barStartMin < 16 * 60 && barStartMin + durationMin > 9 * 60 + 30;
 }
 
 /**
@@ -67,7 +68,7 @@ export function applyLiveEventToBars(
     if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(ts) || ts <= 0) {
       return bars as OhlcvBar[];
     }
-    if (!isDailyOrWeekly && !options.extendedHours && !isNyRth(ts)) {
+    if (!isDailyOrWeekly && !options.extendedHours && !isNyRth(ts, 60)) {
       return bars as OhlcvBar[];
     }
 

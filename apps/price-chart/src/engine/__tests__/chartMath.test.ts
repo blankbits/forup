@@ -3,8 +3,10 @@ import {
   clampViewRange,
   computeNiceTicks,
   computeVisibleExtents,
+  defaultBarSizeForPeriod,
   formatBarCrosshairLabel,
   formatCompactVolume,
+  isBarSizeAllowed,
   panViewRange,
   zoomViewRange,
 } from '../chartMath';
@@ -155,5 +157,37 @@ describe('applyLiveEventToBars', () => {
     expect(updated[0].h).toBe(595);
     expect(updated[0].c).toBe(595);
     expect(updated[0].v).toBe(10500);
+  });
+
+  it('snaps default bar sizes per period and handles hourly live trade updates', () => {
+    expect(defaultBarSizeForPeriod('today')).toBe('1m');
+    expect(defaultBarSizeForPeriod('5td')).toBe('5m');
+    expect(defaultBarSizeForPeriod('20td')).toBe('30m');
+    expect(defaultBarSizeForPeriod('60td')).toBe('1D');
+    expect(defaultBarSizeForPeriod('1y')).toBe('1D');
+    expect(isBarSizeAllowed('1m', 'live', 60)).toBe(false);
+    expect(isBarSizeAllowed('1h', 'live', 60)).toBe(true);
+    expect(isBarSizeAllowed('1h', 'historical', 252)).toBe(false);
+
+    const hourlyBase: OhlcvBar[] = [
+      {
+        t: Date.parse('2024-12-30T14:00:00Z'), // 09:00 ET opening hour bar
+        tradingDate: '2024-12-30',
+        o: 590,
+        h: 591,
+        l: 589,
+        c: 590.5,
+        v: 1000,
+        n: 10,
+      },
+    ];
+    const updated = applyLiveEventToBars(
+      hourlyBase,
+      { ev: 'T', sym: 'SPY', p: 593, s: 250, t: Date.parse('2024-12-30T14:45:00Z') },
+      { symbol: 'SPY', timespan: 'hour', bucketSec: 3600, extendedHours: false }
+    );
+    expect(updated).toHaveLength(1);
+    expect(updated[0].h).toBe(593);
+    expect(updated[0].v).toBe(1250);
   });
 });

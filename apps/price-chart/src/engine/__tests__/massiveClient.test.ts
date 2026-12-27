@@ -114,4 +114,34 @@ describe('massiveClient', () => {
     expect(badRange.ok).toBe(false);
     expect(badRange.status).toBe(400);
   });
+
+  it('supports explicit barSize=1h with RTH overlap and rejects over-limit barSize', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      jsonResponse({
+        results: [
+          { t: Date.parse('2024-12-30T13:00:00Z'), o: 589, h: 590, l: 588, c: 589.5, v: 100, n: 1 }, // 08:00 ET (out)
+          { t: Date.parse('2024-12-30T14:00:00Z'), o: 590, h: 592, l: 589.5, c: 591, v: 500, n: 5 }, // 09:00 ET (in: overlaps 09:30)
+          { t: Date.parse('2024-12-30T21:00:00Z'), o: 591, h: 592, l: 590, c: 591.5, v: 200, n: 2 }, // 16:00 ET (out)
+        ],
+      })
+    );
+
+    const client = createMassiveClient({
+      apiKey: 'test-key',
+      fetchImpl: fetchMock,
+      nowImpl: () => Date.parse('2024-12-30T22:00:00Z'),
+    });
+
+    const hourly = await client.fetchLiveBars({ symbol: 'SPY', preset: '60td', barSize: '1h' });
+    expect(hourly.ok).toBe(true);
+    expect(hourly.barSize).toBe('1h');
+    expect(String(fetchMock.mock.calls[0][0])).toContain('/range/1/hour/');
+    expect(hourly.bars).toHaveLength(1);
+    expect(hourly.bars[0].o).toBe(590);
+
+    const tooGranular = await client.fetchLiveBars({ symbol: 'SPY', preset: '60td', barSize: '1m' });
+    expect(tooGranular.ok).toBe(false);
+    expect(tooGranular.status).toBe(400);
+    expect(tooGranular.message).toContain('10 trading days');
+  });
 });

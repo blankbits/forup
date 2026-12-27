@@ -9,10 +9,10 @@ Minimalist dark trading-desk price and volume chart web app hosted at **https://
 
 ## Features
 
-- **Time period presets & auto bar scaling (`barScaling.js`):** Defaults to **60td** with presets for `Today`, `1td`, `5td`, `20td`, `60td`, `1 Year`, and `Custom`. Automatically selects `1m` / `5m` / `15m` / `30m` / `1D` / `1W` bars for visual clarity, with automatic daily fallback for pre-2021 historical dates not covered by `minute_aggs_v1`.
-- **Chart types & volume:** Defaults to **Line** (cyan stroke with subtle vertical fill) and supports **Candlestick** (`#10b981` up / `#ef4444` down), paired with an aligned directional volume bar plot underneath.
-- **Optional High/Low markers:** Toggleable **H/L** horizontal dashed lines, extremum ring markers, and right-axis pills using the exact `price-ladder-viewer` colors (**High `#38bdf8`**, **Low `#fb923c`**).
-- **Adjustments & sessions:** Optional split adjustment (**Adj**, default ON) and extended hours (**Ext**, default OFF for intraday bars).
+- **Time period presets & configurable bar size (`barScaling.js`):** Defaults to **60td** with presets for `Today`, `1td`, `5td`, `20td`, `60td`, `1 Year`, and `Custom`. The bar size dropdown (`1m`, `5m`, `15m`, `30m`, `1h`, `1D`, `1W`) snaps automatically to a visually balanced interval whenever the time period changes and can be overridden manually (with automatic daily fallback for pre-2021 historical dates without `minute_aggs_v1`).
+- **Chart types & volume:** Defaults to **Line** (cyan stroke with subtle vertical fill) and supports **Candlestick** (`#10b981` up / `#ef4444` down), paired with a high-contrast directional volume bar plot underneath.
+- **Optional High/Low markers & help:** Toggleable **H/L** horizontal dashed lines, extremum ring markers, and right-axis pills using the exact `price-ladder-viewer` colors (**High `#38bdf8`**, **Low `#fb923c`**), plus an upper-right **`?`** help modal explaining `Mode`, `Period`, `Bar`, `H/L`, `Adj`, `Ext`, and navigation shortcuts.
+- **Adjustments & sessions:** Optional split adjustment (**Adj**, default ON) and extended hours (**Ext**, default OFF for intraday `1m`–`1h` bars).
 - **Scale-to-zero hygiene:** Pauses live sockets after a `30s` hidden-tab grace period or `10m` inactivity (`idlePolicy.ts`), auto-resumes on focus/interaction, and handles `SIGTERM` cleanly.
 
 ## Quickstart
@@ -40,9 +40,9 @@ MASSIVE_API_KEY=your_key npm start
 | `GET /` | SPA HTML shell |
 | `GET /favicon.svg` | Shared `forup` double-chevron SVG favicon |
 | `GET /api/health` | Service health & configured provider/storage flags |
-| `GET /api/live/bars` | Live Massive REST bars (`symbol`, `preset`, `from`, `to`, `adjusted`, `extended`) |
+| `GET /api/live/bars` | Live Massive REST bars (`symbol`, `preset`, `barSize`, `from`, `to`, `adjusted`, `extended`) |
 | `GET /api/historical/availability` | Available GCS Parquet trading dates (`day_aggs_v1` & `minute_aggs_v1`) |
-| `GET /api/historical/bars` | Historical GCS Parquet bars (`symbol`, `preset`, `asOf`, `from`, `to`, `adjusted`, `extended`) |
+| `GET /api/historical/bars` | Historical GCS Parquet bars (`symbol`, `preset`, `barSize`, `asOf`, `from`, `to`, `adjusted`, `extended`) |
 | `WS /ws/live` | Multiplexed Massive `AM` / `T` live update relay |
 
 ## Cloud Run Deployment (`blankbits`, `us-east1`)

@@ -1,11 +1,14 @@
 import {
   addCalendarDays,
+  BAR_SIZES,
   computePeriodSummary,
   DEFAULT_PRESET,
   estimateTradingDays,
   getDailyBarTradingDate,
+  getMaxTradingDaysForBarSize,
   getNyDateString,
-  isNyRthTimestamp,
+  isNyRthBar,
+  isValidBarSize,
   isValidDateString,
   isValidPreset,
   resolveBarSpec,
@@ -22,6 +25,15 @@ const LOOKBACK_CAL_DAYS = {
   '20td': 45,
   '60td': 115,
   '1y': 366,
+};
+
+const PRESET_NOMINAL_TRADING_DAYS = {
+  today: 1,
+  '1td': 1,
+  '5td': 5,
+  '20td': 20,
+  '60td': 60,
+  '1y': 252,
 };
 
 const TRADING_DAY_SLICE = {
@@ -112,6 +124,7 @@ export function createMassiveClient(options = {}) {
   async function fetchLiveBars({
     symbol,
     preset = DEFAULT_PRESET,
+    barSize = '',
     from = '',
     to = '',
     adjusted = true,
@@ -128,6 +141,15 @@ export function createMassiveClient(options = {}) {
     }
 
     const cleanPreset = isValidPreset(preset) ? preset : DEFAULT_PRESET;
+    const cleanBarSize = typeof barSize === 'string' ? barSize.trim() : '';
+    if (cleanBarSize && cleanBarSize !== 'auto' && !isValidBarSize(cleanBarSize)) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Invalid barSize "${cleanBarSize}". Expected one of: ${BAR_SIZES.join(', ')}.`,
+      };
+    }
+
     const apiKey = String(apiKeyOverride || defaultApiKey).trim();
     if (!apiKey) {
       return {
@@ -166,10 +188,33 @@ export function createMassiveClient(options = {}) {
       const backDays = LOOKBACK_CAL_DAYS[cleanPreset] ?? 115;
       queryFrom = addCalendarDays(todayEt, -backDays);
       queryTo = todayEt;
-      estTradingDays = backDays === 0 ? 1 : estimateTradingDays(queryFrom, queryTo);
+      estTradingDays = PRESET_NOMINAL_TRADING_DAYS[cleanPreset] ?? 60;
     }
 
-    const barSpec = resolveBarSpec({ preset: cleanPreset, tradingDayCount: estTradingDays });
+    const barSpec = resolveBarSpec({
+      preset: cleanPreset,
+      tradingDayCount: estTradingDays,
+      barSize: cleanBarSize,
+    });
+    if (!barSpec) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Invalid barSize "${cleanBarSize}". Expected one of: ${BAR_SIZES.join(', ')}.`,
+      };
+    }
+
+    if (cleanBarSize && cleanBarSize !== 'auto') {
+      const maxDays = getMaxTradingDaysForBarSize(barSpec.barSize, 'live');
+      if (maxDays !== null && estTradingDays > maxDays) {
+        return {
+          ok: false,
+          status: 400,
+          message: `${barSpec.barSize} bars support up to ${maxDays} trading days in Live mode (requested ~${estTradingDays}td). Choose a larger bar size or shorter range.`,
+        };
+      }
+    }
+
     const encSym = encodeURIComponent(cleanSym);
     const adjustedStr = adjusted ? 'true' : 'false';
 
@@ -235,9 +280,10 @@ export function createMassiveClient(options = {}) {
     }
     bars.sort((a, b) => a.t - b.t);
 
+    const isIntraday = barSpec.timespan === 'minute' || barSpec.timespan === 'hour';
     let extendedFallback = false;
-    if (barSpec.timespan === 'minute' && !extendedHours && bars.length > 0) {
-      const rthBars = bars.filter((b) => isNyRthTimestamp(b.t));
+    if (isIntraday && !extendedHours && bars.length > 0) {
+      const rthBars = bars.filter((b) => isNyRthBar(b.t, barSpec.bucketSec));
       if (rthBars.length > 0) {
         bars = rthBars;
       } else if (cleanPreset === 'today') {

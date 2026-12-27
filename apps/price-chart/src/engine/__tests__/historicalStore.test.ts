@@ -273,5 +273,31 @@ describe('historicalStore (Parquet V2 + HTTP Range + splits + fallback)', () => 
     expect(fallback.fallbackToDaily).toBe(true);
     expect(fallback.barSize).toBe('1D');
     expect(fallback.bars).toHaveLength(1);
+
+    // Explicit 1h bucketing preserves 09:00 ET opening-overlap bar and excludes 08:00 ET
+    const hourly = await store.getBars({
+      symbol: 'NVDA',
+      preset: 'custom',
+      from: '2024-01-02',
+      to: '2024-01-02',
+      barSize: '1h',
+      adjusted: false,
+      extendedHours: false,
+    });
+    expect(hourly.ok).toBe(true);
+    expect(hourly.barSize).toBe('1h');
+    expect(hourly.timespan).toBe('hour');
+    expect(hourly.bars).toHaveLength(1);
+    expect(hourly.bars[0].v).toBe(1150);
+
+    // Invalid barSize returns HTTP 400
+    const badBar = await store.getBars({
+      symbol: 'NVDA',
+      preset: '1td',
+      asOf: '2024-01-02',
+      barSize: '7m',
+    });
+    expect(badBar.ok).toBe(false);
+    expect(badBar.status).toBe(400);
   });
 });

@@ -4,7 +4,26 @@ export type PeriodPresetId = 'today' | '1td' | '5td' | '20td' | '60td' | '1y' | 
 
 export type ChartType = 'line' | 'candlestick';
 
-export type BarTimespan = 'minute' | 'day' | 'week';
+export type BarTimespan = 'minute' | 'hour' | 'day' | 'week';
+
+export type BarSizeId = '1m' | '5m' | '15m' | '30m' | '1h' | '1D' | '1W';
+
+export interface BarSizeOption {
+  id: BarSizeId;
+  label: string;
+  maxTradingDaysLive: number | null;
+  maxTradingDaysHistorical: number | null;
+}
+
+export const BAR_SIZE_OPTIONS: ReadonlyArray<BarSizeOption> = [
+  { id: '1m', label: '1m', maxTradingDaysLive: 10, maxTradingDaysHistorical: 10 },
+  { id: '5m', label: '5m', maxTradingDaysLive: 30, maxTradingDaysHistorical: 30 },
+  { id: '15m', label: '15m', maxTradingDaysLive: 60, maxTradingDaysHistorical: 60 },
+  { id: '30m', label: '30m', maxTradingDaysLive: 60, maxTradingDaysHistorical: 60 },
+  { id: '1h', label: '1h', maxTradingDaysLive: 260, maxTradingDaysHistorical: 60 },
+  { id: '1D', label: '1D', maxTradingDaysLive: null, maxTradingDaysHistorical: null },
+  { id: '1W', label: '1W', maxTradingDaysLive: null, maxTradingDaysHistorical: null },
+];
 
 export interface PeriodPresetOption {
   id: PeriodPresetId;

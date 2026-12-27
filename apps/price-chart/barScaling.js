@@ -10,9 +10,79 @@ export const PERIOD_PRESETS = Object.freeze([
   Object.freeze({ id: 'custom', label: 'Custom', tradingDays: null }),
 ]);
 
+export const BAR_SIZES = Object.freeze(['1m', '5m', '15m', '30m', '1h', '1D', '1W']);
+
+export const BAR_SIZE_SPECS = Object.freeze({
+  '1m': Object.freeze({
+    barSize: '1m',
+    multiplier: 1,
+    timespan: 'minute',
+    dataset: 'minute_aggs_v1',
+    bucketSec: 60,
+    maxTradingDaysLive: 10,
+    maxTradingDaysHistorical: 10,
+  }),
+  '5m': Object.freeze({
+    barSize: '5m',
+    multiplier: 5,
+    timespan: 'minute',
+    dataset: 'minute_aggs_v1',
+    bucketSec: 300,
+    maxTradingDaysLive: 30,
+    maxTradingDaysHistorical: 30,
+  }),
+  '15m': Object.freeze({
+    barSize: '15m',
+    multiplier: 15,
+    timespan: 'minute',
+    dataset: 'minute_aggs_v1',
+    bucketSec: 900,
+    maxTradingDaysLive: 60,
+    maxTradingDaysHistorical: 60,
+  }),
+  '30m': Object.freeze({
+    barSize: '30m',
+    multiplier: 30,
+    timespan: 'minute',
+    dataset: 'minute_aggs_v1',
+    bucketSec: 1800,
+    maxTradingDaysLive: 60,
+    maxTradingDaysHistorical: 60,
+  }),
+  '1h': Object.freeze({
+    barSize: '1h',
+    multiplier: 1,
+    timespan: 'hour',
+    dataset: 'minute_aggs_v1',
+    bucketSec: 3600,
+    maxTradingDaysLive: 260,
+    maxTradingDaysHistorical: 60,
+  }),
+  '1D': Object.freeze({
+    barSize: '1D',
+    multiplier: 1,
+    timespan: 'day',
+    dataset: 'day_aggs_v1',
+    bucketSec: 86400,
+    maxTradingDaysLive: null,
+    maxTradingDaysHistorical: null,
+  }),
+  '1W': Object.freeze({
+    barSize: '1W',
+    multiplier: 1,
+    timespan: 'week',
+    dataset: 'day_aggs_v1',
+    bucketSec: 604800,
+    maxTradingDaysLive: null,
+    maxTradingDaysHistorical: null,
+  }),
+});
+
 const VALID_PRESET_IDS = new Set(PERIOD_PRESETS.map((p) => p.id));
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const NY_TZ = 'America/New_York';
+const RTH_START_MIN = 9 * 60 + 30; // 09:30 ET
+const RTH_END_MIN = 16 * 60; // 16:00 ET
 
 const nyDateFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: NY_TZ,
@@ -33,6 +103,16 @@ const nyDateTimeFormatter = new Intl.DateTimeFormat('en-US', {
 
 export function isValidPreset(preset) {
   return typeof preset === 'string' && VALID_PRESET_IDS.has(preset);
+}
+
+export function isValidBarSize(value) {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(BAR_SIZE_SPECS, value);
+}
+
+export function getMaxTradingDaysForBarSize(barSize, mode = 'live') {
+  if (!isValidBarSize(barSize)) return null;
+  const spec = BAR_SIZE_SPECS[barSize];
+  return mode === 'historical' ? spec.maxTradingDaysHistorical : spec.maxTradingDaysLive;
 }
 
 export function isValidDateString(value) {
@@ -74,10 +154,12 @@ export function getDailyBarTradingDate(epochMs) {
 }
 
 /**
- * Return true if the timestamp falls within US equity Regular Trading Hours
- * (09:30 <= HH:MM < 16:00 America/New_York).
+ * Return true if the bar interval [startMin, startMin + bucketSec/60) in America/New_York
+ * overlaps US equity Regular Trading Hours [09:30, 16:00).
+ * Using interval overlap preserves the 09:00 ET hourly bar covering 09:30–09:59 while
+ * excluding 08:00 and 16:00 ET.
  */
-export function isNyRthTimestamp(epochMs) {
+export function isNyRthBar(epochMs, bucketSec = 60) {
   const parts = nyDateTimeFormatter.formatToParts(new Date(epochMs));
   let hour = 0;
   let minute = 0;
@@ -85,8 +167,18 @@ export function isNyRthTimestamp(epochMs) {
     if (part.type === 'hour') hour = part.value === '24' ? 0 : Number(part.value);
     else if (part.type === 'minute') minute = Number(part.value);
   }
-  const minutesOfDay = hour * 60 + minute;
-  return minutesOfDay >= 9 * 60 + 30 && minutesOfDay < 16 * 60;
+  const barStartMin = hour * 60 + minute;
+  const durationMin = Math.max(1, Math.round(Number(bucketSec || 60) / 60));
+  const barEndMin = barStartMin + durationMin;
+  return barStartMin < RTH_END_MIN && barEndMin > RTH_START_MIN;
+}
+
+/**
+ * Return true if the timestamp falls within US equity Regular Trading Hours
+ * (09:30 <= HH:MM < 16:00 America/New_York).
+ */
+export function isNyRthTimestamp(epochMs) {
+  return isNyRthBar(epochMs, 60);
 }
 
 /**
@@ -117,99 +209,36 @@ export function estimateTradingDays(fromDate, toDate) {
 }
 
 /**
- * Resolve the visually appropriate Massive/Parquet bar size for a period preset
- * or custom trading-day span.
+ * Resolve the visually appropriate Massive/Parquet bar size for a period preset,
+ * custom trading-day span, or explicit user barSize override.
+ * Returns null if an explicit non-'auto' barSize is invalid.
  */
-export function resolveBarSpec({ preset = DEFAULT_PRESET, tradingDayCount = 60 } = {}) {
+export function resolveBarSpec({ preset = DEFAULT_PRESET, tradingDayCount = 60, barSize = '' } = {}) {
+  const cleanBarSize = typeof barSize === 'string' ? barSize.trim() : '';
+  if (cleanBarSize && cleanBarSize !== 'auto') {
+    if (!isValidBarSize(cleanBarSize)) return null;
+    return BAR_SIZE_SPECS[cleanBarSize];
+  }
+
   switch (preset) {
     case 'today':
     case '1td':
-      return {
-        barSize: '1m',
-        multiplier: 1,
-        timespan: 'minute',
-        dataset: 'minute_aggs_v1',
-        bucketSec: 60,
-      };
+      return BAR_SIZE_SPECS['1m'];
     case '5td':
-      return {
-        barSize: '5m',
-        multiplier: 5,
-        timespan: 'minute',
-        dataset: 'minute_aggs_v1',
-        bucketSec: 300,
-      };
+      return BAR_SIZE_SPECS['5m'];
     case '20td':
-      return {
-        barSize: '30m',
-        multiplier: 30,
-        timespan: 'minute',
-        dataset: 'minute_aggs_v1',
-        bucketSec: 1800,
-      };
+      return BAR_SIZE_SPECS['30m'];
     case '60td':
     case '1y':
-      return {
-        barSize: '1D',
-        multiplier: 1,
-        timespan: 'day',
-        dataset: 'day_aggs_v1',
-        bucketSec: 86400,
-      };
+      return BAR_SIZE_SPECS['1D'];
     case 'custom': {
       const d = Math.max(1, Number(tradingDayCount) || 1);
-      if (d <= 1) {
-        return {
-          barSize: '1m',
-          multiplier: 1,
-          timespan: 'minute',
-          dataset: 'minute_aggs_v1',
-          bucketSec: 60,
-        };
-      }
-      if (d <= 5) {
-        return {
-          barSize: '5m',
-          multiplier: 5,
-          timespan: 'minute',
-          dataset: 'minute_aggs_v1',
-          bucketSec: 300,
-        };
-      }
-      if (d <= 15) {
-        return {
-          barSize: '15m',
-          multiplier: 15,
-          timespan: 'minute',
-          dataset: 'minute_aggs_v1',
-          bucketSec: 900,
-        };
-      }
-      if (d <= 35) {
-        return {
-          barSize: '30m',
-          multiplier: 30,
-          timespan: 'minute',
-          dataset: 'minute_aggs_v1',
-          bucketSec: 1800,
-        };
-      }
-      if (d <= 400) {
-        return {
-          barSize: '1D',
-          multiplier: 1,
-          timespan: 'day',
-          dataset: 'day_aggs_v1',
-          bucketSec: 86400,
-        };
-      }
-      return {
-        barSize: '1W',
-        multiplier: 1,
-        timespan: 'week',
-        dataset: 'day_aggs_v1',
-        bucketSec: 604800,
-      };
+      if (d <= 1) return BAR_SIZE_SPECS['1m'];
+      if (d <= 5) return BAR_SIZE_SPECS['5m'];
+      if (d <= 15) return BAR_SIZE_SPECS['15m'];
+      if (d <= 35) return BAR_SIZE_SPECS['30m'];
+      if (d <= 400) return BAR_SIZE_SPECS['1D'];
+      return BAR_SIZE_SPECS['1W'];
     }
     default:
       return resolveBarSpec({ preset: DEFAULT_PRESET, tradingDayCount });

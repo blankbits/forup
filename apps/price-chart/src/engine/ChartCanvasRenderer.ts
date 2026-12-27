@@ -10,9 +10,11 @@ import {
 
 const COLORS = {
   bg: '#090d12',
+  volBg: '#0b111a',
   grid: '#151c27',
-  divider: '#1e2838',
+  divider: '#263449',
   axisText: '#7f93af',
+  volAxisText: '#91a4be',
   axisTextStrong: '#d6e1f0',
 
   // Line chart
@@ -24,13 +26,15 @@ const COLORS = {
   // Candles & volume
   upFill: '#10b981',
   upWick: '#34d399',
-  upVolume: 'rgba(16, 185, 129, 0.38)',
-  upVolumeHover: 'rgba(52, 211, 153, 0.72)',
+  upVolume: 'rgba(16, 185, 129, 0.72)',
+  upVolumeHover: '#34d399',
+  upVolumeEdge: 'rgba(52, 211, 153, 0.92)',
 
   downFill: '#ef4444',
   downWick: '#f87171',
-  downVolume: 'rgba(239, 68, 68, 0.38)',
-  downVolumeHover: 'rgba(248, 113, 113, 0.72)',
+  downVolume: 'rgba(239, 68, 68, 0.72)',
+  downVolumeHover: '#f87171',
+  downVolumeEdge: 'rgba(248, 113, 113, 0.92)',
 
   // Exact marker palette from apps/price-ladder-viewer/src/engine/LadderCanvasRenderer.ts
   markerHigh: '#38bdf8',
@@ -85,8 +89,8 @@ export function computeChartGeometry(
   const plotRight = Math.max(plotLeft + 40, cssWidth - RIGHT_AXIS_W);
   const plotWidth = plotRight - plotLeft;
 
-  const usableH = Math.max(120, cssHeight - BOTTOM_AXIS_H - TOP_PAD - PANE_GAP);
-  const volHeight = Math.max(46, Math.round(usableH * 0.23));
+  const usableH = Math.max(138, cssHeight - BOTTOM_AXIS_H - TOP_PAD - PANE_GAP);
+  const volHeight = Math.max(64, Math.round(usableH * 0.25));
   const priceHeight = Math.max(74, usableH - volHeight);
 
   const priceTop = TOP_PAD;
@@ -189,13 +193,16 @@ export class ChartCanvasRenderer {
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Clear background
+    // Clear background + subtle volume pane tint for clear visual separation
     ctx.fillStyle = COLORS.bg;
     ctx.fillRect(0, 0, width, height);
 
     const { bars, viewRange, chartType, showHighLow, timespan, timeZone, hoverBarIndex, hoverY } =
       state;
     const g = computeChartGeometry(width, height, viewRange);
+
+    ctx.fillStyle = COLORS.volBg;
+    ctx.fillRect(0, g.priceBottom + PANE_GAP / 2, width, g.volBottom - (g.priceBottom + PANE_GAP / 2));
 
     // Pane divider & axis borders
     ctx.strokeStyle = COLORS.divider;
@@ -245,12 +252,12 @@ export class ChartCanvasRenderer {
       ctx.fillText(formatPrice(tick), g.plotRight + 7, y);
     }
 
-    // Volume axis label & top tick
-    ctx.fillStyle = '#526580';
+    // Volume axis label & top/mid ticks
+    ctx.fillStyle = COLORS.volAxisText;
     ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText('VOL', g.plotLeft + 2, g.volTop + 3);
+    ctx.fillText('VOL', g.plotLeft + 2, g.volTop + 2);
 
     const volMidTick = maxVolume / 2;
     const volTicks = [maxVolume, volMidTick];
@@ -264,7 +271,7 @@ export class ChartCanvasRenderer {
       ctx.moveTo(g.plotLeft, y);
       ctx.lineTo(g.plotRight, y);
       ctx.stroke();
-      ctx.fillStyle = COLORS.axisText;
+      ctx.fillStyle = COLORS.volAxisText;
       ctx.fillText(formatCompactVolume(vt), g.plotRight + 7, y);
     }
 
@@ -442,7 +449,7 @@ export class ChartCanvasRenderer {
     ctx.rect(g.plotLeft, g.volTop, g.plotWidth, g.volHeight);
     ctx.clip();
 
-    const volBarW = Math.max(1, Math.min(20, g.stepX * 0.68));
+    const volBarW = Math.max(1.5, Math.min(26, g.stepX * 0.76));
     const volHalfW = volBarW / 2;
 
     for (let i = viewRange.startIndex; i <= viewRange.endIndex; i++) {
@@ -451,8 +458,13 @@ export class ChartCanvasRenderer {
       const isUp =
         i > 0 && chartType === 'line' ? b.c >= bars[i - 1].c : b.c >= b.o;
       const isHovered = hoverBarIndex === i;
-      const topY = volToY(b.v);
-      const barH = Math.max(b.v > 0 ? 1 : 0, g.volBottom - topY);
+      const rawTopY = volToY(b.v);
+      const barH = b.v > 0 ? Math.max(2, g.volBottom - rawTopY) : 0;
+      if (barH <= 0) continue;
+      const topY = g.volBottom - barH;
+      const drawX = volBarW <= 1.5 ? Math.floor(x) : Math.round(x - volHalfW);
+      const drawW = volBarW <= 1.5 ? volBarW : Math.round(volBarW);
+
       ctx.fillStyle = isUp
         ? isHovered
           ? COLORS.upVolumeHover
@@ -460,12 +472,12 @@ export class ChartCanvasRenderer {
         : isHovered
           ? COLORS.downVolumeHover
           : COLORS.downVolume;
-      ctx.fillRect(
-        volBarW <= 1 ? Math.floor(x) : Math.round(x - volHalfW),
-        topY,
-        volBarW <= 1 ? 1 : volBarW,
-        barH
-      );
+      ctx.fillRect(drawX, topY, drawW, barH);
+
+      if (drawW >= 2) {
+        ctx.fillStyle = isUp ? COLORS.upVolumeEdge : COLORS.downVolumeEdge;
+        ctx.fillRect(drawX, topY, drawW, 1);
+      }
     }
     ctx.restore(); // End volume clip
 

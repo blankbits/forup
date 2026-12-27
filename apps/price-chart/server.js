@@ -405,6 +405,7 @@ const server = http.createServer(async (req, res) => {
     const result = await massiveClient.fetchLiveBars({
       symbol: url.searchParams.get('symbol') || '',
       preset: url.searchParams.get('preset') || '60td',
+      barSize: url.searchParams.get('barSize') || '',
       from: url.searchParams.get('from') || '',
       to: url.searchParams.get('to') || '',
       adjusted: url.searchParams.get('adjusted') !== '0',
@@ -435,6 +436,7 @@ const server = http.createServer(async (req, res) => {
       const result = await historicalStore.getBars({
         symbol: url.searchParams.get('symbol') || '',
         preset: url.searchParams.get('preset') || '60td',
+        barSize: url.searchParams.get('barSize') || '',
         asOf: url.searchParams.get('asOf') || '',
         from: url.searchParams.get('from') || '',
         to: url.searchParams.get('to') || '',

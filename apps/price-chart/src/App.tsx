@@ -1,14 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HelpModal } from './components/HelpModal';
 import { PriceChartCanvas } from './components/PriceChartCanvas';
 import { TopBarClock } from './components/TopBarClock';
 import {
   computeVisibleExtents,
   DEFAULT_TIME_ZONE,
+  defaultBarSizeForPeriod,
+  estimatePeriodTradingDays,
   formatBarCrosshairLabel,
   formatCompactVolume,
   formatPrice,
   formatSignedChange,
   getNyDateString,
+  isBarSizeAllowed,
+  isIntradayBarSize,
   isValidTimeZone,
 } from './engine/chartMath';
 import {
@@ -21,11 +26,13 @@ import {
 } from './engine/idlePolicy';
 import { applyLiveEventToBars, type MassiveLiveEvent } from './engine/liveBarUpdater';
 import {
+  BAR_SIZE_OPTIONS,
   DEFAULT_PRESET,
   DEFAULT_SYMBOL,
   PERIOD_PRESETS,
   POPULAR_SYMBOLS,
   type AppMode,
+  type BarSizeId,
   type BarsResponse,
   type ChartType,
   type HistoricalAvailability,
@@ -41,6 +48,7 @@ interface SavedPrefs {
   mode: AppMode;
   symbol: string;
   preset: PeriodPresetId;
+  barSize: BarSizeId;
   chartType: ChartType;
   showHighLow: boolean;
   adjusted: boolean;
@@ -52,6 +60,7 @@ const DEFAULT_PREFS: SavedPrefs = {
   mode: 'live',
   symbol: DEFAULT_SYMBOL,
   preset: DEFAULT_PRESET,
+  barSize: defaultBarSizeForPeriod(DEFAULT_PRESET),
   chartType: 'line',
   showHighLow: true,
   adjusted: true,
@@ -64,15 +73,25 @@ function loadPrefs(): SavedPrefs {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
     const p = JSON.parse(raw) as Partial<SavedPrefs>;
+    const preset: PeriodPresetId = PERIOD_PRESETS.some((o) => o.id === p.preset)
+      ? (p.preset as PeriodPresetId)
+      : DEFAULT_PREFS.preset;
+    const barSize: BarSizeId = BAR_SIZE_OPTIONS.some((o) => o.id === p.barSize)
+      ? (p.barSize as BarSizeId)
+      : defaultBarSizeForPeriod(preset);
+    const mode: AppMode = p.mode === 'historical' || p.mode === 'live' ? p.mode : DEFAULT_PREFS.mode;
+    const safeBarSize: BarSizeId =
+      preset !== 'custom' && !isBarSizeAllowed(barSize, mode, estimatePeriodTradingDays(preset, '', ''))
+        ? defaultBarSizeForPeriod(preset)
+        : barSize;
     return {
-      mode: p.mode === 'historical' || p.mode === 'live' ? p.mode : DEFAULT_PREFS.mode,
+      mode,
       symbol:
         typeof p.symbol === 'string' && p.symbol.trim()
           ? p.symbol.trim().toUpperCase().slice(0, 20)
           : DEFAULT_PREFS.symbol,
-      preset: PERIOD_PRESETS.some((o) => o.id === p.preset)
-        ? (p.preset as PeriodPresetId)
-        : DEFAULT_PREFS.preset,
+      preset,
+      barSize: safeBarSize,
       chartType:
         p.chartType === 'candlestick' || p.chartType === 'line'
           ? p.chartType
@@ -104,11 +123,13 @@ export const App: React.FC = () => {
   const [symbol, setSymbol] = useState<string>(initialPrefs.symbol);
   const [symbolInput, setSymbolInput] = useState<string>(initialPrefs.symbol);
   const [preset, setPreset] = useState<PeriodPresetId>(initialPrefs.preset);
+  const [barSize, setBarSize] = useState<BarSizeId>(initialPrefs.barSize);
   const [chartType, setChartType] = useState<ChartType>(initialPrefs.chartType);
   const [showHighLow, setShowHighLow] = useState<boolean>(initialPrefs.showHighLow);
   const [adjusted, setAdjusted] = useState<boolean>(initialPrefs.adjusted);
   const [extendedHours, setExtendedHours] = useState<boolean>(initialPrefs.extendedHours);
   const [timeZone, setTimeZone] = useState<string>(initialPrefs.timeZone);
+  const [showHelpModal, setShowHelpModal] = useState<boolean>(false);
 
   // Date inputs
   const [customFrom, setCustomFrom] = useState<string>(() => shiftDateDays(todayEt, -90));
@@ -151,6 +172,7 @@ export const App: React.FC = () => {
         mode,
         symbol,
         preset,
+        barSize,
         chartType,
         showHighLow,
         adjusted,
@@ -161,7 +183,7 @@ export const App: React.FC = () => {
     } catch {
       // ignore storage errors
     }
-  }, [mode, symbol, preset, chartType, showHighLow, adjusted, extendedHours, timeZone]);
+  }, [mode, symbol, preset, barSize, chartType, showHighLow, adjusted, extendedHours, timeZone]);
 
   // Scale-to-zero visibility & inactivity lifecycle
   const pauseFeed = useCallback((reason: FeedPauseReason) => {
@@ -268,24 +290,33 @@ export const App: React.FC = () => {
     };
   }, [mode, histAvailability, todayEt]);
 
-  // Adjust custom date bounds when switching between modes
+  // Adjust custom date bounds & snap incompatible barSize when switching between modes
   const handleModeChange = (nextMode: AppMode) => {
     if (nextMode === mode) return;
     resumeFeed();
     setErrorMsg(null);
     setHoverBar(null);
     setMode(nextMode);
+    let nextTo = customTo;
+    let nextFrom = customFrom;
     if (nextMode === 'live' && customTo > todayEt) {
-      setCustomTo(todayEt);
+      nextTo = todayEt;
+      setCustomTo(nextTo);
     }
     if (nextMode === 'historical' && histAvailability?.maxDate) {
       if (!histAsOf) setHistAsOf(histAvailability.maxDate);
       if (customTo > histAvailability.maxDate) {
-        setCustomTo(histAvailability.maxDate);
+        nextTo = histAvailability.maxDate;
+        setCustomTo(nextTo);
         if (customFrom > histAvailability.maxDate) {
-          setCustomFrom(shiftDateDays(histAvailability.maxDate, -90));
+          nextFrom = shiftDateDays(histAvailability.maxDate, -90);
+          setCustomFrom(nextFrom);
         }
       }
+    }
+    const nextTradingDays = estimatePeriodTradingDays(preset, nextFrom, nextTo);
+    if (!isBarSizeAllowed(barSize, nextMode, nextTradingDays)) {
+      setBarSize(defaultBarSizeForPeriod(preset, nextFrom, nextTo));
     }
   };
 
@@ -306,6 +337,7 @@ export const App: React.FC = () => {
     const params = new URLSearchParams({
       symbol,
       preset,
+      barSize,
       adjusted: adjusted ? '1' : '0',
       extended: extendedHours ? '1' : '0',
     });
@@ -360,6 +392,7 @@ export const App: React.FC = () => {
     mode,
     symbol,
     preset,
+    barSize,
     adjusted,
     extendedHours,
     customFrom,
@@ -522,9 +555,11 @@ export const App: React.FC = () => {
       ? (periodDelta / firstVisibleBar.o) * 100
       : 0;
 
-  const isIntraday = responseMeta?.timespan === 'minute';
+  const activeTradingDays = estimatePeriodTradingDays(preset, customFrom, customTo);
   const showExtendedToggle =
-    preset === 'today' || preset === '1td' || preset === '5td' || preset === '20td' || isIntraday;
+    isIntradayBarSize(barSize) ||
+    responseMeta?.timespan === 'minute' ||
+    responseMeta?.timespan === 'hour';
 
   return (
     <div className="app-shell">
@@ -578,10 +613,13 @@ export const App: React.FC = () => {
           <select
             className="toolbar-select"
             aria-label="Time period preset"
+            title="Time period (trading days)"
             value={preset}
             onChange={(e) => {
+              const nextPreset = e.target.value as PeriodPresetId;
               resumeFeed();
-              setPreset(e.target.value as PeriodPresetId);
+              setPreset(nextPreset);
+              setBarSize(defaultBarSizeForPeriod(nextPreset, customFrom, customTo));
             }}
           >
             {PERIOD_PRESETS.map((opt) => (
@@ -589,6 +627,28 @@ export const App: React.FC = () => {
                 {opt.label}
               </option>
             ))}
+          </select>
+
+          <select
+            className="toolbar-select toolbar-select-bar"
+            aria-label="Bar size"
+            title="Bar interval (auto-snaps when changing time period)"
+            value={barSize}
+            onChange={(e) => {
+              resumeFeed();
+              setBarSize(e.target.value as BarSizeId);
+            }}
+          >
+            {BAR_SIZE_OPTIONS.map((opt) => {
+              const allowed = isBarSizeAllowed(opt.id, mode, activeTradingDays);
+              const limit =
+                mode === 'historical' ? opt.maxTradingDaysHistorical : opt.maxTradingDaysLive;
+              return (
+                <option key={opt.id} value={opt.id} disabled={!allowed}>
+                  {allowed || limit === null ? opt.label : `${opt.label} (≤${limit}td)`}
+                </option>
+              );
+            })}
           </select>
 
           {preset === 'custom' && (
@@ -600,7 +660,13 @@ export const App: React.FC = () => {
                 value={customFrom}
                 min={mode === 'historical' ? histAvailability?.minDate ?? undefined : undefined}
                 max={customTo || (mode === 'historical' ? histAvailability?.maxDate ?? undefined : todayEt)}
-                onChange={(e) => setCustomFrom(e.target.value)}
+                onChange={(e) => {
+                  const nextFrom = e.target.value;
+                  setCustomFrom(nextFrom);
+                  if (nextFrom && customTo && nextFrom <= customTo) {
+                    setBarSize(defaultBarSizeForPeriod('custom', nextFrom, customTo));
+                  }
+                }}
               />
               <span className="date-sep">–</span>
               <input
@@ -610,7 +676,13 @@ export const App: React.FC = () => {
                 value={customTo}
                 min={customFrom || (mode === 'historical' ? histAvailability?.minDate ?? undefined : undefined)}
                 max={mode === 'historical' ? histAvailability?.maxDate ?? undefined : todayEt}
-                onChange={(e) => setCustomTo(e.target.value)}
+                onChange={(e) => {
+                  const nextTo = e.target.value;
+                  setCustomTo(nextTo);
+                  if (customFrom && nextTo && customFrom <= nextTo) {
+                    setBarSize(defaultBarSizeForPeriod('custom', customFrom, nextTo));
+                  }
+                }}
               />
             </div>
           )}
@@ -701,6 +773,16 @@ export const App: React.FC = () => {
           )}
 
           <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+
+          <button
+            type="button"
+            className="btn btn-help"
+            onClick={() => setShowHelpModal(true)}
+            title="Price chart controls & shortcuts"
+            aria-label="Help: controls and shortcuts"
+          >
+            ?
+          </button>
         </div>
       </header>
 
@@ -830,6 +912,8 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {showHelpModal && <HelpModal onClose={() => setShowHelpModal(false)} />}
     </div>
   );
 };

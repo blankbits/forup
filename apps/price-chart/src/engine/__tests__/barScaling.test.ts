@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   addCalendarDays,
+  BAR_SIZES,
   computePeriodSummary,
   DEFAULT_PRESET,
   estimateTradingDays,
   getDailyBarTradingDate,
+  getMaxTradingDaysForBarSize,
+  isNyRthBar,
   isNyRthTimestamp,
   resolveBarSpec,
 // @ts-expect-error ESM JS module tested directly from Vitest
@@ -31,6 +34,29 @@ describe('barScaling', () => {
     expect(resolveBarSpec({ preset: '1y' }).barSize).toBe('1D');
   });
 
+  it('supports explicit barSize overrides including 1h and rejects invalid values', () => {
+    expect(BAR_SIZES).toEqual(['1m', '5m', '15m', '30m', '1h', '1D', '1W']);
+    expect(resolveBarSpec({ preset: '60td', barSize: '1h' })).toMatchObject({
+      barSize: '1h',
+      multiplier: 1,
+      timespan: 'hour',
+      dataset: 'minute_aggs_v1',
+      bucketSec: 3600,
+    });
+    expect(resolveBarSpec({ preset: '1y', barSize: '1W' })).toMatchObject({
+      barSize: '1W',
+      timespan: 'week',
+      dataset: 'day_aggs_v1',
+      bucketSec: 604800,
+    });
+    expect(resolveBarSpec({ preset: '60td', barSize: 'auto' }).barSize).toBe('1D');
+    expect(resolveBarSpec({ preset: '60td', barSize: '99m' })).toBeNull();
+    expect(getMaxTradingDaysForBarSize('1m', 'live')).toBe(10);
+    expect(getMaxTradingDaysForBarSize('1h', 'live')).toBe(260);
+    expect(getMaxTradingDaysForBarSize('1h', 'historical')).toBe(60);
+    expect(getMaxTradingDaysForBarSize('1D', 'historical')).toBeNull();
+  });
+
   it('auto-scales custom ranges across intraday, daily, and weekly thresholds', () => {
     expect(resolveBarSpec({ preset: 'custom', tradingDayCount: 1 }).barSize).toBe('1m');
     expect(resolveBarSpec({ preset: 'custom', tradingDayCount: 5 }).barSize).toBe('5m');
@@ -49,12 +75,18 @@ describe('barScaling', () => {
     expect(getDailyBarTradingDate(Date.parse('2024-07-15T04:00:00.000Z'))).toBe('2024-07-15');
   });
 
-  it('checks NY regular trading hours accurately across DST and standard time', () => {
+  it('checks NY regular trading hours accurately including 1h opening overlap', () => {
     // 2024-01-02 EST (UTC-5): 09:30 ET = 14:30Z, 16:00 ET = 21:00Z
     expect(isNyRthTimestamp(Date.parse('2024-01-02T14:29:00.000Z'))).toBe(false);
     expect(isNyRthTimestamp(Date.parse('2024-01-02T14:30:00.000Z'))).toBe(true);
     expect(isNyRthTimestamp(Date.parse('2024-01-02T20:59:00.000Z'))).toBe(true);
     expect(isNyRthTimestamp(Date.parse('2024-01-02T21:00:00.000Z'))).toBe(false);
+
+    // 1h bar interval overlap: 08:00 ET (excluded), 09:00 ET (overlaps 09:30-09:59 -> included), 16:00 ET (excluded)
+    expect(isNyRthBar(Date.parse('2024-01-02T13:00:00.000Z'), 3600)).toBe(false);
+    expect(isNyRthBar(Date.parse('2024-01-02T14:00:00.000Z'), 3600)).toBe(true);
+    expect(isNyRthBar(Date.parse('2024-01-02T20:00:00.000Z'), 3600)).toBe(true);
+    expect(isNyRthBar(Date.parse('2024-01-02T21:00:00.000Z'), 3600)).toBe(false);
 
     // 2024-07-02 EDT (UTC-4): 09:30 ET = 13:30Z, 16:00 ET = 20:00Z
     expect(isNyRthTimestamp(Date.parse('2024-07-02T13:29:00.000Z'))).toBe(false);

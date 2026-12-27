@@ -3,10 +3,13 @@ import path from 'node:path';
 import { DuckDBInstance } from '@duckdb/node-api';
 import { GoogleAuth } from 'google-auth-library';
 import {
+  BAR_SIZES,
   computePeriodSummary,
   DEFAULT_PRESET,
+  getMaxTradingDaysForBarSize,
   getNyDateString,
-  isNyRthTimestamp,
+  isNyRthBar,
+  isValidBarSize,
   isValidDateString,
   isValidPreset,
   resolveBarSpec,
@@ -521,6 +524,7 @@ export function createHistoricalStore(options = {}) {
   async function getBars({
     symbol,
     preset = DEFAULT_PRESET,
+    barSize = '',
     asOf = '',
     from = '',
     to = '',
@@ -533,6 +537,15 @@ export function createHistoricalStore(options = {}) {
     }
 
     const cleanPreset = isValidPreset(preset) ? preset : DEFAULT_PRESET;
+    const cleanBarSize = typeof barSize === 'string' ? barSize.trim() : '';
+    if (cleanBarSize && cleanBarSize !== 'auto' && !isValidBarSize(cleanBarSize)) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Invalid barSize "${cleanBarSize}". Expected one of: ${BAR_SIZES.join(', ')}.`,
+      };
+    }
+
     const cleanAsOf = String(asOf || '').trim();
     const cleanFrom = String(from || '').trim();
     const cleanTo = String(to || '').trim();
@@ -586,7 +599,26 @@ export function createHistoricalStore(options = {}) {
     let barSpec = resolveBarSpec({
       preset: cleanPreset,
       tradingDayCount: targetDates.length,
+      barSize: cleanBarSize,
     });
+    if (!barSpec) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Invalid barSize "${cleanBarSize}". Expected one of: ${BAR_SIZES.join(', ')}.`,
+      };
+    }
+
+    if (cleanBarSize && cleanBarSize !== 'auto') {
+      const maxDays = getMaxTradingDaysForBarSize(barSpec.barSize, 'historical');
+      if (maxDays !== null && targetDates.length > maxDays) {
+        return {
+          ok: false,
+          status: 400,
+          message: `${barSpec.barSize} bars support up to ${maxDays} trading days in Historical mode (selected ${targetDates.length}td). Choose a larger bar size or shorter range.`,
+        };
+      }
+    }
 
     let fallbackToDaily = false;
     if (barSpec.dataset === 'minute_aggs_v1') {
@@ -770,7 +802,7 @@ export function createHistoricalStore(options = {}) {
       });
 
       if (!extendedHours && bars.length > 0) {
-        const rthBars = bars.filter((b) => isNyRthTimestamp(b.t));
+        const rthBars = bars.filter((b) => isNyRthBar(b.t, barSpec.bucketSec));
         bars = rthBars;
       }
     }
