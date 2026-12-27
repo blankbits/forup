@@ -216,22 +216,22 @@ export function formatBarCrosshairLabel(
 
 const PRICE_TICK_CANDIDATES: ReadonlyArray<{ step: number; decimals: number; subDollarOnly?: boolean }> = [
   { step: 0.01, decimals: 2 },
-  { step: 0.005, decimals: 3 },
-  { step: 0.001, decimals: 3 },
-  { step: 0.0025, decimals: 4 },
-  { step: 0.0005, decimals: 4 },
-  { step: 0.0001, decimals: 4 },
+  { step: 0.005, decimals: 3, subDollarOnly: true },
+  { step: 0.001, decimals: 3, subDollarOnly: true },
+  { step: 0.0025, decimals: 4, subDollarOnly: true },
+  { step: 0.0005, decimals: 4, subDollarOnly: true },
+  { step: 0.0001, decimals: 4, subDollarOnly: true },
   { step: 0.03125, decimals: 5 }, // 1/32nds (e.g., 30Y Treasury bond futures)
-  { step: 0.00005, decimals: 5 }, // e.g., FX futures
+  { step: 0.00005, decimals: 5, subDollarOnly: true },
   { step: 0.00001, decimals: 5, subDollarOnly: true },
   { step: 0.015625, decimals: 6 }, // 1/64ths (e.g., 10Y Treasury note futures)
   { step: 0.000001, decimals: 6, subDollarOnly: true },
   { step: 0.0078125, decimals: 7 }, // 1/128ths (e.g., 2Y Treasury note futures)
 ];
 
-function countDecimalDigits(value: number): number {
+function countDecimalDigits(value: number, sigDigits = 10): number {
   if (!Number.isFinite(value) || value === 0) return 0;
-  const s = Number(value.toPrecision(10)).toString();
+  const s = Number(value.toPrecision(sigDigits)).toString();
   const expIdx = s.search(/[eE]/);
   if (expIdx !== -1) {
     const mantissa = s.slice(0, expIdx);
@@ -338,6 +338,22 @@ export function formatPrice(value: number, decimals?: number): string {
   if (abs >= 1000) return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (abs >= 1) return value.toFixed(2);
   return value.toFixed(4);
+}
+
+/**
+ * Format a price keeping at least `minDecimals` digits and preserving any additional
+ * precision provided by the API (up to `maxDecimals`) after scrubbing float dust.
+ */
+export function formatPricePreservePrecision(
+  value: number,
+  minDecimals: number,
+  maxDecimals = 8
+): string {
+  if (!Number.isFinite(value)) return '—';
+  const cleaned = Number(value.toPrecision(12));
+  const actualDecimals = countDecimalDigits(cleaned, 12);
+  const decimals = Math.max(minDecimals, Math.min(maxDecimals, actualDecimals));
+  return formatPrice(cleaned, decimals);
 }
 
 export function formatCompactVolume(value: number): string {

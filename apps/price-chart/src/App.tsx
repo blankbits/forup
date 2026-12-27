@@ -12,6 +12,7 @@ import {
   formatBarCrosshairLabel,
   formatCompactVolume,
   formatPrice,
+  formatPricePreservePrecision,
   formatSignedChange,
   getNyDateString,
   inferPriceDecimals,
@@ -582,6 +583,11 @@ export const App: React.FC = () => {
     [bars, viewRange]
   );
 
+  const formatRibbonReadoutPrice = (value: number) =>
+    mode === 'live'
+      ? formatPricePreservePrecision(value, priceDecimals)
+      : formatPrice(value, priceDecimals);
+
   const firstVisibleBar = bars[viewRange.startIndex] ?? null;
   const lastVisibleBar = bars[viewRange.endIndex] ?? null;
   const displayBar = hoverBar ?? lastVisibleBar;
@@ -862,16 +868,16 @@ export const App: React.FC = () => {
                 {formatBarCrosshairLabel(hoverBar, responseMeta.timespan, timeZone)}
               </span>
               <span>
-                <em>O</em> {formatPrice(hoverBar.o, priceDecimals)}
+                <em>O</em> {formatRibbonReadoutPrice(hoverBar.o)}
               </span>
               <span>
-                <em>H</em> {formatPrice(hoverBar.h, priceDecimals)}
+                <em>H</em> {formatRibbonReadoutPrice(hoverBar.h)}
               </span>
               <span>
-                <em>L</em> {formatPrice(hoverBar.l, priceDecimals)}
+                <em>L</em> {formatRibbonReadoutPrice(hoverBar.l)}
               </span>
               <span>
-                <em>C</em> {formatPrice(hoverBar.c, priceDecimals)}
+                <em>C</em> {formatRibbonReadoutPrice(hoverBar.c)}
               </span>
               <span>
                 <em>V</em> {formatCompactVolume(hoverBar.v)}
@@ -880,10 +886,10 @@ export const App: React.FC = () => {
           ) : visibleExtents ? (
             <div className="ohlcv-readout">
               <span className="stat-high">
-                <em>H</em> {formatPrice(visibleExtents.high, priceDecimals)}
+                <em>H</em> {formatRibbonReadoutPrice(visibleExtents.high)}
               </span>
               <span className="stat-low">
-                <em>L</em> {formatPrice(visibleExtents.low, priceDecimals)}
+                <em>L</em> {formatRibbonReadoutPrice(visibleExtents.low)}
               </span>
               {volumeProfile && (
                 <span className="stat-poc">

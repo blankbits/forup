@@ -8,6 +8,7 @@ import {
   formatBarCrosshairLabel,
   formatCompactVolume,
   formatPrice,
+  formatPricePreservePrecision,
   formatSignedChange,
   inferPriceDecimals,
   inferTickDecimals,
@@ -320,12 +321,19 @@ describe('inferPriceDecimals & formatPrice', () => {
       n: 10,
     }));
 
-  it('keeps standard equities with occasional sub-penny prints at 2 decimals', () => {
-    const prices = Array.from({ length: 19 }, (_, i) => 590.1 + i * 0.01);
-    prices.push(590.1234); // single dark-pool print (5% of bars)
-    const bars = makeBars(prices);
-    expect(inferPriceDecimals(bars, { startIndex: 0, endIndex: bars.length - 1 })).toBe(2);
+  it('keeps standard equities with occasional or frequent SIP sub-penny prints at 2 decimals', () => {
+    const occasional = Array.from({ length: 19 }, (_, i) => 590.1 + i * 0.01);
+    occasional.push(590.1234); // single dark-pool print (5% of bars)
+    const occasionalBars = makeBars(occasional);
+    expect(inferPriceDecimals(occasionalBars, { startIndex: 0, endIndex: occasionalBars.length - 1 })).toBe(2);
     expect(formatPrice(590.1, 2)).toBe('590.10');
+
+    // >30% sub-penny midpoint/price-improvement prints from Massive SIP feed
+    const spyLike = makeBars([
+      736.62, 736.725, 736.78, 736.27, 737.175, 737.395, 736.7234, 737.16, 737.42, 737.51,
+    ]);
+    expect(inferPriceDecimals(spyLike, { startIndex: 0, endIndex: spyLike.length - 1 })).toBe(2);
+    expect(formatPrice(736.725, 2)).toBe('736.73');
   });
 
   it('does not inflate precision for 3:1 split-adjusted repeating decimals', () => {
@@ -363,7 +371,7 @@ describe('inferPriceDecimals & formatPrice', () => {
     expect(ztDec).toBe(7);
     expect(formatPrice(102.0078125, ztDec)).toBe('102.0078125');
 
-    // SOFR / Fed Funds (0.0025 quarter-bp)
+    // SOFR / Fed Funds (0.0025 quarter-bp via priceTicks)
     const sr3 = makeBars([95.87, 95.8725, 95.875, 95.8775]);
     const sr3Ticks = [95.87, 95.8725, 95.875, 95.8775];
     const sr3Dec = inferPriceDecimals(sr3, { startIndex: 0, endIndex: sr3.length - 1 }, sr3Ticks);
@@ -373,9 +381,10 @@ describe('inferPriceDecimals & formatPrice', () => {
     expect(formatSignedChange(-0.0025, -0.003, sr3Dec)).toBe('−0.0025 (−0.00%)');
   });
 
-  it('preserves FX futures and sub-dollar precision', () => {
+  it('preserves FX tick-axis and sub-dollar precision', () => {
     const fx = makeBars([1.0842, 1.08425, 1.0843, 1.08435]);
-    const fxDec = inferPriceDecimals(fx, { startIndex: 0, endIndex: fx.length - 1 });
+    const fxTicks = [1.0842, 1.08425, 1.0843, 1.08435];
+    const fxDec = inferPriceDecimals(fx, { startIndex: 0, endIndex: fx.length - 1 }, fxTicks);
     expect(fxDec).toBe(5);
     expect(formatPrice(1.08425, fxDec)).toBe('1.08425');
 
@@ -383,5 +392,17 @@ describe('inferPriceDecimals & formatPrice', () => {
     const subDec = inferPriceDecimals(sub, { startIndex: 0, endIndex: sub.length - 1 });
     expect(subDec).toBe(5);
     expect(formatPrice(0.00425, subDec)).toBe('0.00425');
+
+    const subMid = makeBars([0.42, 0.425, 0.43, 0.435]);
+    expect(inferPriceDecimals(subMid, { startIndex: 0, endIndex: subMid.length - 1 })).toBe(4);
+  });
+
+  it('preserves full API decimal precision while scrubbing float dust', () => {
+    expect(formatPricePreservePrecision(737.2, 2)).toBe('737.20');
+    expect(formatPricePreservePrecision(737.175, 2)).toBe('737.175');
+    expect(formatPricePreservePrecision(736.7234, 2)).toBe('736.7234');
+    expect(formatPricePreservePrecision(21485.125, 2)).toBe('21,485.125');
+    expect(formatPricePreservePrecision(0.425, 4)).toBe('0.4250');
+    expect(formatPricePreservePrecision(736.7250000000001, 2)).toBe('736.725');
   });
 });
