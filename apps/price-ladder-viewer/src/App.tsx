@@ -815,7 +815,7 @@ export const App: React.FC = () => {
             <input
               type="text"
               className="add-symbol-input"
-              placeholder="Add symbol…"
+              placeholder="Symbol…"
               value={newSymbol}
               onChange={(e) => setNewSymbol(e.target.value)}
               aria-label="Add new symbol ladder"
@@ -833,12 +833,13 @@ export const App: React.FC = () => {
                 </option>
               ))}
             </select>
-            <button type="submit" className="btn btn-xs btn-primary">
-              + Add Ladder
+            <button
+              type="submit"
+              className="btn btn-xs btn-primary add-symbol-btn"
+              title="Add price ladder"
+            >
+              Add
             </button>
-            <span className="add-symbol-count" title="Active side-by-side ladders">
-              {ladders.length}
-            </span>
           </form>
 
           <div className="telemetry-strip" aria-label="Rendering telemetry">

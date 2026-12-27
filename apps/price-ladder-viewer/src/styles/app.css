@@ -248,9 +248,9 @@ select {
 }
 
 .add-symbol-input {
-  width: clamp(104px, 12vw, 156px);
-  height: 24px;
-  padding: 0 7px;
+  width: clamp(72px, 7vw, 92px);
+  height: 22px;
+  padding: 0 6px;
   background: transparent;
   border: none;
   font-family: var(--font-mono);
@@ -272,25 +272,20 @@ select {
 }
 
 .add-symbol-select {
-  height: 24px;
+  height: 22px;
   padding: 0 4px;
   background: #0e141e;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
   color: var(--text-secondary);
 }
 
-.add-symbol-count {
-  min-width: 18px;
-  text-align: center;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10px;
-  color: var(--text-muted);
-  padding: 0 4px;
-  white-space: nowrap;
+.add-symbol-btn {
+  font-size: 11px;
+  padding: 0 8px;
 }
 
 .telemetry-strip {
@@ -646,8 +641,9 @@ select {
 
 .historical-date-input {
   height: 22px;
-  width: 112px;
-  padding: 0 5px;
+  width: auto;
+  min-width: 116px;
+  padding: 0 6px;
   background: #0b1017;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
@@ -657,7 +653,6 @@ select {
   font-weight: 500;
   color: var(--text-primary);
   color-scheme: dark;
-  min-width: 0;
 }
 
 .historical-date-input:focus {
@@ -683,8 +678,9 @@ select {
 
 .historical-time-picker .historical-time-input {
   height: 100%;
-  width: 108px;
-  padding: 0 2px 0 5px;
+  width: auto;
+  min-width: 126px;
+  padding: 0 5px 0 6px;
   background: transparent;
   border: none;
   border-radius: 0;
@@ -694,7 +690,6 @@ select {
   font-weight: 500;
   color: var(--text-primary);
   color-scheme: dark;
-  min-width: 0;
 }
 
 .historical-time-picker .historical-time-input:focus {
@@ -705,6 +700,13 @@ select {
 .historical-time-picker .historical-time-input::-webkit-datetime-edit {
   font-family: var(--font-ui);
   font-variant-numeric: tabular-nums;
+}
+
+.historical-date-input::-webkit-calendar-picker-indicator,
+.historical-time-picker .historical-time-input::-webkit-calendar-picker-indicator {
+  margin-left: 4px;
+  padding: 0;
+  cursor: pointer;
 }
 
 .historical-tz-btn {
@@ -1383,15 +1385,16 @@ select {
   .historical-date-input {
     flex: 1 1 112px;
     width: auto;
+    min-width: 0;
   }
 
   .historical-time-picker {
-    flex: 1.35 1 160px;
+    flex: 1.55 1 174px;
     min-width: 0;
   }
 
   .historical-time-picker .historical-time-input {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     width: auto;
     min-width: 0;
   }
