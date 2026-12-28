@@ -679,7 +679,9 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+          {mode === 'live' && (
+            <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+          )}
 
           {showWsStatusPill && (
             <span
