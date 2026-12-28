@@ -271,7 +271,9 @@ class GCSStorage:
         self._bucket_name = parts[0]
         self._prefix = parts[1].strip("/") if len(parts) > 1 else ""
         if client is None:
-            from google.cloud import storage  # pyright: ignore[reportMissingImports]
+            from google.cloud import (
+                storage,  # pyright: ignore[reportMissingImports,reportAttributeAccessIssue]
+            )
 
             client = storage.Client()
         self._client = client
