@@ -3,7 +3,7 @@ steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     entrypoint: uv
-    args: ["sync", "--frozen", "--package", "forup-lake", "--extra", "dev", "--extra", "calendar"]
+    args: ["sync", "--frozen", "--package", "forup-lake", "--extra", "dev", "--extra", "calendar", "--extra", "gcs"]
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
