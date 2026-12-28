@@ -260,30 +260,6 @@ select {
   padding: 0 8px;
 }
 
-.telemetry-val-fps {
-  width: 26px;
-}
-
-.telemetry-val-paint {
-  width: 52px;
-}
-
-.telemetry-val-ingest {
-  width: 58px;
-}
-
-.telemetry-val-parse {
-  width: 44px;
-}
-
-.telemetry-val.good {
-  color: #34d399;
-}
-
-.telemetry-val.warn {
-  color: #fbbf24;
-}
-
 .btn-paused-pill {
   height: 24px;
   padding: 0 9px;

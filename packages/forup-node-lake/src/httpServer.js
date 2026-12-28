@@ -2,6 +2,22 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+export function parseRequestUrl(req) {
+  const host =
+    typeof req.headers?.host === 'string' && req.headers.host.trim()
+      ? req.headers.host.trim()
+      : 'localhost';
+  try {
+    return new URL(req.url || '/', `http://${host}`);
+  } catch {
+    try {
+      return new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return null;
+    }
+  }
+}
+
 export const IDLE_CLOSE_MS = 15_000;
 export const WS_HEARTBEAT_MS = 30_000;
 export const AUTH_TIMEOUT_MS = 15_000;
@@ -157,6 +173,7 @@ export function createUpstreamHubFactory({
   getEventTopicKeys,
   normalizeIncoming = (msg) => msg,
   allowTopic = () => true,
+  maxTopicsPerClient = 64,
   sendJsonToClient = (ws, payload) => {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
@@ -172,6 +189,7 @@ export function createUpstreamHubFactory({
       this.apiKey = apiKey;
       this.upstream = null;
       this.authenticated = false;
+      this.authFailed = false;
       this.connecting = false;
       this.destroyed = false;
       this.reconnectAttempts = 0;
@@ -182,15 +200,24 @@ export function createUpstreamHubFactory({
       this.clients = new Set();
       /** @type {Map<string, Set<any>>} */
       this.topicClients = new Map();
+      /** @type {Map<any, Set<string>>} */
+      this.clientTopics = new Map();
       /** @type {Map<string, string>} */
       this.topicWire = new Map();
     }
 
     addClient(ws) {
       this.clients.add(ws);
+      if (!this.clientTopics.has(ws)) {
+        this.clientTopics.set(ws, new Set());
+      }
       this.clearIdleTimer();
       if (this.authenticated) {
         sendJsonToClient(ws, [{ ev: 'status', status: 'auth_success', message: 'authenticated' }]);
+      } else if (this.authFailed) {
+        sendJsonToClient(ws, [
+          { ev: 'status', status: 'auth_failed', message: 'Upstream authentication failed' },
+        ]);
       } else {
         this.ensureConnected();
       }
@@ -198,6 +225,7 @@ export function createUpstreamHubFactory({
 
     removeClient(ws) {
       this.clients.delete(ws);
+      this.clientTopics.delete(ws);
       const removedTopics = [];
       for (const [key, set] of this.topicClients.entries()) {
         if (set.delete(ws) && set.size === 0) {
@@ -217,9 +245,16 @@ export function createUpstreamHubFactory({
 
     subscribe(ws, rawParams) {
       const toSend = [];
+      let owned = this.clientTopics.get(ws);
+      if (!owned) {
+        owned = new Set();
+        this.clientTopics.set(ws, owned);
+      }
       for (const raw of parseTopicList(rawParams)) {
         const key = normalizeTopicKey(raw);
         if (!allowTopic(key, raw)) continue;
+        if (!owned.has(key) && owned.size >= maxTopicsPerClient) continue;
+        owned.add(key);
         let set = this.topicClients.get(key);
         if (!set) {
           set = new Set();
@@ -236,8 +271,10 @@ export function createUpstreamHubFactory({
 
     unsubscribe(ws, rawParams) {
       const toSend = [];
+      const owned = this.clientTopics.get(ws);
       for (const raw of parseTopicList(rawParams)) {
         const key = normalizeTopicKey(raw);
+        if (owned) owned.delete(key);
         const set = this.topicClients.get(key);
         if (!set) continue;
         if (set.delete(ws) && set.size === 0) {
@@ -281,6 +318,13 @@ export function createUpstreamHubFactory({
       }
     }
 
+    clearReconnectTimer() {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+    }
+
     scheduleIdleClose() {
       this.clearIdleTimer();
       this.idleTimer = setTimeout(() => {
@@ -289,7 +333,8 @@ export function createUpstreamHubFactory({
     }
 
     ensureConnected() {
-      if (this.destroyed || this.connecting || this.upstream) return;
+      if (this.destroyed || this.connecting || this.upstream || this.authFailed) return;
+      this.clearReconnectTimer();
       this.connecting = true;
       this.authenticated = false;
 
@@ -298,6 +343,7 @@ export function createUpstreamHubFactory({
 
       this.authTimer = setTimeout(() => {
         if (!this.authenticated && this.upstream === ws) {
+          this.authFailed = true;
           this.broadcastAll([{ ev: 'status', status: 'auth_failed', message: 'Upstream auth timed out' }]);
           ws.close();
         }
@@ -333,13 +379,16 @@ export function createUpstreamHubFactory({
             statusItems.push(msg);
             if (msg.status === 'auth_success') {
               this.authenticated = true;
+              this.authFailed = false;
               this.clearAuthTimer();
               const allTopics = Array.from(this.topicWire.values());
               if (allTopics.length > 0) {
                 this.sendUpstream({ action: 'subscribe', params: allTopics.join(',') });
               }
             } else if (msg.status === 'auth_failed') {
+              this.authFailed = true;
               this.clearAuthTimer();
+              this.clearReconnectTimer();
             }
             continue;
           }
@@ -394,13 +443,14 @@ export function createUpstreamHubFactory({
         this.upstream = null;
         this.connecting = false;
         this.authenticated = false;
-        if (this.destroyed || this.clients.size === 0) return;
+        if (this.destroyed || this.clients.size === 0 || this.authFailed) return;
 
+        this.clearReconnectTimer();
         const delay = Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempts, 4));
         this.reconnectAttempts += 1;
         this.reconnectTimer = setTimeout(() => {
           this.reconnectTimer = null;
-          if (!this.destroyed && this.clients.size > 0) {
+          if (!this.destroyed && this.clients.size > 0 && !this.authFailed) {
             this.ensureConnected();
           }
         }, delay);

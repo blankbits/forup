@@ -9,12 +9,17 @@ import {
   attachRelayWebSocketServer,
   createUpstreamHubFactory,
   installGracefulShutdown,
+  parseRequestUrl,
   sendJson,
   serveStaticFile,
   startWsHeartbeat,
 } from 'forup-node-lake/server';
 import { createHistoricalStore } from './historicalStore.js';
-import { computeSessionStartNs, createLiveVapBackfiller } from './liveVapBackfill.js';
+import {
+  MAX_VAP_BACKFILL_SPAN_NS,
+  computeSessionStartNs,
+  createLiveVapBackfiller,
+} from './liveVapBackfill.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -74,11 +79,14 @@ function getEventTopicKeys(msg) {
   return keys;
 }
 
+const LADDER_TOPIC_RE = /^(Q|T|XQ|XT|C)\.[A-Z0-9.:/_-]{1,32}$/;
+
 const { getOrCreateHub, destroyAllHubs } = createUpstreamHubFactory({
   WebSocket,
   idleCloseMs: IDLE_CLOSE_MS,
   authTimeoutMs: AUTH_TIMEOUT_MS,
   getEventTopicKeys,
+  allowTopic: (key) => LADDER_TOPIC_RE.test(key),
 });
 
 function toEpochNs(ts) {
@@ -586,6 +594,14 @@ async function handleVapBackfill(req, res, url) {
     });
     return;
   }
+  if (endNs - startNs > MAX_VAP_BACKFILL_SPAN_NS) {
+    sendJson(res, 400, {
+      ok: false,
+      status: 400,
+      message: 'Live VAP backfill window exceeds maximum 36 hours.',
+    });
+    return;
+  }
 
   const rawHeaderKey = req.headers['x-feed-api-key'];
   const headerKey = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
@@ -635,19 +651,6 @@ async function handleVapBackfill(req, res, url) {
       status: 502,
       message: `Live VAP backfill failed: ${err?.message || String(err)}`,
     });
-  }
-}
-
-function parseRequestUrl(req) {
-  const host = typeof req.headers.host === 'string' && req.headers.host.trim() ? req.headers.host.trim() : 'localhost';
-  try {
-    return new URL(req.url || '/', `http://${host}`);
-  } catch {
-    try {
-      return new URL(req.url || '/', 'http://localhost');
-    } catch {
-      return null;
-    }
   }
 }
 
@@ -719,7 +722,7 @@ const server = http.createServer((req, res) => {
   });
 });
 
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 const heartbeatInterval = startWsHeartbeat(wss, WS_HEARTBEAT_MS);
 
 attachRelayWebSocketServer({
@@ -749,7 +752,7 @@ installGracefulShutdown({
   heartbeatInterval,
   onCleanup: () => {
     destroyAllHubs();
-    historicalStore.close();
+    return historicalStore.close();
   },
   label: 'price-ladder-viewer',
 });

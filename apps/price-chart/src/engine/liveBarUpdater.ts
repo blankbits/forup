@@ -192,11 +192,20 @@ export function applyLiveEventToBars(
       n: 1,
     };
     const next = bars.slice();
-    const last = next[next.length - 1];
-    if (last && last.t === bucketStart) {
-      next[next.length - 1] = newBar;
-      return next;
+    const scanStart = Math.max(0, next.length - 10);
+    for (let i = next.length - 1; i >= scanStart; i--) {
+      if (next[i].t === bucketStart) {
+        next[i] = {
+          ...newBar,
+          n: next[i].n > 0 ? next[i].n : newBar.n,
+        };
+        return next;
+      }
+      if (next[i].t < bucketStart) {
+        break;
+      }
     }
+    const last = next[next.length - 1];
     if (!last || bucketStart > last.t) {
       next.push(newBar);
       return next;

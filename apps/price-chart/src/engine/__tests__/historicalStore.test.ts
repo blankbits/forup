@@ -302,4 +302,47 @@ describe('historicalStore (Parquet V2 + HTTP Range + splits + fallback)', () => 
     expect(badBar.ok).toBe(false);
     expect(badBar.status).toBe(400);
   });
+
+  it('adjusts daily bars for splits before aggregating into ISO 1W bars', async () => {
+    const store = createHistoricalStore({
+      storageUri: massiveDir,
+      refdataUri: refdataDir,
+    });
+
+    // Week of 2024-01-01 contains 2024-01-02 (pre-split, close 482, vol 2000) and
+    // 2024-01-04 (10:1 split date, close 480, vol 3000) + 2024-01-05.
+    // Adjusted daily 2024-01-02 becomes price * 0.1 (~48.x) and vol * 10 (20000).
+    // Weekly bar keyed to Monday 2024-01-01 must reflect adjusted open/high/low/volume, NOT 482 * 0.1 applied post-rollup to 480!
+    const wkAdj = await store.getBars({
+      symbol: 'NVDA',
+      preset: 'custom',
+      from: '2024-01-02',
+      to: '2024-01-05',
+      barSize: '1W',
+      adjusted: true,
+    });
+    const dailyAdj = await store.getBars({
+      symbol: 'NVDA',
+      preset: 'custom',
+      from: '2024-01-02',
+      to: '2024-01-05',
+      barSize: '1D',
+      adjusted: true,
+    });
+    expect(wkAdj.ok).toBe(true);
+    expect(wkAdj.bars).toHaveLength(1);
+    const week = wkAdj.bars[0];
+    expect(week.tradingDate).toBe('2024-01-01');
+    const expectedOpen = dailyAdj.bars[0].o;
+    const expectedClose = dailyAdj.bars[dailyAdj.bars.length - 1].c;
+    const expectedHigh = Math.max(...dailyAdj.bars.map((b: { h: number }) => b.h));
+    const expectedLow = Math.min(...dailyAdj.bars.map((b: { l: number }) => b.l));
+    const expectedVol = dailyAdj.bars.reduce((s: number, b: { v: number }) => s + b.v, 0);
+    expect(week.o).toBeCloseTo(expectedOpen, 5);
+    expect(week.c).toBeCloseTo(expectedClose, 5);
+    expect(week.h).toBeCloseTo(expectedHigh, 5);
+    expect(week.l).toBeCloseTo(expectedLow, 5);
+    expect(week.v).toBe(expectedVol);
+  });
 });
+

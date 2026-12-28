@@ -304,22 +304,6 @@ export function formatPrice(value: number, decimals?: number): string {
   return value.toFixed(4);
 }
 
-/**
- * Format a price keeping at least `minDecimals` digits and preserving any additional
- * precision provided by the API (up to `maxDecimals`) after scrubbing float dust.
- */
-export function formatPricePreservePrecision(
-  value: number,
-  minDecimals: number,
-  maxDecimals = 8
-): string {
-  if (!Number.isFinite(value)) return '—';
-  const cleaned = Number(value.toPrecision(12));
-  const actualDecimals = countDecimalDigits(cleaned, 12);
-  const decimals = Math.max(minDecimals, Math.min(maxDecimals, actualDecimals));
-  return formatPrice(cleaned, decimals);
-}
-
 export function formatCompactVolume(value: number): string {
   if (!Number.isFinite(value)) return '0';
   const abs = Math.abs(value);

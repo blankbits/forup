@@ -134,12 +134,25 @@ class RefdataSnapshot:
                 if refdata_storage.exists(SPLITS_REL_PATH):
                     sp_path = stage_local_input(refdata_storage, SPLITS_REL_PATH, tmp)
                     splits_sha = sha256_file(sp_path)
+                    sp_cols = {
+                        str(r[0])
+                        for r in con.execute(
+                            "DESCRIBE SELECT * FROM read_parquet(?)",
+                            [str(sp_path)],
+                        ).fetchall()
+                    }
+                    scope_filter = (
+                        "AND COALESCE(validation_status, '') != 'out_of_scope'"
+                        if "validation_status" in sp_cols
+                        else ""
+                    )
                     sp_rows = con.execute(
-                        """
+                        f"""
                         SELECT split_id, composite_figi, ticker, execution_date,
                                price_factor, volume_factor
                         FROM read_parquet(?)
                         WHERE composite_figi IS NOT NULL
+                          {scope_filter}
                         ORDER BY composite_figi, execution_date
                         """,
                         [str(sp_path)],
@@ -193,12 +206,17 @@ class RefdataSnapshot:
         by_ticker: dict[str, str] = {}
         for figi, ticker in self.active_members(trading_date):
             by_ticker[ticker] = figi
+        active_figis = set(by_ticker.values())
 
         if warmup_td > 0 and future_days_fn is not None:
             future = future_days_fn(trading_date, warmup_td)
             horizon = future[-1] if future else trading_date
             for iv in self.memberships:
-                if trading_date < iv.valid_from <= horizon and iv.ticker not in by_ticker:
+                if (
+                    trading_date < iv.valid_from <= horizon
+                    and iv.ticker not in by_ticker
+                    and iv.composite_figi not in active_figis
+                ):
                     by_ticker[iv.ticker] = iv.composite_figi
 
         return sorted(((figi, tkr) for tkr, figi in by_ticker.items()), key=lambda x: (x[1], x[0]))

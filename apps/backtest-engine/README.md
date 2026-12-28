@@ -2,11 +2,12 @@
 
 Strategy-agnostic **Backtesting & Statistical Validation Engine** for `forup`, plus a minimal read-only, scale-to-zero **Experiment Ledger Web UX** (`https://forup-be.cloud.run`).
 
-## 3-Layer Scope Boundary
+## 4-Layer Scope Boundary
 
-1. **Foundational Data & Signals (`apps/derived-market-data`, `apps/signals`, read-only):** Strictly causal (`<= signal_ts_ns`) `signals/level_touches/v=1/`, `signals/features/level_touches_nbbo/v=1/`, `derived/bars/trades_1s/`, and `derived/benchmarks/ew_sp500_1s/` (`2021–2025`), plus `massive/silver/us_stocks_sip/quotes_v1/`.
-2. **Backtesting & Validation Engine (`apps/backtest-engine` — this app):** Strategy protocol, RTH-only `T + 1s` NBBO execution simulator, 3-view `ew_sp500_1s` benchmarking, tape-correction sensitivity audit, generalized CPCV + chronological walk-forward splitters, multiple-testing statistics (PBO, DSR, Hansen SPA, Romano-Wolf), append-only immutable experiment ledger, hard single-use `2025` OOS lockbox, and read-only Ledger Web UX.
-3. **Strategy Definitions (external Layer 3 modules):** Declarative rules, time-of-day filters (e.g., skipping `09:30–09:35 ET`), `gapped_beyond` policies, exit choices, directionality, position sizing, risk controls, and portfolio/concurrency limits. Zero production strategies live in this package (only synthetic test stubs in `tests/stubs.py`).
+1. **Foundational Data (`apps/derived-market-data`, read-only):** Strictly causal (`<= bucket_end_ts`) `derived/bars/trades_1s/`, `derived/rollups/`, and `derived/benchmarks/ew_sp500_1s/`, plus `massive/silver/us_stocks_sip/quotes_v1/`.
+2. **Signals / Candidate Generation (`apps/signals`, read-only):** Strictly causal (`<= signal_ts_ns`) `signals/level_touches/v=1/` and `signals/features/level_touches_nbbo/v=1/`.
+3. **Backtesting & Validation Engine (`apps/backtest-engine` — this app):** Strategy protocol, RTH-only `T + 1s` NBBO execution simulator, 3-view `ew_sp500_1s` benchmarking, tape-correction sensitivity audit, generalized CPCV + chronological walk-forward splitters, multiple-testing statistics (PBO, DSR, Hansen SPA, Romano-Wolf), append-only immutable experiment ledger, hard single-use `2025` OOS lockbox, and read-only Ledger Web UX.
+4. **Strategy Definitions (external modules):** Declarative rules, time-of-day filters (e.g., skipping `09:30–09:35 ET`), `gapped_beyond` policies, exit choices, directionality, position sizing, risk controls, and portfolio/concurrency limits. Zero production strategies live in this package (only synthetic test stubs in `tests/stubs.py`).
 
 ## Key Design Decisions
 

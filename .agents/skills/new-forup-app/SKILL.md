@@ -40,35 +40,30 @@ apps/<kebab-case-name>/
 Do **not** add GitHub Actions workflows (`blankbits` has an Actions billing lock).
 
 ```yaml
-# Cloud Build CI config for apps/<kebab-case-name>.
-# Triggered on changes to `apps/<kebab-case-name>/**` or `packages/forup-*/**`.
+# Cloud Build CI config for apps/<kebab-case-name> (locked via root uv.lock).
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: .
-    entrypoint: bash
-    args:
-      - -ceu
-      - |
-        uv sync --frozen --package forup-<kebab-case-name> --extra dev
+    entrypoint: uv
+    args: ["sync", "--frozen", "--package", "forup-<kebab-case-name>", "--extra", "dev"]
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: .
-    entrypoint: .venv/bin/ruff
-    args: ["check", "apps/<kebab-case-name>/src", "apps/<kebab-case-name>/tests"]
+    dir: apps/<kebab-case-name>
+    entrypoint: /workspace/.venv/bin/ruff
+    args: ["check", "src", "tests"]
 
   - id: typecheck
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: .
-    entrypoint: .venv/bin/pyright
-    args: ["--project", "pyproject.toml", "--pythonpath", ".venv/bin/python", "apps/<kebab-case-name>/src"]
+    dir: apps/<kebab-case-name>
+    entrypoint: /workspace/.venv/bin/pyright
+    args: ["--project", "/workspace/pyproject.toml", "--pythonpath", "/workspace/.venv/bin/python", "src"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: .
-    entrypoint: .venv/bin/pytest
-    args: ["-v", "apps/<kebab-case-name>/tests"]
+    dir: apps/<kebab-case-name>
+    entrypoint: /workspace/.venv/bin/pytest
+    args: ["-v"]
 
 options:
   logging: CLOUD_LOGGING_ONLY

@@ -7,6 +7,7 @@ import {
   attachRelayWebSocketServer,
   createUpstreamHubFactory,
   installGracefulShutdown,
+  parseRequestUrl,
   sendJson,
   serveStaticFile,
   startWsHeartbeat,
@@ -39,28 +40,17 @@ function getEventTopicKeys(msg) {
   if (!ev) return [];
   const rawSym = String(msg.sym ?? msg.symbol ?? '').toUpperCase();
   if (!rawSym) return [];
-  return [`${ev}.${rawSym}`, `${ev}.*`];
+  return [`${ev}.${rawSym}`];
 }
+
+const CHART_TOPIC_RE = /^(T|AM)\.[A-Z0-9.:/_-]{1,20}$/;
 
 const { getOrCreateHub, destroyAllHubs } = createUpstreamHubFactory({
   WebSocket,
   getEventTopicKeys,
-  // Only allow minute agg (AM) and trade (T) channels for price chart updates
-  allowTopic: (key) => key.startsWith('T.') || key.startsWith('AM.'),
+  // Only allow specific minute agg (AM) and trade (T) channels (no wildcards).
+  allowTopic: (key) => CHART_TOPIC_RE.test(key),
 });
-
-function parseRequestUrl(req) {
-  const host = typeof req.headers.host === 'string' && req.headers.host.trim() ? req.headers.host.trim() : 'localhost';
-  try {
-    return new URL(req.url || '/', `http://${host}`);
-  } catch {
-    try {
-      return new URL(req.url || '/', 'http://localhost');
-    } catch {
-      return null;
-    }
-  }
-}
 
 const server = http.createServer(async (req, res) => {
   const url = parseRequestUrl(req);
@@ -181,7 +171,7 @@ const server = http.createServer(async (req, res) => {
   );
 });
 
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 const heartbeatInterval = startWsHeartbeat(wss);
 
 attachRelayWebSocketServer({
@@ -210,7 +200,7 @@ installGracefulShutdown({
   heartbeatInterval,
   onCleanup: () => {
     destroyAllHubs();
-    historicalStore.close();
+    return historicalStore.close();
   },
   label: 'price-chart',
 });

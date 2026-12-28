@@ -267,3 +267,131 @@ def test_stage_local_input_gcs_avoids_data_parquet_collision(tmp_path: Path) -> 
     assert bars_p.read_bytes() == b"bars"
     assert levels_p.read_bytes() == b"levels"
 
+
+def test_parquet_config_v2_and_copy_options() -> None:
+    from forup_lake.config import ParquetConfig
+    from forup_lake.duckdb_utils import parquet_copy_options_from_config
+
+    cfg = ParquetConfig()
+    assert cfg.parquet_version == "V2"
+    opts = parquet_copy_options_from_config(cfg)
+    assert "PARQUET_VERSION V2" in opts
+
+
+def test_bars_scope_members_excludes_warmup_rename_for_active_figi() -> None:
+    from forup_lake.calendar import trading_days_in_range
+    from forup_lake.refdata import MembershipInterval
+
+    day = dt.date(2024, 2, 20)
+    rename_day = dt.date(2024, 3, 1)
+    ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "PEAK", dt.date(2020, 1, 1), rename_day, "BBG000BKYDP9"),
+            MembershipInterval("SP500", "DOC", rename_day, None, "BBG000BKYDP9"),
+            MembershipInterval("SP500", "NEWC", rename_day, None, "BBG_NEW_CO"),
+        ],
+        splits=[],
+        memberships_sha256="m",
+        splits_sha256="s",
+    )
+    scoped = ref.bars_scope_members(
+        day,
+        warmup_td=60,
+        future_days_fn=lambda d, n: trading_days_in_range(
+            d + dt.timedelta(days=1), d + dt.timedelta(days=n * 2)
+        )[:n],
+    )
+    # Renamed ticker DOC shares active FIGI BBG000BKYDP9 -> excluded on 2024-02-20;
+    # genuinely new constituent BBG_NEW_CO -> included for warm-up.
+    assert scoped == [("BBG_NEW_CO", "NEWC"), ("BBG000BKYDP9", "PEAK")]
+
+
+def test_refdata_snapshot_excludes_out_of_scope_splits(tmp_path: Path) -> None:
+    ref_dir = tmp_path / "refdata"
+    silver = ref_dir / "silver"
+    silver.mkdir(parents=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE m AS SELECT
+                'SP500'::VARCHAR AS universe_id,
+                'AAPL'::VARCHAR AS ticker,
+                DATE '2020-01-01' AS valid_from,
+                NULL::DATE AS valid_to,
+                'BBG_AAPL'::VARCHAR AS composite_figi,
+                '0000320193'::VARCHAR AS cik
+            """
+        )
+        con.execute(
+            f"COPY m TO {quote_sql_str(str(silver / 'universe_memberships.parquet'))} "
+            "(FORMAT PARQUET)"
+        )
+        con.execute(
+            """
+            CREATE TABLE s AS
+            SELECT 's_in'::VARCHAR AS split_id, 'BBG_AAPL'::VARCHAR AS composite_figi,
+                   'AAPL'::VARCHAR AS ticker, DATE '2024-06-10' AS execution_date,
+                   0.5::DOUBLE AS price_factor, 2.0::DOUBLE AS volume_factor,
+                   'verified'::VARCHAR AS validation_status
+            UNION ALL
+            SELECT 's_out', 'BBG_AAPL', 'AAPL', DATE '2021-10-04',
+                   0.5, 2.0, 'out_of_scope'
+            """
+        )
+        con.execute(
+            f"COPY s TO {quote_sql_str(str(silver / 'splits.parquet'))} (FORMAT PARQUET)"
+        )
+    finally:
+        con.close()
+
+    snap = RefdataSnapshot.load(LocalStorage(ref_dir))
+    assert [sp.split_id for sp in snap.splits] == ["s_in"]
+
+
+def test_stage_local_input_reuse_cached_and_require_full_days(tmp_path: Path) -> None:
+    from forup_lake.calendar import prior_trading_days, session_info
+    from forup_lake.storage import discover_prior_date_inputs, stage_local_input
+
+    class _CountingGCS:
+        root_uri = "gs://test-bucket/derived"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def uri_for(self, relative_path: str) -> str:
+            return f"{self.root_uri}/{relative_path}"
+
+        def download_file(self, relative_path: str, local_path: Path) -> Path:
+            self.calls += 1
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            con = duckdb.connect(":memory:")
+            try:
+                con.execute("CREATE TABLE x AS SELECT 1 AS v")
+                con.execute(f"COPY x TO {quote_sql_str(str(local_path))} (FORMAT PARQUET)")
+            finally:
+                con.close()
+            return local_path
+
+    gcs = _CountingGCS()
+    rel = "bars/trades_1s/v=3/year=2024/month=06/date=2024-06-14/data.parquet"
+    p1 = stage_local_input(gcs, rel, tmp_path / "cache", reuse_cached=True)  # type: ignore[arg-type]
+    p2 = stage_local_input(gcs, rel, tmp_path / "cache", reuse_cached=True)  # type: ignore[arg-type]
+    assert p1 == p2
+    assert gcs.calls == 1
+
+    # 2024-07-05 has 2024-07-03 (early close) inside its prior 60td span.
+    target = dt.date(2024, 7, 5)
+    der = LocalStorage(tmp_path / "der")
+    prior62 = prior_trading_days(target, 62, exclude_early_close=False)
+    for d in prior62:
+        rel_d = trades_1s_rel_path(d)
+        dst = Path(der.uri_for(rel_d))
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"pq")
+
+    disc = discover_prior_date_inputs(target, 60, der, require_full_days=60)
+    full_count = sum(1 for d, *_ in disc if not session_info(d).is_early_close)
+    assert full_count >= 60
+    assert len(disc) >= 61

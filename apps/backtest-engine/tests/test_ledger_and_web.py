@@ -338,3 +338,68 @@ def test_cv_dsr_snapshots_prior_m_and_preserves_m_eff(tmp_path: Path) -> None:
     assert d2b["trial_count_m"] == 4
     assert d1b["effective_trials_m_eff"] == pytest.approx(3.0, abs=1e-5)
     assert d2b["effective_trials_m_eff"] == pytest.approx(d1b["effective_trials_m_eff"], abs=1e-9)
+
+
+def test_cv_dsr_record_ledger_false_still_counts_batch_trials(tmp_path: Path) -> None:
+    import datetime as dt
+    from collections import Counter
+
+    import numpy as np
+    from forup_lake.storage import LocalStorage
+    from forup_lake.testing import build_mini_lake
+    from stubs import FixedSideStub
+
+    from backtest_engine.config import EngineConfig
+    from backtest_engine.cv import CPCVPlan
+    from backtest_engine.data import MarketDataLoader
+    from backtest_engine.ledger import ExperimentLedger
+    from backtest_engine.runner import BacktestRunner
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = EngineConfig()
+    loader = MarketDataLoader(
+        cfg,
+        LocalStorage(lake / "massive"),
+        LocalStorage(lake / "derived"),
+        LocalStorage(lake / "signals"),
+    )
+    ledger = ExperimentLedger(LocalStorage(tmp_path / "experiments"))
+    runner = BacktestRunner(cfg, loader, ledger=ledger)
+
+    s1 = FixedSideStub(strategy_id="s1", family_id="fam_b", horizon_s=60)
+    s2 = FixedSideStub(strategy_id="s2", family_id="fam_b", horizon_s=60)
+    days = [dt.date(2024, 6, 10) + dt.timedelta(days=i) for i in range(5)]
+    daily_mat = np.column_stack(
+        [
+            np.array([0.001, 0.002, -0.001, 0.003, 0.0015]),
+            np.array([0.003, -0.002, 0.004, -0.001, 0.002]),
+        ]
+    )
+    plan = CPCVPlan.walk_forward(right_embargo_td=0, left_purge_td=0, reason="test")
+    empty_skips: dict[str, Counter[str]] = {"s1": Counter(), "s2": Counter()}
+    empty_anoms: dict[str, Counter[str]] = {"s1": Counter(), "s2": Counter()}
+
+    rep = runner._assemble_cv_reports(
+        [s1, s2],
+        days,
+        plan,
+        batch_run_id="batch_dry",
+        now_utc=dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+        git_sha="abc123",
+        git_dirty=False,
+        uses_lockbox=False,
+        benchmarks_by_day={},
+        oos_trades_by_strat={"s1": [], "s2": []},
+        skips_by_strat=empty_skips,
+        anoms_by_strat=empty_anoms,
+        eval_dates_oos=days,
+        daily_matrix_for_tests=daily_mat,
+        cv_path_rows=[],
+        pbo_dict=None,
+        n_bootstrap=20,
+        record_ledger=False,
+    )
+    d1 = rep.reports["s1"].stats_summary["dsr_residual"]
+    assert d1["trial_count_m"] == 2
+    assert d1["effective_trials_m_eff"] > 1.0
+    assert ledger.list_runs() == []

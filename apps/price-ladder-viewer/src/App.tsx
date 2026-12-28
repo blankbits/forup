@@ -153,9 +153,8 @@ export const App: React.FC = () => {
   >({});
 
   const histStartEpochRef = useRef<number | null>(null);
-  const autoPlayTimerRef = useRef<number | null>(null);
+  const pendingAutoPlayRef = useRef(false);
   const alertRetryTimerRef = useRef<number | null>(null);
-  const idleCtrlRef = useRef<ReturnType<typeof createIdleController> | null>(null);
   const histTimeZoneRef = useRef(timeZone);
   histTimeZoneRef.current = timeZone;
 
@@ -184,9 +183,7 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const lastInteractionRef = useRef(Date.now());
   const pauseReasonRef = useRef<FeedPauseReason | null>(null);
-  const hiddenTimerRef = useRef<number | null>(null);
   const lastAlertTsRef = useRef<{ key: string; ts: number } | null>(null);
   pauseReasonRef.current = pauseReason;
 
@@ -210,11 +207,6 @@ export const App: React.FC = () => {
   }, []);
 
   const resumeFeed = useCallback(() => {
-    if (hiddenTimerRef.current !== null) {
-      window.clearTimeout(hiddenTimerRef.current);
-      hiddenTimerRef.current = null;
-    }
-    lastInteractionRef.current = Date.now();
     if (pauseReasonRef.current !== null) {
       pauseReasonRef.current = null;
       setPauseReason(null);
@@ -237,14 +229,8 @@ export const App: React.FC = () => {
         resumeFeed();
       },
     });
-    idleCtrlRef.current = ctrl;
     return () => {
       ctrl.destroy();
-      idleCtrlRef.current = null;
-      if (autoPlayTimerRef.current !== null) {
-        window.clearTimeout(autoPlayTimerRef.current);
-        autoPlayTimerRef.current = null;
-      }
       if (alertRetryTimerRef.current !== null) {
         window.clearTimeout(alertRetryTimerRef.current);
         alertRetryTimerRef.current = null;
@@ -443,18 +429,19 @@ export const App: React.FC = () => {
         speed: histSpeed,
       });
       setHistLoadSeq((n) => n + 1);
-      if (autoPlayTimerRef.current !== null) {
-        window.clearTimeout(autoPlayTimerRef.current);
-        autoPlayTimerRef.current = null;
-      }
       if (autoPlay) {
-        autoPlayTimerRef.current = window.setTimeout(() => {
-          autoPlayTimerRef.current = null;
-          feedHub.controlHistoricalGlobal({ playing: true, speed: histSpeed });
-        }, 200);
+        pendingAutoPlayRef.current = true;
+        setLadderHistStatus((prev) => {
+          if (ladders.length === 0) return prev;
+          const next: Record<string, 'loading' | 'valid' | 'no-data'> = {};
+          for (const l of ladders) next[l.id] = 'loading';
+          return next;
+        });
+      } else {
+        pendingAutoPlayRef.current = false;
       }
     },
-    [timeZone, historicalAvailability, histSpeed]
+    [timeZone, historicalAvailability, histSpeed, ladders]
   );
 
   const handleHistDateChange = (nextDate: string) => {
@@ -528,6 +515,7 @@ export const App: React.FC = () => {
         resumeFeed();
       }
       setConfig(normalized);
+      setLiveBootstrapRetryNonce((n) => n + 1);
       feedHub.setConfig(normalized);
     },
     [resumeFeed]
@@ -563,13 +551,11 @@ export const App: React.FC = () => {
   };
 
   const removeLadder = (id: string) => {
-    setLadders((prev) => {
-      const next = prev.filter((l) => l.id !== id);
-      if (focusedId === id) {
-        setFocusedId(next[0]?.id ?? '');
-      }
-      return next;
-    });
+    const next = ladders.filter((l) => l.id !== id);
+    setLadders(next);
+    if (focusedId === id) {
+      setFocusedId(next[0]?.id ?? '');
+    }
     setLadderHistStatus((prev) => {
       if (!(id in prev)) return prev;
       const copy = { ...prev };
@@ -640,6 +626,19 @@ export const App: React.FC = () => {
         : formatShortTimeInZone(histReplayClockMs, timeZone)
       : '—';
 
+  useEffect(() => {
+    if (!pendingAutoPlayRef.current || histAnyLoading) return;
+    pendingAutoPlayRef.current = false;
+    if (
+      appMode === 'historical' &&
+      !histDateError &&
+      !historicalAvailError &&
+      histValidCount > 0
+    ) {
+      feedHub.controlHistoricalGlobal({ playing: true, speed: histSpeed });
+    }
+  }, [appMode, histAnyLoading, histValidCount, histSpeed, histDateError, historicalAvailError]);
+
   const handleHistPlayToggle = () => {
     if (!histCanPlay) return;
     if (histClockState.eof) {
@@ -654,7 +653,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell">
-      <header className={`top-bar ${appMode === 'historical' ? 'top-bar-historical' : ''}`}>
+      <header className="top-bar">
         <div className="brand-group">
           <div className="brand-title-row">
             <div className="brand-mark">
@@ -852,11 +851,18 @@ export const App: React.FC = () => {
       {(() => {
         let draft: Omit<ConnectionAlert, 'occurredAt'> | null = null;
         if (appMode === 'historical') {
+          const firstChunkErr = Object.values(bootstrapErrors)[0];
           if (historicalAvailError) {
             draft = classifyConnectionError({
               source: 'GCP',
               message: historicalAvailError,
               fallbackMessage: 'Unable to reach GCP storage — historical availability unavailable',
+            });
+          } else if (firstChunkErr) {
+            draft = classifyConnectionError({
+              source: 'GCP',
+              message: firstChunkErr,
+              fallbackMessage: 'Unable to load historical replay chunk',
             });
           }
         } else if (pauseReason === null) {
@@ -902,8 +908,10 @@ export const App: React.FC = () => {
           setDismissedAlertKey(null);
           setAlertRetrying(true);
           if (appMode === 'historical') {
+            setBootstrapErrors({});
             setHistoricalAvailError(null);
             setHistAvailRetryNonce((n) => n + 1);
+            setHistLoadSeq((n) => n + 1);
           } else {
             setBootstrapErrors({});
             setLiveBootstrapRetryNonce((n) => n + 1);

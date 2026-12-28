@@ -8,7 +8,6 @@ import {
   formatBarCrosshairLabel,
   formatCompactVolume,
   formatPrice,
-  formatPricePreservePrecision,
   formatSignedChange,
   inferPriceDecimals,
   inferTickDecimals,
@@ -479,12 +478,22 @@ describe('inferPriceDecimals & formatPrice', () => {
     expect(inferPriceDecimals(subMid, { startIndex: 0, endIndex: subMid.length - 1 })).toBe(4);
   });
 
-  it('preserves full API decimal precision while scrubbing float dust', () => {
-    expect(formatPricePreservePrecision(737.2, 2)).toBe('737.20');
-    expect(formatPricePreservePrecision(737.175, 2)).toBe('737.175');
-    expect(formatPricePreservePrecision(736.7234, 2)).toBe('736.7234');
-    expect(formatPricePreservePrecision(21485.125, 2)).toBe('21,485.125');
-    expect(formatPricePreservePrecision(0.425, 4)).toBe('0.4250');
-    expect(formatPricePreservePrecision(736.7250000000001, 2)).toBe('736.725');
+  it('replaces a matching trailing bar on authoritative AM 1m update while preserving n', () => {
+    const t0 = Date.parse('2024-06-14T14:30:00Z');
+    const baseBars: OhlcvBar[] = [
+      { t: t0, tradingDate: '2024-06-14', o: 100, h: 101, l: 99, c: 100.5, v: 500, n: 12 },
+      { t: t0 + 60_000, tradingDate: '2024-06-14', o: 100.5, h: 102, l: 100, c: 101.5, v: 700, n: 20 },
+      { t: t0 + 120_000, tradingDate: '2024-06-14', o: 101.5, h: 102, l: 101, c: 101.8, v: 100, n: 3 },
+    ];
+    // Late authoritative AM bar arrives for t0 + 60_000 after t0 + 120_000 already started.
+    const updated = applyLiveEventToBars(
+      baseBars,
+      { ev: 'AM', sym: 'SPY', s: t0 + 60_000, o: 100.4, h: 102.5, l: 99.9, c: 101.6, v: 950 },
+      { symbol: 'SPY', timespan: 'minute', bucketSec: 60, extendedHours: false }
+    );
+    expect(updated).toHaveLength(3);
+    expect(updated[1]).toMatchObject({ o: 100.4, h: 102.5, l: 99.9, c: 101.6, v: 950, n: 20 });
+    expect(updated[2].t).toBe(t0 + 120_000);
   });
 });
+

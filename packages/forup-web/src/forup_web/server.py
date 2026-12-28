@@ -140,6 +140,7 @@ def serve_static_file(
     *,
     content_types: dict[str, str] | None = None,
     cache_control: str = "no-store",
+    transform: Any = None,
 ) -> bool:
     """Serve a file strictly contained within `static_dir`, rejecting path traversal.
 
@@ -163,10 +164,13 @@ def serve_static_file(
     if content_type is None:
         guessed, _enc = mimetypes.guess_type(target.name)
         content_type = guessed or "application/octet-stream"
+    body = target.read_bytes()
+    if transform is not None:
+        body = transform(body)
     send_bytes(
         handler,
         HTTPStatus.OK,
-        target.read_bytes(),
+        body,
         content_type,
         cache_control=cache_control,
     )

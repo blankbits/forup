@@ -316,14 +316,17 @@ class NBBOQuoteExecutionModel:
                         resolved_fallback = trades_close_loader()
                         fallback_loaded = True
                     if resolved_fallback is not None:
+                        raw_e_sec = session.sec_since_open(entry_target_ts_ns)
+                        min_entry_sec = max(1, min(session.session_duration_s, raw_e_sec))
                         raw_max_sec = session.sec_since_open(exit_target_ts_ns)
-                        max_sec = max(1, min(session.session_duration_s, raw_max_sec))
+                        max_sec = max(min_entry_sec, min(session.session_duration_s, raw_max_sec))
                         fb = resolved_fallback.asof_close(intent.composite_figi, max_sec)
                         if fb is not None:
                             fb_sec, fb_close = fb
-                            exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
-                            exit_price = float(fb_close)
-                            exit_anomalies.append("exit_fallback_trades_1s")
+                            if fb_sec >= min_entry_sec:
+                                exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
+                                exit_price = float(fb_close)
+                                exit_anomalies.append("exit_fallback_trades_1s")
 
             if exit_price is None:
                 skip_counter["exit_unresolved"] += 1

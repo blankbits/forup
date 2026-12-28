@@ -207,7 +207,10 @@ def compute_tod_baselines_for_points(
         rollup_stage_dir = rollup_cache_dir or (tmp / "in")
 
         staged_rollups = stage_local_inputs_parallel(
-            derived_storage, rollup_rels, rollup_stage_dir
+            derived_storage,
+            rollup_rels,
+            rollup_stage_dir,
+            reuse_cached=(rollup_cache_dir is not None),
         )
         staged_fallbacks = stage_local_inputs_parallel(
             derived_storage, fallback_rels, tmp / "in"

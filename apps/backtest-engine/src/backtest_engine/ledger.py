@@ -508,6 +508,6 @@ class ExperimentLedger:
                 metadata=final_entry.to_blob_metadata(),
             )
             return final_entry
-        except FileExistsError:
+        except Exception:
             _cleanup_uploaded()
             raise

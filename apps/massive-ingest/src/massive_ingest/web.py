@@ -25,7 +25,6 @@ from urllib.parse import unquote, urlparse
 
 from forup_lake.paths import massive_dataset_rel_path as silver_relative_path
 from forup_lake.storage import create_storage_backend
-from forup_web import DEFAULT_CONTENT_TYPES as _MIME_TYPES
 from forup_web import (
     compose_app_css,
     compose_app_js,
@@ -36,6 +35,7 @@ from forup_web import (
     send_error_json,
     send_json,
     serve_http_with_graceful_shutdown,
+    serve_static_file,
 )
 
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
@@ -51,6 +51,7 @@ from massive_ingest.reference import (
     list_reference_receipts,
 )
 from massive_ingest.runs import RunManager, validate_run_id
+from massive_ingest.runs_backends import STORAGE_ERRORS
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -291,7 +292,7 @@ class _MassiveIngestAppState:
                 m_end = dt.date(year, month + 1, 1) - dt.timedelta(days=1)
             found = client.list_files(dataset, m_start, m_end)
             etag_map = {rf.trading_date: rf.etag for rf in found}
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        except STORAGE_ERRORS as exc:
             logger.warning(
                 "S3 calendar lookup failed for %s %04d-%02d: %s",
                 dataset,
@@ -344,7 +345,7 @@ class _MassiveIngestAppState:
                 try:
                     manifest = f_manifest.result()
                     silver_sizes = f_sizes.result()
-                except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                except STORAGE_ERRORS as exc:
                     logger.warning("Failed loading lake summary for %s: %s", ds_id, exc)
                     continue
 
@@ -434,7 +435,7 @@ class _MassiveIngestAppState:
 
             try:
                 ref_receipts = f_ref.result()
-            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            except STORAGE_ERRORS as exc:
                 logger.warning("Failed loading reference receipts: %s", exc)
                 ref_receipts = []
 
@@ -712,28 +713,20 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
                 cache_control="public, max-age=86400",
             )
             return
-        candidate = (self.app.static_root / filename).resolve()
-        if candidate.parent != self.app.static_root or not candidate.is_file():
-            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-            return
-        mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
-        body = candidate.read_bytes()
+        transform = None
         if filename == "app.css":
-            body = compose_app_css(body)
+            transform = compose_app_css
         elif filename == "app.js":
-            body = compose_app_js(body)
+            transform = compose_app_js
         cache = (
             "no-store"
-            if candidate.suffix.lower() in {".html", ".js", ".css"}
+            if filename.endswith((".html", ".js", ".css"))
             else "public, max-age=300"
         )
-        send_bytes(
-            self,
-            HTTPStatus.OK,
-            body,
-            mime,
-            cache_control=cache,
-        )
+        if not serve_static_file(
+            self, self.app.static_root, filename, cache_control=cache, transform=transform
+        ):
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
 
     def _handle_start_run(self) -> None:
         try:
@@ -862,46 +855,54 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/meta":
-            payload: dict[str, Any] = {
-                "storage_uri": self.app.storage.root_uri,
-                "backend": self.app.manager.backend_name,
-                "default_datasets": list(DEFAULT_DATASETS),
-                "datasets": DATASET_CATALOG,
-                "keep_bronze_default": self.app.config.storage.keep_bronze,
-            }
-            if query.get("include_summary", [""])[0] == "1":
-                force_refresh = query.get("refresh", [""])[0] == "1"
-                idx = self.app._load_lake_index(force_refresh=force_refresh)
-                payload["lake_summary"] = idx["lake_summary"]
-                payload["totals"] = idx["totals"]
-            self._send_json(HTTPStatus.OK, payload)
-            return
+        try:
+            if path == "/api/meta":
+                payload: dict[str, Any] = {
+                    "storage_uri": self.app.storage.root_uri,
+                    "backend": self.app.manager.backend_name,
+                    "default_datasets": list(DEFAULT_DATASETS),
+                    "datasets": DATASET_CATALOG,
+                    "keep_bronze_default": self.app.config.storage.keep_bronze,
+                }
+                if query.get("include_summary", [""])[0] == "1":
+                    force_refresh = query.get("refresh", [""])[0] == "1"
+                    idx = self.app._load_lake_index(force_refresh=force_refresh)
+                    payload["lake_summary"] = idx["lake_summary"]
+                    payload["totals"] = idx["totals"]
+                self._send_json(HTTPStatus.OK, payload)
+                return
 
-        if path == "/api/ingested":
-            self._send_json(HTTPStatus.OK, self.app._build_ingested_payload(query))
-            return
+            if path == "/api/ingested":
+                self._send_json(HTTPStatus.OK, self.app._build_ingested_payload(query))
+                return
 
-        if path == "/api/runs":
-            runs = self.app.manager.list_runs(reconcile=True, include_details=False)
-            self._send_json(
-                HTTPStatus.OK,
-                {"backend": self.app.manager.backend_name, "runs": runs},
+            if path == "/api/runs":
+                runs = self.app.manager.list_runs(reconcile=True, include_details=False)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"backend": self.app.manager.backend_name, "runs": runs},
+                )
+                return
+
+            if path.startswith("/api/runs/"):
+                rest = path[len("/api/runs/") :].strip("/")
+                if rest and "/" not in rest:
+                    try:
+                        rid = validate_run_id(unquote(rest))
+                        data = self.app.manager.get_run(rid, reconcile=True)
+                        self._send_json(HTTPStatus.OK, data)
+                    except FileNotFoundError as exc:
+                        self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
+                    except ValueError as exc:
+                        self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+        except Exception as exc:
+            logger.warning("GET %s failed: %s", path, exc)
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                f"Storage or control plane unavailable: {exc}",
             )
             return
-
-        if path.startswith("/api/runs/"):
-            rest = path[len("/api/runs/") :].strip("/")
-            if rest and "/" not in rest:
-                try:
-                    rid = validate_run_id(unquote(rest))
-                    data = self.app.manager.get_run(rid, reconcile=True)
-                    self._send_json(HTTPStatus.OK, data)
-                except FileNotFoundError as exc:
-                    self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
-                except ValueError as exc:
-                    self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
-                return
 
         self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
 

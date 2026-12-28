@@ -173,3 +173,35 @@ def test_exit_roll_forward_trades_fallback_and_early_close_eod() -> None:
         "exit_rolled_forward_quote": 1,
         "exit_fallback_trades_1s": 1,
     }
+
+
+def test_trades_1s_exit_fallback_rejects_pre_entry_bar() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    entry_ts = sess.rth_open_ts_ns + 12_001 * NS_PER_SECOND
+    eod_ns = sess.rth_open_ts_ns + 12_300 * NS_PER_SECOND
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "EARLY": [
+                QuoteSnapshot(entry_ts, entry_ts, 49.99, 50.01, 100, 100, False),
+                QuoteSnapshot(eod_ns, eod_ns, 50.0, 50.0, 100, 100, True),
+            ],
+        },
+    )
+    # Only bar is at sec 11_000 (< entry_sec 12_001) -> must be rejected as exit_unresolved.
+    fallback = DayTradesClose(
+        trading_date=day,
+        _secs={"BBG_EARLY": [11_000]},
+        _closes={"BBG_EARLY": [48.50]},
+    )
+    model = NBBOQuoteExecutionModel()
+    res = model.simulate_day(
+        [_intent(day, 12_000, event_id="early", ticker="EARLY", figi="BBG_EARLY", horizon_s=None)],
+        quotes,
+        sess,
+        trades_close_fallback=fallback,
+    )
+    assert res.fills == []
+    assert res.skip_counts.get("exit_unresolved") == 1

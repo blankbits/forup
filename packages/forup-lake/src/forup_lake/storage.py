@@ -461,18 +461,55 @@ def create_storage_backend(root_uri: str | Path) -> StorageBackend:
     return LocalStorage(raw)
 
 
+def _is_usable_cached_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    if path.suffix.lower() == ".parquet":
+        ok, _reason = verify_local_parquet(path)
+        return ok
+    return True
+
+
+def _download_to_target(
+    storage: StorageBackend,
+    relative_path: str,
+    target: Path,
+    *,
+    reuse_cached: bool,
+) -> Path:
+    if reuse_cached and _is_usable_cached_file(target):
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not reuse_cached:
+        return storage.download_file(relative_path, target)
+    tmp_path = target.with_name(f".tmp_{os.getpid()}_{threading.get_ident()}_{target.name}")
+    try:
+        storage.download_file(relative_path, tmp_path)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
 def stage_local_input(
     storage: StorageBackend,
     relative_path: str,
     local_dir: Path,
     *,
     filename: str | None = None,
+    reuse_cached: bool = False,
 ) -> Path:
     """Return a local path directly for `LocalStorage`, or download from GCS into `local_dir`."""
     if not storage.root_uri.startswith("gs://"):
         return Path(storage.uri_for(relative_path))
     target = local_dir / (filename or relative_path.replace("/", "__"))
-    return storage.download_file(relative_path, target)
+    return _download_to_target(storage, relative_path, target, reuse_cached=reuse_cached)
 
 
 def stage_local_inputs_parallel(
@@ -481,6 +518,7 @@ def stage_local_inputs_parallel(
     local_dir: Path,
     *,
     max_workers: int = 8,
+    reuse_cached: bool = False,
 ) -> dict[str, Path]:
     """Stage multiple inputs in parallel when reading from GCS."""
     unique_paths = list(dict.fromkeys(relative_paths))
@@ -493,13 +531,14 @@ def stage_local_inputs_parallel(
                 rel,
                 local_dir,
                 filename=rel.replace("/", "__"),
+                reuse_cached=reuse_cached,
             )
             for rel in unique_paths
         }
 
     def _fetch(rel: str) -> tuple[str, Path]:
         target = local_dir / rel.replace("/", "__")
-        return rel, storage.download_file(rel, target)
+        return rel, _download_to_target(storage, rel, target, reuse_cached=reuse_cached)
 
     out: dict[str, Path] = {}
     with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_paths))) as pool:
@@ -542,6 +581,7 @@ def discover_prior_date_inputs(
     storage: StorageBackend,
     *,
     exclude_early_close: bool = False,
+    require_full_days: int | None = None,
     preferred_rel_fn: Callable[[dt.date], str] | None = None,
     fallback_rel_fn: Callable[[dt.date], str] | None = None,
     known_file_sizes: dict[str, int] | None = None,
@@ -549,9 +589,11 @@ def discover_prior_date_inputs(
     """Return `(hist_date, rel_path, size_bytes, is_rollup)` strictly `< trading_date`.
 
     Prefers `preferred_rel_fn(day)` when present and falls back to `fallback_rel_fn(day)`
-    (defaulting to `trades_1s_rel_path`).
+    (defaulting to `trades_1s_rel_path`). When `require_full_days` is provided (with
+    `exclude_early_close=False`), expands the candidate span back far enough to include
+    at least `require_full_days` full-session (non-early-close) trading days as well.
     """
-    from forup_lake.calendar import prior_trading_days
+    from forup_lake.calendar import prior_trading_days, trading_days_in_range
     from forup_lake.paths import trades_1s_rel_path
 
     fb_fn = fallback_rel_fn if fallback_rel_fn is not None else trades_1s_rel_path
@@ -560,6 +602,14 @@ def discover_prior_date_inputs(
         max_window_td,
         exclude_early_close=exclude_early_close,
     )
+    if require_full_days is not None and not exclude_early_close and candidates:
+        full_days = prior_trading_days(
+            trading_date,
+            max(1, int(require_full_days)),
+            exclude_early_close=True,
+        )
+        if full_days and full_days[0] < candidates[0]:
+            candidates = trading_days_in_range(full_days[0], candidates[-1])
     available: list[tuple[dt.date, str, int, bool]] = []
     for day in candidates:
         if preferred_rel_fn is not None:

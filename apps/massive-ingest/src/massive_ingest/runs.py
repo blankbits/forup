@@ -32,6 +32,9 @@ from forup_lake.storage import StorageBackend, create_storage_backend
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.dates import parse_dates_spec
 from massive_ingest.runs_backends import (
+    STORAGE_ERRORS,
+)
+from massive_ingest.runs_backends import (
     BackendStatus as BackendStatus,
 )
 from massive_ingest.runs_backends import (
@@ -376,7 +379,7 @@ class RunShardTracker:
                 shard_progress_path(self.run_id, self.progress.shard_index),
                 json.dumps(self.progress.to_dict(), indent=2) + "\n",
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except STORAGE_ERRORS as exc:
             logger.warning("Failed writing shard progress for %s: %s", self.run_id, exc)
 
     def _append_event_locked(
@@ -694,7 +697,7 @@ class RunManager:
             record.final_summary = summary
             try:
                 self._save_record(record)
-            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            except STORAGE_ERRORS as exc:
                 logger.warning("Failed freezing final_summary for %s: %s", record.run_id, exc)
 
         out = record.to_dict()
@@ -1232,7 +1235,7 @@ class RunManager:
                             "skipped": skipped,
                             "failed": failed,
                         }
-                    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                    except STORAGE_ERRORS as exc:
                         logger.warning("Transient poll error for %s: %s", run_id, exc)
                         continue
 

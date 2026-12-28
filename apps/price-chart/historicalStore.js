@@ -58,6 +58,43 @@ function dateToUtcMidnightMs(dateStr) {
   return Date.UTC(y, m - 1, d);
 }
 
+function getIsoMondayDate(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay();
+  const diffToMon = dow === 0 ? -6 : 1 - dow;
+  dt.setUTCDate(dt.getUTCDate() + diffToMon);
+  return dt.toISOString().slice(0, 10);
+}
+
+export function aggregateDailyBarsToWeekly(dailyBars) {
+  const buckets = new Map();
+  for (const bar of dailyBars) {
+    if (!bar || !bar.tradingDate) continue;
+    const weekStart = getIsoMondayDate(bar.tradingDate);
+    const existing = buckets.get(weekStart);
+    if (!existing) {
+      buckets.set(weekStart, {
+        t: dateToUtcMidnightMs(weekStart),
+        tradingDate: weekStart,
+        o: bar.o,
+        h: bar.h,
+        l: bar.l,
+        c: bar.c,
+        v: bar.v,
+        n: bar.n,
+      });
+    } else {
+      existing.h = Math.max(existing.h, bar.h);
+      existing.l = Math.min(existing.l, bar.l);
+      existing.c = bar.c;
+      existing.v += bar.v;
+      existing.n += bar.n;
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.t - b.t);
+}
+
 function formatIsoDate(value) {
   if (value === null || value === undefined) return '';
   if (value instanceof Date) return value.toISOString().slice(0, 10);
@@ -459,9 +496,8 @@ export function createHistoricalStore(options = {}) {
       };
     }
 
-    let bars = [];
-    if (barSpec.dataset === 'day_aggs_v1' && barSpec.timespan === 'day') {
-      bars = await withDuckDb(async (conn) => {
+    const queryDailyBars = () =>
+      withDuckDb(async (conn) => {
         const reader = await conn.runAndReadAll(
           `
           SELECT
@@ -499,59 +535,77 @@ export function createHistoricalStore(options = {}) {
           })
           .filter(Boolean);
       });
+
+    let bars = [];
+    let splitsApplied = false;
+    if (barSpec.dataset === 'day_aggs_v1' && barSpec.timespan === 'day') {
+      bars = await queryDailyBars();
     } else if (barSpec.dataset === 'day_aggs_v1' && barSpec.timespan === 'week') {
-      bars = await withDuckDb(async (conn) => {
-        const reader = await conn.runAndReadAll(
-          `
-          WITH daily AS (
+      if (adjusted) {
+        let dailyBars = await queryDailyBars();
+        if (dailyBars.length > 0) {
+          const splitsByTicker = await loadSplitsMap();
+          const tickerSplits = splitsByTicker.get(cleanSym);
+          if (tickerSplits) {
+            dailyBars = applySplitAdjustments(dailyBars, tickerSplits, windowEndDate);
+          }
+        }
+        bars = aggregateDailyBarsToWeekly(dailyBars);
+        splitsApplied = true;
+      } else {
+        bars = await withDuckDb(async (conn) => {
+          const reader = await conn.runAndReadAll(
+            `
+            WITH daily AS (
+              SELECT
+                regexp_extract(filename, 'date(?:=|%3[Dd])([0-9]{4}-[0-9]{2}-[0-9]{2})', 1) AS trading_date,
+                open,
+                high,
+                low,
+                close,
+                COALESCE(volume, 0)::BIGINT AS volume,
+                COALESCE(transactions, 0)::BIGINT AS transactions
+              FROM read_parquet(${sqlStringList(uris)}, filename=true)
+              WHERE ticker = ${sqlString(cleanSym)}
+                AND open IS NOT NULL
+                AND high IS NOT NULL
+                AND low IS NOT NULL
+                AND close IS NOT NULL
+            )
             SELECT
-              regexp_extract(filename, 'date(?:=|%3[Dd])([0-9]{4}-[0-9]{2}-[0-9]{2})', 1) AS trading_date,
-              open,
-              high,
-              low,
-              close,
-              COALESCE(volume, 0)::BIGINT AS volume,
-              COALESCE(transactions, 0)::BIGINT AS transactions
-            FROM read_parquet(${sqlStringList(uris)}, filename=true)
-            WHERE ticker = ${sqlString(cleanSym)}
-              AND open IS NOT NULL
-              AND high IS NOT NULL
-              AND low IS NOT NULL
-              AND close IS NOT NULL
-          )
-          SELECT
-            CAST(date_trunc('week', CAST(trading_date AS DATE)) AS VARCHAR) AS week_start,
-            MIN(trading_date) AS first_date,
-            ARG_MIN(open, trading_date) AS open,
-            MAX(high) AS high,
-            MIN(low) AS low,
-            ARG_MAX(close, trading_date) AS close,
-            SUM(volume)::BIGINT AS volume,
-            SUM(transactions)::BIGINT AS transactions
-          FROM daily
-          WHERE trading_date != ''
-          GROUP BY week_start
-          ORDER BY week_start ASC
-          `
-        );
-        return reader
-          .getRowObjects()
-          .map((r) => {
-            const tradingDate = formatIsoDate(r.first_date || r.week_start);
-            if (!isValidDateString(tradingDate)) return null;
-            return {
-              t: dateToUtcMidnightMs(tradingDate),
-              tradingDate,
-              o: toNum(r.open),
-              h: toNum(r.high),
-              l: toNum(r.low),
-              c: toNum(r.close),
-              v: toNum(r.volume, 0),
-              n: toNum(r.transactions, 0),
-            };
-          })
-          .filter(Boolean);
-      });
+              CAST(date_trunc('week', CAST(trading_date AS DATE)) AS VARCHAR) AS week_start,
+              MIN(trading_date) AS first_date,
+              ARG_MIN(open, trading_date) AS open,
+              MAX(high) AS high,
+              MIN(low) AS low,
+              ARG_MAX(close, trading_date) AS close,
+              SUM(volume)::BIGINT AS volume,
+              SUM(transactions)::BIGINT AS transactions
+            FROM daily
+            WHERE trading_date != ''
+            GROUP BY week_start
+            ORDER BY week_start ASC
+            `
+          );
+          return reader
+            .getRowObjects()
+            .map((r) => {
+              const tradingDate = formatIsoDate(r.first_date || r.week_start);
+              if (!isValidDateString(tradingDate)) return null;
+              return {
+                t: dateToUtcMidnightMs(tradingDate),
+                tradingDate,
+                o: toNum(r.open),
+                h: toNum(r.high),
+                l: toNum(r.low),
+                c: toNum(r.close),
+                v: toNum(r.volume, 0),
+                n: toNum(r.transactions, 0),
+              };
+            })
+            .filter(Boolean);
+        });
+      }
     } else {
       const bucketNs = BigInt(barSpec.bucketSec) * 1_000_000_000n;
       let rthFilterSql = '';
@@ -608,7 +662,7 @@ export function createHistoricalStore(options = {}) {
       });
     }
 
-    if (adjusted && bars.length > 0) {
+    if (adjusted && !splitsApplied && bars.length > 0) {
       const splitsByTicker = await loadSplitsMap();
       const tickerSplits = splitsByTicker.get(cleanSym);
       if (tickerSplits) {

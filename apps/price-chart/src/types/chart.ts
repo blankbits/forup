@@ -1,6 +1,16 @@
+import {
+  BAR_SIZES,
+  BAR_SIZE_SPECS,
+  DEFAULT_PRESET,
+  PERIOD_PRESETS,
+  type PeriodPreset as PeriodPresetOption,
+  type PeriodPresetId,
+} from '../../barScaling.js';
+
 export type AppMode = 'live' | 'historical';
 
-export type PeriodPresetId = 'today' | '1td' | '5td' | '20td' | '60td' | '1y' | 'custom';
+export type { PeriodPresetId, PeriodPresetOption };
+export { DEFAULT_PRESET, PERIOD_PRESETS };
 
 export type ChartType = 'line' | 'candlestick';
 
@@ -15,33 +25,15 @@ export interface BarSizeOption {
   maxTradingDaysHistorical: number | null;
 }
 
-export const BAR_SIZE_OPTIONS: ReadonlyArray<BarSizeOption> = [
-  { id: '1m', label: '1m', maxTradingDaysLive: 10, maxTradingDaysHistorical: 10 },
-  { id: '5m', label: '5m', maxTradingDaysLive: 30, maxTradingDaysHistorical: 30 },
-  { id: '15m', label: '15m', maxTradingDaysLive: 60, maxTradingDaysHistorical: 60 },
-  { id: '30m', label: '30m', maxTradingDaysLive: 60, maxTradingDaysHistorical: 60 },
-  { id: '1h', label: '1h', maxTradingDaysLive: 260, maxTradingDaysHistorical: 60 },
-  { id: '1D', label: '1D', maxTradingDaysLive: null, maxTradingDaysHistorical: null },
-  { id: '1W', label: '1W', maxTradingDaysLive: null, maxTradingDaysHistorical: null },
-];
-
-export interface PeriodPresetOption {
-  id: PeriodPresetId;
-  label: string;
-  tradingDays: number | null;
-}
-
-export const PERIOD_PRESETS: ReadonlyArray<PeriodPresetOption> = [
-  { id: 'today', label: 'Today', tradingDays: 1 },
-  { id: '1td', label: '1td', tradingDays: 1 },
-  { id: '5td', label: '5td', tradingDays: 5 },
-  { id: '20td', label: '20td', tradingDays: 20 },
-  { id: '60td', label: '60td', tradingDays: 60 },
-  { id: '1y', label: '1 Year', tradingDays: 252 },
-  { id: 'custom', label: 'Custom', tradingDays: null },
-];
-
-export const DEFAULT_PRESET: PeriodPresetId = '60td';
+export const BAR_SIZE_OPTIONS: ReadonlyArray<BarSizeOption> = BAR_SIZES.map((id) => {
+  const spec = BAR_SIZE_SPECS[id];
+  return {
+    id,
+    label: spec.barSize,
+    maxTradingDaysLive: spec.maxTradingDaysLive,
+    maxTradingDaysHistorical: spec.maxTradingDaysHistorical,
+  };
+});
 
 export const DEFAULT_SYMBOL = 'SPY';
 

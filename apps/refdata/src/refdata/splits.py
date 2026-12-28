@@ -341,7 +341,7 @@ class _MembershipResolver:
         for vf, _vt, key in self._by_symbol.get(ticker, ()):
             if key and (vf - self.warmup_delta) <= execution_date < vf:
                 return key, "universe_memberships_warmup"
-        if ticker in self._unambiguous:
+        if ticker in self._unambiguous and self.is_in_scope(ticker, execution_date):
             return self._unambiguous[ticker], "universe_memberships_ticker"
 
         # 3. Offline Bronze Massive tickers reference fallback (for in-scope symbols only).

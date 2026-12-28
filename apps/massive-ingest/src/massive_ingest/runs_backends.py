@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -14,6 +15,21 @@ from typing import Any, Protocol
 from massive_ingest.config import RunControlConfig
 
 logger = logging.getLogger(__name__)
+
+try:
+    from google.api_core.exceptions import (  # pyright: ignore[reportMissingImports]
+        GoogleAPIError,
+    )
+
+    STORAGE_ERRORS: tuple[type[BaseException], ...] = (
+        OSError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+        GoogleAPIError,
+    )
+except ImportError:
+    STORAGE_ERRORS = (OSError, ValueError, KeyError, RuntimeError)
 
 
 @dataclass(frozen=True)
@@ -148,7 +164,7 @@ class CloudRunJobBackend:
                     execution_name,
                     resp.text[:300],
                 )
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        except STORAGE_ERRORS as exc:
             logger.warning("Failed cancelling Cloud Run execution %s: %s", execution_name, exc)
 
 
@@ -159,6 +175,8 @@ class LocalProcessBackend:
 
     def __init__(self, *, config_path: Path | None = None) -> None:
         self._config_path = config_path
+        self._lock = threading.Lock()
+        self._procs: dict[int, subprocess.Popen[bytes]] = {}
 
     def launch(self, cli_args: list[str], *, tasks: int, run_id: str) -> LaunchResult:
         del tasks, run_id
@@ -173,6 +191,8 @@ class LocalProcessBackend:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        with self._lock:
+            self._procs[proc.pid] = proc
         return LaunchResult(pid=proc.pid)
 
     def get_status(
@@ -184,6 +204,17 @@ class LocalProcessBackend:
         del execution_name
         if pid is None:
             return BackendStatus(state="unknown")
+        with self._lock:
+            proc = self._procs.get(pid)
+        if proc is not None:
+            rc = proc.poll()
+            if rc is None:
+                return BackendStatus(state="running")
+            with self._lock:
+                self._procs.pop(pid, None)
+            if rc == 0:
+                return BackendStatus(state="succeeded")
+            return BackendStatus(state="failed", error=f"Local process exited with code {rc}")
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -205,6 +236,11 @@ class LocalProcessBackend:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+        with self._lock:
+            proc = self._procs.get(pid)
+        if proc is not None and proc.poll() is not None:
+            with self._lock:
+                self._procs.pop(pid, None)
 
 
 def create_execution_backend(

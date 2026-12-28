@@ -45,16 +45,8 @@ pytest -v
 
 ## Cloud Run Deployment (`blankbits`, `us-east1`)
 
+Deploys run automatically via Cloud Build (`forup-cd-forup-hub`) on pushes to `main` touching `apps/forup-hub/**` or `packages/forup-web/**`. Manual deploys must build from the **repo root** so the shared `packages/forup-web` workspace dependency is bundled:
+
 ```bash
-cd apps/forup-hub
-CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy forup-hub \
-  --project="blankbits" \
-  --billing-project="blankbits" \
-  --source . --no-build --base-image=python313 --run-upload \
-  --region="us-east1" \
-  --cpu=1 --memory=512Mi \
-  --allow-unauthenticated \
-  --labels=managed-by=antigravity \
-  --domain="forup-hub.cloud.run" \
-  --quiet
+./apps/forup-hub/deploy/gcp/deploy.sh
 ```

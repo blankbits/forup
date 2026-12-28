@@ -5,8 +5,10 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   MIME_TYPES,
+  createUpstreamHubFactory,
   hashKey,
   normalizeTopicKey,
+  parseRequestUrl,
   parseTopicList,
   sendJson,
   serveStaticFile,
@@ -240,5 +242,88 @@ describe('forup-node-lake extra helpers', () => {
     assert.equal(r2, 'second-ok');
     assert.equal(createCalls, 2);
   });
-});
 
+  it('parseRequestUrl and UpstreamHub handle auth_failed, reconnectTimer cleanup, and maxTopicsPerClient', () => {
+    const parsed = parseRequestUrl({
+      headers: { host: 'example.test:8080' },
+      url: '/api/bars?symbol=SPY',
+    });
+    assert.equal(parsed.origin, 'http://example.test:8080');
+    assert.equal(parsed.pathname, '/api/bars');
+    assert.equal(parsed.searchParams.get('symbol'), 'SPY');
+
+    const createdSockets = [];
+    class FakeWebSocket {
+      static OPEN = 1;
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.handlers = new Map();
+        this.sent = [];
+        this.closed = false;
+        createdSockets.push(this);
+      }
+      on(ev, fn) {
+        this.handlers.set(ev, fn);
+      }
+      emit(ev, ...args) {
+        const fn = this.handlers.get(ev);
+        if (fn) fn(...args);
+      }
+      send(data) {
+        this.sent.push(JSON.parse(data));
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    const factory = createUpstreamHubFactory({
+      WebSocket: FakeWebSocket,
+      idleCloseMs: 60_000,
+      authTimeoutMs: 60_000,
+      maxTopicsPerClient: 2,
+      getEventTopicKeys: (msg) => (msg.sym ? [`T.${msg.sym}`] : []),
+    });
+
+    const clientMessages = [];
+    const client = {
+      readyState: 1,
+      send(raw) {
+        clientMessages.push(JSON.parse(raw));
+      },
+    };
+    const hub = factory.getOrCreateHub('wss://upstream.test', 'key-1');
+    hub.addClient(client);
+    assert.equal(createdSockets.length, 1);
+    const up = createdSockets[0];
+    up.emit('open');
+    up.emit('message', JSON.stringify([{ ev: 'status', status: 'auth_success' }]));
+    hub.subscribe(client, 'T.AAPL,T.MSFT,T.NVDA');
+    assert.equal(hub.clientTopics.get(client).size, 2);
+    assert.deepEqual(Array.from(hub.clientTopics.get(client)), ['T.AAPL', 'T.MSFT']);
+
+    // auth_failed marks hub non-retriable and clears any pending reconnect timer.
+    hub.reconnectTimer = setTimeout(() => {}, 60_000);
+    up.emit('message', JSON.stringify([{ ev: 'status', status: 'auth_failed' }]));
+    assert.equal(hub.authFailed, true);
+    assert.equal(hub.reconnectTimer, null);
+
+    // Closing upstream after auth_failed must NOT schedule a reconnect timer.
+    up.emit('close');
+    assert.equal(hub.reconnectTimer, null);
+
+    // Subsequent client receives auth_failed immediately without creating a new upstream socket.
+    const client2Messages = [];
+    hub.addClient({
+      readyState: 1,
+      send(raw) {
+        client2Messages.push(JSON.parse(raw));
+      },
+    });
+    assert.equal(createdSockets.length, 1);
+    assert.equal(client2Messages[0][0].status, 'auth_failed');
+
+    factory.destroyAllHubs();
+  });
+});

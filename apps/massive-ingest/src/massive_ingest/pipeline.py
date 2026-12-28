@@ -51,6 +51,7 @@ from massive_ingest.datasets import DatasetSpec, get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.massive_s3 import MassiveS3Client, MassiveSource, RemoteFlatFile
 from massive_ingest.reference import is_reference_dataset, sync_reference_dataset
+from massive_ingest.runs_backends import STORAGE_ERRORS
 
 if TYPE_CHECKING:
     from massive_ingest.runs import RunShardTracker
@@ -363,7 +364,7 @@ class IngestionPipeline:
                                 "path=%s",
                                 silver_rel,
                             )
-                        except (OSError, RuntimeError) as del_exc:
+                        except STORAGE_ERRORS as del_exc:
                             logger.warning(
                                 "Failed rolling back uncommitted Silver object %s: %s",
                                 silver_rel,

@@ -29,6 +29,7 @@ def env_int(name: str, default: int) -> int:
 class ParquetConfig:
     """Shared DuckDB/Parquet writer settings across `forup` Python apps."""
 
+    parquet_version: str = "V2"
     compression: str = "zstd"
     compression_level: int = 3
     row_group_size: int = 100_000

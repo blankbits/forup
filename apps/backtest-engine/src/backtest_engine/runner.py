@@ -906,7 +906,7 @@ class BacktestRunner:
         for s_idx, strat in enumerate(strat_list):
             run_id = batch_run_id if s_idx == 0 else generate_run_id(now_utc)
             prior_m = prior_m_by_family[strat.family_id]
-            fam_n = len(family_indices[strat.family_id]) if record_ledger else 0
+            fam_n = len(family_indices[strat.family_id])
             trial_count_m = max(1, prior_m + fam_n)
 
             if is_cpcv_multi:
@@ -931,12 +931,7 @@ class BacktestRunner:
                         trial_count_m=trial_count_m,
                         effective_trials_m_eff=max(
                             1.0,
-                            float(prior_m)
-                            + (
-                                fam_m_eff_by_path[strat.family_id][p_idx]
-                                if record_ledger
-                                else 0.0
-                            ),
+                            float(prior_m) + fam_m_eff_by_path[strat.family_id][p_idx],
                         ),
                     )
                     for p_idx, p_mat in enumerate(path_daily_matrices)
@@ -960,7 +955,7 @@ class BacktestRunner:
                 trades = oos_trades_by_strat[strat.strategy_id]
                 audit = compute_tape_correction_audit(trades, eval_dates_oos)
                 daily_rows = _daily_return_rows(trades, eval_dates_oos)
-                fam_m_eff = fam_m_eff_single[strat.family_id] if record_ledger else 0.0
+                fam_m_eff = fam_m_eff_single[strat.family_id]
                 effective_m = max(1.0, float(prior_m) + fam_m_eff)
                 dsr_res = compute_deflated_sharpe_ratio(
                     daily_matrix_for_tests[:, s_idx],

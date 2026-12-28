@@ -20,7 +20,7 @@ Read deeper references on demand:
   - All GCS dataset schemas & versions are declared in [`packages/forup-lake/src/forup_lake/catalog/datasets.yaml`](packages/forup-lake/src/forup_lake/catalog/datasets.yaml); regenerate `docs/data-catalog.md` whenever it changes.
 - **Strict `2025` single-use OOS lockbox:** Research, exploration, audits, and CV use **`2021–2024` only**. Never read, inspect, summarize, or tune on `2025` candidate, NBBO, or return data. Default date ceiling in backtesting code stays `<= 2024-12-31`.
 - **Terminology:** Always use `td` for trading-day windows (`1td`, `5td`, `20td`, `60td`) and `s` for intraday seconds (`10s`, `60s`, `300s`). Use explicit execution names (`quote-based NBBO execution`, `sub-second raw tick replay`).
-- **3-layer separation:** Keep Foundational Derived Data, Signal/Candidate Generation, Backtesting & Validation (`apps/backtest-engine`, strategy-agnostic), and Strategy Definitions cleanly decoupled.
+- **4-layer separation:** Keep Foundational Derived Data (`apps/derived-market-data`), Signal/Candidate Generation (`apps/signals`), Backtesting & Validation (`apps/backtest-engine`, strategy-agnostic), and Strategy Definitions cleanly decoupled.
 
 ## Parallel Agents & Contract-PR Discipline
 

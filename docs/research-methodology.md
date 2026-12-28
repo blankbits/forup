@@ -8,7 +8,7 @@ This document captures the locked-in statistical rigor, simulated execution, ben
 - **`2025` holdout:** Must **never** be read, inspected, summarized, audited, or tuned on during development or research.
 - **Code enforcement:** Default date ceiling in the backtesting engine must be `<= 2024-12-31`. Evaluating `2025` requires an explicit, guarded, audited unlock flag for a single-use final test.
 
-## 2. Terminology & 3-Layer Scope Split
+## 2. Terminology & 4-Layer Scope Split
 
 - **Window naming:** Always use `td` for trading-day windows (`1td`, `5td`, `20td`, `60td`) and `s` for intraday seconds (`10s`, `60s`, `300s`).
 - **Execution naming:** Use `quote-based NBBO execution` and `sub-second raw tick replay` (avoid ad-hoc shorthand).

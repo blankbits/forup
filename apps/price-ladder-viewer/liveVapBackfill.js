@@ -5,6 +5,7 @@ const NS_PER_MS = 1_000_000n;
 const NS_PER_SEC = 1_000_000_000n;
 const NS_PER_MIN = 60n * NS_PER_SEC;
 const NS_PER_HOUR = 60n * NS_PER_MIN;
+export const MAX_VAP_BACKFILL_SPAN_NS = 36n * NS_PER_HOUR;
 const IMMUTABLE_LAG_NS = 30n * NS_PER_SEC;
 const DEFAULT_MASSIVE_API_ORIGIN = 'https://api.massive.com/';
 const SYMBOL_RE = /^[A-Z0-9.:/_-]{1,32}$/;
@@ -131,9 +132,12 @@ export function buildTimeSlices(sessionStartNs, untilNs, nowMs = Date.now()) {
     if (b > boundaries[boundaries.length - 1]) boundaries.push(b);
   }
 
-  // Cover any range past 20:00 ET with 60-min slices
-  while (boundaries[boundaries.length - 1] < untilNs) {
+  // Cover any range past 20:00 ET with 60-min slices (capped to prevent runaway loops)
+  const MAX_EXTRA_HOURS = 48;
+  let extra = 0;
+  while (boundaries[boundaries.length - 1] < untilNs && extra < MAX_EXTRA_HOURS) {
     boundaries.push(boundaries[boundaries.length - 1] + NS_PER_HOUR);
+    extra++;
   }
 
   const nowNs = BigInt(Math.trunc(nowMs)) * NS_PER_MS;
@@ -300,6 +304,7 @@ export function createLiveVapBackfiller(options = {}) {
     options.baseUrl || process.env.MASSIVE_API_BASE_URL || DEFAULT_MASSIVE_API_ORIGIN
   ).trim();
   const apiOrigin = `${rawBaseUrl.replace(/\/+$/, '')}/`;
+  const expectedOrigin = new URL(apiOrigin).origin;
 
   const globalSemaphore = new Semaphore(maxGlobalConcurrency);
 
@@ -474,11 +479,18 @@ export function createLiveVapBackfiller(options = {}) {
 
       const rawNext = typeof body?.next_url === 'string' ? body.next_url.trim() : '';
       if (rawNext) {
-        if (!rawNext.startsWith(apiOrigin)) {
+        try {
+          const parsedNext = new URL(rawNext);
+          if (parsedNext.origin !== expectedOrigin) {
+            truncated = true;
+            break;
+          }
+          parsedNext.searchParams.delete('apiKey');
+          url = parsedNext.toString();
+        } catch {
           truncated = true;
           break;
         }
-        url = rawNext;
       } else {
         url = '';
       }
@@ -542,6 +554,14 @@ export function createLiveVapBackfiller(options = {}) {
       };
     }
 
+    if (endNs - startNs > MAX_VAP_BACKFILL_SPAN_NS) {
+      return {
+        ok: false,
+        status: 400,
+        message: 'Live VAP backfill window exceeds maximum 36 hours.',
+      };
+    }
+
     const slices = buildTimeSlices(startNs, endNs, t0);
     /** @type {Array<{ tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, { buyVol: number; sellVol: number }>; firstPrice: number; leadingVol: number; lastPrice: number; lastSide: number } | null>} */
     const sliceResults = new Array(slices.length).fill(null);
@@ -563,6 +583,10 @@ export function createLiveVapBackfiller(options = {}) {
     const runWorker = async () => {
       while (true) {
         if (signal?.aborted || firstError) return;
+        if (pagesFetched >= maxTotalPages || nowMsFn() >= budget.deadlineMs) {
+          truncated = true;
+          return;
+        }
         const idx = nextSliceIdx++;
         if (idx >= slices.length) return;
         const slice = slices[idx];

@@ -3,6 +3,7 @@ const SPLITS_PAGE_SIZE = 500;
 const state = {
   view: 'universes', // 'universes' | 'splits' | 'changes'
   universes: [],
+  universesLoadedOnce: false,
   activeUniverseId: null,
   asOfDate: '',
   rows: [],
@@ -665,6 +666,7 @@ async function loadMembers(universeId, asOfDate) {
     }
     const data = result.data;
 
+    state.universesLoadedOnce = true;
     state.rows = data.rows || [];
     state.coverageStart = data.coverage_start;
     state.coverageEnd = data.coverage_end;
@@ -854,7 +856,11 @@ function setView(nextView) {
   syncUrlParams();
 
   if (isUni) {
-    renderUniversesTable();
+    if (!state.universesLoadedOnce && state.activeUniverseId && state.asOfDate) {
+      loadMembers(state.activeUniverseId, state.asOfDate);
+    } else {
+      renderUniversesTable();
+    }
   } else if (isSplits) {
     if (!state.splitsLoadedOnce) loadSplits();
     else renderSplitsTable();

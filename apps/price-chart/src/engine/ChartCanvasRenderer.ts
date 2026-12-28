@@ -209,7 +209,7 @@ export class ChartCanvasRenderer {
 
     const {
       bars,
-      viewRange,
+      viewRange: rawViewRange,
       chartType,
       showHighLow,
       showVolumeProfile,
@@ -218,6 +218,11 @@ export class ChartCanvasRenderer {
       hoverBarIndex,
       hoverY,
     } = state;
+
+    const maxIdx = Math.max(0, bars.length - 1);
+    const startIndex = Math.max(0, Math.min(maxIdx, rawViewRange.startIndex));
+    const endIndex = Math.max(startIndex, Math.min(maxIdx, rawViewRange.endIndex));
+    const viewRange: ViewRange = { startIndex, endIndex };
 
     const extents = computeVisibleExtents(bars, viewRange, chartType);
     if (!extents || bars.length === 0) {

@@ -10,7 +10,7 @@ massive:
 storage:
   # Local filesystem path (e.g. "./data/massive") or override via FORUP_STORAGE_URI
   # set to the lake root (e.g. "gs://blankbits-forup-market-data").
-  root_uri: "./data"
+  root_uri: "./data/massive"
   # Raw full-market .csv.gz Bronze archive is disabled by default to minimize storage cost.
   # Override with FORUP_KEEP_BRONZE=true if you ever want full-market raw archives.
   keep_bronze: false

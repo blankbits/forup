@@ -308,3 +308,43 @@ def test_baselines_from_daily_rollups_match_fallback_losslessly(tmp_path: Path) 
         assert lv_r == pytest.approx(lv_f, rel=1e-12)
     finally:
         con.close()
+
+
+def test_session_levels_60td_vol_non_null_with_early_close(tmp_path: Path) -> None:
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 7, 5)  # 2024-07-03 is an early-close session in the prior 60td
+    full_60 = prior_trading_days(target_day, 60, exclude_early_close=True)
+    # Write trades_1s for full_60 plus the early close day 2024-07-03.
+    all_days = sorted(set(full_60) | {dt.date(2024, 7, 3)})
+    for d in all_days:
+        _write_trades_1s(
+            derived,
+            d,
+            [_bar_row("BBG_AAPL", "AAPL", d, sec=5, price=200.0, vol=1000)],
+        )
+
+    refdata = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[MembershipInterval("SP500", "AAPL", dt.date(2015, 1, 1), None, "BBG_AAPL")],
+        splits=[],
+        memberships_sha256="m1",
+        splits_sha256="s1",
+    )
+    res = build_session_levels_for_date(
+        target_day,
+        config=DerivedMarketDataConfig(),
+        derived_storage=derived,
+        refdata=refdata,
+    )
+    assert res.row_count == 1
+    lv_path = derived.uri_for(session_levels_rel_path(target_day))
+    con = duckdb.connect(":memory:")
+    try:
+        row = con.execute(
+            f"SELECT history_td_count, avg_rth_vol_60td FROM read_parquet('{lv_path}')"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None
+    assert row[0] == 60
+    assert row[1] == pytest.approx(1000.0)

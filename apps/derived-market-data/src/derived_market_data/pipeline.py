@@ -191,6 +191,7 @@ class DerivedMarketDataPipeline:
                 max_w,
                 self.derived_storage,
                 exclude_early_close=False,
+                require_full_days=max_w,
                 preferred_rel_fn=rth_daily_summary_rel_path,
                 known_file_sizes=bars_file_sizes,
             )

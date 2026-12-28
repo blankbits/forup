@@ -359,4 +359,64 @@ describe('liveVapBackfill', () => {
     expect(badRes.status).toBe(429);
     expect(authHeaders.some((h) => h.includes('bad-key'))).toBe(true);
   });
+
+  it('rejects spans > 36h, strips next_url apiKey, truncates cross-origin next_url, and enforces maxTotalPages', async () => {
+    const startNs = computeSessionStartNs(nsFromIso('2026-01-15T15:00:00.000Z'));
+    const overSpanUntil = startNs + 37n * 3600n * 1_000_000_000n;
+    const seenUrls: string[] = [];
+
+    const backfiller = createLiveVapBackfiller({
+      perJobConcurrency: 1,
+      maxGlobalConcurrency: 1,
+      maxTotalPages: 2,
+      fetchFn: (async (url: string) => {
+        seenUrls.push(url);
+        if (seenUrls.length === 1) {
+          // Same-origin next_url with embedded apiKey query param (must strip apiKey and follow)
+          return new Response(
+            JSON.stringify({
+              results: [{ price: 100.0, size: 10, correction: 0 }],
+              next_url: 'https://api.massive.com/v3/trades/SPY?cursor=page2&apiKey=leaked-key',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (seenUrls.length === 2) {
+          // Cross-origin next_url must truncate immediately without fetching
+          return new Response(
+            JSON.stringify({
+              results: [{ price: 100.05, size: 20, correction: 0 }],
+              next_url: 'https://evil.example/steal?cursor=page3&apiKey=secret',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as unknown as typeof fetch,
+      nowMsFn: () => Date.parse('2026-01-15T20:00:00.000Z'),
+    });
+
+    const tooWide = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs: overSpanUntil,
+    });
+    expect(tooWide.ok).toBe(false);
+    expect(tooWide.status).toBe(400);
+
+    const res = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs: startNs + 8n * 3600n * 1_000_000_000n,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.truncated).toBe(true);
+    expect(seenUrls).toHaveLength(2);
+    expect(seenUrls[1]).toContain('cursor=page2');
+    expect(seenUrls[1]).not.toContain('apiKey=');
+    expect(seenUrls.some((u) => u.includes('evil.example'))).toBe(false);
+  });
 });
+

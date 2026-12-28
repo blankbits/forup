@@ -180,8 +180,6 @@ export const App: React.FC = () => {
   // Scale-to-zero idle / visibility pause
   const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
   const pauseReasonRef = useRef<FeedPauseReason | null>(null);
-  const lastInteractionRef = useRef<number>(Date.now());
-  const hiddenTimerRef = useRef<number | null>(null);
   pauseReasonRef.current = pauseReason;
 
   // Keep refs of live WS bar options so socket handler always folds into current bar size
@@ -235,11 +233,6 @@ export const App: React.FC = () => {
   }, []);
 
   const resumeFeed = useCallback(() => {
-    if (hiddenTimerRef.current !== null) {
-      window.clearTimeout(hiddenTimerRef.current);
-      hiddenTimerRef.current = null;
-    }
-    lastInteractionRef.current = Date.now();
     if (pauseReasonRef.current !== null) {
       pauseReasonRef.current = null;
       setPauseReason(null);
@@ -421,6 +414,8 @@ export const App: React.FC = () => {
         if (controller.signal.aborted) return;
         const { bars: nextBars, ...meta } = data;
         setBarsErrorAlert(null);
+        setHoverBar(null);
+        setHoverBarIndex(null);
         setResponseMeta(meta);
         setBars(nextBars);
         setViewRange({
@@ -438,6 +433,8 @@ export const App: React.FC = () => {
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
         setBars([]);
+        setHoverBar(null);
+        setHoverBarIndex(null);
         setResponseMeta(null);
         metaRef.current = null;
         const rawMsg = err instanceof Error ? err.message : String(err);
@@ -545,13 +542,14 @@ export const App: React.FC = () => {
 
     const openSocket = () => {
       if (closed) return;
+      let attemptAuthed = false;
       errorReported = false;
       subscribedTopic = '';
       setLiveSocketState('connecting');
 
       if (connectTimer !== null) window.clearTimeout(connectTimer);
       connectTimer = window.setTimeout(() => {
-        if (closed || wasLive) return;
+        if (closed || attemptAuthed) return;
         if (ws) {
           try {
             ws.close();
@@ -593,6 +591,7 @@ export const App: React.FC = () => {
           if (!msg || typeof msg !== 'object') continue;
           if (msg.ev === 'status') {
             if (msg.status === 'auth_success' && sock.readyState === WebSocket.OPEN) {
+              attemptAuthed = true;
               wasLive = true;
               reconnectAttempt = 0;
               errorReported = false;
@@ -757,11 +756,11 @@ export const App: React.FC = () => {
   const changeBasePrice =
     hoverBar !== null && hoverBarIndex !== null
       ? hoverBarIndex > 0
-        ? bars[hoverBarIndex - 1].c
+        ? (bars[hoverBarIndex - 1]?.c ?? hoverBar.o)
         : hoverBar.o
       : firstVisibleBar
         ? viewRange.startIndex > 0
-          ? bars[viewRange.startIndex - 1].c
+          ? (bars[viewRange.startIndex - 1]?.c ?? firstVisibleBar.o)
           : firstVisibleBar.o
         : null;
   const periodDelta =

@@ -432,3 +432,26 @@ def test_known_non_split_jumps_allowlist_marks_reviewed_events_ok(tmp_path: Path
     d = report_ok.to_dict()
     assert d["allowlisted_jump_count"] == 2
     assert len(d["allowlisted_jumps"]) == 2
+
+
+def test_out_of_scope_split_on_vacated_ticker_is_unresolved() -> None:
+    # FI was renamed out before 2021-10-04; the split belongs to a different issuer reusing FI.
+    memberships = [
+        ("SP500", "FI", dt.date(2023, 6, 1), None, "BBG000FISV01", None),
+    ]
+    raw = [
+        {
+            "id": "fi-out-of-scope-2021",
+            "ticker": "FI",
+            "execution_date": "2021-10-04",
+            "split_from": 1,
+            "split_to": 2,
+            "adjustment_type": "forward_split",
+        }
+    ]
+    records, unresolved = normalize_and_resolve_splits(raw, memberships)
+    assert not unresolved
+    assert len(records) == 1
+    assert records[0].composite_figi is None
+    assert records[0].figi_resolution_source == "unresolved"
+    assert records[0].validation_status == "out_of_scope"

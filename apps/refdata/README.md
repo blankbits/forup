@@ -27,6 +27,8 @@ seeds/sp500/
 └── memberships.csv    # symbol,valid_from,valid_to,composite_figi,share_class_figi,cik,name
 ```
 
+> Note: Silver Parquet tables and `datasets.yaml` standardize on `ticker`; `memberships.csv`, default TSV exports, and CLI `--id-type symbol` retain `symbol` as a backward-compatible alias.
+
 ### Invariants Enforced on `build`
 - Every `valid_from` lies within `[coverage_start, coverage_end]`; `valid_from < valid_to` when closed.
 - Zero overlapping `[valid_from, valid_to)` intervals per `(universe_id, ticker)`.

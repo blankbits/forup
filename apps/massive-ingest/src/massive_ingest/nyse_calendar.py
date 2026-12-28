@@ -48,6 +48,13 @@ def _last_weekday(year: int, month: int, weekday: int) -> dt.date:
     return last - dt.timedelta(days=offset)
 
 
+_SPECIAL_CLOSURES: dict[int, tuple[dt.date, ...]] = {
+    2012: (dt.date(2012, 10, 29), dt.date(2012, 10, 30)),  # Hurricane Sandy
+    2018: (dt.date(2018, 12, 5),),  # George H.W. Bush mourning
+    2025: (dt.date(2025, 1, 9),),  # Jimmy Carter mourning
+}
+
+
 def nyse_holidays(year: int) -> set[dt.date]:
     """Return observed NYSE holiday dates for `year` (stdlib-only)."""
     holidays: set[dt.date] = {
@@ -68,6 +75,7 @@ def nyse_holidays(year: int) -> set[dt.date]:
         holidays.add(nyd)
     if year >= 2022:
         holidays.add(_observed_holiday(dt.date(year, 6, 19)))
+    holidays.update(_SPECIAL_CLOSURES.get(year, ()))
     return holidays
 
 

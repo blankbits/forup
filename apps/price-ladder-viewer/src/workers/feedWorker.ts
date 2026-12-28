@@ -347,7 +347,7 @@ function syncClusterSubscriptions(assetClass: AssetClass): void {
   }
 }
 
-function openClusterSocket(assetClass: AssetClass): void {
+function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
   if (appMode !== 'live' || isPaused) return;
   const sock: ClusterSocket = {
     assetClass,
@@ -356,7 +356,7 @@ function openClusterSocket(assetClass: AssetClass): void {
     authenticated: false,
     subscribedSymbols: new Set(),
     reconnectTimer: null,
-    reconnectAttempt: 0,
+    reconnectAttempt: attempt,
   };
   sockets.set(assetClass, sock);
 
@@ -396,9 +396,9 @@ function openClusterSocket(assetClass: AssetClass): void {
   sock.ws = ws;
 
   ws.onopen = () => {
-    sock.reconnectAttempt = 0;
     sock.state = 'authenticating';
     if (currentConfig.mode === 'custom-ws' && !currentConfig.apiKey.trim()) {
+      sock.reconnectAttempt = 0;
       sock.authenticated = true;
       sock.state = 'connected';
       postStatus(assetClass, 'connected', 'Connected to custom WebSocket');
@@ -425,6 +425,7 @@ function openClusterSocket(assetClass: AssetClass): void {
         if (ev.status === 'connected') {
           // Auth frame is already sent once on ws.onopen.
         } else if (ev.status === 'auth_success') {
+          sock.reconnectAttempt = 0;
           sock.authenticated = true;
           sock.state = 'connected';
           postStatus(assetClass, 'connected', `Authenticated (${assetClass.toUpperCase()})`);
@@ -485,7 +486,7 @@ function openClusterSocket(assetClass: AssetClass): void {
         sockets.get(assetClass) === sock &&
         getActiveSymbolsForClass(assetClass).length > 0
       ) {
-        openClusterSocket(assetClass);
+        openClusterSocket(assetClass, sock.reconnectAttempt);
       }
     }, delay);
   };
@@ -523,7 +524,7 @@ function restartFeeds(): void {
   resetGlobalHistoricalClock();
   for (const vp of ladders.values()) {
     vp.historical = null;
-    vp.liveBootstrapDone = false;
+    vp.liveBootstrapDone = currentConfig.mode === 'custom-ws';
     vp.lastBootstrapTradeMs = 0;
     vp.preBootstrapTrades = [];
     vp.engine.resetAll();
@@ -761,7 +762,7 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         dirty: true,
         initializedCenter: false,
         historical: null,
-        liveBootstrapDone: false,
+        liveBootstrapDone: currentConfig.mode === 'custom-ws',
         lastBootstrapTradeMs: 0,
         preBootstrapTrades: [],
       };

@@ -24,6 +24,7 @@ from forup_web import (
     send_error_json,
     send_json,
     serve_http_with_graceful_shutdown,
+    serve_static_file,
 )
 
 from refdata._common import to_float as _to_float
@@ -39,16 +40,6 @@ from refdata.client import (
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_SPLITS_LIMIT = 2000
 DEFAULT_SPLITS_LIMIT = 500
-
-_MIME_TYPES: dict[str, str] = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".ico": "image/x-icon",
-    ".png": "image/png",
-}
 
 
 def _resolve_metadata(
@@ -198,23 +189,16 @@ class RefdataHandler(BaseHTTPRequestHandler):
                 extra_headers={"Cache-Control": "public, max-age=86400"},
             )
             return
-        candidate = (self.static_root / filename).resolve()
-        if candidate.parent != self.static_root or not candidate.is_file():
-            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
-            return
-        mime = _MIME_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
-        body = candidate.read_bytes()
+        transform = None
         if filename == "app.css":
-            body = compose_app_css(body)
+            transform = compose_app_css
         elif filename == "app.js":
-            body = compose_app_js(body)
-        cache = "no-store" if candidate.suffix.lower() == ".html" else "public, max-age=300"
-        self._send_bytes(
-            HTTPStatus.OK,
-            body,
-            mime,
-            extra_headers={"Cache-Control": cache},
-        )
+            transform = compose_app_js
+        cache = "no-store" if filename.endswith(".html") else "public, max-age=300"
+        if not serve_static_file(
+            self, self.static_root, filename, cache_control=cache, transform=transform
+        ):
+            self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
 
     def _parse_splits_filters(
         self,
@@ -662,42 +646,49 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._handle_health()
             return
 
-        if path == "/api/universes":
-            self._handle_list_universes()
-            return
+        try:
+            if path == "/api/universes":
+                self._handle_list_universes()
+                return
 
-        if path == "/api/splits":
-            self._handle_splits(query)
-            return
+            if path == "/api/splits":
+                self._handle_splits(query)
+                return
 
-        if path == "/api/splits/export.tsv":
-            self._handle_splits_export_tsv(query)
-            return
+            if path == "/api/splits/export.tsv":
+                self._handle_splits_export_tsv(query)
+                return
 
-        if path == "/api/splits/instrument":
-            self._handle_splits_instrument(query)
-            return
+            if path == "/api/splits/instrument":
+                self._handle_splits_instrument(query)
+                return
 
-        if path.startswith("/api/universes/"):
-            rest = path[len("/api/universes/") :]
-            parts = rest.split("/")
-            if len(parts) == 2 and parts[0]:
-                raw_uid, action = parts
-                if action == "members":
-                    self._handle_members(raw_uid, query)
-                    return
-                if action == "export.tsv":
-                    self._handle_export_tsv(raw_uid, query)
-                    return
-                if action == "history":
-                    self._handle_history(raw_uid, query)
-                    return
-                if action == "changes":
-                    self._handle_changes(raw_uid, query)
-                    return
-                if action == "changes.tsv":
-                    self._handle_changes_export_tsv(raw_uid, query)
-                    return
+            if path.startswith("/api/universes/"):
+                rest = path[len("/api/universes/") :]
+                parts = rest.split("/")
+                if len(parts) == 2 and parts[0]:
+                    raw_uid, action = parts
+                    if action == "members":
+                        self._handle_members(raw_uid, query)
+                        return
+                    if action == "export.tsv":
+                        self._handle_export_tsv(raw_uid, query)
+                        return
+                    if action == "history":
+                        self._handle_history(raw_uid, query)
+                        return
+                    if action == "changes":
+                        self._handle_changes(raw_uid, query)
+                        return
+                    if action == "changes.tsv":
+                        self._handle_changes_export_tsv(raw_uid, query)
+                        return
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                f"Refdata storage unavailable: {exc}",
+            )
+            return
 
         if path.startswith("/api/"):
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}")

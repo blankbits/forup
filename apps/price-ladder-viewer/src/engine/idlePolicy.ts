@@ -12,8 +12,6 @@ import {
 
 export { HIDDEN_PAUSE_MS, IDLE_CHECK_INTERVAL_MS, IDLE_SLEEP_AFTER_MS };
 
-export const ACTIVITY_THROTTLE_MS = 5_000;
-
 export type FeedPauseReason = 'idle' | 'hidden';
 
 export function isIdleExpired(

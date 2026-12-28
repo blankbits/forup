@@ -125,53 +125,61 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            if path == "/api/runs":
-                family_id = (first_query_param(qs, "family_id") or "").strip() or None
-                strategy_id = (first_query_param(qs, "strategy_id") or "").strip() or None
-                try:
-                    limit = _parse_limit(first_query_param(qs, "limit"))
-                except ValueError as exc:
-                    send_error_json(self, HTTPStatus.BAD_REQUEST, str(exc))
-                    return
-                runs = ledger.list_runs(
-                    family_id=family_id,
-                    strategy_id=strategy_id,
-                    limit=limit,
-                )
-                self._send_sanitized(
-                    HTTPStatus.OK,
-                    {"runs": [r.to_dict() for r in runs], "total": len(runs)},
-                )
-                return
-
-            if path.startswith("/api/runs/"):
-                raw_id = unquote(path[len("/api/runs/") :])
-                try:
-                    run_id = validate_run_id(raw_id)
-                except ValueError:
+            try:
+                if path == "/api/runs":
+                    family_id = (first_query_param(qs, "family_id") or "").strip() or None
+                    strategy_id = (first_query_param(qs, "strategy_id") or "").strip() or None
+                    try:
+                        limit = _parse_limit(first_query_param(qs, "limit"))
+                    except ValueError as exc:
+                        send_error_json(self, HTTPStatus.BAD_REQUEST, str(exc))
+                        return
+                    runs = ledger.list_runs(
+                        family_id=family_id,
+                        strategy_id=strategy_id,
+                        limit=limit,
+                    )
                     self._send_sanitized(
-                        HTTPStatus.NOT_FOUND, {"error": f"Run not found: {raw_id}"}
+                        HTTPStatus.OK,
+                        {"runs": [r.to_dict() for r in runs], "total": len(runs)},
                     )
                     return
-                found = ledger.get_run(run_id)
-                if found is None:
+
+                if path.startswith("/api/runs/"):
+                    raw_id = unquote(path[len("/api/runs/") :])
+                    try:
+                        run_id = validate_run_id(raw_id)
+                    except ValueError:
+                        self._send_sanitized(
+                            HTTPStatus.NOT_FOUND, {"error": f"Run not found: {raw_id}"}
+                        )
+                        return
+                    found = ledger.get_run(run_id)
+                    if found is None:
+                        self._send_sanitized(
+                            HTTPStatus.NOT_FOUND, {"error": f"Run not found: {run_id}"}
+                        )
+                        return
+                    entry, report = found
                     self._send_sanitized(
-                        HTTPStatus.NOT_FOUND, {"error": f"Run not found: {run_id}"}
+                        HTTPStatus.OK,
+                        {"entry": entry.to_dict(), "report": report},
                     )
                     return
-                entry, report = found
-                self._send_sanitized(
-                    HTTPStatus.OK,
-                    {"entry": entry.to_dict(), "report": report},
-                )
-                return
 
-            if path == "/api/lockbox":
-                family_id = (first_query_param(qs, "family_id") or "").strip() or None
-                audits = ledger.list_lockbox_audits(family_id=family_id)
-                self._send_sanitized(
-                    HTTPStatus.OK,
-                    {"audits": [a.to_dict() for a in audits], "total": len(audits)},
+                if path == "/api/lockbox":
+                    family_id = (first_query_param(qs, "family_id") or "").strip() or None
+                    audits = ledger.list_lockbox_audits(family_id=family_id)
+                    self._send_sanitized(
+                        HTTPStatus.OK,
+                        {"audits": [a.to_dict() for a in audits], "total": len(audits)},
+                    )
+                    return
+            except Exception as exc:
+                send_error_json(
+                    self,
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    f"Ledger storage unavailable: {exc}",
                 )
                 return
 

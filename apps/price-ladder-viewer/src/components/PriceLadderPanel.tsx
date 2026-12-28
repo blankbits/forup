@@ -143,6 +143,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const histTradingDateRef = useRef<string>('');
   const histAbortRef = useRef<AbortController | null>(null);
   const chunkAbortRef = useRef<AbortController | null>(null);
+  const chunkRetryTimerRef = useRef<number | null>(null);
+  const chunkRetryCountRef = useRef(0);
   const prevAppModeRef = useRef<AppMode>(appMode);
 
   // Throttled 10Hz HUD state so React never re-renders on hot ticks
@@ -253,20 +255,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   // Automatic REST bootstrap snapshot when viewing live/delayed Massive streams
   useEffect(() => {
-    const isLiveMassive =
-      appMode === 'live' && (feedMode === 'massive-realtime' || feedMode === 'massive-delayed');
-    if (!isLiveMassive) {
-      setBootstrapError(null);
-      return;
-    }
-
-    const ctrl = new AbortController();
-    const qs = new URLSearchParams({
-      provider: 'massive',
-      symbol: spec.symbol,
-      assetClass: spec.assetClass,
-    });
-
     const releaseLiveBuffer = () => {
       feedHub.applyBootstrap(ladderId, {
         sessionComplete: false,
@@ -277,6 +265,23 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         trades: [],
       });
     };
+
+    const isLiveMassive =
+      appMode === 'live' && (feedMode === 'massive-realtime' || feedMode === 'massive-delayed');
+    if (!isLiveMassive) {
+      if (appMode === 'live') {
+        releaseLiveBuffer();
+      }
+      setBootstrapError(null);
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const qs = new URLSearchParams({
+      provider: 'massive',
+      symbol: spec.symbol,
+      assetClass: spec.assetClass,
+    });
 
     fetchJsonSafe(`/api/bootstrap?${qs.toString()}`, ctrl.signal)
       .then(({ ok: httpOk, status, data: rawData }) => {
@@ -394,6 +399,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       latestPrintsRef.current = [];
       setHud(null);
       setPrints([]);
+      if (chunkRetryTimerRef.current !== null) {
+        window.clearTimeout(chunkRetryTimerRef.current);
+        chunkRetryTimerRef.current = null;
+      }
+      chunkRetryCountRef.current = 0;
       if (appMode === 'live') {
         histAbortRef.current?.abort();
         chunkAbortRef.current?.abort();
@@ -408,6 +418,10 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => {
       histAbortRef.current?.abort();
       chunkAbortRef.current?.abort();
+      if (chunkRetryTimerRef.current !== null) {
+        window.clearTimeout(chunkRetryTimerRef.current);
+        chunkRetryTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -420,9 +434,33 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   // Subscribe to worker lookahead chunk requests for historical mode
   useEffect(() => {
     if (appMode !== 'historical') return;
+    const MAX_CHUNK_RETRIES = 5;
+    const scheduleChunkRetryOrFail = (msg: string) => {
+      const attempt = chunkRetryCountRef.current + 1;
+      chunkRetryCountRef.current = attempt;
+      if (attempt <= MAX_CHUNK_RETRIES) {
+        if (chunkRetryTimerRef.current !== null) {
+          window.clearTimeout(chunkRetryTimerRef.current);
+        }
+        const delayMs = Math.min(8000, 500 * 2 ** (attempt - 1));
+        chunkRetryTimerRef.current = window.setTimeout(() => {
+          chunkRetryTimerRef.current = null;
+          feedHub.clearHistoricalPrefetch(ladderId);
+        }, delayMs);
+      } else {
+        feedHub.controlHistoricalGlobal({ playing: false });
+        feedHub.clearHistoricalPrefetch(ladderId);
+        setBootstrapError(msg);
+      }
+    };
+
     const unsubChunk = feedHub.subscribeHistoricalNeedChunk(ladderId, (fromNs) => {
       const dateStr = histTradingDateRef.current;
       if (!dateStr) return;
+      if (chunkRetryTimerRef.current !== null) {
+        window.clearTimeout(chunkRetryTimerRef.current);
+        chunkRetryTimerRef.current = null;
+      }
       chunkAbortRef.current?.abort();
       const ctrl = new AbortController();
       chunkAbortRef.current = ctrl;
@@ -437,6 +475,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           if (ctrl.signal.aborted) return;
           const data = rawData as Record<string, any> | null;
           if (httpOk && data?.ok && Array.isArray(data.events)) {
+            chunkRetryCountRef.current = 0;
             setBootstrapError(null);
             feedHub.appendHistoricalChunk(ladderId, {
               nextFromNs: data.nextFromNs ?? null,
@@ -445,20 +484,22 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             });
           } else {
             const msg = String(data?.message || `Historical chunk fetch failed (HTTP ${status}).`);
-            feedHub.clearHistoricalPrefetch(ladderId);
-            setBootstrapError(msg);
+            scheduleChunkRetryOrFail(msg);
           }
         })
         .catch((err) => {
           if (ctrl.signal.aborted) return;
-          feedHub.clearHistoricalPrefetch(ladderId);
-          setBootstrapError(`Historical chunk unavailable: ${String(err)}`);
+          scheduleChunkRetryOrFail(`Historical chunk unavailable: ${String(err)}`);
         });
     });
 
     return () => {
       unsubChunk();
       chunkAbortRef.current?.abort();
+      if (chunkRetryTimerRef.current !== null) {
+        window.clearTimeout(chunkRetryTimerRef.current);
+        chunkRetryTimerRef.current = null;
+      }
     };
   }, [ladderId, spec.symbol, appMode]);
 
@@ -467,6 +508,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     if (appMode !== 'historical') return;
     histAbortRef.current?.abort();
     chunkAbortRef.current?.abort();
+    if (chunkRetryTimerRef.current !== null) {
+      window.clearTimeout(chunkRetryTimerRef.current);
+      chunkRetryTimerRef.current = null;
+    }
+    chunkRetryCountRef.current = 0;
 
     const clearToNoData = (detail: string) => {
       setHistStatus('no-data');
@@ -975,11 +1021,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   useEffect(() => {
     if (!onBootstrapError) return;
-    onBootstrapError(ladderId, appMode === 'live' ? bootstrapError : null);
+    onBootstrapError(ladderId, bootstrapError);
     return () => {
       onBootstrapError(ladderId, null);
     };
-  }, [appMode, bootstrapError, ladderId, onBootstrapError]);
+  }, [bootstrapError, ladderId, onBootstrapError]);
 
   return (
     <section

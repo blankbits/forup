@@ -1320,13 +1320,28 @@ function stopPollTimer() {
 async function refreshSelectedRunDetail() {
   const rid = state.selectedRunId;
   if (!rid || els.detailModal.classList.contains('hidden')) return;
+  if (state.detailAbort) state.detailAbort.abort();
+  const controller = new AbortController();
+  state.detailAbort = controller;
+  const seq = ++state.detailSeq;
   try {
-    const data = await apiJson(`/api/runs/${encodeURIComponent(rid)}`);
-    if (state.selectedRunId === rid && !els.detailModal.classList.contains('hidden')) {
+    const data = await apiJson(`/api/runs/${encodeURIComponent(rid)}`, {
+      signal: controller.signal,
+    });
+    if (
+      seq === state.detailSeq &&
+      state.selectedRunId === rid &&
+      !els.detailModal.classList.contains('hidden')
+    ) {
       renderRunDetail(data);
     }
   } catch (err) {
-    if (state.selectedRunId === rid && !els.detailModal.classList.contains('hidden')) {
+    if (err.name === 'AbortError') return;
+    if (
+      seq === state.detailSeq &&
+      state.selectedRunId === rid &&
+      !els.detailModal.classList.contains('hidden')
+    ) {
       els.detailBody.innerHTML = `<div class="alert-banner inline-alert">${esc(err.message)}</div>`;
     }
   }
@@ -1353,22 +1368,17 @@ async function refreshRuns() {
 
 function scheduleQuietPoll() {
   stopPollTimer();
-  if (document.hidden) return;
+  if (document.hidden || state.view !== 'runs') return;
   const hasActive = state.runs.some((r) => isExecutingRun(r));
   if (!hasActive && Date.now() - state.lastInteractionMs >= IDLE_SLEEP_AFTER_MS) {
     state.pollingPausedForIdle = true;
     return;
   }
   state.pollingPausedForIdle = false;
-  if (state.view !== 'runs' && !hasActive) return;
   const delayMs = hasActive ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   state.pollTimer = setTimeout(() => {
-    if (document.hidden) return;
-    if (state.view === 'runs') {
-      refreshRuns();
-    } else {
-      scheduleQuietPoll();
-    }
+    if (document.hidden || state.view !== 'runs') return;
+    refreshRuns();
   }, delayMs);
 }
 
@@ -1383,7 +1393,14 @@ function syncSearchUI() {
 
 function closeModalById(id) {
   document.getElementById(id)?.classList.add('hidden');
-  if (id === 'detail-modal') state.selectedRunId = null;
+  if (id === 'detail-modal') {
+    state.selectedRunId = null;
+    if (state.detailAbort) state.detailAbort.abort();
+  }
+  if (id === 'new-run-modal' && state.estimateTimer) {
+    clearTimeout(state.estimateTimer);
+    state.estimateTimer = null;
+  }
 }
 
 function switchView(view, { updateUrl = true } = {}) {
@@ -1624,6 +1641,10 @@ function wireEvents() {
         body: JSON.stringify(payload),
       });
       els.newRunModal.classList.add('hidden');
+      if (state.estimateTimer) {
+        clearTimeout(state.estimateTimer);
+        state.estimateTimer = null;
+      }
       switchView('runs');
       await refreshRuns();
       openRunDetail(created.run_id);

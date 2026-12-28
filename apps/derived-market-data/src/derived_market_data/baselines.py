@@ -106,6 +106,7 @@ def discover_prior_baseline_inputs(
     derived_storage: StorageBackend,
     *,
     exclude_early_close: bool = False,
+    require_full_days: int | None = None,
     preferred_rel_fn: Callable[[dt.date], str] | None = None,
     known_file_sizes: dict[str, int] | None = None,
 ) -> list[tuple[dt.date, str, int, bool]]:
@@ -119,6 +120,7 @@ def discover_prior_baseline_inputs(
         max_window_td,
         derived_storage,
         exclude_early_close=exclude_early_close,
+        require_full_days=require_full_days,
         preferred_rel_fn=preferred_rel_fn,
         fallback_rel_fn=trades_1s_rel_path,
         known_file_sizes=known_file_sizes,
@@ -164,6 +166,7 @@ def build_session_levels_for_date(
         max_window,
         derived_storage,
         exclude_early_close=False,
+        require_full_days=max_window,
         preferred_rel_fn=rth_daily_summary_rel_path,
         known_file_sizes=known_file_sizes,
     )
@@ -251,7 +254,10 @@ def build_session_levels_for_date(
                 rollup_stage_dir = rollup_cache_dir or (tmp / "in")
 
                 staged_rollups = stage_local_inputs_parallel(
-                    derived_storage, rollup_rels, rollup_stage_dir
+                    derived_storage,
+                    rollup_rels,
+                    rollup_stage_dir,
+                    reuse_cached=(rollup_cache_dir is not None),
                 )
                 staged_fallbacks = stage_local_inputs_parallel(
                     derived_storage, fallback_rels, tmp / "in"
@@ -364,8 +370,12 @@ def build_session_levels_for_date(
                 per_figi AS (
                     SELECT
                         composite_figi,
-                        COUNT(*)::SMALLINT AS history_td_count,
-                        COALESCE(bool_or(split_adjusted), false) AS split_adjusted_any,
+                        COUNT(*) FILTER (WHERE td_rank <= 60)::SMALLINT AS history_td_count,
+                        COALESCE(
+                            bool_or(split_adjusted)
+                            FILTER (WHERE td_rank <= 60 OR full_td_rank <= 60),
+                            false
+                        ) AS split_adjusted_any,
                         max(adj_close) FILTER (WHERE td_rank = 1) AS prev_close,
                         max(adj_vol) FILTER (WHERE td_rank = 1) AS prev_rth_vol_1td,
                         max(dollar_vol) FILTER (WHERE td_rank = 1) AS prev_rth_dollar_vol_1td,
