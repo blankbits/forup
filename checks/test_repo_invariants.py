@@ -312,6 +312,8 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/escape.txt"})
     assert "error" in mod._tool_read_file(repo, {"path": ".git/config"})
     assert "error" in mod._tool_read_file(repo, {"path": "data/year=2025/month=01/data.parquet"})
+    assert "error" in mod._tool_read_file(repo, {"path": "data/2025.parquet"})
+    assert "error" in mod._tool_read_file(repo, {"path": "data/trades_2025.parquet"})
 
     read_ok = mod._tool_read_file(repo, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2})
     assert "1: def add" in read_ok["content"]
@@ -334,6 +336,13 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert search_ok["match_count"] == 1
     search_alt = mod._tool_search_repo(repo, {"pattern": "def add|nonexistent_symbol"})
     assert search_alt["match_count"] == 1
+    with patch.object(
+        subprocess,
+        "run",
+        side_effect=subprocess.TimeoutExpired(cmd=["git", "grep"], timeout=20),
+    ):
+        timeout_res = mod._tool_search_repo(repo, {"pattern": "def add"})
+    assert "error" in timeout_res
     assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": "../secret.txt"})
     assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": ".git/config"})
     list_ok = mod._tool_list_files(repo, {"directory": "apps/demo"})

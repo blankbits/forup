@@ -37,7 +37,7 @@ _MAX_API_RETRIES = 3
 _RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 _VALID_SEVERITIES = frozenset({"Blocker", "Warning", "Cleanup"})
 _LOCKBOX_PATH_RE = re.compile(r"(?:^|/)(?:year=2025|date=2025-\d{2}-\d{2})(?:/|$)")
-_LOCKBOX_YEAR_FILE_RE = re.compile(r"(?:^|/)2025(?:[-_/]|$)")
+_LOCKBOX_YEAR_FILE_RE = re.compile(r"(?:^|[/_-])2025(?:[-_/.]|$)")
 _DATA_EXTENSIONS = frozenset({".parquet", ".csv", ".tsv", ".jsonl", ".feather", ".arrow"})
 _METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
@@ -171,7 +171,7 @@ def _run_git(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, "", str(exc)
+        return -1, "", str(exc)
     stdout = proc.stdout.strip() if strip else proc.stdout
     return proc.returncode, stdout, proc.stderr.strip()
 
@@ -317,7 +317,7 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     if safe_glob:
         cmd.extend(["--", safe_glob])
     rc, stdout, stderr = _run_git(repo_root, cmd, timeout=20, strip=False)
-    if rc == 1 and not stdout:
+    if rc == 1 and not stdout and not stderr:
         return {"matches": [], "truncated": False}
     if rc != 0:
         return {"error": stderr or f"git grep failed with exit code {rc}"}
