@@ -27,7 +27,7 @@ const COLUMN_DEFS = [
     badge: 'M',
     title: 'Markers Column & Navigation',
     description:
-      'H = Session High, L = Session Low, POC = Session Point of Control (magenta), VW = Session VWAP, O = Session Open (shown when full-session data is available). Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
+      'H = Session High, L = Session Low, O = Session Open (shown when full-session data is available). Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
   },
   {
     badge: 'Mode',

@@ -241,7 +241,7 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(frame.header.lastSide).toBe(1);
     expect(frame.rows.length).toBe(11 * ROW_STRIDE);
 
-    const sessionMask = ROW_FLAG_OPEN | ROW_FLAG_HIGH | ROW_FLAG_LOW | ROW_FLAG_VWAP;
+    const sessionMask = ROW_FLAG_OPEN | ROW_FLAG_HIGH | ROW_FLAG_LOW;
     for (let i = 0; i < frame.header.rowCount; i++) {
       expect(frame.rows[i * ROW_STRIDE + 10] & sessionMask).toBe(0);
     }
@@ -342,7 +342,7 @@ describe('OrderBookEngine binary frame packing', () => {
   it('gates O/H/L/VWAP/VOL and M flags when sessionComplete is false vs true', () => {
     const spec = inferInstrumentSpec('ESH7', 'futures');
     const now = Date.now();
-    const sessionMask = ROW_FLAG_OPEN | ROW_FLAG_HIGH | ROW_FLAG_LOW | ROW_FLAG_VWAP;
+    const sessionMask = ROW_FLAG_OPEN | ROW_FLAG_HIGH | ROW_FLAG_LOW;
 
     // 1. Partial live futures bootstrap (session: null, sessionComplete: false)
     const liveFut = new OrderBookEngine(spec);
@@ -401,6 +401,7 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(histFrame.header.totalVolume).toBe(10);
     const centerFlags = histFrame.rows[2 * ROW_STRIDE + 10];
     expect(centerFlags & sessionMask).toBe(sessionMask);
+    expect(centerFlags & (ROW_FLAG_VWAP | ROW_FLAG_POC)).toBe(0);
   });
 
   it('tracks running cumAtPrice volume per price level on Time & Sales prints', () => {
@@ -635,12 +636,12 @@ describe('historical playback helpers & resetAll', () => {
     expect(frame1.header.pocTick).toBe(priceToTick(584.99, 0.01));
     expect(frame1.header.pocVolume).toBe(500);
     const row585 = 2 * ROW_STRIDE;
-    const row58499 = 3 * ROW_STRIDE;
     expect(frame1.rows[row585 + 6]).toBe(120); // vapBuy
     expect(frame1.rows[row585 + 7]).toBe(130); // vapSell
     expect(frame1.rows[row585 + 8]).toBe(0); // vapBase
-    expect(frame1.rows[row58499 + 10] & ROW_FLAG_POC).toBe(ROW_FLAG_POC);
-    expect(frame1.rows[row585 + 10] & ROW_FLAG_POC).toBe(0);
+    for (let i = 0; i < frame1.header.rowCount; i++) {
+      expect(frame1.rows[i * ROW_STRIDE + 10] & ROW_FLAG_POC).toBe(0);
+    }
     expect(frame1.recentPrints[0].cumAtPrice).toBe(250);
 
     // Live 3-tuple backfill merge: adds 600 buy / 300 sell at 585.00 and flips POC to 585.00 (1150 total)
@@ -656,8 +657,9 @@ describe('historical playback helpers & resetAll', () => {
     expect(frame2.rows[row585 + 7]).toBe(430);
     expect(frame2.rows[row585 + 8]).toBe(0);
     expect(frame2.recentPrints[0].cumAtPrice).toBe(1150);
-    expect(frame2.rows[row585 + 10] & ROW_FLAG_POC).toBe(ROW_FLAG_POC);
-    expect(frame2.rows[row58499 + 10] & ROW_FLAG_POC).toBe(0);
+    for (let i = 0; i < frame2.header.rowCount; i++) {
+      expect(frame2.rows[i * ROW_STRIDE + 10] & ROW_FLAG_POC).toBe(0);
+    }
 
     // Backward-compatible legacy 2-tuple merge deposits into vapBase without disturbing buy/sell split
     engine.mergeSessionVap([[585.0, 50]], true);
@@ -717,7 +719,9 @@ describe('historical playback helpers & resetAll', () => {
     expect(legacyFrame.rows[row585 + 6]).toBe(50); // neutral 50/50 split on unknown-side trade
     expect(legacyFrame.rows[row585 + 7]).toBe(50);
     expect(legacyFrame.rows[row585 + 8]).toBe(300);
-    expect(legacyFrame.rows[row585 + 10] & ROW_FLAG_POC).toBe(ROW_FLAG_POC);
+    for (let i = 0; i < legacyFrame.header.rowCount; i++) {
+      expect(legacyFrame.rows[i * ROW_STRIDE + 10] & ROW_FLAG_POC).toBe(0);
+    }
     expect(legacyFrame.recentPrints[0].cumAtPrice).toBe(400);
   });
 });

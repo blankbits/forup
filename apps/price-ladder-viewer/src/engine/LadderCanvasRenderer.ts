@@ -5,8 +5,6 @@ import {
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
-  ROW_FLAG_POC,
-  ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
   type LadderDisplayConfig,
@@ -81,8 +79,6 @@ const COLORS = {
   markerHighGlow: 'rgba(56, 189, 248, 0.24)',
   markerLow: '#fb923c',
   markerLowGlow: 'rgba(251, 146, 60, 0.24)',
-  markerPoc: '#e879f9',
-  markerVwap: '#fbbf24',
   markerOpen: '#94a3b8',
 };
 
@@ -387,10 +383,8 @@ export class LadderCanvasRenderer {
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;
       const isLast = (flags & ROW_FLAG_LAST_TRADE) !== 0;
-      const isPoc = (flags & ROW_FLAG_POC) !== 0;
       const isHigh = (flags & ROW_FLAG_HIGH) !== 0;
       const isLow = (flags & ROW_FLAG_LOW) !== 0;
-      const isVwap = (flags & ROW_FLAG_VWAP) !== 0;
       const isOpen = (flags & ROW_FLAG_OPEN) !== 0;
 
       if (isHigh) highRowY = y;
@@ -467,7 +461,7 @@ export class LadderCanvasRenderer {
         ctx.fillRect(l.priceX + 2, y + 1, l.priceW - 4, rowH - 2);
       }
 
-      // Marker column badges (H / L / POC / VW / O); suppressed on hovered row when +Nt/-Nt renders
+      // Marker column badges (H / L / O); suppressed on hovered row when +Nt/-Nt renders
       const refTick =
         bestBidTick >= 0 && bestAskTick >= 0
           ? Math.round((bestBidTick + bestAskTick) / 2)
@@ -482,13 +476,6 @@ export class LadderCanvasRenderer {
         } else if (isLow) {
           ctx.fillStyle = COLORS.markerLow;
           ctx.fillText('L', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
-        } else if (isPoc) {
-          ctx.font = `700 8.5px "JetBrains Mono", monospace`;
-          ctx.fillStyle = COLORS.markerPoc;
-          ctx.fillText('POC', l.markerX + l.markerW / 2, textY, Math.max(16, l.markerW - 2));
-        } else if (isVwap) {
-          ctx.fillStyle = COLORS.markerVwap;
-          ctx.fillText('VW', l.markerX + l.markerW / 2, textY, Math.max(10, l.markerW - 2));
         } else if (isOpen) {
           ctx.fillStyle = COLORS.markerOpen;
           ctx.fillText('O', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));

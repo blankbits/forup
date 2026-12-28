@@ -5,8 +5,6 @@ import {
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
-  ROW_FLAG_POC,
-  ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
   type LadderFrameHeader,
@@ -646,14 +644,12 @@ export class OrderBookEngine {
     const bestBidTick = this.bestBidTick;
     const bestAskTick = this.bestAskTick;
     const lastTick = this.lastTick;
-    const pocTick = this.hasFullSessionVap && this.pocTick >= 0 ? this.pocTick : -1;
     const hasFull = this.hasFullSessionStats;
     const highTick =
       hasFull && this.highPrice > 0 ? priceToTick(this.highPrice, this.spec.tickSize) : -1;
     const lowTick =
       hasFull && this.lowPrice > 0 ? priceToTick(this.lowPrice, this.spec.tickSize) : -1;
     const vwapPrice = hasFull && this.totalVolume > 0 ? this.notionalSum / this.totalVolume : 0;
-    const vwapTick = vwapPrice > 0 ? priceToTick(vwapPrice, this.spec.tickSize) : -1;
     const openTick =
       hasFull && this.openPrice > 0 ? priceToTick(this.openPrice, this.spec.tickSize) : -1;
 
@@ -699,10 +695,8 @@ export class OrderBookEngine {
       if (rowTick === bestBidTick) flags |= ROW_FLAG_BEST_BID;
       if (rowTick === bestAskTick) flags |= ROW_FLAG_BEST_ASK;
       if (rowTick === lastTick) flags |= ROW_FLAG_LAST_TRADE;
-      if (rowTick === pocTick) flags |= ROW_FLAG_POC;
       if (rowTick === highTick) flags |= ROW_FLAG_HIGH;
       if (rowTick === lowTick) flags |= ROW_FLAG_LOW;
-      if (rowTick === vwapTick) flags |= ROW_FLAG_VWAP;
       if (rowTick === openTick) flags |= ROW_FLAG_OPEN;
 
       if (bidSize > maxRowDepth) maxRowDepth = bidSize;
