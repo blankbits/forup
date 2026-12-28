@@ -8,6 +8,7 @@ import {
   formatSize,
   formatTimestampMs,
   getExchangeLabel,
+  getSupportedAssetClassOptions,
   inferInstrumentSpec,
   priceToTick,
 } from '../engine/priceUtils';
@@ -1020,39 +1021,19 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                 }}
                 aria-label="Asset type"
               >
-                {ASSET_CLASS_OPTIONS.map((opt) => {
-                  const isHistUnsupported = appMode === 'historical' && opt.value !== 'stocks';
-                  const isFeedUnsupported =
-                    opt.value === 'bonds' || opt.value === 'indices';
-                  const isWsOnly =
-                    appMode === 'live' &&
-                    (opt.value === 'options' || opt.value === 'crypto' || opt.value === 'forex');
-                  const suffix = isFeedUnsupported
-                    ? ' (unsupported)'
-                    : isHistUnsupported
-                      ? ' (live only)'
-                      : isWsOnly
-                        ? ' (WS only)'
-                        : '';
-                  return (
-                    <option
-                      key={opt.value}
-                      value={opt.value}
-                      title={
-                        isFeedUnsupported
-                          ? `${opt.label} not supported on Massive feed`
-                          : isHistUnsupported
-                            ? `Historical replay supports US Equities (Eq) only`
-                            : isWsOnly
-                              ? `${opt.label}: live WebSocket ticks only (no REST snapshot bootstrap)`
-                              : opt.label
-                      }
-                    >
+                {(() => {
+                  const supportedOptions = getSupportedAssetClassOptions(appMode, feedMode);
+                  const hasActive = supportedOptions.some((o) => o.value === assetClassInput);
+                  const fallback = !hasActive
+                    ? ASSET_CLASS_OPTIONS.find((o) => o.value === assetClassInput)
+                    : undefined;
+                  const options = fallback ? [...supportedOptions, fallback] : supportedOptions;
+                  return options.map((opt) => (
+                    <option key={opt.value} value={opt.value} title={opt.label}>
                       {opt.shortLabel}
-                      {suffix}
                     </option>
-                  );
-                })}
+                  ));
+                })()}
               </select>
               <button type="submit" className="btn btn-xs btn-primary">
                 Go

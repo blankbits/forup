@@ -13,10 +13,10 @@ import {
   pauseMessageForReason,
 } from './engine/idlePolicy';
 import {
-  ASSET_CLASS_OPTIONS,
   DEFAULT_TIME_ZONE,
   epochMsToZonedDateTime,
   formatShortTimeInZone,
+  getSupportedAssetClassOptions,
   getTimeZoneAbbrAt,
   inferInstrumentSpec,
   INSTRUMENT_CATALOG,
@@ -609,6 +609,17 @@ export const App: React.FC = () => {
     });
   };
 
+  const supportedAssetOptions = getSupportedAssetClassOptions(appMode, config.mode);
+
+  useEffect(() => {
+    if (
+      newAssetClass !== 'auto' &&
+      !supportedAssetOptions.some((o) => o.value === newAssetClass)
+    ) {
+      setNewAssetClass('auto');
+    }
+  }, [newAssetClass, supportedAssetOptions]);
+
   const histStatuses = ladders.map((l) => ladderHistStatus[l.id]);
   const histAnyLoading = histStatuses.some((s) => s === 'loading');
   const histValidCount = histStatuses.filter((s) => s === 'valid').length;
@@ -793,38 +804,11 @@ export const App: React.FC = () => {
               aria-label="New ladder asset class"
             >
               <option value="auto">Auto</option>
-              {ASSET_CLASS_OPTIONS.map((opt) => {
-                const isHistUnsupported = appMode === 'historical' && opt.value !== 'stocks';
-                const isFeedUnsupported = opt.value === 'bonds' || opt.value === 'indices';
-                const isWsOnly =
-                  appMode === 'live' &&
-                  (opt.value === 'options' || opt.value === 'crypto' || opt.value === 'forex');
-                const suffix = isFeedUnsupported
-                  ? ' (unsupported)'
-                  : isHistUnsupported
-                    ? ' (live only)'
-                    : isWsOnly
-                      ? ' (WS only)'
-                      : '';
-                return (
-                  <option
-                    key={opt.value}
-                    value={opt.value}
-                    title={
-                      isFeedUnsupported
-                        ? `${opt.label} not supported on Massive feed`
-                        : isHistUnsupported
-                          ? 'Historical replay supports US Equities (Eq) only'
-                          : isWsOnly
-                            ? `${opt.label}: live WebSocket ticks only (no REST snapshot bootstrap)`
-                            : opt.label
-                    }
-                  >
-                    {opt.shortLabel}
-                    {suffix}
-                  </option>
-                );
-              })}
+              {supportedAssetOptions.map((opt) => (
+                <option key={opt.value} value={opt.value} title={opt.label}>
+                  {opt.shortLabel}
+                </option>
+              ))}
             </select>
             <button
               type="submit"

@@ -510,21 +510,34 @@ select {
 .symbol-picker-wrap {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .ladder-symbol-form {
+  display: flex;
   flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
 }
 
 .ladder-symbol-input {
-  flex: 1 1 76px;
-  min-width: 54px;
-  width: auto;
+  flex: 1 1 56px;
+  min-width: 44px;
+  width: 0;
+}
+
+.ladder-symbol-form .add-symbol-select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 64px;
+}
+
+.ladder-symbol-form .btn {
+  flex-shrink: 0;
 }
 
 .status-pill {

@@ -3,7 +3,13 @@ import {
   formatCompactNumber,
   isValidTimeZone,
 } from 'forup-node-lake/browser';
-import type { AssetClass, InstrumentSpec, KnownAssetClass, PriceFormat } from '../types/market';
+import type {
+  AssetClass,
+  FeedSourceMode,
+  InstrumentSpec,
+  KnownAssetClass,
+  PriceFormat,
+} from '../types/market';
 
 export { DEFAULT_TIME_ZONE, formatCompactNumber, isValidTimeZone };
 
@@ -20,6 +26,16 @@ export const ASSET_CLASS_OPTIONS: ReadonlyArray<{
   { value: 'bonds', shortLabel: 'Bond', label: 'Bonds' },
   { value: 'indices', shortLabel: 'Idx', label: 'Indices' },
 ];
+
+export function getSupportedAssetClassOptions(
+  appMode: 'live' | 'historical',
+  feedMode: FeedSourceMode
+): ReadonlyArray<{ value: KnownAssetClass; shortLabel: string; label: string }> {
+  if (appMode === 'live' && feedMode === 'custom-ws') {
+    return ASSET_CLASS_OPTIONS;
+  }
+  return ASSET_CLASS_OPTIONS.filter((opt) => opt.value === 'stocks');
+}
 
 export const INSTRUMENT_CATALOG: InstrumentSpec[] = [
   // Futures

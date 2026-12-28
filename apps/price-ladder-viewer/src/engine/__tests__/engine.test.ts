@@ -6,6 +6,7 @@ import {
   parseMassivePayload,
 } from '../providers/massive';
 import {
+  ASSET_CLASS_OPTIONS,
   epochMsToZonedDateTime,
   formatPrice,
   formatShortTimeInZone,
@@ -13,6 +14,7 @@ import {
   formatTickSize,
   formatTimestampMs,
   getExchangeLabel,
+  getSupportedAssetClassOptions,
   getTimeZoneAbbrAt,
   inferInstrumentSpec,
   isValidTimeZone,
@@ -989,6 +991,28 @@ describe('Wave 3 trading-domain fixes', () => {
     }
     expect(tradeFlash).toBeGreaterThan(0.5);
     expect(quoteFlash).toBeLessThan(-0.1);
+  });
+});
+
+describe('getSupportedAssetClassOptions', () => {
+  it('returns only supported equities for Massive Live and Historical, and all clean options for custom-ws', () => {
+    expect(getSupportedAssetClassOptions('historical', 'massive-realtime').map((o) => o.value)).toEqual([
+      'stocks',
+    ]);
+    expect(getSupportedAssetClassOptions('live', 'massive-realtime').map((o) => o.value)).toEqual([
+      'stocks',
+    ]);
+    expect(getSupportedAssetClassOptions('live', 'massive-delayed').map((o) => o.value)).toEqual([
+      'stocks',
+    ]);
+    expect(getSupportedAssetClassOptions('live', 'massive-realtime')[0].shortLabel).toBe('Eq');
+
+    const custom = getSupportedAssetClassOptions('live', 'custom-ws');
+    expect(custom).toEqual(ASSET_CLASS_OPTIONS);
+    expect(custom).toHaveLength(7);
+    for (const opt of custom) {
+      expect(opt.shortLabel).not.toMatch(/[()]/);
+    }
   });
 });
 
