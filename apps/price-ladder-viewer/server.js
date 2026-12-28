@@ -61,7 +61,9 @@ function resolveUpstreamUrl(reqUrl) {
 function getEventTopicKeys(msg) {
   const ev = typeof msg.ev === 'string' ? msg.ev.toUpperCase() : '';
   if (!ev) return [];
-  const rawSym = String(msg.sym ?? msg.pair ?? msg.p ?? msg.symbol ?? '').toUpperCase();
+  const rawSym = String(
+    msg.sym ?? msg.pair ?? (typeof msg.p === 'string' ? msg.p : null) ?? msg.symbol ?? ''
+  ).toUpperCase();
   if (!rawSym) return [];
   const keys = [`${ev}.${rawSym}`, `${ev}.*`];
   if (rawSym.includes('/')) {
@@ -194,11 +196,28 @@ async function handleBootstrap(req, res, url) {
         ),
       ]);
 
-      if (snapRes.status === 401 || quoteRes.status === 401 || tradeRes.status === 401) {
+      const statuses = [snapRes.status, quoteRes.status, tradeRes.status];
+      if (statuses.includes(401)) {
         sendJson(res, 401, {
           ok: false,
           status: 401,
           message: 'Massive API key unauthorized (401). Check your key.',
+        });
+        return;
+      }
+      if (statuses.includes(403)) {
+        sendJson(res, 403, {
+          ok: false,
+          status: 403,
+          message: 'Massive plan does not permit access to this US equities endpoint (403).',
+        });
+        return;
+      }
+      if (statuses.includes(429)) {
+        sendJson(res, 429, {
+          ok: false,
+          status: 429,
+          message: 'Massive API rate limit exceeded (429). Please retry shortly.',
         });
         return;
       }
@@ -359,7 +378,7 @@ async function handleBootstrap(req, res, url) {
         session,
         sessionComplete,
         vapBackfillNeeded,
-        vapComplete: !vapBackfillNeeded,
+        vapComplete: Boolean(tradeRes.ok && !vapBackfillNeeded),
         vapSessionStartNs: vapBackfillNeeded ? sessionStartNs.toString() : null,
         vapUntilNs: vapBackfillNeeded ? vapUntilNs : null,
         lastTradeMs,
@@ -379,12 +398,29 @@ async function handleBootstrap(req, res, url) {
         ),
       ]);
 
-      if (quoteRes.status === 403 || tradeRes.status === 403) {
+      const futStatuses = [quoteRes.status, tradeRes.status];
+      if (futStatuses.includes(401)) {
+        sendJson(res, 401, {
+          ok: false,
+          status: 401,
+          message: 'Massive API key unauthorized (401). Check your key.',
+        });
+        return;
+      }
+      if (futStatuses.includes(403)) {
         sendJson(res, 403, {
           ok: false,
           status: 403,
           message:
             'Massive plan does not include Futures data (403). Use US equities or upgrade plan.',
+        });
+        return;
+      }
+      if (futStatuses.includes(429)) {
+        sendJson(res, 429, {
+          ok: false,
+          status: 429,
+          message: 'Massive API rate limit exceeded (429). Please retry shortly.',
         });
         return;
       }
@@ -674,7 +710,13 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  serveStaticFile(req, res, DIST_DIR);
+  void serveStaticFile(req, res, DIST_DIR).catch((err) => {
+    console.error('[price-ladder-viewer] static serve error:', err);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'X-Content-Type-Options': 'nosniff' });
+      res.end('Internal Server Error');
+    }
+  });
 });
 
 const wss = new WebSocketServer({ noServer: true });

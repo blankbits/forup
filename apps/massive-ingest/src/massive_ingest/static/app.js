@@ -99,8 +99,10 @@ const state = {
   // Estimator state
   estimateTimer: null,
   estimateAbort: null,
-  lakeDirty: false,
-  lastIngestedTotal: null,
+  ingestedAbort: null,
+  ingestedSeq: 0,
+  detailAbort: null,
+  detailSeq: 0,
 };
 
 const els = {
@@ -762,6 +764,10 @@ function renderIngestedTable() {
 }
 
 async function refreshIngested(force = false) {
+  if (state.ingestedAbort) state.ingestedAbort.abort();
+  const controller = new AbortController();
+  const seq = ++state.ingestedSeq;
+  state.ingestedAbort = controller;
   const params = new URLSearchParams();
   if (force) params.set('refresh', '1');
   if (state.ingestedPrefix) {
@@ -769,10 +775,15 @@ async function refreshIngested(force = false) {
   }
   try {
     showBanner('');
-    state.ingested = await apiJson(`/api/ingested?${params.toString()}`);
+    const data = await apiJson(`/api/ingested?${params.toString()}`, { signal: controller.signal });
+    if (seq !== state.ingestedSeq) return;
+    state.ingested = data;
     renderIngestedTable();
   } catch (err) {
+    if (err?.name === 'AbortError' || seq !== state.ingestedSeq) return;
     showBanner(`Failed loading ingested files: ${err.message}`, () => refreshIngested(force));
+  } finally {
+    if (state.ingestedAbort === controller) state.ingestedAbort = null;
   }
 }
 
@@ -982,9 +993,10 @@ function updateCliPreview() {
   if (p.name) parts.push(`--name ${shellQuote(p.name)}`);
   if (!refOnly) {
     if (p.dates) {
-      parts.push(`--dates ${p.dates.replace(/,/g, ' ').replace(/\s+/g, ' ')}`);
+      const tokens = String(p.dates).split(/[\s,]+/).filter(Boolean).map(shellQuote);
+      if (tokens.length) parts.push(`--dates ${tokens.join(' ')}`);
     } else if (p.start_date && p.end_date) {
-      parts.push(`--start ${p.start_date} --end ${p.end_date}`);
+      parts.push(`--start ${shellQuote(p.start_date)} --end ${shellQuote(p.end_date)}`);
     }
   }
   if (p.datasets?.length) parts.push(`--datasets ${p.datasets.join(' ')}`);
@@ -1027,10 +1039,17 @@ async function fetchEstimate() {
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
-    const data = await resp.json();
     if (!resp.ok) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
+      let errMsg = `HTTP ${resp.status}`;
+      try {
+        const errBody = await resp.json();
+        if (errBody?.error) errMsg = String(errBody.error);
+      } catch {
+        // non-JSON error body
+      }
+      throw new Error(errMsg);
     }
+    const data = await resp.json();
     const total = Number(data.total_files || 0);
     const skipped = Number(data.skipped_files || 0);
     const legacy = Number(data.legacy_upgrade_files || 0);
@@ -1061,9 +1080,10 @@ async function fetchEstimate() {
       els.estimateHeadline.textContent = `100% skipped — all ${total} full-market file(s) already ingested`;
     } else {
       const legacyNote = legacy > 0 ? ` (${legacy} legacy upgrade)` : '';
+      const skipPct = Number.isFinite(data.skip_percent) ? data.skip_percent : pctSkip;
       els.estimateHeadline.className = 'estimate-headline';
       els.estimateHeadline.textContent =
-        `${data.skip_percent.toFixed(1)}% skipped — ${skipped} / ${total} already ingested · ${data.to_ingest_files} to run${legacyNote}`;
+        `${skipPct.toFixed(1)}% skipped — ${skipped} / ${total} already ingested · ${data.to_ingest_files} to run${legacyNote}`;
     }
 
     if (data.calendar_source === 'reference_snapshot') {
@@ -1194,22 +1214,37 @@ function renderRunDetail(run) {
   els.detailActionsLeft.innerHTML = renderActionButtons(run);
   const copyBtn = document.getElementById('btn-copy-detail-cli');
   if (copyBtn) {
-    copyBtn.addEventListener('click', () => {
-      navigator.clipboard?.writeText(run.cli_command || '');
-      copyBtn.textContent = 'Copied!';
+    copyBtn.addEventListener('click', async () => {
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+        await navigator.clipboard.writeText(run.cli_command || '');
+        copyBtn.textContent = 'Copied!';
+      } catch {
+        copyBtn.textContent = 'Copy failed';
+      }
       setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
     });
   }
 }
 
 async function openRunDetail(runId) {
+  if (state.detailAbort) state.detailAbort.abort();
+  const controller = new AbortController();
+  const seq = ++state.detailSeq;
+  state.detailAbort = controller;
   state.selectedRunId = runId;
   els.detailModal.classList.remove('hidden');
   try {
-    const data = await apiJson(`/api/runs/${encodeURIComponent(runId)}`);
+    const data = await apiJson(`/api/runs/${encodeURIComponent(runId)}`, {
+      signal: controller.signal,
+    });
+    if (seq !== state.detailSeq) return;
     renderRunDetail(data);
   } catch (err) {
+    if (err?.name === 'AbortError' || seq !== state.detailSeq) return;
     els.detailBody.innerHTML = `<div class="alert-banner inline-alert">${esc(err.message)}</div>`;
+  } finally {
+    if (state.detailAbort === controller) state.detailAbort = null;
   }
 }
 
@@ -1303,11 +1338,6 @@ async function refreshRuns() {
   try {
     const data = await apiJson('/api/runs');
     state.runs = data.runs || [];
-    const totalIngested = state.runs.reduce((acc, r) => acc + (r.summary?.ingested || 0), 0);
-    if (state.lastIngestedTotal !== null && totalIngested !== state.lastIngestedTotal) {
-      state.lakeDirty = true;
-    }
-    state.lastIngestedTotal = totalIngested;
     showBanner('');
     renderRunsTable();
     if (state.selectedRunId && !els.detailModal.classList.contains('hidden')) {
@@ -1374,7 +1404,6 @@ function switchView(view, { updateUrl = true } = {}) {
   syncSearchUI();
   if (updateUrl) syncStateToUrl();
   if (view === 'ingested') {
-    state.lakeDirty = false;
     refreshIngested(true);
     scheduleQuietPoll();
   } else {
@@ -1450,7 +1479,6 @@ function wireEvents() {
   els.btnNewRun.addEventListener('click', () => {
     showFormError('');
     els.newRunModal.classList.remove('hidden');
-    state.lakeDirty = false;
     renderNewRunOptions();
   });
 
@@ -1553,7 +1581,7 @@ function wireEvents() {
     btn.addEventListener('click', () => applyDatePreset(btn.dataset.preset));
   });
 
-  [els.runName, els.runStart, els.runEnd, els.runDates, els.runTasks, els.runWorkers, els.runForce, els.runDryRun].forEach((el) => {
+  [els.runStart, els.runEnd, els.runDates, els.runForce].forEach((el) => {
     el.addEventListener('input', () => {
       updateCliPreview();
       scheduleEstimate();
@@ -1564,9 +1592,19 @@ function wireEvents() {
     });
   });
 
-  els.btnCopyPreview.addEventListener('click', () => {
-    navigator.clipboard?.writeText(els.cliPreview.textContent || '');
-    els.btnCopyPreview.textContent = 'Copied!';
+  [els.runName, els.runTasks, els.runWorkers, els.runDryRun].forEach((el) => {
+    el.addEventListener('input', updateCliPreview);
+    el.addEventListener('change', updateCliPreview);
+  });
+
+  els.btnCopyPreview.addEventListener('click', async () => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(els.cliPreview.textContent || '');
+      els.btnCopyPreview.textContent = 'Copied!';
+    } catch {
+      els.btnCopyPreview.textContent = 'Copy failed';
+    }
     setTimeout(() => { els.btnCopyPreview.textContent = 'Copy'; }, 1200);
   });
 

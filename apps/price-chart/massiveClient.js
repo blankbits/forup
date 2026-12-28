@@ -146,7 +146,15 @@ export function createMassiveClient(options = {}) {
       };
     }
 
-    const cleanPreset = isValidPreset(preset) ? preset : DEFAULT_PRESET;
+    const rawPreset = typeof preset === 'string' ? preset.trim() : '';
+    if (rawPreset && !isValidPreset(rawPreset)) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Invalid preset "${rawPreset}".`,
+      };
+    }
+    const cleanPreset = rawPreset || DEFAULT_PRESET;
     const cleanBarSize = typeof barSize === 'string' ? barSize.trim() : '';
     if (cleanBarSize && cleanBarSize !== 'auto' && !isValidBarSize(cleanBarSize)) {
       return {

@@ -1,6 +1,6 @@
 # Research & Backtesting Methodology
 
-This document captures the locked-in statistical rigor, simulated execution, benchmark, cross-validation, and experiment-tracking decisions for `forup`. The future strategy-agnostic backtesting app must implement these rules.
+This document captures the locked-in statistical rigor, simulated execution, benchmark, cross-validation, and experiment-tracking decisions for `forup`, implemented in `apps/backtest-engine`.
 
 ## 1. Strict `2025` Single-Use OOS Lockbox
 
@@ -262,4 +262,4 @@ Keep these defaults inside strategy modules rather than the backtesting engine:
 - **Signal generation:** Declarative entry rules (v1); optional ML meta-labeling (v2).
 - **Exit horizons (v1):** Fixed time horizons of `1m`, `5m`, `20m`, `60m`, and `EOD` (`15:55 ET` regular sessions; `12:55 ET` early-close days).
 - **`gapped_beyond` handling:** Exposed as a candidate feature for downstream filtering/modeling.
-- **Position sizing:** `1 / atr_20td` inverse-volatility sizing (baseline option).
+- **Position sizing:** `1 / avg_range_pct_20td` inverse-volatility sizing (baseline option).

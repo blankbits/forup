@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { nyWallClockToUtcMs } from 'forup-node-lake/browser';
 
 const NS_PER_MS = 1_000_000n;
@@ -359,8 +360,11 @@ export function createLiveVapBackfiller(options = {}) {
         });
 
         if (res.status === 429 || res.status >= 500) {
+          await res.body?.cancel?.().catch?.(() => {});
           if (attempt >= maxRetries) {
-            throw new Error(`Massive trades API HTTP ${res.status}`);
+            const err = new Error(`Massive trades API HTTP ${res.status}`);
+            err.status = res.status;
+            throw err;
           }
           const retryAfterMs = res.status === 429 ? parseRetryAfterMs(res.headers?.get?.('retry-after')) : 0;
           const baseBackoff = Math.min(8000, 350 * Math.pow(2, attempt));
@@ -370,7 +374,7 @@ export function createLiveVapBackfiller(options = {}) {
           continue;
         }
 
-        const body = await res.json();
+        const body = await res.json().catch(() => null);
         if (!res.ok) {
           const msg = body?.message || body?.error || `HTTP ${res.status}`;
           const err = new Error(`Massive trades API error (${res.status}): ${msg}`);
@@ -553,6 +557,7 @@ export function createLiveVapBackfiller(options = {}) {
     let firstError = null;
     let nextSliceIdx = 0;
 
+    const apiKeyHash = createHash('sha256').update(String(apiKey)).digest('hex').slice(0, 16);
     const workerCount = Math.min(perJobConcurrency, slices.length);
 
     const runWorker = async () => {
@@ -561,7 +566,7 @@ export function createLiveVapBackfiller(options = {}) {
         const idx = nextSliceIdx++;
         if (idx >= slices.length) return;
         const slice = slices[idx];
-        const cacheKey = `${cleanSym}:${slice.startNs.toString()}:${slice.endNs.toString()}`;
+        const cacheKey = `${apiKeyHash}:${cleanSym}:${slice.startNs.toString()}:${slice.endNs.toString()}`;
 
         if (slice.immutable) {
           const cached = getCachedSlice(cacheKey);
@@ -576,6 +581,10 @@ export function createLiveVapBackfiller(options = {}) {
           let entry = inFlightSlices.get(cacheKey);
           if (!entry) {
             const controller = new AbortController();
+            const sliceBudget = {
+              totalPages: 0,
+              deadlineMs: nowMsFn() + maxDurationMs,
+            };
             const promise = (async () => {
               await globalSemaphore.acquire(controller.signal);
               try {
@@ -584,7 +593,7 @@ export function createLiveVapBackfiller(options = {}) {
                   apiKey,
                   slice,
                   signal: controller.signal,
-                  budget,
+                  budget: sliceBudget,
                 });
                 if (!res.truncated) {
                   setCachedSlice(cacheKey, res);
@@ -597,11 +606,13 @@ export function createLiveVapBackfiller(options = {}) {
             entry = { controller, waiters: 0, promise };
             inFlightSlices.set(cacheKey, entry);
             const createdEntry = entry;
-            promise.finally(() => {
-              if (inFlightSlices.get(cacheKey) === createdEntry) {
-                inFlightSlices.delete(cacheKey);
-              }
-            });
+            promise
+              .catch(() => {})
+              .finally(() => {
+                if (inFlightSlices.get(cacheKey) === createdEntry) {
+                  inFlightSlices.delete(cacheKey);
+                }
+              });
           }
 
           entry.waiters++;

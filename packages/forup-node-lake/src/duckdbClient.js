@@ -127,7 +127,7 @@ export function createDuckDbLakeClient({
       const qs = new URLSearchParams({
         prefix,
         fields: 'items(name,size),nextPageToken',
-        pageSize: '1000',
+        maxResults: '1000',
       });
       if (pageToken) qs.set('pageToken', pageToken);
       const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(

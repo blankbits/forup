@@ -132,9 +132,7 @@ class CloudRunJobBackend:
             if failed > 0:
                 return BackendStatus(state="failed", error=f"{failed} task(s) failed")
             return BackendStatus(state="succeeded")
-        if data.get("runningCount", 0) > 0 or not data.get("completionTime"):
-            return BackendStatus(state="running")
-        return BackendStatus(state="unknown")
+        return BackendStatus(state="running")
 
     def cancel(self, *, execution_name: str | None, pid: int | None) -> None:
         del pid

@@ -22,7 +22,7 @@ parquet:
   compression: "ZSTD"
   compression_level: 9
   row_group_size: 500000
-  duckdb_memory_limit: "8GB"
+  duckdb_memory_limit: "4GB"
   duckdb_threads: 4
 
 lockbox:

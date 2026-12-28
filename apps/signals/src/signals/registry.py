@@ -62,6 +62,7 @@ class DetectorContext:
         self.signals_storage = signals_storage
         self._refdata_loader = refdata_loader
         self._refdata_cache: RefdataSnapshot | None = None
+        self._refdata_splits_loaded: bool = False
         self.known_derived_sizes = known_derived_sizes
         self.rollup_cache_dir = rollup_cache_dir
         self.scratch_root = scratch_root
@@ -69,12 +70,13 @@ class DetectorContext:
     def refdata(self, *, require_splits: bool = False) -> RefdataSnapshot:
         if self._refdata_loader is not None:
             return self._refdata_loader(require_splits)
-        if self._refdata_cache is None or (require_splits and not self._refdata_cache.splits):
+        if self._refdata_cache is None or (require_splits and not self._refdata_splits_loaded):
             self._refdata_cache = RefdataSnapshot.load(
                 self.refdata_storage,
                 universe_id=self.config.universe.universe_id,
                 require_splits=require_splits,
             )
+            self._refdata_splits_loaded = self._refdata_splits_loaded or require_splits
         return self._refdata_cache
 
 

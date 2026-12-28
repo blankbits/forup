@@ -94,7 +94,10 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                     1.0::DOUBLE AS price_factor,
                     1.0::DOUBLE AS volume_factor,
                     'forward_split'::VARCHAR AS adjustment_type,
+                    NULL::DOUBLE AS vendor_historical_adjustment_factor,
+                    'exact_ticker'::VARCHAR AS figi_resolution_source,
                     'verified'::VARCHAR AS validation_status,
+                    NULL::DOUBLE AS observed_price_jump_ratio,
                     'massive'::VARCHAR AS source
                 WHERE FALSE
             ) TO {quote_sql_str(str(splits_path))} ({copy_opts})
@@ -224,6 +227,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                 f"(DATE '{day.isoformat()}', '{figi}', '{sym}', {open_ns}::BIGINT, "
                 f"{open_ns + 23400 * _NS_PER_SEC}::BIGINT, 23400::INTEGER, false, "
                 f"{day_idx}::SMALLINT, {base_px - 1.0}::DOUBLE, "
+                f"400.0::DOUBLE, {(base_px - 1.0) * 400.0}::DOUBLE, "
                 f"{base_px + 0.5}::DOUBLE, {base_px - 0.5}::DOUBLE, "
                 f"DATE '{prev_day}', DATE '{prev_day}', "
                 f"{base_px + 1.0}::DOUBLE, {base_px - 1.0}::DOUBLE, "
@@ -232,6 +236,9 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                 f"DATE '{prev_day}', DATE '{prev_day}', "
                 f"{base_px + 3.0}::DOUBLE, {base_px - 3.0}::DOUBLE, "
                 f"DATE '{prev_day}', DATE '{prev_day}', "
+                f"NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, "
+                f"NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, "
+                f"NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, "
                 f"0.02::DOUBLE, false)"
                 for figi, sym in MINI_LAKE_SYMBOLS
             ]
@@ -242,10 +249,17 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                     AS t(
                         trading_date, composite_figi, ticker, rth_open_ts_ns, rth_close_ts_ns,
                         session_duration_s, is_early_close, history_td_count, prev_close,
+                        prev_rth_vol_1td, prev_rth_dollar_vol_1td,
                         high_1td, low_1td, high_1td_date, low_1td_date,
                         high_5td, low_5td, high_5td_date, low_5td_date,
                         high_20td, low_20td, high_20td_date, low_20td_date,
                         high_60td, low_60td, high_60td_date, low_60td_date,
+                        avg_rth_vol_5td, std_rth_vol_5td,
+                        avg_log_rth_vol_5td, std_log_rth_vol_5td, avg_rth_dollar_vol_5td,
+                        avg_rth_vol_20td, std_rth_vol_20td,
+                        avg_log_rth_vol_20td, std_log_rth_vol_20td, avg_rth_dollar_vol_20td,
+                        avg_rth_vol_60td, std_rth_vol_60td,
+                        avg_log_rth_vol_60td, std_log_rth_vol_60td, avg_rth_dollar_vol_60td,
                         avg_range_pct_20td, split_adjusted_any
                     )
                 ) TO {quote_sql_str(str(lvl_path))} ({copy_opts})
@@ -270,14 +284,71 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         'high'::VARCHAR AS level_side,
                         'from_below'::VARCHAR AS approach_side,
                         ['1td_high']::VARCHAR[] AS levels_touched,
+                        1::TINYINT AS level_count_touched,
+                        1::SMALLINT AS min_window_td,
                         1::SMALLINT AS max_window_td,
                         {base_px + 0.5}::DOUBLE AS primary_level_price,
+                        DATE '{prev_day}' AS primary_level_date,
+                        1::SMALLINT AS primary_level_age_td,
+                        1::SMALLINT AS touch_rank,
+                        '{eid}:ep1'::VARCHAR AS episode_id,
+                        true AS is_first_touch_max_window,
+                        {base_px + 0.4}::DOUBLE AS trigger_open,
+                        {base_px + 0.55}::DOUBLE AS trigger_high,
+                        {base_px + 0.4}::DOUBLE AS trigger_low,
                         {base_px + 0.5}::DOUBLE AS trigger_close,
+                        {base_px + 0.48}::DOUBLE AS trigger_vwap,
+                        0.0::DOUBLE AS overshoot_bps,
+                        {base_px}::DOUBLE AS rth_open_price,
+                        {base_px - 1.0}::DOUBLE AS prev_close,
+                        100.0::DOUBLE AS overnight_gap_bps,
+                        {base_px + 0.55}::DOUBLE AS intraday_high_so_far,
+                        {base_px}::DOUBLE AS intraday_low_so_far,
+                        {base_px + 0.2}::DOUBLE AS session_vwap_so_far,
+                        30.0::DOUBLE AS dist_from_vwap_bps,
+                        0.02::DOUBLE AS avg_range_pct_20td,
                         100::BIGINT AS vol_10s,
                         200::BIGINT AS vol_60s,
                         400::BIGINT AS vol_300s,
                         400::BIGINT AS cum_vol,
-                        false AS has_later_corrected_trade
+                        {(base_px + 0.5) * 200.0}::DOUBLE AS dollar_vol_60s,
+                        {(base_px + 0.5) * 400.0}::DOUBLE AS cum_dollar_vol,
+                        1::UINTEGER AS trade_count_10s,
+                        2::UINTEGER AS trade_count_60s,
+                        0.0::DOUBLE AS iso_vol_frac_60s,
+                        0.0::DOUBLE AS odd_lot_vol_frac_60s,
+                        NULL::DOUBLE AS vol_z_10s_5td,
+                        NULL::DOUBLE AS vol_rz_10s_5td,
+                        NULL::DOUBLE AS vol_z_60s_5td,
+                        NULL::DOUBLE AS vol_rz_60s_5td,
+                        NULL::DOUBLE AS vol_z_300s_5td,
+                        NULL::DOUBLE AS vol_rz_300s_5td,
+                        NULL::DOUBLE AS cum_vol_z_5td,
+                        NULL::DOUBLE AS cum_vol_rz_5td,
+                        NULL::DOUBLE AS vol_z_10s_20td,
+                        NULL::DOUBLE AS vol_rz_10s_20td,
+                        NULL::DOUBLE AS vol_z_60s_20td,
+                        NULL::DOUBLE AS vol_rz_60s_20td,
+                        NULL::DOUBLE AS vol_z_300s_20td,
+                        NULL::DOUBLE AS vol_rz_300s_20td,
+                        NULL::DOUBLE AS cum_vol_z_20td,
+                        NULL::DOUBLE AS cum_vol_rz_20td,
+                        NULL::DOUBLE AS vol_z_10s_60td,
+                        NULL::DOUBLE AS vol_rz_10s_60td,
+                        NULL::DOUBLE AS vol_z_60s_60td,
+                        NULL::DOUBLE AS vol_rz_60s_60td,
+                        NULL::DOUBLE AS vol_z_300s_60td,
+                        NULL::DOUBLE AS vol_rz_300s_60td,
+                        NULL::DOUBLE AS cum_vol_z_60td,
+                        NULL::DOUBLE AS cum_vol_rz_60td,
+                        NULL::DOUBLE AS rvol_60s_20td,
+                        NULL::DOUBLE AS cum_rvol_20td,
+                        NULL::DOUBLE AS local_burst_10s_vs_300s_z,
+                        NULL::DOUBLE AS local_burst_60s_vs_1800s_z,
+                        NULL::DOUBLE AS local_burst_60s_ratio,
+                        false AS has_later_corrected_trade,
+                        {day_idx}::SMALLINT AS history_td_count,
+                        false AS split_adjusted_any
                 ) TO {quote_sql_str(str(sig_path))} ({copy_opts})
                 """
             )

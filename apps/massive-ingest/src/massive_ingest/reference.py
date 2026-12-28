@@ -193,9 +193,20 @@ def _http_get_json(
 
 
 def _resolve_next_url(base_url: str, next_url: str) -> str:
+    base_parts = urllib.parse.urlsplit(base_url)
     if next_url.startswith(("http://", "https://")):
-        return next_url
-    return urllib.parse.urljoin(base_url.rstrip("/") + "/", next_url.lstrip("/"))
+        resolved = next_url
+    else:
+        resolved = urllib.parse.urljoin(base_url.rstrip("/") + "/", next_url.lstrip("/"))
+    next_parts = urllib.parse.urlsplit(resolved)
+    if (
+        next_parts.scheme.lower() != base_parts.scheme.lower()
+        or next_parts.netloc.lower() != base_parts.netloc.lower()
+    ):
+        raise RuntimeError(
+            f"Refusing cross-origin Massive REST pagination URL: {_sanitize_url_for_log(resolved)}"
+        )
+    return resolved
 
 
 def _paginate_massive(

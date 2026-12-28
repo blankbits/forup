@@ -5,7 +5,8 @@
 FROM oven/bun:1 AS builder
 WORKDIR /workspace
 
-COPY packages/forup-node-lake packages/forup-node-lake
+COPY packages/forup-node-lake/package.json packages/forup-node-lake/
+COPY packages/forup-node-lake/src packages/forup-node-lake/src
 COPY packages/forup-web/src/forup_web/static/theme.css packages/forup-web/src/forup_web/static/theme.css
 COPY apps/price-ladder-viewer/package.json apps/price-ladder-viewer/bun.lock apps/price-ladder-viewer/
 RUN cd apps/price-ladder-viewer && bun install --frozen-lockfile
@@ -15,7 +16,8 @@ RUN cd apps/price-ladder-viewer && bun run build
 
 FROM oven/bun:1 AS prod-deps
 WORKDIR /workspace
-COPY packages/forup-node-lake packages/forup-node-lake
+COPY packages/forup-node-lake/package.json packages/forup-node-lake/
+COPY packages/forup-node-lake/src packages/forup-node-lake/src
 COPY apps/price-ladder-viewer/package.json apps/price-ladder-viewer/bun.lock apps/price-ladder-viewer/
 RUN cd apps/price-ladder-viewer && bun install --frozen-lockfile --production
 
@@ -23,7 +25,8 @@ FROM node:22-slim
 ENV NODE_ENV=production PORT=8080
 WORKDIR /workspace
 
-COPY packages/forup-node-lake packages/forup-node-lake
+COPY packages/forup-node-lake/package.json packages/forup-node-lake/
+COPY packages/forup-node-lake/src packages/forup-node-lake/src
 COPY --from=builder /workspace/apps/price-ladder-viewer/package.json /workspace/apps/price-ladder-viewer/bun.lock apps/price-ladder-viewer/
 COPY --from=prod-deps /workspace/apps/price-ladder-viewer/node_modules apps/price-ladder-viewer/node_modules
 COPY --from=builder /workspace/apps/price-ladder-viewer/dist apps/price-ladder-viewer/dist
@@ -40,5 +43,6 @@ RUN cd apps/price-ladder-viewer \
   && node -e "import('./liveVapBackfill.js').then(m => { if (typeof m.createLiveVapBackfiller !== 'function') process.exit(1); })"
 
 WORKDIR /workspace/apps/price-ladder-viewer
+USER node
 EXPOSE 8080
 CMD ["node", "server.js"]

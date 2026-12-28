@@ -20,6 +20,7 @@ from typing import Literal
 import duckdb
 from forup_lake.paths import resolve_lake_uris
 from forup_lake.refdata import CoverageError
+from forup_lake.refdata import coerce_date as _coerce_date
 from forup_lake.storage import create_storage_backend
 
 from refdata._common import to_float as _to_float
@@ -73,14 +74,6 @@ DEFAULT_CHANGES_EXPORT_COLUMNS: tuple[str, ...] = (
 )
 
 _VALID_CHANGE_ACTIONS: frozenset[str] = frozenset({"ADDED", "REMOVED", "RENAMED"})
-
-
-def _coerce_date(value: dt.date | str) -> dt.date:
-    if isinstance(value, dt.datetime):
-        return value.date()
-    if isinstance(value, dt.date):
-        return value
-    return dt.date.fromisoformat(value)
 
 
 def _format_cell(value: object) -> str:
@@ -153,6 +146,7 @@ class RefdataClient:
         self._lock = threading.Lock()
         self._manifest_cache: dict | None = None
         self._manifest_loaded_at = 0.0
+        self._has_splits_cache: tuple[float, bool] | None = None
         self._local_cache_dir: Path | None = None
         self._cache_finalizer: weakref.finalize | None = None
         self._cached_tables: dict[str, tuple[str, Path]] = {}
@@ -162,6 +156,7 @@ class RefdataClient:
         with self._lock:
             self._manifest_cache = None
             self._manifest_loaded_at = 0.0
+            self._has_splits_cache = None
             self._cached_tables.clear()
             fin = self._cache_finalizer
             self._cache_finalizer = None
@@ -258,7 +253,17 @@ class RefdataClient:
         manifest_tables = self.manifest().get("tables") or {}
         if "splits" in manifest_tables:
             return True
-        return self._storage.exists(SPLITS_SILVER_REL_PATH)
+        now = time.monotonic()
+        with self._lock:
+            cached = self._has_splits_cache
+            if cached is not None and (
+                self._cache_ttl is None or (now - cached[0]) < self._cache_ttl
+            ):
+                return cached[1]
+        exists = self._storage.exists(SPLITS_SILVER_REL_PATH)
+        with self._lock:
+            self._has_splits_cache = (now, exists)
+        return exists
 
     def splits_summary(self) -> dict[str, object]:
         """Return public summary metadata for the published splits table."""

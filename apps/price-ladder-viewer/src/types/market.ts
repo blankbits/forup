@@ -21,7 +21,7 @@ export type VapTuple = [number, number, number] | [number, number];
 
 export type FeedSourceMode = 'massive-realtime' | 'massive-delayed' | 'custom-ws';
 
-export type ConnectionRoute = 'relay' | 'direct';
+export type ConnectionRoute = 'relay';
 
 export type ConnectionState =
   | 'disconnected'

@@ -33,6 +33,18 @@ def test_pbo_distinguishes_good_vs_overfit_and_validates_shape() -> None:
     assert res_bad.median_logit < 0.0
 
 
+def test_pbo_handles_nan_and_inf_entries() -> None:
+    is_mat = np.array([[np.nan, 2.0, 0.5], [1.5, np.inf, 0.2]])
+    oos_mat = np.array([[10.0, 1.8, 0.4], [1.2, -5.0, 0.1]])
+    res = compute_pbo(is_mat, oos_mat)
+    assert res.pbo == pytest.approx(0.0)
+    assert res.n_splits == 2
+    assert np.all(np.isfinite(res.logits))
+
+    with pytest.raises(ValueError, match="fewer than 2 finite"):
+        compute_pbo(np.array([[1.0, np.nan]]), np.array([[1.0, 0.5]]))
+
+
 def test_dsr_monotonically_decreases_with_trial_count() -> None:
     rng = np.random.default_rng(7)
     returns = rng.normal(loc=0.001, scale=0.01, size=252)

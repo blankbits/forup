@@ -9,7 +9,7 @@ from pathlib import Path
 
 import duckdb
 from forup_lake.calendar import STANDARD_RTH_DURATION_S, session_info
-from forup_lake.catalog import validate_parquet_columns
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import (
     ew_benchmark_rel_path,
@@ -104,7 +104,7 @@ def validate_derived_dates(
                     tables_checked += 1
                     bars_local = _stage_unique(derived_storage, bars_rel, tmp)
                     bars_sql = _quote_sql_str(str(bars_local))
-                    missing = validate_parquet_columns(bars_local, "derived.bars.trades_1s")
+                    missing = validate_parquet_schema(bars_local, "derived.bars.trades_1s")
                     if missing:
                         issues.append(
                             ValidationIssue(
@@ -159,7 +159,7 @@ def validate_derived_dates(
                     tables_checked += 1
                     sum_local = _stage_unique(derived_storage, sum_rel, tmp)
                     sum_sql = _quote_sql_str(str(sum_local))
-                    missing = validate_parquet_columns(
+                    missing = validate_parquet_schema(
                         sum_local, "derived.rollups.rth_daily_summary"
                     )
                     if missing:
@@ -212,7 +212,7 @@ def validate_derived_dates(
                     tables_checked += 1
                     tod_local = _stage_unique(derived_storage, tod_rel, tmp)
                     tod_sql = _quote_sql_str(str(tod_local))
-                    missing = validate_parquet_columns(tod_local, "derived.rollups.tod_10s_daily")
+                    missing = validate_parquet_schema(tod_local, "derived.rollups.tod_10s_daily")
                     if missing:
                         issues.append(
                             ValidationIssue(
@@ -265,7 +265,7 @@ def validate_derived_dates(
                     tables_checked += 1
                     bench_local = _stage_unique(derived_storage, bench_rel, tmp)
                     bench_sql = _quote_sql_str(str(bench_local))
-                    missing = validate_parquet_columns(
+                    missing = validate_parquet_schema(
                         bench_local, "derived.benchmarks.ew_sp500_1s"
                     )
                     if missing:
@@ -352,7 +352,7 @@ def validate_derived_dates(
                     tables_checked += 1
                     lv_local = _stage_unique(derived_storage, lv_rel, tmp)
                     lv_sql = _quote_sql_str(str(lv_local))
-                    missing = validate_parquet_columns(
+                    missing = validate_parquet_schema(
                         lv_local, "derived.baselines.session_levels"
                     )
                     if missing:

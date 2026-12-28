@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import shutil
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol
@@ -309,11 +311,15 @@ class GCSStorage:
         return int(blob.size)
 
     def download_file(self, relative_path: str, local_path: Path) -> Path:
+        from google.api_core.exceptions import NotFound
+
         blob = self._bucket.blob(self._blob_name(relative_path))
-        if not blob.exists():
-            raise FileNotFoundError(f"Object not found: {self.uri_for(relative_path)}")
         local_path.parent.mkdir(parents=True, exist_ok=True)
-        blob.download_to_filename(str(local_path), timeout=GCS_UPLOAD_TIMEOUT_SECONDS)
+        try:
+            blob.download_to_filename(str(local_path), timeout=GCS_UPLOAD_TIMEOUT_SECONDS)
+        except NotFound as exc:
+            local_path.unlink(missing_ok=True)
+            raise FileNotFoundError(f"Object not found: {self.uri_for(relative_path)}") from exc
         return local_path
 
     def upload_file(
@@ -396,10 +402,13 @@ class GCSStorage:
         return out
 
     def delete_file(self, relative_path: str) -> bool:
+        from google.api_core.exceptions import NotFound
+
         blob = self._bucket.blob(self._blob_name(relative_path))
-        if not blob.exists():
+        try:
+            blob.delete()
+        except NotFound:
             return False
-        blob.delete()
         return True
 
     def delete_prefix(self, relative_prefix: str) -> int:
@@ -410,10 +419,15 @@ class GCSStorage:
         return len(blobs)
 
     def copy_file(self, src_relative_path: str, dst_relative_path: str) -> str:
+        from google.api_core.exceptions import NotFound
+
         src_blob = self._bucket.blob(self._blob_name(src_relative_path))
-        if not src_blob.exists():
-            raise FileNotFoundError(f"Object not found: {self.uri_for(src_relative_path)}")
-        self._bucket.copy_blob(src_blob, self._bucket, self._blob_name(dst_relative_path))
+        try:
+            self._bucket.copy_blob(src_blob, self._bucket, self._blob_name(dst_relative_path))
+        except NotFound as exc:
+            raise FileNotFoundError(
+                f"Object not found: {self.uri_for(src_relative_path)}"
+            ) from exc
         return self.uri_for(dst_relative_path)
 
     def verify_parquet_file(
@@ -520,3 +534,50 @@ def prune_staging_cache(
             removed += 1
         except OSError:
             pass
+
+
+def discover_prior_date_inputs(
+    trading_date: dt.date,
+    max_window_td: int,
+    storage: StorageBackend,
+    *,
+    exclude_early_close: bool = False,
+    preferred_rel_fn: Callable[[dt.date], str] | None = None,
+    fallback_rel_fn: Callable[[dt.date], str] | None = None,
+    known_file_sizes: dict[str, int] | None = None,
+) -> list[tuple[dt.date, str, int, bool]]:
+    """Return `(hist_date, rel_path, size_bytes, is_rollup)` strictly `< trading_date`.
+
+    Prefers `preferred_rel_fn(day)` when present and falls back to `fallback_rel_fn(day)`
+    (defaulting to `trades_1s_rel_path`).
+    """
+    from forup_lake.calendar import prior_trading_days
+    from forup_lake.paths import trades_1s_rel_path
+
+    fb_fn = fallback_rel_fn if fallback_rel_fn is not None else trades_1s_rel_path
+    candidates = prior_trading_days(
+        trading_date,
+        max_window_td,
+        exclude_early_close=exclude_early_close,
+    )
+    available: list[tuple[dt.date, str, int, bool]] = []
+    for day in candidates:
+        if preferred_rel_fn is not None:
+            pref_rel = preferred_rel_fn(day)
+            pref_sz = (
+                known_file_sizes.get(pref_rel)
+                if known_file_sizes is not None
+                else storage.file_size(pref_rel)
+            )
+            if pref_sz is not None and pref_sz > 0:
+                available.append((day, pref_rel, pref_sz, True))
+                continue
+        fb_rel = fb_fn(day)
+        fb_sz = (
+            known_file_sizes.get(fb_rel)
+            if known_file_sizes is not None
+            else storage.file_size(fb_rel)
+        )
+        if fb_sz is not None and fb_sz > 0:
+            available.append((day, fb_rel, fb_sz, False))
+    return available

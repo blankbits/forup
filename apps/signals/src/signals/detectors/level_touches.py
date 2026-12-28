@@ -34,8 +34,10 @@ import duckdb
 from forup_lake.calendar import trading_days_between
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
-from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
-from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
+from forup_lake.duckdb_utils import (
+    configure_duckdb_from_config,
+    parquet_copy_options_from_config,
+)
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.manifest import StageReceipt, hash_input_fingerprints
 from forup_lake.paths import (
@@ -66,22 +68,11 @@ _TOD_WINDOWS = (5, 20, 60)
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: SignalsConfig, temp_dir: Path
 ) -> None:
-    _forup_configure_duckdb(
-        con,
-        threads=config.parquet.duckdb_threads,
-        memory_limit=config.parquet.duckdb_memory_limit,
-        temp_dir=temp_dir,
-        preserve_insertion_order=False,
-    )
+    configure_duckdb_from_config(con, config.parquet, temp_dir, preserve_insertion_order=False)
 
 
 def _parquet_copy_options(config: SignalsConfig) -> str:
-    return _forup_parquet_copy_options(
-        compression=config.parquet.compression,
-        compression_level=config.parquet.compression_level,
-        parquet_version=config.parquet.parquet_version,
-        row_group_size=config.parquet.row_group_size,
-    )
+    return parquet_copy_options_from_config(config.parquet)
 
 
 def _safe_z(
@@ -1311,7 +1302,7 @@ def detect_level_touches_for_date(
                 rec = dict(zip(level_cols, row, strict=True))
                 levels_by_figi[str(rec["composite_figi"])] = rec
 
-            bar_cols, col_idx, bar_rows, has_touched_points_table = _load_candidate_bars(
+            _bar_cols, col_idx, bar_rows, has_touched_points_table = _load_candidate_bars(
                 con,
                 bars_sql=bars_sql,
                 levels_sql=levels_sql,

@@ -6,7 +6,7 @@ Sole writer of `massive/` (`bronze/reference/{splits,tickers}.json` and `silver/
 - **Invariants:** `FORUP_STORAGE_URI` is lake root; `load_config()` resolves `<root>/massive` internally (explicit YAML `storage.root_uri` still honored for unit tests). All Massive API/S3 calls live exclusively in this app.
 - **Verify:**
   ```bash
-  uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
-  .venv/bin/ruff check src tests examples && .venv/bin/pytest -v
+  uv sync --frozen --package forup-massive-ingest --extra dev
+  ../../.venv/bin/ruff check src tests examples && ../../.venv/bin/pytest -v tests
   ```
 - **Deploy:** `PROJECT_ID=blankbits ./deploy/gcp/setup_daily_job.sh` (also update `forup-massive-ingest-queue` if job image changes).

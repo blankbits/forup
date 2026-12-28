@@ -313,4 +313,50 @@ describe('liveVapBackfill', () => {
       [100.01, 20, 0],
     ]);
   });
+
+  it('isolates cache/inFlightSlices by apiKey and preserves err.status on exhausted 429', async () => {
+    const startNs = computeSessionStartNs(BigInt(Date.UTC(2026, 5, 1, 14, 0, 0)) * 1_000_000n);
+    const untilNs = startNs + (7n * 3600n + 10n) * 1_000_000_000n;
+    const nowMs = Date.UTC(2026, 5, 1, 20, 0, 0);
+
+    const authHeaders: string[] = [];
+    const mockFetch = async (_url: string, init?: RequestInit) => {
+      const hdr = (init?.headers as Record<string, string> | undefined)?.Authorization ?? '';
+      authHeaders.push(hdr);
+      if (hdr.includes('bad-key')) {
+        return new Response('rate limited', { status: 429, headers: { 'retry-after': '0' } });
+      }
+      return new Response(
+        JSON.stringify({ results: [{ price: 100.0, size: 10, correction: 0 }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const backfiller = createLiveVapBackfiller({
+      perJobConcurrency: 1,
+      maxGlobalConcurrency: 2,
+      maxRetries: 0,
+      fetchFn: mockFetch as unknown as typeof fetch,
+      nowMsFn: () => nowMs,
+    });
+
+    const okRes = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'good-key',
+      sessionStartNs: startNs,
+      untilNs,
+    });
+    expect(okRes.ok).toBe(true);
+
+    // Different API key must NOT hit good-key's cached slice and must preserve HTTP 429 status.
+    const badRes = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'bad-key',
+      sessionStartNs: startNs,
+      untilNs,
+    });
+    expect(badRes.ok).toBe(false);
+    expect(badRes.status).toBe(429);
+    expect(authHeaders.some((h) => h.includes('bad-key'))).toBe(true);
+  });
 });

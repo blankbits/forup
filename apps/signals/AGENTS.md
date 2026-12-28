@@ -7,7 +7,7 @@ Owns modular, versioned trading signal and candidate detectors under `signals/` 
 - **Invariants:** Strictly causal (`<= signal_ts_ns`); read `derived/`, `massive/`, and `refdata/` strictly read-only via `forup_lake` and write only to `signals/`; never re-introduce materialized `tod_volume_profiles`; never read or inspect `2025` Parquet data in dev/tests.
 - **Verify:**
   ```bash
-  uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ".[dev]"
-  .venv/bin/ruff check src tests && .venv/bin/pytest -v
+  uv sync --frozen --package forup-signals --extra dev
+  ../../.venv/bin/ruff check src tests && ../../.venv/bin/pytest -v tests
   ```
 - **Deploy:** `PROJECT_ID=blankbits ./deploy/gcp/setup_job.sh` (Cloud Run Job `forup-signals`, 4 vCPU / 8Gi, repo-root Docker build).

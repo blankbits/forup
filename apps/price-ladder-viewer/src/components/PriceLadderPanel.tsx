@@ -26,6 +26,18 @@ import type {
   TimeSalesPrint,
 } from '../types/market';
 
+async function fetchJsonSafe(
+  url: string,
+  signal: AbortSignal
+): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null }> {
+  const res = await fetch(url, { signal });
+  const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!res.ok) {
+    return { ok: false, status: res.status, data };
+  }
+  return { ok: true, status: res.status, data };
+}
+
 interface PriceLadderPanelProps {
   ladderId: string;
   spec: InstrumentSpec;
@@ -266,18 +278,23 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       });
     };
 
-    fetch(`/api/bootstrap?${qs.toString()}`, { signal: ctrl.signal })
-      .then((res) => res.json())
-      .then((data) => {
+    fetchJsonSafe(`/api/bootstrap?${qs.toString()}`, ctrl.signal)
+      .then(({ ok: httpOk, status, data: rawData }) => {
         if (ctrl.signal.aborted) return;
+        const data = rawData as Record<string, any> | null;
+        if (!httpOk && !data) {
+          releaseLiveBuffer();
+          setBootstrapError(`Unable to load initial snapshot (HTTP ${status})`);
+          return;
+        }
         if (data?.supported === false) {
           releaseLiveBuffer();
           setBootstrapError(null);
           return;
         }
-        if (!data || !data.ok) {
+        if (!httpOk || !data || !data.ok) {
           releaseLiveBuffer();
-          setBootstrapError(data?.message || 'Unable to load initial snapshot');
+          setBootstrapError(data?.message || `Unable to load initial snapshot (HTTP ${status})`);
           return;
         }
         setBootstrapError(null);
@@ -340,11 +357,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             sessionStartNs: String(data.vapSessionStartNs),
             untilNs: String(data.vapUntilNs),
           });
-          fetch(`/api/vap-backfill?${vapQs.toString()}`, { signal: ctrl.signal })
-            .then((res) => res.json())
-            .then((vapData) => {
+          fetchJsonSafe(`/api/vap-backfill?${vapQs.toString()}`, ctrl.signal)
+            .then(({ ok: vapHttpOk, data: rawVap }) => {
               if (ctrl.signal.aborted) return;
-              if (vapData?.ok && Array.isArray(vapData.entries)) {
+              const vapData = rawVap as Record<string, any> | null;
+              if (vapHttpOk && vapData?.ok && Array.isArray(vapData.entries)) {
                 feedHub.mergeSessionVap(ladderId, vapData.entries, Boolean(vapData.complete));
               } else {
                 feedHub.setVapBackfilling(ladderId, false);
@@ -415,23 +432,27 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         fromNs,
         windowSec: '60',
       });
-      fetch(`/api/historical/chunk?${qs.toString()}`, { signal: ctrl.signal })
-        .then((res) => res.json())
-        .then((data) => {
+      fetchJsonSafe(`/api/historical/chunk?${qs.toString()}`, ctrl.signal)
+        .then(({ ok: httpOk, status, data: rawData }) => {
           if (ctrl.signal.aborted) return;
-          if (data?.ok && Array.isArray(data.events)) {
+          const data = rawData as Record<string, any> | null;
+          if (httpOk && data?.ok && Array.isArray(data.events)) {
+            setBootstrapError(null);
             feedHub.appendHistoricalChunk(ladderId, {
               nextFromNs: data.nextFromNs ?? null,
               hasMore: Boolean(data.hasMore),
               events: data.events,
             });
           } else {
-            setHistNoDataDetail(data?.message || 'Historical chunk fetch failed.');
+            const msg = String(data?.message || `Historical chunk fetch failed (HTTP ${status}).`);
+            feedHub.clearHistoricalPrefetch(ladderId);
+            setBootstrapError(msg);
           }
         })
         .catch((err) => {
           if (ctrl.signal.aborted) return;
-          setHistNoDataDetail(`Historical chunk unavailable: ${String(err)}`);
+          feedHub.clearHistoricalPrefetch(ladderId);
+          setBootstrapError(`Historical chunk unavailable: ${String(err)}`);
         });
     });
 
@@ -496,14 +517,15 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       windowSec: '60',
     });
 
-    fetch(`/api/historical/session?${qs.toString()}`, { signal: ctrl.signal })
-      .then((res) => res.json())
-      .then((data) => {
+    fetchJsonSafe(`/api/historical/session?${qs.toString()}`, ctrl.signal)
+      .then(({ ok: httpOk, status, data: rawData }) => {
         if (ctrl.signal.aborted) return;
-        if (!data?.ok || !data.valid) {
-          clearToNoData(data?.message || 'No historical data available.');
+        const data = rawData as Record<string, any> | null;
+        if (!httpOk || !data?.ok || !data.valid) {
+          clearToNoData(String(data?.message || `No historical data available (HTTP ${status}).`));
           return;
         }
+        setBootstrapError(null);
 
         setHistStatus('valid');
         setHistNoDataDetail(null);
@@ -1063,7 +1085,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                     : connectionStatus.state
                 }`}
               />
-              {appMode === 'historical' ? 'L1' : hud?.isL1Only ? 'L1' : 'L2'}
+              {appMode === 'historical' ? 'L1' : hud ? (hud.isL1Only ? 'L1' : 'L2') : '—'}
             </span>
             {totalCount > 1 && (
               <>

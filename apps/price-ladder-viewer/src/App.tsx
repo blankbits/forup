@@ -4,14 +4,17 @@ import { ConnectionModal } from './components/ConnectionModal';
 import { HelpModal } from './components/HelpModal';
 import { PriceLadderPanel } from './components/PriceLadderPanel';
 import { TimeZonePickerButton, TopBarClock } from './components/TopBarClock';
-import { classifyConnectionError, type ConnectionAlert } from 'forup-node-lake/browser';
+import {
+  classifyConnectionError,
+  createIdleController,
+  type ConnectionAlert,
+} from 'forup-node-lake/browser';
 import { feedHub } from './engine/FeedHub';
 import {
-  ACTIVITY_THROTTLE_MS,
   type FeedPauseReason,
   HIDDEN_PAUSE_MS,
   IDLE_CHECK_INTERVAL_MS,
-  isIdleExpired,
+  IDLE_SLEEP_AFTER_MS,
   pauseMessageForReason,
 } from './engine/idlePolicy';
 import {
@@ -119,13 +122,8 @@ function formatSpeedLabel(speed: PlaybackSpeed): string {
 }
 
 export const App: React.FC = () => {
-  const savedInitialRef = useRef<LadderSlot[] | null>(loadSavedLayout());
-  const [ladders, setLadders] = useState<LadderSlot[]>(
-    savedInitialRef.current ?? DEFAULT_LADDERS
-  );
-  const [focusedId, setFocusedId] = useState<string>(
-    (savedInitialRef.current ?? DEFAULT_LADDERS)[0]?.id ?? ''
-  );
+  const [ladders, setLadders] = useState<LadderSlot[]>(() => loadSavedLayout() ?? DEFAULT_LADDERS);
+  const [focusedId, setFocusedId] = useState<string>(() => ladders[0]?.id ?? '');
   const [appMode, setAppMode] = useState<AppMode>(loadSavedAppMode);
   const [timeZone, setTimeZone] = useState<string>(loadSavedTimeZone);
   const [config, setConfig] = useState<FeedConnectionConfig>(INITIAL_CONFIG);
@@ -155,7 +153,9 @@ export const App: React.FC = () => {
   >({});
 
   const histStartEpochRef = useRef<number | null>(null);
-  const histInputDirtyRef = useRef(false);
+  const autoPlayTimerRef = useRef<number | null>(null);
+  const alertRetryTimerRef = useRef<number | null>(null);
+  const idleCtrlRef = useRef<ReturnType<typeof createIdleController> | null>(null);
   const histTimeZoneRef = useRef(timeZone);
   histTimeZoneRef.current = timeZone;
 
@@ -200,9 +200,7 @@ export const App: React.FC = () => {
     null
   );
 
-  const nextIdRef = useRef(
-    (savedInitialRef.current?.length ?? DEFAULT_LADDERS.length) + 1
-  );
+  const nextIdRef = useRef(ladders.length + 1);
 
   const pauseFeed = useCallback((reason: FeedPauseReason) => {
     if (pauseReasonRef.current === reason) return;
@@ -227,72 +225,29 @@ export const App: React.FC = () => {
 
   // Scale-to-zero lifecycle: pause feeds on sustained inactivity or hidden tab
   useEffect(() => {
-    let lastActivityTrackMs = 0;
-
-    const onUserActivity = () => {
-      const now = Date.now();
-      if (now - lastActivityTrackMs < ACTIVITY_THROTTLE_MS && pauseReasonRef.current === null) {
-        return;
-      }
-      lastActivityTrackMs = now;
-      lastInteractionRef.current = now;
-      if (!document.hidden && pauseReasonRef.current === 'idle') {
+    const ctrl = createIdleController({
+      hiddenGraceMs: HIDDEN_PAUSE_MS,
+      idleSleepMs: IDLE_SLEEP_AFTER_MS,
+      checkIntervalMs: IDLE_CHECK_INTERVAL_MS,
+      onPause: (reason) => {
+        const mapped: FeedPauseReason = reason === 'hidden' ? 'hidden' : 'idle';
+        pauseFeed(mapped);
+      },
+      onResume: () => {
         resumeFeed();
-      }
-    };
-
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        if (hiddenTimerRef.current === null) {
-          hiddenTimerRef.current = window.setTimeout(() => {
-            hiddenTimerRef.current = null;
-            if (document.hidden) {
-              pauseFeed('hidden');
-            }
-          }, HIDDEN_PAUSE_MS);
-        }
-        return;
-      }
-      if (hiddenTimerRef.current !== null) {
-        window.clearTimeout(hiddenTimerRef.current);
-        hiddenTimerRef.current = null;
-      }
-      lastInteractionRef.current = Date.now();
-      if (pauseReasonRef.current !== null) {
-        resumeFeed();
-      }
-    };
-
-    const activityEvents: Array<keyof WindowEventMap> = [
-      'pointerdown',
-      'keydown',
-      'wheel',
-      'focus',
-    ];
-    for (const evName of activityEvents) {
-      window.addEventListener(evName, onUserActivity, { passive: true });
-    }
-    document.addEventListener('visibilitychange', onVisibilityChange);
-
-    const idleCheckId = window.setInterval(() => {
-      if (
-        !document.hidden &&
-        pauseReasonRef.current === null &&
-        isIdleExpired(lastInteractionRef.current, Date.now())
-      ) {
-        pauseFeed('idle');
-      }
-    }, IDLE_CHECK_INTERVAL_MS);
-
+      },
+    });
+    idleCtrlRef.current = ctrl;
     return () => {
-      for (const evName of activityEvents) {
-        window.removeEventListener(evName, onUserActivity);
+      ctrl.destroy();
+      idleCtrlRef.current = null;
+      if (autoPlayTimerRef.current !== null) {
+        window.clearTimeout(autoPlayTimerRef.current);
+        autoPlayTimerRef.current = null;
       }
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.clearInterval(idleCheckId);
-      if (hiddenTimerRef.current !== null) {
-        window.clearTimeout(hiddenTimerRef.current);
-        hiddenTimerRef.current = null;
+      if (alertRetryTimerRef.current !== null) {
+        window.clearTimeout(alertRetryTimerRef.current);
+        alertRetryTimerRef.current = null;
       }
     };
   }, [pauseFeed, resumeFeed]);
@@ -488,8 +443,13 @@ export const App: React.FC = () => {
         speed: histSpeed,
       });
       setHistLoadSeq((n) => n + 1);
+      if (autoPlayTimerRef.current !== null) {
+        window.clearTimeout(autoPlayTimerRef.current);
+        autoPlayTimerRef.current = null;
+      }
       if (autoPlay) {
-        window.setTimeout(() => {
+        autoPlayTimerRef.current = window.setTimeout(() => {
+          autoPlayTimerRef.current = null;
           feedHub.controlHistoricalGlobal({ playing: true, speed: histSpeed });
         }, 200);
       }
@@ -498,7 +458,6 @@ export const App: React.FC = () => {
   );
 
   const handleHistDateChange = (nextDate: string) => {
-    histInputDirtyRef.current = true;
     setHistDateInput(nextDate);
     feedHub.controlHistoricalGlobal({ playing: false });
     if (
@@ -525,7 +484,6 @@ export const App: React.FC = () => {
   };
 
   const handleHistTimeChange = (nextTime: string) => {
-    histInputDirtyRef.current = true;
     setHistTimeInput(nextTime);
     feedHub.controlHistoricalGlobal({ playing: false });
     setHistDateError(null);
@@ -533,7 +491,6 @@ export const App: React.FC = () => {
 
   const handleHistLoadSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    histInputDirtyRef.current = false;
     applyHistoricalStartTime(histDateInput, histTimeInput, false);
   };
 
@@ -953,7 +910,13 @@ export const App: React.FC = () => {
             resumeFeed();
             feedHub.setConfig(config);
           }
-          window.setTimeout(() => setAlertRetrying(false), 900);
+          if (alertRetryTimerRef.current !== null) {
+            window.clearTimeout(alertRetryTimerRef.current);
+          }
+          alertRetryTimerRef.current = window.setTimeout(() => {
+            alertRetryTimerRef.current = null;
+            setAlertRetrying(false);
+          }, 900);
         };
 
         return (

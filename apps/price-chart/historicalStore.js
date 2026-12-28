@@ -322,7 +322,15 @@ export function createHistoricalStore(options = {}) {
       return { ok: false, status: 400, message: 'Enter a valid ticker symbol (1–20 characters).' };
     }
 
-    const cleanPreset = isValidPreset(preset) ? preset : DEFAULT_PRESET;
+    const rawPreset = typeof preset === 'string' ? preset.trim() : '';
+    if (rawPreset && !isValidPreset(rawPreset)) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Invalid preset "${rawPreset}".`,
+      };
+    }
+    const cleanPreset = rawPreset || DEFAULT_PRESET;
     const cleanBarSize = typeof barSize === 'string' ? barSize.trim() : '';
     if (cleanBarSize && cleanBarSize !== 'auto' && !isValidBarSize(cleanBarSize)) {
       return {
@@ -430,7 +438,8 @@ export function createHistoricalStore(options = {}) {
       }
     }
 
-    const cacheKey = `${cleanSym}|${cleanPreset}|${windowStartDate}|${windowEndDate}|${barSpec.barSize}|${adjusted ? 1 : 0}|${extendedHours ? 1 : 0}`;
+    const reqBarKey = cleanBarSize || 'auto';
+    const cacheKey = `${cleanSym}|${cleanPreset}|${windowStartDate}|${windowEndDate}|${reqBarKey}|${barSpec.barSize}|${fallbackToDaily ? 1 : 0}|${adjusted ? 1 : 0}|${extendedHours ? 1 : 0}`;
     const cached = cacheGet(cacheKey);
     if (cached) return cached;
 

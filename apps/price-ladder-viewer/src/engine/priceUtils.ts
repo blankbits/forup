@@ -461,6 +461,12 @@ export function formatPrice(price: number, decimals: number, format: PriceFormat
   }
   // treasury32_quarter: 0, 2, 5, 7 (representing .00, .25, .50, .75 of 1/32)
   const qtr = Math.round(rem32 * 4);
+  if (qtr >= 4) {
+    const next32 = whole32 + 1;
+    return next32 >= 32
+      ? `${sign}${handle + 1}'000`
+      : `${sign}${handle}'${next32 < 10 ? `0${next32}` : `${next32}`}0`;
+  }
   const qtrChar = qtr === 0 ? '0' : qtr === 1 ? '2' : qtr === 2 ? '5' : '7';
   return `${sign}${handle}'${pad32}${qtrChar}`;
 }

@@ -25,9 +25,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
-from forup_lake.calendar import prior_trading_days, session_info
+from forup_lake.calendar import session_info
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
+from forup_lake.duckdb_utils import (
+    configure_duckdb_from_config,
+    parquet_copy_options_from_config,
+)
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.duckdb_utils import sql_path_list as _sql_path_list
 from forup_lake.manifest import StageReceipt, hash_input_fingerprints
@@ -39,6 +43,7 @@ from forup_lake.paths import (
 from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import (
     StorageBackend,
+    discover_prior_date_inputs,
     prune_staging_cache,
     stage_local_inputs_parallel,
     verify_local_parquet,
@@ -65,14 +70,10 @@ class BaselineBuildResult:
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: DerivedMarketDataConfig, temp_dir: Path
 ) -> None:
-    from forup_lake.duckdb_utils import configure_duckdb_from_config
-
     configure_duckdb_from_config(con, config.parquet, temp_dir, preserve_insertion_order=False)
 
 
 def _parquet_copy_options(config: DerivedMarketDataConfig) -> str:
-    from forup_lake.duckdb_utils import parquet_copy_options_from_config
-
     return parquet_copy_options_from_config(config.parquet)
 
 
@@ -99,16 +100,6 @@ def _settled_bar_exprs(
     return ("b.settled_high", "b.settled_low", "b.settled_close", "b.settled_volume")
 
 
-def _lookup_size(
-    derived_storage: StorageBackend,
-    rel_path: str,
-    known_file_sizes: dict[str, int] | None,
-) -> int | None:
-    if known_file_sizes is not None:
-        return known_file_sizes.get(rel_path)
-    return derived_storage.file_size(rel_path)
-
-
 def discover_prior_baseline_inputs(
     trading_date: dt.date,
     max_window_td: int,
@@ -123,24 +114,15 @@ def discover_prior_baseline_inputs(
     Prefers the lightweight daily rollup (`rth_daily_summary` or `tod_10s_daily`) when present
     and falls back cleanly to `trades_1s` if a date was built without rollups.
     """
-    candidates = prior_trading_days(
+    return discover_prior_date_inputs(
         trading_date,
         max_window_td,
+        derived_storage,
         exclude_early_close=exclude_early_close,
+        preferred_rel_fn=preferred_rel_fn,
+        fallback_rel_fn=trades_1s_rel_path,
+        known_file_sizes=known_file_sizes,
     )
-    available: list[tuple[dt.date, str, int, bool]] = []
-    for day in candidates:
-        if preferred_rel_fn is not None:
-            pref_rel = preferred_rel_fn(day)
-            pref_sz = _lookup_size(derived_storage, pref_rel, known_file_sizes)
-            if pref_sz is not None and pref_sz > 0:
-                available.append((day, pref_rel, pref_sz, True))
-                continue
-        fb_rel = trades_1s_rel_path(day)
-        fb_sz = _lookup_size(derived_storage, fb_rel, known_file_sizes)
-        if fb_sz is not None and fb_sz > 0:
-            available.append((day, fb_rel, fb_sz, False))
-    return available
 
 
 def _build_split_factors_rows(

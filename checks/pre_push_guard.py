@@ -94,13 +94,8 @@ def _run_check(cmd: list[str], cwd: Path) -> str | None:
 
 
 def _find_pytest(repo_root: Path) -> Path | None:
-    for candidate in (
-        repo_root / ".venv" / "bin" / "pytest",
-        repo_root / "packages" / "forup-lake" / ".venv" / "bin" / "pytest",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
+    candidate = repo_root / ".venv" / "bin" / "pytest"
+    return candidate if candidate.is_file() else None
 
 
 def main() -> int:
@@ -129,7 +124,7 @@ def main() -> int:
     pytest_bin = _find_pytest(repo_root)
     if pytest_bin is None:
         failures.append(
-            "pytest not found in .venv/bin/pytest or packages/forup-lake/.venv/bin/pytest. "
+            "pytest not found in .venv/bin/pytest. "
             "Run `uv sync --frozen --all-packages --extra dev` first."
         )
     else:

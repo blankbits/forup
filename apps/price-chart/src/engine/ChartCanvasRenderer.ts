@@ -172,9 +172,6 @@ export class ChartCanvasRenderer {
       this.width = w;
       this.height = h;
       this.dpr = dpr;
-      if (this.rightAxisW <= 0) {
-        this.rightAxisW = w < 520 ? 68 : 78;
-      }
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
     }

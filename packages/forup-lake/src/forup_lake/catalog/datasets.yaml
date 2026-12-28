@@ -54,7 +54,7 @@ datasets:
     columns:
       - {name: ticker, type: VARCHAR, description: Exchange ticker symbol as reported on trade date}
       - {name: conditions, type: VARCHAR, description: CTA/UTP condition codes}
-      - {name: correction, type: SMALLINT, description: SIP correction indicator (0, 1, 7, 8, 10, 11, 12)}
+      - {name: correction, type: SMALLINT, description: "SIP correction indicator (0, 1, 7, 8, 10, 11, 12)"}
       - {name: exchange, type: SMALLINT, description: Reporting exchange identifier}
       - {name: id, type: VARCHAR, description: Trade identifier}
       - {name: participant_timestamp, type: BIGINT, description: Nanosecond UTC participant timestamp}
@@ -62,7 +62,7 @@ datasets:
       - {name: sequence_number, type: BIGINT, description: Exchange sequence number}
       - {name: sip_timestamp, type: BIGINT, description: Nanosecond UTC SIP timestamp}
       - {name: size, type: UINTEGER, description: Trade share size}
-      - {name: tape, type: TINYINT, description: SIP tape identifier (1=A, 2=B, 3=C)}
+      - {name: tape, type: TINYINT, description: "SIP tape identifier (1=A, 2=B, 3=C)"}
       - {name: trf_id, type: SMALLINT, description: Trade reporting facility identifier}
       - {name: trf_timestamp, type: BIGINT, description: Nanosecond UTC TRF timestamp}
 
@@ -88,7 +88,7 @@ datasets:
       - {name: ask_size, type: UINTEGER, description: National best ask size}
       - {name: bid_exchange, type: SMALLINT, description: National best bid exchange code}
       - {name: ask_exchange, type: SMALLINT, description: National best ask exchange code}
-      - {name: tape, type: TINYINT, description: SIP tape identifier (1=A, 2=B, 3=C)}
+      - {name: tape, type: TINYINT, description: "SIP tape identifier (1=A, 2=B, 3=C)"}
       - {name: quote_updates, type: UINTEGER, description: Eligible quote updates in bucket}
       - {name: is_locked, type: BOOLEAN, description: True when ask <= bid (locked or crossed)}
 
@@ -184,8 +184,11 @@ datasets:
       - {name: split_ratio, type: DOUBLE, description: split_to / split_from ratio}
       - {name: price_factor, type: DOUBLE, description: Multiplicative PIT price adjustment factor}
       - {name: volume_factor, type: DOUBLE, description: Multiplicative PIT volume adjustment factor}
-      - {name: adjustment_type, type: VARCHAR, description: forward_split, reverse_split, or stock_dividend}
+      - {name: adjustment_type, type: VARCHAR, description: "forward_split, reverse_split, or stock_dividend"}
+      - {name: vendor_historical_adjustment_factor, type: DOUBLE, description: Vendor-reported historical adjustment factor retained strictly for audit/reconciliation}
+      - {name: figi_resolution_source, type: VARCHAR, description: Source used to resolve composite_figi for the split record}
       - {name: validation_status, type: VARCHAR, description: Offline bar validation status}
+      - {name: observed_price_jump_ratio, type: DOUBLE, description: Observed split-date price ratio from daily bars for reconciliation}
       - {name: source, type: VARCHAR, description: Source identifier (e.g. massive)}
 
   - id: derived.bars.trades_1s
@@ -227,7 +230,7 @@ datasets:
       - {name: settled_low_override, type: DOUBLE, description: Populated only when has_later_corrected_trade is true}
       - {name: settled_close_override, type: DOUBLE, description: Populated only when has_later_corrected_trade is true}
       - {name: settled_volume_override, type: BIGINT, description: Populated only when has_later_corrected_trade is true}
-      - {name: has_later_corrected_trade, type: BOOLEAN, description: True if bucket contains correction IN (1, 7, 8)}
+      - {name: has_later_corrected_trade, type: BOOLEAN, description: "True if bucket contains correction IN (1, 7, 8)"}
 
   - id: derived.rollups.rth_daily_summary
     tier: derived_core
@@ -323,6 +326,8 @@ datasets:
       - {name: is_early_close, type: BOOLEAN, description: True on NYSE early-close sessions}
       - {name: history_td_count, type: SMALLINT, description: Prior trading days available (max 60)}
       - {name: prev_close, type: DOUBLE, description: Split-adjusted prior session close}
+      - {name: prev_rth_vol_1td, type: DOUBLE, description: Split-adjusted prior 1td RTH share volume}
+      - {name: prev_rth_dollar_vol_1td, type: DOUBLE, description: Prior 1td RTH dollar volume}
       - {name: high_1td, type: DOUBLE, description: Split-adjusted prior 1td high}
       - {name: low_1td, type: DOUBLE, description: Split-adjusted prior 1td low}
       - {name: high_1td_date, type: DATE, description: Date setting high_1td}
@@ -339,6 +344,21 @@ datasets:
       - {name: low_60td, type: DOUBLE, description: Split-adjusted prior 60td low}
       - {name: high_60td_date, type: DATE, description: Date setting high_60td}
       - {name: low_60td_date, type: DATE, description: Date setting low_60td}
+      - {name: avg_rth_vol_5td, type: DOUBLE, description: Mean full-session RTH share volume over prior 5td}
+      - {name: std_rth_vol_5td, type: DOUBLE, description: Sample stddev of full-session RTH share volume over prior 5td}
+      - {name: avg_log_rth_vol_5td, type: DOUBLE, description: Mean ln(1+volume) over prior 5 full-session td}
+      - {name: std_log_rth_vol_5td, type: DOUBLE, description: Sample stddev of ln(1+volume) over prior 5 full-session td}
+      - {name: avg_rth_dollar_vol_5td, type: DOUBLE, description: Mean full-session RTH dollar volume over prior 5td}
+      - {name: avg_rth_vol_20td, type: DOUBLE, description: Mean full-session RTH share volume over prior 20td}
+      - {name: std_rth_vol_20td, type: DOUBLE, description: Sample stddev of full-session RTH share volume over prior 20td}
+      - {name: avg_log_rth_vol_20td, type: DOUBLE, description: Mean ln(1+volume) over prior 20 full-session td}
+      - {name: std_log_rth_vol_20td, type: DOUBLE, description: Sample stddev of ln(1+volume) over prior 20 full-session td}
+      - {name: avg_rth_dollar_vol_20td, type: DOUBLE, description: Mean full-session RTH dollar volume over prior 20td}
+      - {name: avg_rth_vol_60td, type: DOUBLE, description: Mean full-session RTH share volume over prior 60td}
+      - {name: std_rth_vol_60td, type: DOUBLE, description: Sample stddev of full-session RTH share volume over prior 60td}
+      - {name: avg_log_rth_vol_60td, type: DOUBLE, description: Mean ln(1+volume) over prior 60 full-session td}
+      - {name: std_log_rth_vol_60td, type: DOUBLE, description: Sample stddev of ln(1+volume) over prior 60 full-session td}
+      - {name: avg_rth_dollar_vol_60td, type: DOUBLE, description: Mean full-session RTH dollar volume over prior 60td}
       - {name: avg_range_pct_20td, type: DOUBLE, description: Mean (high-low)/close over prior 20td}
       - {name: split_adjusted_any, type: BOOLEAN, description: True if any prior bar was split-adjusted}
 
@@ -367,16 +387,73 @@ datasets:
       - {name: signal_ts_ns, type: BIGINT, description: Signal bucket end UTC timestamp (ns)}
       - {name: sec_since_open, type: INTEGER, description: Seconds elapsed since RTH open}
       - {name: level_side, type: VARCHAR, description: high or low}
-      - {name: approach_side, type: VARCHAR, description: from_below, from_above, or gapped_beyond}
+      - {name: approach_side, type: VARCHAR, description: "from_below, from_above, or gapped_beyond"}
       - {name: levels_touched, type: "VARCHAR[]", description: All lookback levels touched at signal second}
+      - {name: level_count_touched, type: TINYINT, description: Number of lookback levels touched at signal second}
+      - {name: min_window_td, type: SMALLINT, description: Narrowest lookback window touched}
       - {name: max_window_td, type: SMALLINT, description: Widest lookback window touched}
       - {name: primary_level_price, type: DOUBLE, description: Level price for widest window touched}
+      - {name: primary_level_date, type: DATE, description: Session date that set primary_level_price}
+      - {name: primary_level_age_td, type: SMALLINT, description: Trading-day age of primary_level_price}
+      - {name: touch_rank, type: SMALLINT, description: Sequential touch rank within the symbol-day side}
+      - {name: episode_id, type: VARCHAR, description: Cooldown episode identifier grouping nearby touches}
+      - {name: is_first_touch_max_window, type: BOOLEAN, description: True if first touch of max_window_td in session}
+      - {name: trigger_open, type: DOUBLE, description: Live-tape trigger bucket open}
+      - {name: trigger_high, type: DOUBLE, description: Live-tape trigger bucket high}
+      - {name: trigger_low, type: DOUBLE, description: Live-tape trigger bucket low}
       - {name: trigger_close, type: DOUBLE, description: Live-tape trigger bucket close}
+      - {name: trigger_vwap, type: DOUBLE, description: Live-tape trigger bucket VWAP}
+      - {name: overshoot_bps, type: DOUBLE, description: Price excursion beyond primary_level_price (bps)}
+      - {name: rth_open_price, type: DOUBLE, description: Session RTH opening print price}
+      - {name: prev_close, type: DOUBLE, description: Split-adjusted prior session close}
+      - {name: overnight_gap_bps, type: DOUBLE, description: Open minus prior close return (bps)}
+      - {name: intraday_high_so_far, type: DOUBLE, description: Running RTH high through signal second}
+      - {name: intraday_low_so_far, type: DOUBLE, description: Running RTH low through signal second}
+      - {name: session_vwap_so_far, type: DOUBLE, description: Running RTH session VWAP through signal second}
+      - {name: dist_from_vwap_bps, type: DOUBLE, description: Trigger close minus running session VWAP (bps)}
+      - {name: avg_range_pct_20td, type: DOUBLE, description: Mean (high-low)/close over prior 20td}
       - {name: vol_10s, type: BIGINT, description: Trailing 10s dense clock-second volume}
       - {name: vol_60s, type: BIGINT, description: Trailing 60s dense clock-second volume}
       - {name: vol_300s, type: BIGINT, description: Trailing 300s dense clock-second volume}
       - {name: cum_vol, type: BIGINT, description: Cumulative RTH volume through signal second}
+      - {name: dollar_vol_60s, type: DOUBLE, description: Trailing 60s dense clock-second dollar volume}
+      - {name: cum_dollar_vol, type: DOUBLE, description: Cumulative RTH dollar volume through signal second}
+      - {name: trade_count_10s, type: UINTEGER, description: Trailing 10s eligible trade count}
+      - {name: trade_count_60s, type: UINTEGER, description: Trailing 60s eligible trade count}
+      - {name: iso_vol_frac_60s, type: DOUBLE, description: Trailing 60s ISO volume fraction}
+      - {name: odd_lot_vol_frac_60s, type: DOUBLE, description: Trailing 60s odd-lot volume fraction}
+      - {name: vol_z_10s_5td, type: DOUBLE, description: 5td TOD log-volume z-score over trailing 10s}
+      - {name: vol_rz_10s_5td, type: DOUBLE, description: 5td TOD robust log-volume z-score over trailing 10s}
+      - {name: vol_z_60s_5td, type: DOUBLE, description: 5td TOD log-volume z-score over trailing 60s}
+      - {name: vol_rz_60s_5td, type: DOUBLE, description: 5td TOD robust log-volume z-score over trailing 60s}
+      - {name: vol_z_300s_5td, type: DOUBLE, description: 5td TOD log-volume z-score over trailing 300s}
+      - {name: vol_rz_300s_5td, type: DOUBLE, description: 5td TOD robust log-volume z-score over trailing 300s}
+      - {name: cum_vol_z_5td, type: DOUBLE, description: 5td TOD cumulative log-volume z-score}
+      - {name: cum_vol_rz_5td, type: DOUBLE, description: 5td TOD robust cumulative log-volume z-score}
+      - {name: vol_z_10s_20td, type: DOUBLE, description: 20td TOD log-volume z-score over trailing 10s}
+      - {name: vol_rz_10s_20td, type: DOUBLE, description: 20td TOD robust log-volume z-score over trailing 10s}
+      - {name: vol_z_60s_20td, type: DOUBLE, description: 20td TOD log-volume z-score over trailing 60s}
+      - {name: vol_rz_60s_20td, type: DOUBLE, description: 20td TOD robust log-volume z-score over trailing 60s}
+      - {name: vol_z_300s_20td, type: DOUBLE, description: 20td TOD log-volume z-score over trailing 300s}
+      - {name: vol_rz_300s_20td, type: DOUBLE, description: 20td TOD robust log-volume z-score over trailing 300s}
+      - {name: cum_vol_z_20td, type: DOUBLE, description: 20td TOD cumulative log-volume z-score}
+      - {name: cum_vol_rz_20td, type: DOUBLE, description: 20td TOD robust cumulative log-volume z-score}
+      - {name: vol_z_10s_60td, type: DOUBLE, description: 60td TOD log-volume z-score over trailing 10s}
+      - {name: vol_rz_10s_60td, type: DOUBLE, description: 60td TOD robust log-volume z-score over trailing 10s}
+      - {name: vol_z_60s_60td, type: DOUBLE, description: 60td TOD log-volume z-score over trailing 60s}
+      - {name: vol_rz_60s_60td, type: DOUBLE, description: 60td TOD robust log-volume z-score over trailing 60s}
+      - {name: vol_z_300s_60td, type: DOUBLE, description: 60td TOD log-volume z-score over trailing 300s}
+      - {name: vol_rz_300s_60td, type: DOUBLE, description: 60td TOD robust log-volume z-score over trailing 300s}
+      - {name: cum_vol_z_60td, type: DOUBLE, description: 60td TOD cumulative log-volume z-score}
+      - {name: cum_vol_rz_60td, type: DOUBLE, description: 60td TOD robust cumulative log-volume z-score}
+      - {name: rvol_60s_20td, type: DOUBLE, description: Trailing 60s volume divided by 20td TOD mean}
+      - {name: cum_rvol_20td, type: DOUBLE, description: Cumulative volume divided by 20td TOD mean}
+      - {name: local_burst_10s_vs_300s_z, type: DOUBLE, description: Local 10s vs trailing 300s volume burst z-score}
+      - {name: local_burst_60s_vs_1800s_z, type: DOUBLE, description: Local 60s vs trailing 1800s volume burst z-score}
+      - {name: local_burst_60s_ratio, type: DOUBLE, description: Local 60s volume rate ratio vs baseline}
       - {name: has_later_corrected_trade, type: BOOLEAN, description: Sensitivity flag for later-corrected SIP print}
+      - {name: history_td_count, type: SMALLINT, description: Prior trading days available (max 60)}
+      - {name: split_adjusted_any, type: BOOLEAN, description: True if any prior bar was split-adjusted}
 
   - id: signals.features.level_touches_nbbo
     tier: signals

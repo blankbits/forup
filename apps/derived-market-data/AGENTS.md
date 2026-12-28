@@ -11,7 +11,7 @@ Owns the 5 strategy-agnostic foundational derived datasets under `derived/`:
 - **Invariants:** Reuse `packages/forup-lake` directly (no local `storage.py`/`manifest.py`/`universe.py` wrappers); strictly causal (`<= bucket_end_ts`, prior `d < trading_date`); read `massive/` and `refdata/` read-only; keep stage names and `stage_config_hash()` compatible with existing `_meta/{stage}/days/*.json` receipts; TOD baselines are scored on demand; research/validation uses `2021–2024` only (never touch `2025` Parquet).
 - **Verify:**
   ```bash
-  uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ".[dev]"
-  .venv/bin/ruff check src tests && .venv/bin/pytest -v
+  uv sync --frozen --package forup-derived-market-data --extra dev
+  ../../.venv/bin/ruff check src tests && ../../.venv/bin/pytest -v tests
   ```
 - **Deploy:** `PROJECT_ID=blankbits ./deploy/gcp/setup_job.sh` (Cloud Run Jobs `forup-derived-market-data` 8 vCPU/16Gi and `forup-derived-market-data-lite` 4 vCPU/8Gi in `blankbits`/`us-east1`).

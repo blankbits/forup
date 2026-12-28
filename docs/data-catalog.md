@@ -72,7 +72,7 @@ Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
 | :--- | :--- | :--- |
 | `ticker` | `VARCHAR` | Exchange ticker symbol as reported on trade date |
 | `conditions` | `VARCHAR` | CTA/UTP condition codes |
-| `correction` | `SMALLINT` | SIP correction indicator (0 |
+| `correction` | `SMALLINT` | SIP correction indicator (0, 1, 7, 8, 10, 11, 12) |
 | `exchange` | `SMALLINT` | Reporting exchange identifier |
 | `id` | `VARCHAR` | Trade identifier |
 | `participant_timestamp` | `BIGINT` | Nanosecond UTC participant timestamp |
@@ -80,7 +80,7 @@ Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
 | `sequence_number` | `BIGINT` | Exchange sequence number |
 | `sip_timestamp` | `BIGINT` | Nanosecond UTC SIP timestamp |
 | `size` | `UINTEGER` | Trade share size |
-| `tape` | `TINYINT` | SIP tape identifier (1=A |
+| `tape` | `TINYINT` | SIP tape identifier (1=A, 2=B, 3=C) |
 | `trf_id` | `SMALLINT` | Trade reporting facility identifier |
 | `trf_timestamp` | `BIGINT` | Nanosecond UTC TRF timestamp |
 
@@ -106,7 +106,7 @@ Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Ma
 | `ask_size` | `UINTEGER` | National best ask size |
 | `bid_exchange` | `SMALLINT` | National best bid exchange code |
 | `ask_exchange` | `SMALLINT` | National best ask exchange code |
-| `tape` | `TINYINT` | SIP tape identifier (1=A |
+| `tape` | `TINYINT` | SIP tape identifier (1=A, 2=B, 3=C) |
 | `quote_updates` | `UINTEGER` | Eligible quote updates in bucket |
 | `is_locked` | `BOOLEAN` | True when ask <= bid (locked or crossed) |
 
@@ -198,8 +198,11 @@ Validated corporate stock splits with exact PIT price_factor and volume_factor a
 | `split_ratio` | `DOUBLE` | split_to / split_from ratio |
 | `price_factor` | `DOUBLE` | Multiplicative PIT price adjustment factor |
 | `volume_factor` | `DOUBLE` | Multiplicative PIT volume adjustment factor |
-| `adjustment_type` | `VARCHAR` | forward_split |
+| `adjustment_type` | `VARCHAR` | forward_split, reverse_split, or stock_dividend |
+| `vendor_historical_adjustment_factor` | `DOUBLE` | Vendor-reported historical adjustment factor retained strictly for audit/reconciliation |
+| `figi_resolution_source` | `VARCHAR` | Source used to resolve composite_figi for the split record |
 | `validation_status` | `VARCHAR` | Offline bar validation status |
+| `observed_price_jump_ratio` | `DOUBLE` | Observed split-date price ratio from daily bars for reconciliation |
 | `source` | `VARCHAR` | Source identifier (e.g. massive) |
 
 ### `derived.bars.trades_1s`
@@ -239,7 +242,7 @@ Cleaned, causal right-closed 1-second sparse trade bars scoped to PIT universe +
 | `settled_low_override` | `DOUBLE` | Populated only when has_later_corrected_trade is true |
 | `settled_close_override` | `DOUBLE` | Populated only when has_later_corrected_trade is true |
 | `settled_volume_override` | `BIGINT` | Populated only when has_later_corrected_trade is true |
-| `has_later_corrected_trade` | `BOOLEAN` | True if bucket contains correction IN (1 |
+| `has_later_corrected_trade` | `BOOLEAN` | True if bucket contains correction IN (1, 7, 8) |
 
 ### `derived.rollups.rth_daily_summary`
 
@@ -328,6 +331,8 @@ Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range
 | `is_early_close` | `BOOLEAN` | True on NYSE early-close sessions |
 | `history_td_count` | `SMALLINT` | Prior trading days available (max 60) |
 | `prev_close` | `DOUBLE` | Split-adjusted prior session close |
+| `prev_rth_vol_1td` | `DOUBLE` | Split-adjusted prior 1td RTH share volume |
+| `prev_rth_dollar_vol_1td` | `DOUBLE` | Prior 1td RTH dollar volume |
 | `high_1td` | `DOUBLE` | Split-adjusted prior 1td high |
 | `low_1td` | `DOUBLE` | Split-adjusted prior 1td low |
 | `high_1td_date` | `DATE` | Date setting high_1td |
@@ -344,6 +349,21 @@ Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range
 | `low_60td` | `DOUBLE` | Split-adjusted prior 60td low |
 | `high_60td_date` | `DATE` | Date setting high_60td |
 | `low_60td_date` | `DATE` | Date setting low_60td |
+| `avg_rth_vol_5td` | `DOUBLE` | Mean full-session RTH share volume over prior 5td |
+| `std_rth_vol_5td` | `DOUBLE` | Sample stddev of full-session RTH share volume over prior 5td |
+| `avg_log_rth_vol_5td` | `DOUBLE` | Mean ln(1+volume) over prior 5 full-session td |
+| `std_log_rth_vol_5td` | `DOUBLE` | Sample stddev of ln(1+volume) over prior 5 full-session td |
+| `avg_rth_dollar_vol_5td` | `DOUBLE` | Mean full-session RTH dollar volume over prior 5td |
+| `avg_rth_vol_20td` | `DOUBLE` | Mean full-session RTH share volume over prior 20td |
+| `std_rth_vol_20td` | `DOUBLE` | Sample stddev of full-session RTH share volume over prior 20td |
+| `avg_log_rth_vol_20td` | `DOUBLE` | Mean ln(1+volume) over prior 20 full-session td |
+| `std_log_rth_vol_20td` | `DOUBLE` | Sample stddev of ln(1+volume) over prior 20 full-session td |
+| `avg_rth_dollar_vol_20td` | `DOUBLE` | Mean full-session RTH dollar volume over prior 20td |
+| `avg_rth_vol_60td` | `DOUBLE` | Mean full-session RTH share volume over prior 60td |
+| `std_rth_vol_60td` | `DOUBLE` | Sample stddev of full-session RTH share volume over prior 60td |
+| `avg_log_rth_vol_60td` | `DOUBLE` | Mean ln(1+volume) over prior 60 full-session td |
+| `std_log_rth_vol_60td` | `DOUBLE` | Sample stddev of ln(1+volume) over prior 60 full-session td |
+| `avg_rth_dollar_vol_60td` | `DOUBLE` | Mean full-session RTH dollar volume over prior 60td |
 | `avg_range_pct_20td` | `DOUBLE` | Mean (high-low)/close over prior 20td |
 | `split_adjusted_any` | `BOOLEAN` | True if any prior bar was split-adjusted |
 
@@ -367,16 +387,73 @@ Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clo
 | `signal_ts_ns` | `BIGINT` | Signal bucket end UTC timestamp (ns) |
 | `sec_since_open` | `INTEGER` | Seconds elapsed since RTH open |
 | `level_side` | `VARCHAR` | high or low |
-| `approach_side` | `VARCHAR` | from_below |
+| `approach_side` | `VARCHAR` | from_below, from_above, or gapped_beyond |
 | `levels_touched` | `VARCHAR[]` | All lookback levels touched at signal second |
+| `level_count_touched` | `TINYINT` | Number of lookback levels touched at signal second |
+| `min_window_td` | `SMALLINT` | Narrowest lookback window touched |
 | `max_window_td` | `SMALLINT` | Widest lookback window touched |
 | `primary_level_price` | `DOUBLE` | Level price for widest window touched |
+| `primary_level_date` | `DATE` | Session date that set primary_level_price |
+| `primary_level_age_td` | `SMALLINT` | Trading-day age of primary_level_price |
+| `touch_rank` | `SMALLINT` | Sequential touch rank within the symbol-day side |
+| `episode_id` | `VARCHAR` | Cooldown episode identifier grouping nearby touches |
+| `is_first_touch_max_window` | `BOOLEAN` | True if first touch of max_window_td in session |
+| `trigger_open` | `DOUBLE` | Live-tape trigger bucket open |
+| `trigger_high` | `DOUBLE` | Live-tape trigger bucket high |
+| `trigger_low` | `DOUBLE` | Live-tape trigger bucket low |
 | `trigger_close` | `DOUBLE` | Live-tape trigger bucket close |
+| `trigger_vwap` | `DOUBLE` | Live-tape trigger bucket VWAP |
+| `overshoot_bps` | `DOUBLE` | Price excursion beyond primary_level_price (bps) |
+| `rth_open_price` | `DOUBLE` | Session RTH opening print price |
+| `prev_close` | `DOUBLE` | Split-adjusted prior session close |
+| `overnight_gap_bps` | `DOUBLE` | Open minus prior close return (bps) |
+| `intraday_high_so_far` | `DOUBLE` | Running RTH high through signal second |
+| `intraday_low_so_far` | `DOUBLE` | Running RTH low through signal second |
+| `session_vwap_so_far` | `DOUBLE` | Running RTH session VWAP through signal second |
+| `dist_from_vwap_bps` | `DOUBLE` | Trigger close minus running session VWAP (bps) |
+| `avg_range_pct_20td` | `DOUBLE` | Mean (high-low)/close over prior 20td |
 | `vol_10s` | `BIGINT` | Trailing 10s dense clock-second volume |
 | `vol_60s` | `BIGINT` | Trailing 60s dense clock-second volume |
 | `vol_300s` | `BIGINT` | Trailing 300s dense clock-second volume |
 | `cum_vol` | `BIGINT` | Cumulative RTH volume through signal second |
+| `dollar_vol_60s` | `DOUBLE` | Trailing 60s dense clock-second dollar volume |
+| `cum_dollar_vol` | `DOUBLE` | Cumulative RTH dollar volume through signal second |
+| `trade_count_10s` | `UINTEGER` | Trailing 10s eligible trade count |
+| `trade_count_60s` | `UINTEGER` | Trailing 60s eligible trade count |
+| `iso_vol_frac_60s` | `DOUBLE` | Trailing 60s ISO volume fraction |
+| `odd_lot_vol_frac_60s` | `DOUBLE` | Trailing 60s odd-lot volume fraction |
+| `vol_z_10s_5td` | `DOUBLE` | 5td TOD log-volume z-score over trailing 10s |
+| `vol_rz_10s_5td` | `DOUBLE` | 5td TOD robust log-volume z-score over trailing 10s |
+| `vol_z_60s_5td` | `DOUBLE` | 5td TOD log-volume z-score over trailing 60s |
+| `vol_rz_60s_5td` | `DOUBLE` | 5td TOD robust log-volume z-score over trailing 60s |
+| `vol_z_300s_5td` | `DOUBLE` | 5td TOD log-volume z-score over trailing 300s |
+| `vol_rz_300s_5td` | `DOUBLE` | 5td TOD robust log-volume z-score over trailing 300s |
+| `cum_vol_z_5td` | `DOUBLE` | 5td TOD cumulative log-volume z-score |
+| `cum_vol_rz_5td` | `DOUBLE` | 5td TOD robust cumulative log-volume z-score |
+| `vol_z_10s_20td` | `DOUBLE` | 20td TOD log-volume z-score over trailing 10s |
+| `vol_rz_10s_20td` | `DOUBLE` | 20td TOD robust log-volume z-score over trailing 10s |
+| `vol_z_60s_20td` | `DOUBLE` | 20td TOD log-volume z-score over trailing 60s |
+| `vol_rz_60s_20td` | `DOUBLE` | 20td TOD robust log-volume z-score over trailing 60s |
+| `vol_z_300s_20td` | `DOUBLE` | 20td TOD log-volume z-score over trailing 300s |
+| `vol_rz_300s_20td` | `DOUBLE` | 20td TOD robust log-volume z-score over trailing 300s |
+| `cum_vol_z_20td` | `DOUBLE` | 20td TOD cumulative log-volume z-score |
+| `cum_vol_rz_20td` | `DOUBLE` | 20td TOD robust cumulative log-volume z-score |
+| `vol_z_10s_60td` | `DOUBLE` | 60td TOD log-volume z-score over trailing 10s |
+| `vol_rz_10s_60td` | `DOUBLE` | 60td TOD robust log-volume z-score over trailing 10s |
+| `vol_z_60s_60td` | `DOUBLE` | 60td TOD log-volume z-score over trailing 60s |
+| `vol_rz_60s_60td` | `DOUBLE` | 60td TOD robust log-volume z-score over trailing 60s |
+| `vol_z_300s_60td` | `DOUBLE` | 60td TOD log-volume z-score over trailing 300s |
+| `vol_rz_300s_60td` | `DOUBLE` | 60td TOD robust log-volume z-score over trailing 300s |
+| `cum_vol_z_60td` | `DOUBLE` | 60td TOD cumulative log-volume z-score |
+| `cum_vol_rz_60td` | `DOUBLE` | 60td TOD robust cumulative log-volume z-score |
+| `rvol_60s_20td` | `DOUBLE` | Trailing 60s volume divided by 20td TOD mean |
+| `cum_rvol_20td` | `DOUBLE` | Cumulative volume divided by 20td TOD mean |
+| `local_burst_10s_vs_300s_z` | `DOUBLE` | Local 10s vs trailing 300s volume burst z-score |
+| `local_burst_60s_vs_1800s_z` | `DOUBLE` | Local 60s vs trailing 1800s volume burst z-score |
+| `local_burst_60s_ratio` | `DOUBLE` | Local 60s volume rate ratio vs baseline |
 | `has_later_corrected_trade` | `BOOLEAN` | Sensitivity flag for later-corrected SIP print |
+| `history_td_count` | `SMALLINT` | Prior trading days available (max 60) |
+| `split_adjusted_any` | `BOOLEAN` | True if any prior bar was split-adjusted |
 
 ### `signals.features.level_touches_nbbo`
 

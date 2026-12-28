@@ -1011,5 +1011,51 @@ describe('getSupportedAssetClassOptions', () => {
       expect(opt.shortLabel).not.toMatch(/[()]/);
     }
   });
+
+  it('carries over treasury32_quarter when rounded quarter equals 4', () => {
+    expect(formatPrice(110 + 5.95 / 32, 6, 'treasury32_quarter')).toBe("110'060");
+    expect(formatPrice(110 + 31.95 / 32, 6, 'treasury32_quarter')).toBe("111'000");
+  });
+
+  it('clears previous best bid and ask when a quote reports null or zero price/size', () => {
+    const spec = inferInstrumentSpec('SPY', 'stocks');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+
+    engine.applyQuote({
+      kind: 'quote',
+      symbol: 'SPY',
+      bidPrice: 500.0,
+      bidSize: 100,
+      askPrice: 500.05,
+      askSize: 200,
+      bidExchange: 1,
+      askExchange: 2,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    expect(engine.bestBidTick).toBeGreaterThanOrEqual(0);
+    expect(engine.bestAskTick).toBeGreaterThanOrEqual(0);
+
+    engine.applyQuote({
+      kind: 'quote',
+      symbol: 'SPY',
+      bidPrice: null,
+      bidSize: 0,
+      askPrice: 0,
+      askSize: 0,
+      bidExchange: 1,
+      askExchange: 2,
+      timestampMs: now + 100,
+      exchangeTimestampMs: now + 100,
+      receivedAtMs: now + 100,
+    });
+    expect(engine.bestBidTick).toBe(-1);
+    expect(engine.bestAskTick).toBe(-1);
+    const frame = engine.packFrame('clear-test', priceToTick(500.0, 0.01), 5, now + 200, 1, 5);
+    expect(frame.header.bestBidSize).toBe(0);
+    expect(frame.header.bestAskSize).toBe(0);
+  });
 });
 

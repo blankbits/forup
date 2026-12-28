@@ -3,7 +3,13 @@ import { HelpModal } from './components/HelpModal';
 import { ConnectionAlertStrip } from './components/ConnectionAlertStrip';
 import { PriceChartCanvas } from './components/PriceChartCanvas';
 import { TopBarClock } from './components/TopBarClock';
-import { classifyConnectionError, type ConnectionAlert } from 'forup-node-lake/browser';
+import {
+  classifyConnectionError,
+  computeReconnectDelayMs,
+  createIdleController,
+  type ConnectionAlert,
+} from 'forup-node-lake/browser';
+import { addCalendarDays } from '../barScaling.js';
 import {
   computeNiceTicks,
   computeVisibleExtents,
@@ -23,11 +29,10 @@ import {
   isValidTimeZone,
 } from './engine/chartMath';
 import {
-  ACTIVITY_THROTTLE_MS,
   type FeedPauseReason,
   HIDDEN_PAUSE_MS,
   IDLE_CHECK_INTERVAL_MS,
-  isIdleExpired,
+  IDLE_SLEEP_AFTER_MS,
   pauseMessageForReason,
 } from './engine/idlePolicy';
 import { applyLiveEventToBars, type MassiveLiveEvent } from './engine/liveBarUpdater';
@@ -126,14 +131,11 @@ function loadPrefs(): SavedPrefs {
   }
 }
 
-function shiftDateDays(dateStr: string, delta: number): string {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
-}
+const shiftDateDays = addCalendarDays;
 
 export const App: React.FC = () => {
   const initialPrefs = useMemo(() => loadPrefs(), []);
-  const todayEt = useMemo(() => getNyDateString(Date.now()), []);
+  const todayEt = getNyDateString(Date.now());
 
   const [mode, setMode] = useState<AppMode>(initialPrefs.mode);
   const [symbol, setSymbol] = useState<string>(initialPrefs.symbol);
@@ -245,56 +247,18 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    let lastTrack = 0;
-    const onActivity = () => {
-      const now = Date.now();
-      if (now - lastTrack < ACTIVITY_THROTTLE_MS && pauseReasonRef.current === null) return;
-      lastTrack = now;
-      lastInteractionRef.current = now;
-      if (!document.hidden && pauseReasonRef.current === 'idle') {
+    const ctrl = createIdleController({
+      hiddenGraceMs: HIDDEN_PAUSE_MS,
+      idleSleepMs: IDLE_SLEEP_AFTER_MS,
+      checkIntervalMs: IDLE_CHECK_INTERVAL_MS,
+      onPause: (reason) => {
+        pauseFeed(reason === 'hidden' ? 'hidden' : 'idle');
+      },
+      onResume: () => {
         resumeFeed();
-      }
-    };
-    const onVisibility = () => {
-      if (document.hidden) {
-        if (hiddenTimerRef.current === null) {
-          hiddenTimerRef.current = window.setTimeout(() => {
-            hiddenTimerRef.current = null;
-            if (document.hidden) pauseFeed('hidden');
-          }, HIDDEN_PAUSE_MS);
-        }
-        return;
-      }
-      if (hiddenTimerRef.current !== null) {
-        window.clearTimeout(hiddenTimerRef.current);
-        hiddenTimerRef.current = null;
-      }
-      lastInteractionRef.current = Date.now();
-      if (pauseReasonRef.current !== null) resumeFeed();
-    };
-
-    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'focus'];
-    for (const ev of events) window.addEventListener(ev, onActivity, { passive: true });
-    document.addEventListener('visibilitychange', onVisibility);
-    const id = window.setInterval(() => {
-      if (
-        !document.hidden &&
-        pauseReasonRef.current === null &&
-        isIdleExpired(lastInteractionRef.current, Date.now())
-      ) {
-        pauseFeed('idle');
-      }
-    }, IDLE_CHECK_INTERVAL_MS);
-
-    return () => {
-      for (const ev of events) window.removeEventListener(ev, onActivity);
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.clearInterval(id);
-      if (hiddenTimerRef.current !== null) {
-        window.clearTimeout(hiddenTimerRef.current);
-        hiddenTimerRef.current = null;
-      }
-    };
+      },
+    });
+    return () => ctrl.destroy();
   }, [pauseFeed, resumeFeed]);
 
   // Fetch Historical GCS availability when entering Historical mode
@@ -468,7 +432,7 @@ export const App: React.FC = () => {
           symbol: meta.symbol,
           timespan: meta.timespan,
           bucketSec: meta.bucketSec,
-          extendedHours: meta.extendedHours,
+          extendedHours: Boolean(meta.extendedHours || meta.extendedFallback),
         };
       })
       .catch((err: unknown) => {
@@ -509,11 +473,12 @@ export const App: React.FC = () => {
     barsRetryNonce,
   ]);
 
-  // Live WebSocket stream (only in Live mode, when range includes today, and not paused)
+  // Live WebSocket stream (only in Live mode, when matching metadata loaded, range includes today, and not paused)
   const shouldStreamLive =
     mode === 'live' &&
     pauseReason === null &&
     responseMeta?.mode === 'live' &&
+    responseMeta?.symbol === symbol &&
     (preset !== 'custom' || customTo >= todayEt);
 
   useEffect(() => {
@@ -528,10 +493,12 @@ export const App: React.FC = () => {
     let closed = false;
     let wasLive = false;
     let errorReported = false;
+    let reconnectAttempt = 0;
     let ws: WebSocket | null = null;
     let subscribedTopic = '';
     let connectTimer: number | null = null;
     let disconnectTimer: number | null = null;
+    let reconnectTimer: number | null = null;
 
     const clearTimers = () => {
       if (connectTimer !== null) {
@@ -542,12 +509,15 @@ export const App: React.FC = () => {
         window.clearTimeout(disconnectTimer);
         disconnectTimer = null;
       }
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
     };
 
     const reportError = (kind: 'lost' | 'connect_failed') => {
       if (closed || errorReported) return;
       errorReported = true;
-      clearTimers();
       setLiveSocketState('error');
       setDismissedAlertKey(null);
       setLiveWsAlert({
@@ -555,102 +525,134 @@ export const App: React.FC = () => {
         severity: 'error',
         message:
           kind === 'lost'
-            ? 'Live feed disconnected — prices are static'
-            : 'Unable to connect to live feed — prices are static',
+            ? 'Live feed disconnected — retrying…'
+            : 'Unable to connect to live feed — retrying…',
         occurredAt: Date.now(),
       });
     };
 
-    setLiveWsAlert(null);
-    setLiveSocketState('connecting');
-
-    connectTimer = window.setTimeout(() => {
-      if (closed || wasLive) return;
-      if (ws) {
-        try {
-          ws.close();
-        } catch {
-          // ignore
+    const scheduleReconnect = () => {
+      if (closed || reconnectTimer !== null) return;
+      const delayMs = computeReconnectDelayMs(reconnectAttempt);
+      reconnectAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!closed) {
+          openSocket();
         }
-      }
-      reportError('connect_failed');
-    }, 12_000);
-
-    try {
-      ws = new WebSocket(wsUrl);
-    } catch {
-      reportError('connect_failed');
-      return () => {
-        closed = true;
-        clearTimers();
-      };
-    }
-
-    ws.onopen = () => {
-      if (closed || !ws) return;
-      ws.send(JSON.stringify({ action: 'auth', params: '' }));
+      }, delayMs);
     };
 
-    ws.onmessage = (event) => {
+    const openSocket = () => {
       if (closed) return;
-      let items: Array<MassiveLiveEvent & { status?: string }>;
+      errorReported = false;
+      subscribedTopic = '';
+      setLiveSocketState('connecting');
+
+      if (connectTimer !== null) window.clearTimeout(connectTimer);
+      connectTimer = window.setTimeout(() => {
+        if (closed || wasLive) return;
+        if (ws) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        }
+        reportError('connect_failed');
+        scheduleReconnect();
+      }, 12_000);
+
+      let sock: WebSocket;
       try {
-        const parsed = JSON.parse(String(event.data));
-        items = Array.isArray(parsed) ? parsed : [parsed];
+        sock = new WebSocket(wsUrl);
       } catch {
+        reportError('connect_failed');
+        scheduleReconnect();
         return;
       }
+      ws = sock;
 
-      for (let i = 0; i < items.length; i++) {
-        const msg = items[i];
-        if (!msg || typeof msg !== 'object') continue;
-        if (msg.ev === 'status') {
-          if (msg.status === 'auth_success' && ws && ws.readyState === WebSocket.OPEN) {
-            wasLive = true;
-            errorReported = false;
-            clearTimers();
-            const target = metaRef.current;
-            if (target) {
-              subscribedTopic =
-                target.timespan === 'minute' && target.bucketSec === 60
-                  ? `AM.${target.symbol},T.${target.symbol}`
-                  : `T.${target.symbol}`;
-              ws.send(JSON.stringify({ action: 'subscribe', params: subscribedTopic }));
+      sock.onopen = () => {
+        if (closed || ws !== sock) return;
+        sock.send(JSON.stringify({ action: 'auth', params: '' }));
+      };
+
+      sock.onmessage = (event) => {
+        if (closed || ws !== sock) return;
+        let items: Array<MassiveLiveEvent & { status?: string }>;
+        try {
+          const parsed = JSON.parse(String(event.data));
+          items = Array.isArray(parsed) ? parsed : [parsed];
+        } catch {
+          return;
+        }
+
+        for (let i = 0; i < items.length; i++) {
+          const msg = items[i];
+          if (!msg || typeof msg !== 'object') continue;
+          if (msg.ev === 'status') {
+            if (msg.status === 'auth_success' && sock.readyState === WebSocket.OPEN) {
+              wasLive = true;
+              reconnectAttempt = 0;
+              errorReported = false;
+              clearTimers();
+              const target = metaRef.current;
+              if (target) {
+                subscribedTopic =
+                  target.timespan === 'minute' && target.bucketSec === 60
+                    ? `AM.${target.symbol},T.${target.symbol}`
+                    : `T.${target.symbol}`;
+                sock.send(JSON.stringify({ action: 'subscribe', params: subscribedTopic }));
+              }
+              setLiveWsAlert(null);
+              setLiveSocketState('live');
+            } else if (msg.status === 'auth_failed' || msg.status === 'error') {
+              reportError(wasLive ? 'lost' : 'connect_failed');
+            } else if (msg.status === 'disconnected') {
+              setLiveSocketState('connecting');
+              if (disconnectTimer === null) {
+                disconnectTimer = window.setTimeout(() => {
+                  disconnectTimer = null;
+                  reportError('lost');
+                }, 4_000);
+              }
             }
-            setLiveWsAlert(null);
-            setLiveSocketState('live');
-          } else if (msg.status === 'auth_failed' || msg.status === 'error') {
-            reportError(wasLive ? 'lost' : 'connect_failed');
-          } else if (msg.status === 'disconnected') {
-            setLiveSocketState('connecting');
-            if (disconnectTimer === null) {
-              disconnectTimer = window.setTimeout(() => {
-                disconnectTimer = null;
-                reportError('lost');
-              }, 4_000);
-            }
+            continue;
           }
-          continue;
+
+          const target = metaRef.current;
+          if (!target) continue;
+          if (msg.ev === 'T' || msg.ev === 'AM') {
+            setBars((prevBars) => applyLiveEventToBars(prevBars, msg, target));
+          }
         }
+      };
 
-        const target = metaRef.current;
-        if (!target) continue;
-        if (msg.ev === 'T' || msg.ev === 'AM') {
-          setBars((prevBars) => applyLiveEventToBars(prevBars, msg, target));
-        }
-      }
-    };
-
-    ws.onerror = () => {
-      reportError(wasLive ? 'lost' : 'connect_failed');
-    };
-
-    ws.onclose = () => {
-      clearTimers();
-      if (!closed) {
+      sock.onerror = () => {
+        if (ws !== sock) return;
         reportError(wasLive ? 'lost' : 'connect_failed');
-      }
+      };
+
+      sock.onclose = () => {
+        if (ws !== sock) return;
+        if (connectTimer !== null) {
+          window.clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        if (disconnectTimer !== null) {
+          window.clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+        }
+        if (!closed) {
+          reportError(wasLive ? 'lost' : 'connect_failed');
+          scheduleReconnect();
+        }
+      };
     };
+
+    setLiveWsAlert(null);
+    openSocket();
 
     return () => {
       closed = true;
@@ -677,7 +679,12 @@ export const App: React.FC = () => {
     extendedHours,
     pauseReason,
     mode,
+    responseMeta?.symbol,
     responseMeta?.barSize,
+    responseMeta?.timespan,
+    responseMeta?.bucketSec,
+    responseMeta?.extendedHours,
+    responseMeta?.extendedFallback,
     liveReconnectNonce,
   ]);
 
@@ -800,9 +807,7 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          {mode === 'live' && (
-            <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
-          )}
+          <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
         </div>
 
         <div className="tb-query">

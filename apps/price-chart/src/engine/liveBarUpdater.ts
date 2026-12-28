@@ -1,4 +1,5 @@
 import type { BarTimespan, OhlcvBar } from '../types/chart';
+import { isNyRthBar } from '../../barScaling.js';
 import { getNyDateString } from './chartMath';
 
 export interface MassiveLiveEvent {
@@ -20,25 +21,7 @@ export interface MassiveLiveEvent {
   v?: number;
 }
 
-const nyHmFmt = new Intl.DateTimeFormat('en-US', {
-  timeZone: 'America/New_York',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-
-function isNyRth(epochMs: number, bucketSec = 60): boolean {
-  const parts = nyHmFmt.formatToParts(new Date(epochMs));
-  let hour = 0;
-  let minute = 0;
-  for (const p of parts) {
-    if (p.type === 'hour') hour = p.value === '24' ? 0 : Number(p.value);
-    else if (p.type === 'minute') minute = Number(p.value);
-  }
-  const barStartMin = hour * 60 + minute;
-  const durationMin = Math.max(1, Math.round(bucketSec / 60));
-  return barStartMin < 16 * 60 && barStartMin + durationMin > 9 * 60 + 30;
-}
+const isNyRth = isNyRthBar;
 
 function getMondayWeekStart(tradingDate: string): string {
   const [y, m, d] = tradingDate.split('-').map(Number);

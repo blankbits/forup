@@ -114,6 +114,7 @@ class ExecutionModel(Protocol):
         session: SessionInfo,
         *,
         trades_close_fallback: DayTradesClose | None = None,
+        trades_close_loader: Callable[[], DayTradesClose | None] | None = None,
         hooks: ExecutionHooks | None = None,
     ) -> ExecutionDayResult: ...
 
@@ -131,6 +132,7 @@ class NBBOQuoteExecutionModel:
         session: SessionInfo,
         *,
         trades_close_fallback: DayTradesClose | None = None,
+        trades_close_loader: Callable[[], DayTradesClose | None] | None = None,
         hooks: ExecutionHooks | None = None,
     ) -> ExecutionDayResult:
         active_hooks = hooks or ExecutionHooks()
@@ -139,6 +141,8 @@ class NBBOQuoteExecutionModel:
         skip_counter: Counter[str] = Counter()
         anomaly_counter: Counter[str] = Counter()
         h = self.hygiene
+        resolved_fallback = trades_close_fallback
+        fallback_loaded = trades_close_fallback is not None
 
         for intent in intents:
             entry_target_ts_ns = int(intent.signal_ts_ns) + int(h.entry_delay_s) * NS_PER_SECOND
@@ -307,15 +311,19 @@ class NBBOQuoteExecutionModel:
                     exit_anomalies.append("exit_rolled_forward_quote")
                     if exit_spread_bps is not None and exit_spread_bps > h.max_spread_bps:
                         exit_anomalies.append("exit_wide_spread")
-                elif trades_close_fallback is not None:
-                    raw_max_sec = session.sec_since_open(exit_target_ts_ns)
-                    max_sec = max(1, min(session.session_duration_s, raw_max_sec))
-                    fb = trades_close_fallback.asof_close(intent.composite_figi, max_sec)
-                    if fb is not None:
-                        fb_sec, fb_close = fb
-                        exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
-                        exit_price = float(fb_close)
-                        exit_anomalies.append("exit_fallback_trades_1s")
+                else:
+                    if not fallback_loaded and trades_close_loader is not None:
+                        resolved_fallback = trades_close_loader()
+                        fallback_loaded = True
+                    if resolved_fallback is not None:
+                        raw_max_sec = session.sec_since_open(exit_target_ts_ns)
+                        max_sec = max(1, min(session.session_duration_s, raw_max_sec))
+                        fb = resolved_fallback.asof_close(intent.composite_figi, max_sec)
+                        if fb is not None:
+                            fb_sec, fb_close = fb
+                            exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
+                            exit_price = float(fb_close)
+                            exit_anomalies.append("exit_fallback_trades_1s")
 
             if exit_price is None:
                 skip_counter["exit_unresolved"] += 1

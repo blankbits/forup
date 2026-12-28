@@ -157,18 +157,45 @@
     }
   }
 
+  let detailController = null;
+  let detailSeq = 0;
+
   function closeDetail() {
+    if (detailController) {
+      detailController.abort();
+      detailController = null;
+    }
+    detailSeq += 1;
     elBackdrop.classList.add('hidden');
   }
 
+  async function readErrorMessage(resp) {
+    try {
+      const payload = await resp.json();
+      if (payload && payload.error) return String(payload.error);
+    } catch (_) {
+      // ignore non-JSON error body
+    }
+    return 'HTTP ' + resp.status;
+  }
+
   async function openRunDetail(runId) {
+    if (detailController) {
+      detailController.abort();
+    }
+    const seq = ++detailSeq;
+    const controller = new AbortController();
+    detailController = controller;
     elDetailTitle.textContent = runId;
     elDetailBody.innerHTML = '<div class="muted">Loading…</div>';
     elBackdrop.classList.remove('hidden');
     try {
-      const resp = await fetch('/api/runs/' + encodeURIComponent(runId));
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const resp = await fetch('/api/runs/' + encodeURIComponent(runId), {
+        signal: controller.signal,
+      });
+      if (!resp.ok) throw new Error(await readErrorMessage(resp));
       const data = await resp.json();
+      if (seq !== detailSeq) return;
       alertStrip.clear();
       const entry = data.entry || {};
       const report = data.report || {};
@@ -198,6 +225,8 @@
         '<pre class="detail-json">' + esc(JSON.stringify(report, null, 2)) + '</pre>';
       elDetailBody.innerHTML = metaHtml + jsonBlock;
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== detailSeq) return;
       const classified = window.ForupAlertStrip.classifyError(
         err,
         'GCP',
@@ -211,6 +240,10 @@
       });
       elDetailBody.innerHTML =
         '<div class="neg">Failed to load run detail (' + esc(err.message || 'error') + ').</div>';
+    } finally {
+      if (detailController === controller) {
+        detailController = null;
+      }
     }
   }
 

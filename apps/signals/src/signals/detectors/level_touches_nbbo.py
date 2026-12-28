@@ -16,8 +16,10 @@ from pathlib import Path
 
 import duckdb
 from forup_lake.catalog import validate_parquet_schema
-from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
-from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
+from forup_lake.duckdb_utils import (
+    configure_duckdb_from_config,
+    parquet_copy_options_from_config,
+)
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.manifest import StageReceipt, hash_input_fingerprints
 from forup_lake.paths import (
@@ -39,22 +41,11 @@ RAW_QUOTES_DATASET = "us_stocks_sip/quotes_v1"
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: SignalsConfig, temp_dir: Path
 ) -> None:
-    _forup_configure_duckdb(
-        con,
-        threads=config.parquet.duckdb_threads,
-        memory_limit=config.parquet.duckdb_memory_limit,
-        temp_dir=temp_dir,
-        preserve_insertion_order=False,
-    )
+    configure_duckdb_from_config(con, config.parquet, temp_dir, preserve_insertion_order=False)
 
 
 def _parquet_copy_options(config: SignalsConfig) -> str:
-    return _forup_parquet_copy_options(
-        compression=config.parquet.compression,
-        compression_level=config.parquet.compression_level,
-        parquet_version=config.parquet.parquet_version,
-        row_group_size=config.parquet.row_group_size,
-    )
+    return parquet_copy_options_from_config(config.parquet)
 
 
 def nbbo_features_config_hash(config: SignalsConfig) -> str:

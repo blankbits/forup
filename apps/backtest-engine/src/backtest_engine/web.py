@@ -6,6 +6,8 @@ zero background polling, graceful SIGTERM shutdown, and safe run_id validation.
 
 from __future__ import annotations
 
+import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,6 +65,10 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
         "favicon.svg": favicon_svg_bytes(),
     }
 
+    health_cache_lock = threading.Lock()
+    health_cache: dict[str, float | int] = {"ts": 0.0, "count": 0}
+    health_cache_ttl_s = 30.0
+
     class BacktestLedgerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "forup-backtest-engine/0.1"
@@ -91,7 +97,14 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/health":
                 try:
-                    run_count = ledger.count_run_files()
+                    now = time.monotonic()
+                    with health_cache_lock:
+                        if (now - float(health_cache["ts"])) >= health_cache_ttl_s or (
+                            float(health_cache["ts"]) == 0.0
+                        ):
+                            health_cache["count"] = ledger.count_run_files()
+                            health_cache["ts"] = now
+                        run_count = int(health_cache["count"])
                 except Exception as exc:
                     send_error_json(
                         self,
@@ -154,7 +167,7 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/lockbox":
-                family_id = (qs.get("family_id", [None])[0] or "").strip() or None
+                family_id = (first_query_param(qs, "family_id") or "").strip() or None
                 audits = ledger.list_lockbox_audits(family_id=family_id)
                 self._send_sanitized(
                     HTTPStatus.OK,

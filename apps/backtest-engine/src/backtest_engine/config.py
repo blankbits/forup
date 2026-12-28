@@ -96,8 +96,8 @@ def load_config(config_path: Path | None = None) -> EngineConfig:
         compression_level=int(p_raw.get("compression_level", 9)),
         row_group_size=int(p_raw.get("row_group_size", 500_000)),
         duckdb_memory_limit=(
-            env_str("FORUP_DUCKDB_MEMORY_LIMIT", str(p_raw.get("duckdb_memory_limit", "8GB")))
-            or "8GB"
+            env_str("FORUP_DUCKDB_MEMORY_LIMIT", str(p_raw.get("duckdb_memory_limit", "4GB")))
+            or "4GB"
         ),
         duckdb_threads=env_int("FORUP_DUCKDB_THREADS", int(p_raw.get("duckdb_threads", 4))),
     )

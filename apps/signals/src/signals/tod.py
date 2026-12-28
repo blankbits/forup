@@ -16,15 +16,16 @@ from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
-from forup_lake.calendar import STANDARD_RTH_DURATION_S, prior_trading_days
+from forup_lake.calendar import STANDARD_RTH_DURATION_S
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
-from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
+from forup_lake.duckdb_utils import configure_duckdb_from_config
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.duckdb_utils import sql_path_list as _sql_path_list
 from forup_lake.paths import tod_10s_daily_rel_path, trades_1s_rel_path
 from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import (
     StorageBackend,
+    discover_prior_date_inputs,
     prune_staging_cache,
     stage_local_inputs_parallel,
 )
@@ -39,13 +40,7 @@ _MAD_SCALE = 1.4826
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: SignalsConfig, temp_dir: Path
 ) -> None:
-    _forup_configure_duckdb(
-        con,
-        threads=config.parquet.duckdb_threads,
-        memory_limit=config.parquet.duckdb_memory_limit,
-        temp_dir=temp_dir,
-        preserve_insertion_order=False,
-    )
+    configure_duckdb_from_config(con, config.parquet, temp_dir, preserve_insertion_order=False)
 
 
 def _settled_volume_expr(con: duckdb.DuckDBPyConnection, bar_sql: str) -> str:
@@ -103,16 +98,6 @@ def _tod_metric_stats_sql(col: str, log_col: str, prefix: str) -> str:
     return ",\n".join(parts)
 
 
-def _lookup_size(
-    derived_storage: StorageBackend,
-    rel_path: str,
-    known_file_sizes: dict[str, int] | None,
-) -> int | None:
-    if known_file_sizes is not None:
-        return known_file_sizes.get(rel_path)
-    return derived_storage.file_size(rel_path)
-
-
 def discover_prior_tod_inputs(
     trading_date: dt.date,
     max_window_td: int,
@@ -127,24 +112,15 @@ def discover_prior_tod_inputs(
     Prefers the lightweight `tod_10s_daily` rollup when present and falls back cleanly
     to `trades_1s` if a prior date lacks a rollup file.
     """
-    candidates = prior_trading_days(
+    return discover_prior_date_inputs(
         trading_date,
         max_window_td,
+        derived_storage,
         exclude_early_close=exclude_early_close,
+        preferred_rel_fn=preferred_rel_fn,
+        fallback_rel_fn=trades_1s_rel_path,
+        known_file_sizes=known_file_sizes,
     )
-    available: list[tuple[dt.date, str, int, bool]] = []
-    for day in candidates:
-        if preferred_rel_fn is not None:
-            pref_rel = preferred_rel_fn(day)
-            pref_sz = _lookup_size(derived_storage, pref_rel, known_file_sizes)
-            if pref_sz is not None and pref_sz > 0:
-                available.append((day, pref_rel, pref_sz, True))
-                continue
-        fb_rel = trades_1s_rel_path(day)
-        fb_sz = _lookup_size(derived_storage, fb_rel, known_file_sizes)
-        if fb_sz is not None and fb_sz > 0:
-            available.append((day, fb_rel, fb_sz, False))
-    return available
 
 
 def _build_split_factors_rows(

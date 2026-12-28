@@ -51,7 +51,6 @@ def _last_weekday(year: int, month: int, weekday: int) -> dt.date:
 def nyse_holidays(year: int) -> set[dt.date]:
     """Return observed NYSE holiday dates for `year` (stdlib-only)."""
     holidays: set[dt.date] = {
-        _observed_holiday(dt.date(year, 1, 1)),
         _nth_weekday(year, 1, 0, 3),
         _nth_weekday(year, 2, 0, 3),
         _easter_sunday(year) - dt.timedelta(days=2),
@@ -61,6 +60,12 @@ def nyse_holidays(year: int) -> set[dt.date]:
         _nth_weekday(year, 11, 3, 4),
         _observed_holiday(dt.date(year, 12, 25)),
     }
+    # NYSE Rule: if New Year's Day falls on Saturday, the preceding Friday (Dec 31) stays open.
+    nyd = dt.date(year, 1, 1)
+    if nyd.weekday() == 6:  # Sunday -> Monday
+        holidays.add(nyd + dt.timedelta(days=1))
+    elif nyd.weekday() != 5:
+        holidays.add(nyd)
     if year >= 2022:
         holidays.add(_observed_holiday(dt.date(year, 6, 19)))
     return holidays

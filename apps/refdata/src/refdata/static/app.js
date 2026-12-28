@@ -160,6 +160,7 @@ function syncUrlParams() {
     }
   } else if (state.view === 'splits') {
     if (state.splitsScope) params.set('scope', state.splitsScope);
+    if (state.splitsStatus) params.set('status', state.splitsStatus);
     if (state.splitsStart) params.set('start', state.splitsStart);
     if (state.splitsEnd) params.set('end', state.splitsEnd);
     if (state.splitsSortKey !== 'execution_date' || state.splitsSortDir !== 'desc') {
@@ -181,6 +182,22 @@ function syncUrlParams() {
 
   const next = `${window.location.pathname}?${params.toString()}`;
   window.history.replaceState(null, '', next);
+}
+
+async function fetchJson(url, options) {
+  const res = await fetch(url, options);
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const errData = await res.json();
+      if (errData && errData.error) message = String(errData.error);
+    } catch {
+      // non-JSON error body
+    }
+    return { ok: false, status: res.status, error: message, data: null };
+  }
+  const data = await res.json();
+  return { ok: true, status: res.status, error: null, data };
 }
 
 function clampDate(isoDate, start, end) {
@@ -636,17 +653,17 @@ async function loadMembers(universeId, asOfDate) {
     const url = `/api/universes/${encodeURIComponent(universeId)}/members?date=${encodeURIComponent(
       asOfDate
     )}`;
-    const res = await fetch(url, { signal: controller.signal });
-    const data = await res.json();
-    if (!res.ok) {
+    const result = await fetchJson(url, { signal: controller.signal });
+    if (!result.ok) {
       showBanner(
-        data.error || `Failed to load ${universeId} constituents (${res.status})`,
+        result.error || `Failed to load ${universeId} constituents (${result.status})`,
         () => loadMembers(universeId, asOfDate)
       );
       state.rows = [];
       renderUniversesTable();
       return;
     }
+    const data = result.data;
 
     state.rows = data.rows || [];
     state.coverageStart = data.coverage_start;
@@ -692,17 +709,17 @@ async function loadSplits({ append = false } = {}) {
   if (state.splitsFilterText.trim()) params.set('q', state.splitsFilterText.trim());
 
   try {
-    const res = await fetch(`/api/splits?${params.toString()}`, { signal: controller.signal });
-    const data = await res.json();
-    if (!res.ok) {
+    const result = await fetchJson(`/api/splits?${params.toString()}`, { signal: controller.signal });
+    if (!result.ok) {
       showBanner(
-        data.error || `Failed to load splits (${res.status})`,
+        result.error || `Failed to load splits (${result.status})`,
         () => loadSplits({ append })
       );
       if (!append) state.splitsRows = [];
       renderSplitsTable();
       return;
     }
+    const data = result.data;
 
     state.splitsAvailable = Boolean(data.available);
     if (data.summary) state.splitsSummary = data.summary;
@@ -746,17 +763,17 @@ async function loadChanges() {
   }`;
 
   try {
-    const res = await fetch(url, { signal: controller.signal });
-    const data = await res.json();
-    if (!res.ok) {
+    const result = await fetchJson(url, { signal: controller.signal });
+    if (!result.ok) {
       showBanner(
-        data.error || `Failed to load changes (${res.status})`,
+        result.error || `Failed to load changes (${result.status})`,
         () => loadChanges()
       );
       state.changesRows = [];
       renderChangesTable();
       return;
     }
+    const data = result.data;
 
     state.changesRows = data.rows || [];
     state.changesLoadedOnce = true;
@@ -764,7 +781,6 @@ async function loadChanges() {
     el.changesStartInput.max = data.coverage_end || '';
     el.changesEndInput.min = data.coverage_start || '';
     el.changesEndInput.max = data.coverage_end || '';
-
     updateExportControls();
     syncUrlParams();
     renderChangesTable();
@@ -774,7 +790,7 @@ async function loadChanges() {
   }
 }
 
-function selectUniverse(universeId, requestedDate) {
+function selectUniverse(universeId, requestedDate, { load = true } = {}) {
   const uni = state.universes.find((u) => u.universe_id === universeId);
   if (!uni) return;
 
@@ -793,7 +809,9 @@ function selectUniverse(universeId, requestedDate) {
   el.dateInput.value = targetDate;
 
   updateExportControls();
-  loadMembers(uni.universe_id, targetDate);
+  if (load) {
+    loadMembers(uni.universe_id, targetDate);
+  }
 }
 
 function setView(nextView) {
@@ -981,14 +999,14 @@ async function openSymbolHistory(symbol, explicitUniverseId) {
     const params = new URLSearchParams({ ticker: symbol });
     if (state.asOfDate && state.view === 'universes') params.set('as_of', state.asOfDate);
     const url = `/api/universes/${encodeURIComponent(uid)}/history?${params.toString()}`;
-    const res = await fetch(url, { signal: controller.signal });
-    const data = await res.json();
-    if (!res.ok) {
+    const result = await fetchJson(url, { signal: controller.signal });
+    if (!result.ok) {
       el.historyBody.replaceChildren(
-        createEl('div', 'alert-banner', data.error || 'Failed to load history')
+        createEl('div', 'alert-banner', result.error || 'Failed to load history')
       );
       return;
     }
+    const data = result.data;
 
     el.historyBody.replaceChildren(
       buildIntervalsSection(data.intervals || []),
@@ -1016,16 +1034,16 @@ async function openInstrumentFromSplit(compositeFigi, ticker) {
     const params = new URLSearchParams();
     if (compositeFigi) params.set('composite_figi', compositeFigi);
     if (ticker) params.set('ticker', ticker);
-    const res = await fetch(`/api/splits/instrument?${params.toString()}`, {
+    const result = await fetchJson(`/api/splits/instrument?${params.toString()}`, {
       signal: controller.signal,
     });
-    const data = await res.json();
-    if (!res.ok) {
+    if (!result.ok) {
       el.historyBody.replaceChildren(
-        createEl('div', 'alert-banner', data.error || 'Failed to load instrument details')
+        createEl('div', 'alert-banner', result.error || 'Failed to load instrument details')
       );
       return;
     }
+    const data = result.data;
 
     const first = state.view === 'changes'
       ? buildIntervalsSection(data.intervals || [])
@@ -1147,6 +1165,7 @@ function bindEvents() {
       updateExportControls();
       renderUniversesTable();
     } else if (state.view === 'splits') {
+      clearTimeout(state.splitsDebounceTimer);
       state.splitsFilterText = '';
       updateExportControls();
       loadSplits();
@@ -1240,10 +1259,41 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  const UNIVERSES_SORT_KEYS = new Set([
+    'row_num',
+    'symbol',
+    'name',
+    'composite_figi',
+    'share_class_figi',
+    'cik',
+    'valid_from',
+    'valid_to',
+  ]);
+  const SPLITS_SORT_KEYS = new Set([
+    'execution_date',
+    'ticker',
+    'composite_figi',
+    'split_ratio',
+    'adjustment_type',
+    'price_factor',
+    'volume_factor',
+    'observed_price_jump_ratio',
+    'validation_status',
+  ]);
+  const CHANGES_SORT_KEYS = new Set([
+    'date',
+    'action',
+    'symbol',
+    'prev_symbol',
+    'name',
+    'composite_figi',
+    'cik',
+  ]);
+
   try {
-    const res = await fetch('/api/universes');
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const result = await fetchJson('/api/universes');
+    if (!result.ok) throw new Error(result.error || `HTTP ${result.status}`);
+    const data = result.data;
 
     state.universes = data.universes || [];
     state.splitsSummary = data.splits || null;
@@ -1268,6 +1318,7 @@ async function init() {
     const reqUid = (params.get('universe') || '').toUpperCase();
     const reqDate = params.get('date') || '';
     const reqScope = (params.get('scope') || '').toUpperCase();
+    const reqStatus = params.get('status') || '';
     const reqAction = (params.get('action') || 'ALL').toUpperCase();
     const reqStart = params.get('start') || '';
     const reqEnd = params.get('end') || '';
@@ -1279,6 +1330,10 @@ async function init() {
       reqScope === 'ALL' || state.universes.some((u) => u.universe_id === reqScope)
         ? reqScope
         : initialUni.universe_id;
+    state.splitsStatus = reqStatus;
+    if (el.splitsStatusSelect) {
+      el.splitsStatusSelect.value = reqStatus;
+    }
     state.changesUniverseId = initialUni.universe_id;
     state.changesAction = ['ALL', 'ADDED', 'REMOVED', 'RENAMED'].includes(reqAction)
       ? reqAction
@@ -1290,27 +1345,27 @@ async function init() {
       state.splitsEnd = reqEnd;
       el.splitsStartInput.value = reqStart;
       el.splitsEndInput.value = reqEnd;
-      if (reqSort) {
+      if (reqSort && SPLITS_SORT_KEYS.has(reqSort)) {
         state.splitsSortKey = reqSort;
         state.splitsSortDir = params.get('dir') === 'asc' ? 'asc' : 'desc';
       }
       populateUniverseSelects();
-      selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end);
+      selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end, { load: false });
       setView('splits');
     } else if (reqView === 'changes') {
       state.changesStart = reqStart;
       state.changesEnd = reqEnd;
       el.changesStartInput.value = reqStart;
       el.changesEndInput.value = reqEnd;
-      if (reqSort) {
+      if (reqSort && CHANGES_SORT_KEYS.has(reqSort)) {
         state.changesSortKey = reqSort;
         state.changesSortDir = params.get('dir') === 'asc' ? 'asc' : 'desc';
       }
       populateUniverseSelects();
-      selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end);
+      selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end, { load: false });
       setView('changes');
     } else {
-      if (reqSort) {
+      if (reqSort && UNIVERSES_SORT_KEYS.has(reqSort)) {
         state.universesSortKey = reqSort;
         state.universesSortDir = reqDir;
       }

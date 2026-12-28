@@ -103,7 +103,7 @@ export function isValidPreset(preset) {
 }
 
 export function isValidBarSize(value) {
-  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(BAR_SIZE_SPECS, value);
+  return typeof value === 'string' && Object.hasOwn(BAR_SIZE_SPECS, value);
 }
 
 export function getMaxTradingDaysForBarSize(barSize, mode = 'live') {

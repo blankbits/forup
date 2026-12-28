@@ -53,7 +53,7 @@ export function sendJson(res, status, payload, extraHeaders = {}) {
   }
 }
 
-export function serveStaticFile(req, res, distDir, options = {}) {
+export async function serveStaticFile(req, res, distDir, options = {}) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     sendJson(
       res,
@@ -75,6 +75,11 @@ export function serveStaticFile(req, res, distDir, options = {}) {
     res.end('Bad Request');
     return;
   }
+  if (safePath.includes('\0')) {
+    res.writeHead(400, { 'X-Content-Type-Options': 'nosniff' });
+    res.end('Bad Request');
+    return;
+  }
   const resolvedDist = path.resolve(distDir);
   let filePath = path.resolve(resolvedDist, safePath || 'index.html');
 
@@ -84,7 +89,16 @@ export function serveStaticFile(req, res, distDir, options = {}) {
     return;
   }
 
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+  const isReadableFile = async (candidate) => {
+    try {
+      const st = await fs.promises.stat(candidate);
+      return st.isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  if (!(await isReadableFile(filePath))) {
     if (path.extname(safePath)) {
       res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' });
       res.end('Not found');
@@ -93,7 +107,7 @@ export function serveStaticFile(req, res, distDir, options = {}) {
     filePath = path.join(resolvedDist, 'index.html');
   }
 
-  if (!fs.existsSync(filePath)) {
+  if (!(await isReadableFile(filePath))) {
     res.writeHead(503, {
       'Content-Type': 'text/plain; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
@@ -109,7 +123,14 @@ export function serveStaticFile(req, res, distDir, options = {}) {
       ? 'public, max-age=31536000, immutable'
       : 'no-cache';
 
-  const content = fs.readFileSync(filePath);
+  let content;
+  try {
+    content = await fs.promises.readFile(filePath);
+  } catch {
+    res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' });
+    res.end('Not found');
+    return;
+  }
   res.writeHead(200, {
     'Content-Type': contentType,
     'Content-Length': String(content.length),
@@ -454,14 +475,14 @@ export function installGracefulShutdown({
   label = 'server',
 }) {
   let shuttingDown = false;
-  const shutdown = (sig) => {
+  const shutdown = async (sig) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[${label}] Received ${sig}, shutting down...`);
     if (heartbeatInterval) clearInterval(heartbeatInterval);
     if (typeof onCleanup === 'function') {
       try {
-        onCleanup();
+        await Promise.resolve(onCleanup());
       } catch {
         // ignore cleanup errors
       }
@@ -475,7 +496,15 @@ export function installGracefulShutdown({
         }
       }
     }
-    const forceTimer = setTimeout(() => process.exit(0), 5_000);
+    if (typeof server.closeIdleConnections === 'function') {
+      server.closeIdleConnections();
+    }
+    const forceTimer = setTimeout(() => {
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+      process.exit(0);
+    }, 5_000);
     if (typeof forceTimer.unref === 'function') forceTimer.unref();
     server.close(() => process.exit(0));
   };
@@ -505,6 +534,7 @@ export function attachRelayWebSocketServer({
     wss.handleUpgrade(request, socket, head, (clientWs) => {
       let attachedHub = null;
       clientWs.isAlive = true;
+      clientWs.on('error', () => {});
       clientWs.on('pong', () => {
         clientWs.isAlive = true;
       });

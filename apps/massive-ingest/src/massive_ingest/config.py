@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from forup_lake.config import ParquetConfig as _BaseParquetConfig
 
 DEFAULT_STREAM_THRESHOLD_BYTES = 12 * 1024 * 1024 * 1024  # 12 GiB
 DEFAULT_SORT_MAX_SOURCE_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB
@@ -50,7 +51,7 @@ class SyncConfig:
 
 
 @dataclass(frozen=True)
-class ParquetConfig:
+class ParquetConfig(_BaseParquetConfig):
     parquet_version: str = "V2"
     compression: str = "ZSTD"
     compression_level: int = 9

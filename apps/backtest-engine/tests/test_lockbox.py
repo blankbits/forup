@@ -114,3 +114,55 @@ def test_runner_records_audit_before_2025_and_blocks_repeat_family(
     )
     assert report3.is_lockbox_2025 is True
     assert len(ledger.list_lockbox_audits(family_id="lb_family")) == 2
+
+
+def test_run_cv_checks_and_records_all_families_for_lockbox(
+    synthetic_lake: tuple[Path, EngineConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, cfg = synthetic_lake
+    massive = create_storage_backend(cfg.storage.resolved_massive_uri())
+    derived = create_storage_backend(cfg.storage.resolved_derived_uri())
+    signals = create_storage_backend(cfg.storage.resolved_signals_uri())
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    loader = MarketDataLoader(cfg, massive, derived, signals)
+    ledger = ExperimentLedger(experiments, cfg.parquet)
+    runner = BacktestRunner(cfg, loader, ledger=ledger)
+
+    fam_a = FixedSideStub(strategy_id="strat_a", family_id="fam_a")
+    fam_b = FixedSideStub(strategy_id="strat_b", family_id="fam_b")
+
+    monkeypatch.setenv(LOCKBOX_ENV_VAR, LOCKBOX_ENV_ACK)
+    auth = LockboxAuthorization.authorize("consume fam_b first", authorized_by="qa")
+    runner.run_single(fam_b, dt.date(2025, 1, 2), dt.date(2025, 1, 2), lockbox_auth=auth)
+    assert len(ledger.list_lockbox_audits(family_id="fam_b")) == 1
+    assert len(ledger.list_lockbox_audits(family_id="fam_a")) == 0
+
+    # Mixed-family CV must reject when secondary family's lockbox is already consumed
+    # WITHOUT recording a partial audit entry for fam_a.
+    auth2 = LockboxAuthorization.authorize("mixed family blocked", authorized_by="qa")
+    with pytest.raises(LockboxViolationError, match="fam_b"):
+        runner.run_cv(
+            [fam_a, fam_b],
+            dt.date(2025, 1, 2),
+            dt.date(2025, 1, 2),
+            force_walk_forward=True,
+            lockbox_auth=auth2,
+            record_ledger=False,
+        )
+    assert len(ledger.list_lockbox_audits(family_id="fam_a")) == 0
+
+    # Fresh families both get recorded in the lockbox audit trail.
+    fam_c = FixedSideStub(strategy_id="strat_c", family_id="fam_c")
+    fam_d = FixedSideStub(strategy_id="strat_d", family_id="fam_d")
+    auth3 = LockboxAuthorization.authorize("fresh mixed family", authorized_by="qa")
+    runner.run_cv(
+        [fam_c, fam_d],
+        dt.date(2025, 1, 2),
+        dt.date(2025, 1, 2),
+        force_walk_forward=True,
+        lockbox_auth=auth3,
+        record_ledger=False,
+    )
+    assert len(ledger.list_lockbox_audits(family_id="fam_c")) == 1
+    assert len(ledger.list_lockbox_audits(family_id="fam_d")) == 1

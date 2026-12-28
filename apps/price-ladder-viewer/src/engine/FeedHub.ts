@@ -72,6 +72,20 @@ class FeedHub {
           }
         }
       };
+      this.worker.onerror = (ev) => {
+        const message = ev?.message || 'Market data worker crashed';
+        this.statusByClass.set('stocks', { state: 'error', message });
+        for (const cb of this.statusListeners) {
+          cb('stocks', 'error', message);
+        }
+      };
+      this.worker.onmessageerror = () => {
+        const message = 'Market data worker message deserialization error';
+        this.statusByClass.set('stocks', { state: 'error', message });
+        for (const cb of this.statusListeners) {
+          cb('stocks', 'error', message);
+        }
+      };
     }
     return this.worker;
   }
@@ -169,6 +183,13 @@ class FeedHub {
       type: 'historical-append-chunk',
       ladderId,
       chunk,
+    });
+  }
+
+  clearHistoricalPrefetch(ladderId: string): void {
+    this.post({
+      type: 'historical-clear-prefetch',
+      ladderId,
     });
   }
 

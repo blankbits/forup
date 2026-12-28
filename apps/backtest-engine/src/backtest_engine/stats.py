@@ -85,19 +85,26 @@ def compute_pbo(
     chosen_is: list[float] = []
     chosen_oos: list[float] = []
     below_median = 0
-    eps = 1.0 / (n_configs + 1.0)
-
     for s in range(n_splits):
         is_row = is_mat[s]
         oos_row = oos_mat[s]
-        best_idx = int(np.nanargmax(is_row))
-        chosen_is.append(float(is_row[best_idx]))
-        chosen_oos.append(float(oos_row[best_idx]))
+        finite = np.isfinite(is_row) & np.isfinite(oos_row)
+        n_valid = int(np.sum(finite))
+        if n_valid < 2:
+            raise ValueError(
+                f"PBO split {s} has fewer than 2 finite (IS, OOS) strategy pairs ({n_valid})"
+            )
+        is_valid = is_row[finite]
+        oos_valid = oos_row[finite]
+        best_pos = int(np.argmax(is_valid))
+        chosen_is.append(float(is_valid[best_pos]))
+        chosen_oos.append(float(oos_valid[best_pos]))
 
         # Relative rank omega_bar in (0, 1): 1 = best OOS, -> 0 = worst OOS.
-        ranks = scipy_stats.rankdata(oos_row, method="average")
-        omega = float(ranks[best_idx]) / float(n_configs + 1)
-        omega = min(max(omega, eps), 1.0 - eps)
+        ranks = scipy_stats.rankdata(oos_valid, method="average")
+        eps_s = 1.0 / (n_valid + 1.0)
+        omega = float(ranks[best_pos]) / float(n_valid + 1)
+        omega = min(max(omega, eps_s), 1.0 - eps_s)
         logit = math.log(omega / (1.0 - omega))
         logits.append(logit)
         if logit <= 0.0:

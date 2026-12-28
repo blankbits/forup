@@ -26,9 +26,9 @@ from forup_lake.calendar import SessionBounds, session_bounds, trading_days_in_r
 from forup_lake.duckdb_utils import configure_duckdb_from_config
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import (
+    dataset_rel_path,
     ew_benchmark_rel_path,
     level_touches_rel_path,
-    massive_dataset_rel_path,
     nbbo_features_rel_path,
     trades_1s_rel_path,
 )
@@ -384,7 +384,12 @@ class MarketDataLoader:
         """Load sparse 1s NBBO `quotes_v1` restricted to RTH when configured."""
         self._guard_dates([trading_date])
         sess = session_bounds(trading_date)
-        quotes_rel = massive_dataset_rel_path("us_stocks_sip/quotes_v1", trading_date)
+        quotes_rel = dataset_rel_path(
+            "massive.silver.quotes_v1",
+            year=f"{trading_date.year:04d}",
+            month=f"{trading_date.month:02d}",
+            date=trading_date.isoformat(),
+        )
         if not self.massive_storage.exists(quotes_rel):
             raise FileNotFoundError(
                 f"Missing quotes_v1 for {trading_date.isoformat()}: "

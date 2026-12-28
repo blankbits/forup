@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
-import hashlib
 import json
 import tempfile
 from collections import defaultdict
@@ -25,6 +24,7 @@ import duckdb
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import parquet_copy_options, quote_sql_str
 from forup_lake.paths import refdata_memberships_rel_path, resolve_lake_uris
+from forup_lake.refdata import sha256_file as _sha256_file
 from forup_lake.storage import create_storage_backend
 
 FORMAT_VERSION = 2
@@ -78,14 +78,6 @@ class BuildResult:
     parquet_uri: str
     manifest_uri: str
     universes: dict[str, UniverseBuildStats]
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def validate_no_overlaps(intervals: list[MembershipInterval]) -> None:

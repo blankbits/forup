@@ -170,7 +170,15 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  serveStaticFile(req, res, DIST_DIR, { buildHint: 'Run bun run build first.' });
+  void serveStaticFile(req, res, DIST_DIR, { buildHint: 'Run bun run build first.' }).catch(
+    (err) => {
+      console.error('[price-chart] static serve error:', err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'X-Content-Type-Options': 'nosniff' });
+        res.end('Internal Server Error');
+      }
+    }
+  );
 });
 
 const wss = new WebSocketServer({ noServer: true });

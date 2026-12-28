@@ -19,15 +19,14 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from forup_lake.manifest import receipt_rel_path as _forup_receipt_rel_path
 from forup_lake.storage import StorageBackend
 
 MANIFEST_FORMAT_VERSION = 3
 
 
 def receipt_relative_path(dataset: str, trading_date: dt.date | str) -> str:
-    clean = dataset.strip("/")
-    day = trading_date if isinstance(trading_date, dt.date) else dt.date.fromisoformat(trading_date)
-    return f"_meta/{clean}/days/{day:%Y}/{day:%m}/{day:%Y-%m-%d}.json"
+    return _forup_receipt_rel_path(dataset, trading_date)
 
 
 def _parse_int_or_none(value: object) -> int | None:

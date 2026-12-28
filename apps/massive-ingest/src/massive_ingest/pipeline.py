@@ -40,7 +40,7 @@ from forup_lake.paths import (
 )
 from forup_lake.storage import StorageBackend, verify_local_parquet
 
-from massive_ingest.config import PipelineConfig, StorageConfig
+from massive_ingest.config import PipelineConfig
 from massive_ingest.convert import (
     ConversionCancelledError,
     ConversionStats,
@@ -1077,4 +1077,3 @@ class IngestionPipeline:
 
 
 # Ensure unused imports check stays clean if StorageConfig is referenced elsewhere.
-_STORAGE_CONFIG_TYPE = StorageConfig

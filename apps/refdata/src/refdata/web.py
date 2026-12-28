@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import datetime as dt
 import math
+import shutil
 import tempfile
 import time
 from http import HTTPStatus
@@ -67,6 +69,7 @@ def _resolve_metadata(
         return RefdataClient(meta.storage_uri)
     except OSError:
         fallback_dir = Path(tempfile.mkdtemp(prefix="refdata_fallback_"))
+        atexit.register(shutil.rmtree, fallback_dir, ignore_errors=True)
         build_refdata(storage_uri=fallback_dir)
         return RefdataClient(fallback_dir)
 
@@ -217,7 +220,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
         self,
         query: dict[str, list[str]],
     ) -> tuple[str, str | None, dt.date | None, dt.date | None, str | None, str | None] | None:
-        raw_scope = (query.get("scope", ["ALL"])[0] or "ALL").strip().upper()
+        raw_scope = (first_query_param(query, "scope", "ALL") or "ALL").strip().upper()
         universe_id: str | None = None
         if raw_scope != "ALL":
             try:
@@ -228,14 +231,14 @@ class RefdataHandler(BaseHTTPRequestHandler):
             universe_id = raw_scope
 
         try:
-            start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
-            end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+            start_date = _parse_optional_date(first_query_param(query, "start"), name="start")
+            end_date = _parse_optional_date(first_query_param(query, "end"), name="end")
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
             return None
 
-        raw_status = (query.get("status", [""])[0] or "").strip() or None
-        raw_q = (query.get("q", [""])[0] or "").strip() or None
+        raw_status = (first_query_param(query, "status", "") or "").strip() or None
+        raw_q = (first_query_param(query, "q", "") or "").strip() or None
         return raw_scope, universe_id, start_date, end_date, raw_status, raw_q
 
     def _handle_health(self) -> None:
@@ -284,7 +287,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
 
-        raw_date = query.get("date", [None])[0]
+        raw_date = first_query_param(query, "date")
         try:
             as_of_date = _parse_as_of_param(raw_date, cov_end)
         except ValueError as exc:
@@ -339,9 +342,9 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
 
-        raw_date = query.get("date", [None])[0]
-        raw_cols = query.get("columns", [None])[0]
-        raw_q = (query.get("q", [""])[0] or "").strip() or None
+        raw_date = first_query_param(query, "date")
+        raw_cols = first_query_param(query, "columns")
+        raw_q = (first_query_param(query, "q", "") or "").strip() or None
         try:
             as_of_date = _parse_as_of_param(raw_date, cov_end)
             columns = _parse_columns_param(raw_cols)
@@ -381,7 +384,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
 
-        raw_ticker = query.get("ticker", [None])[0] or query.get("symbol", [None])[0]
+        raw_ticker = first_query_param(query, "ticker") or first_query_param(query, "symbol")
         if raw_ticker is None or not raw_ticker.strip():
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST,
@@ -390,7 +393,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            as_of_date = _parse_optional_date(query.get("as_of", [None])[0], name="as_of")
+            as_of_date = _parse_optional_date(first_query_param(query, "as_of"), name="as_of")
         except ValueError as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
             return
@@ -427,18 +430,18 @@ class RefdataHandler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         scope, universe_id, start_date, end_date, status, q = parsed
-        sort_by = (query.get("sort", [""])[0] or "").strip() or None
-        sort_dir = (query.get("dir", [""])[0] or "").strip() or None
+        sort_by = (first_query_param(query, "sort", "") or "").strip() or None
+        sort_dir = (first_query_param(query, "dir", "") or "").strip() or None
 
         try:
             limit = _parse_int_param(
-                query.get("limit", [None])[0],
+                first_query_param(query, "limit"),
                 default=DEFAULT_SPLITS_LIMIT,
                 minimum=1,
                 maximum=MAX_SPLITS_LIMIT,
             )
             offset = _parse_int_param(
-                query.get("offset", [None])[0],
+                first_query_param(query, "offset"),
                 default=0,
                 minimum=0,
                 maximum=1_000_000,
@@ -501,7 +504,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
         scope, universe_id, start_date, end_date, status, q = parsed
 
         try:
-            columns = _parse_columns_param(query.get("columns", [None])[0])
+            columns = _parse_columns_param(first_query_param(query, "columns"))
             tsv_text = self.meta.export_splits_tsv(
                 universe_id=universe_id,
                 start=start_date,
@@ -562,11 +565,11 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
 
-        raw_action = (query.get("action", [""])[0] or "").strip() or None
-        raw_q = (query.get("q", [""])[0] or "").strip() or None
+        raw_action = (first_query_param(query, "action", "") or "").strip() or None
+        raw_q = (first_query_param(query, "q", "") or "").strip() or None
         try:
-            start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
-            end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
+            start_date = _parse_optional_date(first_query_param(query, "start"), name="start")
+            end_date = _parse_optional_date(first_query_param(query, "end"), name="end")
             rows = self.meta.universe_changes_rows(
                 uid,
                 action=raw_action,
@@ -605,12 +608,12 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
 
-        raw_action = (query.get("action", [""])[0] or "").strip() or None
-        raw_q = (query.get("q", [""])[0] or "").strip() or None
+        raw_action = (first_query_param(query, "action", "") or "").strip() or None
+        raw_q = (first_query_param(query, "q", "") or "").strip() or None
         try:
-            start_date = _parse_optional_date(query.get("start", [None])[0], name="start")
-            end_date = _parse_optional_date(query.get("end", [None])[0], name="end")
-            columns = _parse_columns_param(query.get("columns", [None])[0])
+            start_date = _parse_optional_date(first_query_param(query, "start"), name="start")
+            end_date = _parse_optional_date(first_query_param(query, "end"), name="end")
+            columns = _parse_columns_param(first_query_param(query, "columns"))
             tsv_text = self.meta.export_universe_changes_tsv(
                 uid,
                 action=raw_action,

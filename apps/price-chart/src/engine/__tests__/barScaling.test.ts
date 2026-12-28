@@ -10,7 +10,6 @@ import {
   isNyRthBar,
   isNyRthTimestamp,
   resolveBarSpec,
-// @ts-expect-error ESM JS module tested directly from Vitest
 } from '../../../barScaling.js';
 
 describe('barScaling', () => {

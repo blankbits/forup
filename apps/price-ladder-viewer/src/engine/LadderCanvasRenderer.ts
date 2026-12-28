@@ -31,12 +31,6 @@ export interface ColumnLayout {
   headerHeight: number;
 }
 
-export interface RenderTelemetry {
-  fps: number;
-  paintMs: number;
-  endToEndMs: number;
-}
-
 const COLORS = {
   bg: '#090d12',
   headerBg: '#101620',
@@ -105,11 +99,6 @@ export class LadderCanvasRenderer {
   private dirty = false;
 
   private rafId: number | null = null;
-  private paintMsEwma = 0.4;
-  private endToEndMsEwma = 0.8;
-  private frameCounter = 0;
-  private lastFpsStamp = performance.now();
-  private currentFps = 60;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -126,7 +115,7 @@ export class LadderCanvasRenderer {
     this.priceCache = new PriceLabelCache(spec.tickSize, spec.decimals, spec.priceFormat);
     this.measurePriceSample(formatPrice(spec.referencePrice, spec.decimals, spec.priceFormat));
     this.layout = this.computeLayout(334);
-    this.startLoop();
+    this.scheduleRender();
   }
 
   private measurePriceSample(label: string): boolean {
@@ -142,6 +131,11 @@ export class LadderCanvasRenderer {
     return false;
   }
 
+  private markDirty(): void {
+    this.dirty = true;
+    this.scheduleRender();
+  }
+
   setSpec(spec: InstrumentSpec): void {
     this.priceCache.configure(spec.tickSize, spec.decimals, spec.priceFormat);
     this.samplePriceChars = 0;
@@ -150,27 +144,27 @@ export class LadderCanvasRenderer {
     if (this.width > 0) {
       this.layout = this.computeLayout(this.width);
     }
-    this.dirty = true;
+    this.markDirty();
   }
 
   setDisplay(display: LadderDisplayConfig): void {
     this.display = { ...display };
     this.layout = this.computeLayout(this.width);
-    this.dirty = true;
+    this.markDirty();
   }
 
   setHoverY(offsetY: number | null): number {
     if (offsetY === null || offsetY < this.layout.headerHeight) {
       if (this.hoverRowIndex !== -1) {
         this.hoverRowIndex = -1;
-        this.dirty = true;
+        this.markDirty();
       }
       return -1;
     }
     const idx = Math.floor((offsetY - this.layout.headerHeight) / this.display.rowHeight);
     if (idx !== this.hoverRowIndex) {
       this.hoverRowIndex = idx;
-      this.dirty = true;
+      this.markDirty();
     }
     return idx;
   }
@@ -186,7 +180,7 @@ export class LadderCanvasRenderer {
       this.canvas.width = Math.floor(w * dpr);
       this.canvas.height = Math.floor(h * dpr);
       this.layout = this.computeLayout(w);
-      this.dirty = true;
+      this.markDirty();
     }
     const usableH = Math.max(this.display.rowHeight, h - this.layout.headerHeight);
     return Math.max(9, Math.floor(usableH / this.display.rowHeight));
@@ -194,17 +188,7 @@ export class LadderCanvasRenderer {
 
   pushFrame(frame: PackedLadderFrame): void {
     this.latestFrame = frame;
-    const e2e = Math.max(0, Date.now() - frame.header.workerTimestampMs);
-    this.endToEndMsEwma = this.endToEndMsEwma * 0.85 + e2e * 0.15;
-    this.dirty = true;
-  }
-
-  getTelemetry(): RenderTelemetry {
-    return {
-      fps: this.currentFps,
-      paintMs: this.paintMsEwma,
-      endToEndMs: this.endToEndMsEwma,
-    };
+    this.markDirty();
   }
 
   destroy(): void {
@@ -255,28 +239,18 @@ export class LadderCanvasRenderer {
     };
   }
 
-  private startLoop(): void {
-    const tick = (now: number) => {
-      this.rafId = requestAnimationFrame(tick);
-
+  private scheduleRender(): void {
+    if (this.rafId !== null) return;
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
       if (this.dirty) {
-        this.render();
         this.dirty = false;
-        this.frameCounter++;
+        this.render();
       }
-
-      const fpsElapsed = now - this.lastFpsStamp;
-      if (fpsElapsed >= 500) {
-        this.currentFps = Math.min(240, Math.round((this.frameCounter * 1000) / fpsElapsed));
-        this.frameCounter = 0;
-        this.lastFpsStamp = now;
-      }
-    };
-    this.rafId = requestAnimationFrame(tick);
+    });
   }
 
   private render(): void {
-    const t0 = performance.now();
     const ctx = this.ctx;
     const w = this.width;
     const h = this.height;
@@ -657,8 +631,5 @@ export class LadderCanvasRenderer {
     }
 
     ctx.restore();
-
-    const paintMs = performance.now() - t0;
-    this.paintMsEwma = this.paintMsEwma * 0.85 + paintMs * 0.15;
   }
 }

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
+from forup_lake.duckdb_utils import parquet_copy_options_from_config
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import ledger_lockbox_rel_path, ledger_run_rel_path, run_artifact_rel_path
 from forup_lake.storage import StorageBackend, verify_local_parquet
@@ -87,12 +87,7 @@ def detect_git_state(cwd: Path | None = None) -> tuple[str, bool]:
 
 
 def _parquet_copy_options(parquet_cfg: ParquetConfig) -> str:
-    return _forup_parquet_copy_options(
-        compression=parquet_cfg.compression,
-        compression_level=parquet_cfg.compression_level,
-        parquet_version=parquet_cfg.parquet_version,
-        row_group_size=parquet_cfg.row_group_size,
-    )
+    return parquet_copy_options_from_config(parquet_cfg)
 
 
 @dataclass(frozen=True)
@@ -350,7 +345,7 @@ class ExperimentLedger:
     ) -> list[LedgerEntry]:
         """List recorded ledger entries sorted newest first."""
         listed = self.storage.list_metadata("_ledger/runs/")
-        entries: list[LedgerEntry] = []
+        candidates: list[tuple[str, str, str, dict[str, str]]] = []
         for rel, meta in listed.items():
             if not rel.endswith(".json"):
                 continue
@@ -362,6 +357,24 @@ class ExperimentLedger:
                 and meta["strategy_id"] != strategy_id
             ):
                 continue
+            run_id_hint = meta.get("run_id") or rel.rsplit("/", 1)[-1][:-5]
+            created_hint = meta.get("created_at_utc") or ""
+            candidates.append((created_hint, run_id_hint, rel, meta))
+
+        # Only short-circuit by limit when all surviving candidates carry created_at_utc metadata.
+        all_have_ts = all(bool(c[0]) for c in candidates)
+        if all_have_ts:
+            candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+            if (
+                limit is not None
+                and limit >= 0
+                and (family_id is None or all(bool(c[3].get("family_id")) for c in candidates))
+                and (strategy_id is None or all(bool(c[3].get("strategy_id")) for c in candidates))
+            ):
+                candidates = candidates[:limit]
+
+        entries: list[LedgerEntry] = []
+        for _created, _rid, rel, _meta in candidates:
             raw = self.storage.read_text(rel)
             if not raw:
                 continue
@@ -382,7 +395,23 @@ class ExperimentLedger:
 
     def count_trials(self, family_id: str) -> int:
         """Count existing recorded runs in `family_id` (for DSR trial count `M`)."""
-        return len(self.list_runs(family_id=family_id))
+        listed = self.storage.list_metadata("_ledger/runs/")
+        count = 0
+        for rel, meta in listed.items():
+            if not rel.endswith(".json"):
+                continue
+            meta_family = meta.get("family_id")
+            if meta_family:
+                if meta_family == family_id:
+                    count += 1
+                continue
+            # LocalStorage or legacy object without metadata: fall back to reading JSON body.
+            raw = self.storage.read_text(rel)
+            if not raw:
+                continue
+            if str(json.loads(raw).get("family_id", "")) == family_id:
+                count += 1
+        return count
 
     def get_run(self, run_id: str) -> tuple[LedgerEntry, dict[str, Any] | None] | None:
         """Fetch `(LedgerEntry, report_dict)` for `run_id`, or `None` if absent."""
@@ -421,42 +450,58 @@ class ExperimentLedger:
         trades_rel = run_artifact_rel_path(run_id, "trades.parquet")
         daily_rel = run_artifact_rel_path(run_id, "daily_returns.parquet")
         cv_rel = run_artifact_rel_path(run_id, "cv_paths.parquet") if cv_path_rows else None
+        uploaded_rels: list[str] = []
 
-        with tempfile.TemporaryDirectory(prefix="be_ledger_") as tmpdir:
-            tmp = Path(tmpdir)
-            trades_local = tmp / "trades.parquet"
-            daily_local = tmp / "daily_returns.parquet"
-            _write_rows_parquet(trade_rows, trades_local, self.parquet_config, TRADE_COLUMNS)
-            _write_rows_parquet(
-                daily_return_rows, daily_local, self.parquet_config, DAILY_RETURN_COLUMNS
-            )
-            self.storage.upload_file(trades_local, trades_rel)
-            self.storage.upload_file(daily_local, daily_rel)
+        def _cleanup_uploaded() -> None:
+            for rel in uploaded_rels:
+                try:
+                    self.storage.delete_file(rel)
+                except Exception:
+                    pass
 
-            if cv_path_rows and cv_rel is not None:
-                cv_local = tmp / "cv_paths.parquet"
+        try:
+            with tempfile.TemporaryDirectory(prefix="be_ledger_") as tmpdir:
+                tmp = Path(tmpdir)
+                trades_local = tmp / "trades.parquet"
+                daily_local = tmp / "daily_returns.parquet"
+                _write_rows_parquet(trade_rows, trades_local, self.parquet_config, TRADE_COLUMNS)
                 _write_rows_parquet(
-                    cv_path_rows, cv_local, self.parquet_config, CV_PATH_COLUMNS
+                    daily_return_rows, daily_local, self.parquet_config, DAILY_RETURN_COLUMNS
                 )
-                self.storage.upload_file(cv_local, cv_rel)
+                self.storage.upload_file(trades_local, trades_rel)
+                uploaded_rels.append(trades_rel)
+                self.storage.upload_file(daily_local, daily_rel)
+                uploaded_rels.append(daily_rel)
 
-        self.storage.write_text_exclusive(
-            report_rel,
-            json.dumps(sanitize_json(report_dict), indent=2, sort_keys=False) + "\n",
-        )
+                if cv_path_rows and cv_rel is not None:
+                    cv_local = tmp / "cv_paths.parquet"
+                    _write_rows_parquet(
+                        cv_path_rows, cv_local, self.parquet_config, CV_PATH_COLUMNS
+                    )
+                    self.storage.upload_file(cv_local, cv_rel)
+                    uploaded_rels.append(cv_rel)
 
-        final_entry = LedgerEntry(
-            **{
-                **asdict(entry),
-                "report_rel_path": report_rel,
-                "trades_rel_path": trades_rel,
-                "daily_returns_rel_path": daily_rel,
-                "cv_paths_rel_path": cv_rel,
-            }
-        )
-        self.storage.write_text_exclusive(
-            ledger_rel,
-            json.dumps(final_entry.to_dict(), indent=2, sort_keys=False) + "\n",
-            metadata=final_entry.to_blob_metadata(),
-        )
-        return final_entry
+            self.storage.write_text_exclusive(
+                report_rel,
+                json.dumps(sanitize_json(report_dict), indent=2, sort_keys=False) + "\n",
+            )
+            uploaded_rels.append(report_rel)
+
+            final_entry = LedgerEntry(
+                **{
+                    **asdict(entry),
+                    "report_rel_path": report_rel,
+                    "trades_rel_path": trades_rel,
+                    "daily_returns_rel_path": daily_rel,
+                    "cv_paths_rel_path": cv_rel,
+                }
+            )
+            self.storage.write_text_exclusive(
+                ledger_rel,
+                json.dumps(final_entry.to_dict(), indent=2, sort_keys=False) + "\n",
+                metadata=final_entry.to_blob_metadata(),
+            )
+            return final_entry
+        except FileExistsError:
+            _cleanup_uploaded()
+            raise

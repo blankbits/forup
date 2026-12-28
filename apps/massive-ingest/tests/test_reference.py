@@ -113,6 +113,21 @@ def test_fetch_massive_splits_pagination_and_429_retry(monkeypatch: pytest.Monke
     assert all(auth == "Bearer secret-key" for _u, auth in calls)
 
 
+def test_fetch_massive_rejects_cross_origin_next_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_urlopen(req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+        del timeout, req
+        return _FakeResp(
+            {
+                "results": [{"id": "s1", "ticker": "AAPL", "execution_date": "2020-08-31"}],
+                "next_url": "https://evil.example.com/steal-token?cursor=abc",
+            }
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    with pytest.raises(RuntimeError, match="cross-origin"):
+        fetch_massive_splits("secret-key", base_url="https://api.massive.test")
+
+
 def test_fetch_massive_tickers_preserves_reused_symbols(monkeypatch: pytest.MonkeyPatch) -> None:
     def _fake_urlopen(req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
         del timeout

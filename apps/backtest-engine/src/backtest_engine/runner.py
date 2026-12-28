@@ -237,8 +237,7 @@ class BacktestRunner:
         self,
         *,
         run_id: str,
-        strategy_id: str,
-        family_id: str,
+        strategies: Sequence[Strategy],
         start_date: dt.date,
         end_date: dt.date,
         days: Sequence[dt.date],
@@ -255,27 +254,37 @@ class BacktestRunner:
             return False, self.loader
 
         assert lockbox_auth is not None
-        prior_audits = self.ledger.list_lockbox_audits(family_id=family_id)
-        if prior_audits and not lockbox_auth.allow_reuse:
-            raise LockboxViolationError(
-                f"2025 OOS lockbox already consumed for family_id={family_id!r} "
-                f"(prior run_id={prior_audits[0].run_id}). Single-use policy blocks re-running."
-            )
+        families: dict[str, str] = {}
+        for strat in strategies:
+            families.setdefault(strat.family_id, strat.strategy_id)
 
-        audit = LockboxAuditEntry(
-            run_id=run_id,
-            family_id=family_id,
-            strategy_id=strategy_id,
-            authorized_by=lockbox_auth.authorized_by,
-            reason=lockbox_auth.reason,
-            date_start=start_date.isoformat(),
-            date_end=end_date.isoformat(),
-            allow_reuse=lockbox_auth.allow_reuse,
-            created_at_utc=dt.datetime.now(dt.UTC).isoformat(),
-            git_sha=git_sha,
-            git_dirty=git_dirty,
-        )
-        self.ledger.record_lockbox_audit(audit)
+        # Check ALL unique families BEFORE recording any audit entry.
+        for family_id in families:
+            prior_audits = self.ledger.list_lockbox_audits(family_id=family_id)
+            if prior_audits and not lockbox_auth.allow_reuse:
+                raise LockboxViolationError(
+                    f"2025 OOS lockbox already consumed for family_id={family_id!r} "
+                    f"(prior run_id={prior_audits[0].run_id}). Single-use policy blocks re-running."
+                )
+
+        now_iso = dt.datetime.now(dt.UTC).isoformat()
+        for idx, (family_id, strategy_id) in enumerate(families.items()):
+            audit_run_id = run_id if idx == 0 else f"{run_id}-{idx}"
+            audit = LockboxAuditEntry(
+                run_id=audit_run_id,
+                family_id=family_id,
+                strategy_id=strategy_id,
+                authorized_by=lockbox_auth.authorized_by,
+                reason=lockbox_auth.reason,
+                date_start=start_date.isoformat(),
+                date_end=end_date.isoformat(),
+                allow_reuse=lockbox_auth.allow_reuse,
+                created_at_utc=now_iso,
+                git_sha=git_sha,
+                git_dirty=git_dirty,
+            )
+            self.ledger.record_lockbox_audit(audit)
+
         audited_loader = MarketDataLoader(
             self.config,
             self.loader.massive_storage,
@@ -297,6 +306,8 @@ class BacktestRunner:
         ebta_drift_per_s: float,
         *,
         hooks: ExecutionHooks | None = None,
+        day_quotes_cache: dict[tuple[dt.date, tuple[str, ...]], Any] | None = None,
+        day_trades_cache: dict[tuple[dt.date, tuple[str, ...]], Any] | None = None,
     ) -> tuple[list[EvaluatedTrade], Counter[str], Counter[str]]:
         all_trades: list[EvaluatedTrade] = []
         skip_counts: Counter[str] = Counter()
@@ -307,15 +318,34 @@ class BacktestRunner:
             intents = list(strategy.generate_intents(day_slice, state))
             if not intents:
                 continue
-            tickers = sorted({i.ticker for i in intents})
-            quotes = loader.load_day_quotes(day, tickers=tickers)
-            figis = sorted({i.composite_figi for i in intents})
-            trades_fallback = loader.load_day_trades_close(day, figis=figis)
+            tickers = tuple(sorted({i.ticker for i in intents}))
+            q_key = (day, tickers)
+            if day_quotes_cache is not None and q_key in day_quotes_cache:
+                quotes = day_quotes_cache[q_key]
+            else:
+                quotes = loader.load_day_quotes(day, tickers=tickers)
+                if day_quotes_cache is not None:
+                    day_quotes_cache[q_key] = quotes
+            figis = tuple(sorted({i.composite_figi for i in intents}))
+            t_key = (day, figis)
+
+            def _load_trades_fallback(
+                _day: dt.date = day,
+                _figis: tuple[str, ...] = figis,
+                _t_key: tuple[dt.date, tuple[str, ...]] = t_key,
+            ) -> Any:
+                if day_trades_cache is not None and _t_key in day_trades_cache:
+                    return day_trades_cache[_t_key]
+                loaded = loader.load_day_trades_close(_day, figis=_figis)
+                if day_trades_cache is not None:
+                    day_trades_cache[_t_key] = loaded
+                return loaded
+
             exec_res = self.execution_model.simulate_day(
                 intents,
                 quotes,
                 day_slice.session,
-                trades_close_fallback=trades_fallback,
+                trades_close_loader=_load_trades_fallback,
                 hooks=hooks,
             )
             skip_counts.update(exec_res.skip_counts)
@@ -345,8 +375,7 @@ class BacktestRunner:
         git_sha, git_dirty = detect_git_state()
         uses_lockbox, active_loader = self._prepare_lockbox_and_loader(
             run_id=run_id,
-            strategy_id=strategy.strategy_id,
-            family_id=strategy.family_id,
+            strategies=[strategy],
             start_date=start_date,
             end_date=end_date,
             days=days,
@@ -520,6 +549,8 @@ class BacktestRunner:
         seen_trade_keys: dict[str, set[tuple[int, str]]] = {
             s.strategy_id: set() for s in strat_list
         }
+        day_quotes_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
+        day_trades_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
 
         for sp in cpcv_splits:
             train_slices = [slices_by_day[d] for d in sp.train_dates]
@@ -543,6 +574,8 @@ class BacktestRunner:
                     active_loader,
                     ebta_drift,
                     hooks=hooks,
+                    day_quotes_cache=day_quotes_cache,
+                    day_trades_cache=day_trades_cache,
                 )
                 oos_trades, sk, an = self._simulate_days(
                     strat,
@@ -553,6 +586,8 @@ class BacktestRunner:
                     active_loader,
                     ebta_drift,
                     hooks=hooks,
+                    day_quotes_cache=day_quotes_cache,
+                    day_trades_cache=day_trades_cache,
                 )
                 skips_by_strat[strat.strategy_id].update(sk)
                 anoms_by_strat[strat.strategy_id].update(an)
@@ -653,6 +688,8 @@ class BacktestRunner:
         anoms_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
         oos_date_order: list[dt.date] = []
         seen_dates: set[dt.date] = set()
+        day_quotes_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
+        day_trades_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
         for sp in wf_splits:
             train_slices = [slices_by_day[d] for d in sp.train_dates]
             ebta_drift = compute_ebta_drift_per_s([benchmarks_by_day[d] for d in sp.train_dates])
@@ -679,6 +716,8 @@ class BacktestRunner:
                     active_loader,
                     ebta_drift,
                     hooks=hooks,
+                    day_quotes_cache=day_quotes_cache,
+                    day_trades_cache=day_trades_cache,
                 )
                 skips_by_strat[strat.strategy_id].update(sk)
                 anoms_by_strat[strat.strategy_id].update(an)
@@ -721,9 +760,7 @@ class BacktestRunner:
         record_ledger: bool,
     ) -> CVRunReport:
         """Compute shared multiple-testing stats (SPA/RW/DSR) and optionally persist to ledger."""
-        n_strats = len(strat_list)
         cv_plan_dict = asdict(plan)
-        m_eff = estimate_effective_trials(daily_matrix_for_tests)
         spa_dict: dict[str, Any] | None = None
         rw_dict: dict[str, Any] | None = None
         if len(eval_dates_oos) >= 2:
@@ -741,14 +778,23 @@ class BacktestRunner:
         prior_m_by_family = {
             fid: self.ledger.count_trials(fid) for fid in {s.family_id for s in strat_list}
         }
+        family_indices: dict[str, list[int]] = {}
+        for idx, strat in enumerate(strat_list):
+            family_indices.setdefault(strat.family_id, []).append(idx)
+        fam_m_eff_by_family = {
+            fid: estimate_effective_trials(daily_matrix_for_tests[:, idxs])
+            for fid, idxs in family_indices.items()
+        }
         for s_idx, strat in enumerate(strat_list):
             run_id = batch_run_id if s_idx == 0 else generate_run_id(now_utc)
             trades = oos_trades_by_strat[strat.strategy_id]
             audit = compute_tape_correction_audit(trades, eval_dates_oos)
             daily_rows = _daily_return_rows(trades, eval_dates_oos)
             prior_m = prior_m_by_family[strat.family_id]
-            trial_count_m = max(1, prior_m + n_strats)
-            effective_m = max(1.0, float(prior_m) + float(m_eff))
+            fam_n = len(family_indices[strat.family_id]) if record_ledger else 0
+            fam_m_eff = float(fam_m_eff_by_family[strat.family_id]) if record_ledger else 0.0
+            trial_count_m = max(1, prior_m + fam_n)
+            effective_m = max(1.0, float(prior_m) + fam_m_eff)
             dsr_res = compute_deflated_sharpe_ratio(
                 daily_matrix_for_tests[:, s_idx],
                 trial_count_m=trial_count_m,
@@ -863,14 +909,12 @@ class BacktestRunner:
         plan = self._select_cv_plan(
             strat_list, days, mode=mode, force_walk_forward=force_walk_forward
         )
-        primary = strat_list[0]
         now_utc = dt.datetime.now(dt.UTC)
         batch_run_id = generate_run_id(now_utc)
         git_sha, git_dirty = detect_git_state()
         uses_lockbox, active_loader = self._prepare_lockbox_and_loader(
             run_id=batch_run_id,
-            strategy_id=primary.strategy_id,
-            family_id=primary.family_id,
+            strategies=strat_list,
             start_date=start_date,
             end_date=end_date,
             days=days,

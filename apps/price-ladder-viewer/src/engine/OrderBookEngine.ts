@@ -349,6 +349,10 @@ export class OrderBookEngine {
       });
       this.bestBidTick = bTick;
       this.bestBidExchange = q.bidExchange;
+    } else if (prevBestBid >= 0) {
+      this.bids.delete(prevBestBid);
+      this.bestBidTick = -1;
+      this.bestBidExchange = 0;
     }
 
     if (q.askPrice !== null && q.askPrice > 0 && q.askSize > 0) {
@@ -364,6 +368,10 @@ export class OrderBookEngine {
       });
       this.bestAskTick = aTick;
       this.bestAskExchange = q.askExchange;
+    } else if (prevBestAsk >= 0) {
+      this.asks.delete(prevBestAsk);
+      this.bestAskTick = -1;
+      this.bestAskExchange = 0;
     }
   }
 

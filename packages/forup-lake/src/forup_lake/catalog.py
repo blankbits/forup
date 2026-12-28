@@ -54,18 +54,32 @@ class DatasetSpec:
         return f"{self.domain_prefix}/{self.render_rel_path(**kwargs)}"
 
 
+_ALLOWED_COLUMN_KEYS = frozenset({"name", "type", "description"})
+
+
 def _parse_dataset(raw: dict[str, Any]) -> DatasetSpec:
-    columns = tuple(
-        ColumnSpec(
-            name=str(c["name"]),
-            type=str(c["type"]),
-            description=str(c["description"]),
+    dataset_id = str(raw["id"])
+    parsed_columns: list[ColumnSpec] = []
+    for c in raw.get("columns") or []:
+        if not isinstance(c, dict):
+            raise ValueError(f"Invalid column entry in dataset {dataset_id!r}: expected mapping")
+        keys = set(c.keys())
+        if keys != _ALLOWED_COLUMN_KEYS:
+            raise ValueError(
+                f"Invalid column keys in dataset {dataset_id!r} ({c.get('name')!r}): "
+                f"expected {sorted(_ALLOWED_COLUMN_KEYS)}, got {sorted(keys)}"
+            )
+        parsed_columns.append(
+            ColumnSpec(
+                name=str(c["name"]),
+                type=str(c["type"]),
+                description=str(c["description"]),
+            )
         )
-        for c in raw.get("columns") or []
-    )
+    columns = tuple(parsed_columns)
     raw_path_ver = raw.get("path_version")
     return DatasetSpec(
-        id=str(raw["id"]),
+        id=dataset_id,
         tier=str(raw["tier"]),
         owner=str(raw["owner"]),
         domain_prefix=str(raw["domain_prefix"]).strip("/"),

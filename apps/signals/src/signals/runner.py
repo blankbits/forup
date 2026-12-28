@@ -66,14 +66,16 @@ class SignalsRunner:
             config.storage.resolved_signals_uri()
         )
         self._refdata_cache: RefdataSnapshot | None = None
+        self._refdata_splits_loaded: bool = False
 
     def refdata(self, *, require_splits: bool = False) -> RefdataSnapshot:
-        if self._refdata_cache is None or (require_splits and not self._refdata_cache.splits):
+        if self._refdata_cache is None or (require_splits and not self._refdata_splits_loaded):
             self._refdata_cache = RefdataSnapshot.load(
                 self.refdata_storage,
                 universe_id=self.config.universe.universe_id,
                 require_splits=require_splits,
             )
+            self._refdata_splits_loaded = self._refdata_splits_loaded or require_splits
         return self._refdata_cache
 
     def run_detector(

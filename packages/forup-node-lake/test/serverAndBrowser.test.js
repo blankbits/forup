@@ -65,7 +65,7 @@ describe('forup-node-lake/server', () => {
     assert.equal(headRes.getBody(), '');
   });
 
-  it('serveStaticFile enforces 405, blocks sibling prefix traversal, and handles HEAD', () => {
+  it('serveStaticFile enforces 405, blocks traversal & null bytes, and handles HEAD', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forup-static-'));
     const dist = path.join(tmp, 'dist');
     const sibling = path.join(tmp, 'dist-secret');
@@ -75,22 +75,26 @@ describe('forup-node-lake/server', () => {
     fs.writeFileSync(path.join(sibling, 'secret.txt'), 'nope');
     try {
       const postRes = makeMockRes('POST');
-      serveStaticFile({ method: 'POST', url: '/' }, postRes, dist);
+      await serveStaticFile({ method: 'POST', url: '/' }, postRes, dist);
       assert.equal(postRes.getStatus(), 405);
       assert.equal(postRes.getHeaders().Allow, 'GET, HEAD');
 
+      const nullRes = makeMockRes('GET');
+      await serveStaticFile({ method: 'GET', url: '/index.html%00.js' }, nullRes, dist);
+      assert.equal(nullRes.getStatus(), 400);
+
       const travRes = makeMockRes('GET');
-      serveStaticFile({ method: 'GET', url: '/%2e%2e%2fdist-secret%2fsecret.txt' }, travRes, dist);
+      await serveStaticFile({ method: 'GET', url: '/%2e%2e%2fdist-secret%2fsecret.txt' }, travRes, dist);
       assert.equal(travRes.getStatus(), 403);
 
       const getRes = makeMockRes('GET');
-      serveStaticFile({ method: 'GET', url: '/' }, getRes, dist);
+      await serveStaticFile({ method: 'GET', url: '/' }, getRes, dist);
       assert.equal(getRes.getStatus(), 200);
       assert.equal(getRes.getHeaders()['X-Content-Type-Options'], 'nosniff');
       assert.equal(getRes.getBody(), '<h1>ok</h1>');
 
       const headRes = makeMockRes('HEAD');
-      serveStaticFile({ method: 'HEAD', url: '/' }, headRes, dist);
+      await serveStaticFile({ method: 'HEAD', url: '/' }, headRes, dist);
       assert.equal(headRes.getStatus(), 200);
       assert.equal(headRes.getBody(), '');
     } finally {
@@ -195,7 +199,7 @@ describe('forup-node-lake extra helpers', () => {
         body = String(chunk || '');
       },
     };
-    serveStaticFile({ method: 'GET', url: '/%ZZ' }, fakeRes, '/tmp');
+    await serveStaticFile({ method: 'GET', url: '/%ZZ' }, fakeRes, '/tmp');
     assert.equal(statusCode, 400);
     assert.equal(body, 'Bad Request');
 

@@ -88,6 +88,10 @@ export type WorkerInboundMessage =
       origin: string;
     }
   | {
+      type: 'historical-clear-prefetch';
+      ladderId: string;
+    }
+  | {
       type: 'set-app-mode';
       appMode: AppMode;
     }
@@ -419,9 +423,7 @@ function openClusterSocket(assetClass: AssetClass): void {
       const ev = events[i];
       if (ev.kind === 'status') {
         if (ev.status === 'connected') {
-          if (!sock.authenticated) {
-            ws.send(JSON.stringify({ action: 'auth', params: currentConfig.apiKey.trim() }));
-          }
+          // Auth frame is already sent once on ws.onopen.
         } else if (ev.status === 'auth_success') {
           sock.authenticated = true;
           sock.state = 'connected';
@@ -974,6 +976,13 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       h.nextFromNs = msg.chunk.nextFromNs;
       h.hasMore = msg.chunk.hasMore;
       h.prefetchRequestedFromNs = null;
+      break;
+    }
+
+    case 'historical-clear-prefetch': {
+      const vp = ladders.get(msg.ladderId);
+      if (!vp || !vp.historical) return;
+      vp.historical.prefetchRequestedFromNs = null;
       break;
     }
 

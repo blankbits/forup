@@ -144,7 +144,7 @@ MASSIVE_API_KEY=your_key npm start
 
 - **Self-contained apps under `apps/<kebab-case-name>/`:** Each app owns its own dependency manifest (`pyproject.toml` or `package.json`), `.env.example`, `.gitignore`, tests, `README.md`, and root-context `Dockerfile` / `cloudbuild.yaml` (using the root `.dockerignore` and `.gcloudignore`). Vendor-specific ingestion apps (like `apps/massive-ingest`) are encouraged.
 - **Scoped package names:** Keep Python package names scoped to the app (e.g., `massive_ingest`, not top-level `forup`) so multiple Python apps can coexist without import collisions.
-- **Extract shared code only when reused:** Keep vendor-agnostic helpers cleanly decoupled inside an app (for example, `storage.py`, `manifest.py`, `convert.py`, and `query.py` in `apps/massive-ingest`) and promote them into `packages/<pkg-name>/` only once a second app needs them.
+- **Extract shared code only when reused:** Keep vendor-agnostic helpers cleanly decoupled inside an app (for example, `manifest.py`, `convert.py`, and `dates.py` in `apps/massive-ingest`) and promote them into `packages/<pkg-name>/` only once a second app needs them (as done with `forup-lake`, `forup-web`, and `forup-node-lake`).
 - **Shared cloud data & secret conventions:**
   - Market-data lake on GCS: `gs://<bucket>/{massive,refdata,derived,signals,experiments}/`
   - GCP Secret Manager names: `massive-api-key`, `massive-s3-access-key-id`, `massive-s3-secret-access-key`

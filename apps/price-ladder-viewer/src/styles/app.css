@@ -260,39 +260,6 @@ select {
   padding: 0 8px;
 }
 
-.telemetry-strip {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 9px;
-  background: #070b11;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 11px;
-}
-
-.telemetry-item {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-
-.telemetry-label {
-  color: var(--text-muted);
-  font-size: 10px;
-}
-
-.telemetry-val {
-  display: inline-block;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
 .telemetry-val-fps {
   width: 26px;
 }
@@ -780,8 +747,7 @@ select {
 }
 
 .ladder-panel-no-data .stats-ribbon,
-.ladder-panel-no-data .ladder-controls,
-.ladder-panel-no-data .ladder-footer {
+.ladder-panel-no-data .ladder-controls {
   filter: grayscale(1);
   opacity: 0.35;
   pointer-events: none;
@@ -1176,30 +1142,6 @@ select {
   max-width: 560px;
 }
 
-/* Footer Hints inside each Ladder */
-.ladder-footer {
-  height: 24px;
-  padding: 0 8px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: #0c111a;
-  border-top: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-  gap: 8px;
-  white-space: nowrap;
-  overflow: hidden;
-}
-
-.ladder-footer span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* Connection Modal */
 .modal-backdrop {
   position: fixed;
@@ -1401,18 +1343,6 @@ select {
   display: none;
 }
 
-@media (max-width: 1620px) {
-  .top-bar-historical .telemetry-strip {
-    display: none;
-  }
-}
-
-@media (max-width: 1180px) {
-  .telemetry-strip {
-    display: none;
-  }
-}
-
 @media (max-width: 960px) {
   .ladder-panel {
     flex: 0 0 320px;
@@ -1599,11 +1529,6 @@ select {
     height: 114px;
     border-left: none;
     border-top: none;
-  }
-
-  .ladder-footer {
-    font-size: 9.5px;
-    padding: 0 6px;
   }
 }
 
