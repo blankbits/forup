@@ -13,6 +13,8 @@ steps:
     args:
       - -ceu
       - |
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git >/dev/null
         uv lock --check
         uv sync --frozen --package forup-lake --extra dev
         .venv/bin/pytest -v checks/test_repo_invariants.py
