@@ -5,7 +5,6 @@ export interface LiveFeedError {
   kind: 'lost' | 'connect_failed';
   title: string;
   message: string;
-  detail: string;
   symbol: string;
   occurredAt: number;
 }
@@ -14,7 +13,6 @@ interface LiveFeedErrorModalProps {
   error: LiveFeedError;
   timeZone: string;
   onReconnect: () => void;
-  onSwitchHistorical: () => void;
   onDismiss: () => void;
 }
 
@@ -49,7 +47,6 @@ export const LiveFeedErrorModal: React.FC<LiveFeedErrorModalProps> = ({
   error,
   timeZone,
   onReconnect,
-  onSwitchHistorical,
   onDismiss,
 }) => {
   useEffect(() => {
@@ -116,10 +113,6 @@ export const LiveFeedErrorModal: React.FC<LiveFeedErrorModalProps> = ({
               <span className="feed-error-meta-val">{error.symbol}</span>
             </div>
             <div className="feed-error-meta-row">
-              <span className="feed-error-meta-key">DETAIL</span>
-              <span className="feed-error-meta-val">{error.detail}</span>
-            </div>
-            <div className="feed-error-meta-row">
               <span className="feed-error-meta-key">TIME</span>
               <span className="feed-error-meta-val">
                 {formatErrorTime(error.occurredAt, timeZone)}
@@ -131,9 +124,6 @@ export const LiveFeedErrorModal: React.FC<LiveFeedErrorModalProps> = ({
         <div className="modal-footer feed-error-footer">
           <button type="button" className="btn btn-ghost" onClick={onDismiss}>
             Dismiss
-          </button>
-          <button type="button" className="btn" onClick={onSwitchHistorical}>
-            Switch to Historical
           </button>
           <button type="button" className="btn btn-primary" onClick={onReconnect}>
             Reconnect

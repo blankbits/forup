@@ -487,7 +487,7 @@ export const App: React.FC = () => {
       }
     };
 
-    const reportError = (kind: 'lost' | 'connect_failed', detail: string) => {
+    const reportError = (kind: 'lost' | 'connect_failed') => {
       if (closed || errorReported) return;
       errorReported = true;
       clearTimers();
@@ -499,7 +499,6 @@ export const App: React.FC = () => {
           kind === 'lost'
             ? 'The live market data stream was interrupted. Displayed prices are static until reconnected.'
             : 'Could not establish a connection to the Massive live stream. Displayed prices are static until connected.',
-        detail,
         symbol,
         occurredAt: Date.now(),
       });
@@ -517,13 +516,13 @@ export const App: React.FC = () => {
           // ignore
         }
       }
-      reportError('connect_failed', 'Timed out waiting for the live relay to respond');
+      reportError('connect_failed');
     }, 12_000);
 
     try {
       ws = new WebSocket(wsUrl);
     } catch {
-      reportError('connect_failed', 'Failed to initialize WebSocket connection');
+      reportError('connect_failed');
       return () => {
         closed = true;
         clearTimers();
@@ -537,7 +536,7 @@ export const App: React.FC = () => {
 
     ws.onmessage = (event) => {
       if (closed) return;
-      let items: Array<MassiveLiveEvent & { status?: string; message?: string }>;
+      let items: Array<MassiveLiveEvent & { status?: string }>;
       try {
         const parsed = JSON.parse(String(event.data));
         items = Array.isArray(parsed) ? parsed : [parsed];
@@ -564,17 +563,13 @@ export const App: React.FC = () => {
             setLiveFeedError(null);
             setLiveSocketState('live');
           } else if (msg.status === 'auth_failed' || msg.status === 'error') {
-            reportError(
-              wasLive ? 'lost' : 'connect_failed',
-              msg.message || 'Upstream Massive feed returned an error'
-            );
+            reportError(wasLive ? 'lost' : 'connect_failed');
           } else if (msg.status === 'disconnected') {
             setLiveSocketState('connecting');
             if (disconnectTimer === null) {
-              const reasonMsg = msg.message || 'Upstream Massive stream disconnected';
               disconnectTimer = window.setTimeout(() => {
                 disconnectTimer = null;
-                reportError('lost', reasonMsg);
+                reportError('lost');
               }, 4_000);
             }
           }
@@ -590,18 +585,13 @@ export const App: React.FC = () => {
     };
 
     ws.onerror = () => {
-      reportError(wasLive ? 'lost' : 'connect_failed', 'WebSocket transport error');
+      reportError(wasLive ? 'lost' : 'connect_failed');
     };
 
-    ws.onclose = (event) => {
+    ws.onclose = () => {
       clearTimers();
       if (!closed) {
-        const detail =
-          event.reason ||
-          (event.code && event.code !== 1000
-            ? `Connection closed (code ${event.code})`
-            : 'Live relay closed the connection');
-        reportError(wasLive ? 'lost' : 'connect_failed', detail);
+        reportError(wasLive ? 'lost' : 'connect_failed');
       }
     };
 
@@ -1114,10 +1104,6 @@ export const App: React.FC = () => {
             setLiveFeedError(null);
             resumeFeed();
             setLiveReconnectNonce((n) => n + 1);
-          }}
-          onSwitchHistorical={() => {
-            setLiveFeedError(null);
-            handleModeChange('historical');
           }}
           onDismiss={() => setLiveFeedError(null)}
         />
