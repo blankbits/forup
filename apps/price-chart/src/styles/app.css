@@ -305,61 +305,6 @@ select {
   border-color: rgba(245, 158, 11, 0.45);
 }
 
-.ws-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: #070b11;
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.ws-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-muted);
-}
-
-.ws-status-pill.live {
-  border-color: rgba(16, 185, 129, 0.45);
-  background: rgba(16, 185, 129, 0.12);
-  color: #6ee7b7;
-}
-
-.ws-status-pill.live .ws-status-dot {
-  background: #10b981;
-}
-
-.ws-status-pill.connecting {
-  border-color: rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.12);
-  color: #fde68a;
-}
-
-.ws-status-pill.connecting .ws-status-dot {
-  background: #f59e0b;
-}
-
-.ws-status-pill.error {
-  border-color: rgba(239, 68, 68, 0.45);
-  background: rgba(239, 68, 68, 0.12);
-  color: #fca5a5;
-}
-
-.ws-status-pill.error .ws-status-dot {
-  background: #ef4444;
-}
-
 .status-pill {
   display: inline-flex;
   align-items: center;
@@ -716,6 +661,74 @@ select {
 
 .help-modal-card {
   max-width: 560px;
+}
+
+.feed-error-modal-card {
+  max-width: 430px;
+  border-color: rgba(239, 68, 68, 0.42);
+}
+
+.feed-error-header-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.feed-error-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(239, 68, 68, 0.15);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #f87171;
+  flex-shrink: 0;
+}
+
+.feed-error-msg {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.feed-error-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: #0a0f17;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.feed-error-meta-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.feed-error-meta-key {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.feed-error-meta-val {
+  color: var(--text-primary);
+  text-align: right;
+  word-break: break-word;
+}
+
+.feed-error-footer {
+  justify-content: flex-end;
+  flex-wrap: wrap;
 }
 
 .modal-header {

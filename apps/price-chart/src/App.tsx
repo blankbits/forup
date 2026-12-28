@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HelpModal } from './components/HelpModal';
+import { LiveFeedErrorModal, type LiveFeedError } from './components/LiveFeedErrorModal';
 import { PriceChartCanvas } from './components/PriceChartCanvas';
 import { TopBarClock } from './components/TopBarClock';
 import {
@@ -164,6 +165,8 @@ export const App: React.FC = () => {
   const [hoverBar, setHoverBar] = useState<OhlcvBar | null>(null);
   const [hoverBarIndex, setHoverBarIndex] = useState<number | null>(null);
   const [liveSocketState, setLiveSocketState] = useState<LiveSocketState>('idle');
+  const [liveFeedError, setLiveFeedError] = useState<LiveFeedError | null>(null);
+  const [liveReconnectNonce, setLiveReconnectNonce] = useState<number>(0);
 
   // Scale-to-zero idle / visibility pause
   const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
@@ -458,6 +461,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!shouldStreamLive) {
+      setLiveFeedError(null);
       setLiveSocketState(pauseReason !== null && mode === 'live' ? 'paused' : 'idle');
       return;
     }
@@ -465,16 +469,65 @@ export const App: React.FC = () => {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws/live`;
     let closed = false;
+    let wasLive = false;
+    let errorReported = false;
     let ws: WebSocket | null = null;
     let subscribedTopic = '';
+    let connectTimer: number | null = null;
+    let disconnectTimer: number | null = null;
 
+    const clearTimers = () => {
+      if (connectTimer !== null) {
+        window.clearTimeout(connectTimer);
+        connectTimer = null;
+      }
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+    };
+
+    const reportError = (kind: 'lost' | 'connect_failed', detail: string) => {
+      if (closed || errorReported) return;
+      errorReported = true;
+      clearTimers();
+      setLiveSocketState('error');
+      setLiveFeedError({
+        kind,
+        title: kind === 'lost' ? 'Live Feed Connection Lost' : 'Unable to Connect to Live Feed',
+        message:
+          kind === 'lost'
+            ? 'The live market data stream was interrupted. Displayed prices are static until reconnected.'
+            : 'Could not establish a connection to the Massive live stream. Displayed prices are static until connected.',
+        detail,
+        symbol,
+        occurredAt: Date.now(),
+      });
+    };
+
+    setLiveFeedError(null);
     setLiveSocketState('connecting');
+
+    connectTimer = window.setTimeout(() => {
+      if (closed || wasLive) return;
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      reportError('connect_failed', 'Timed out waiting for the live relay to respond');
+    }, 12_000);
 
     try {
       ws = new WebSocket(wsUrl);
     } catch {
-      setLiveSocketState('error');
-      return;
+      reportError('connect_failed', 'Failed to initialize WebSocket connection');
+      return () => {
+        closed = true;
+        clearTimers();
+      };
     }
 
     ws.onopen = () => {
@@ -484,7 +537,7 @@ export const App: React.FC = () => {
 
     ws.onmessage = (event) => {
       if (closed) return;
-      let items: Array<MassiveLiveEvent & { status?: string }>;
+      let items: Array<MassiveLiveEvent & { status?: string; message?: string }>;
       try {
         const parsed = JSON.parse(String(event.data));
         items = Array.isArray(parsed) ? parsed : [parsed];
@@ -497,6 +550,9 @@ export const App: React.FC = () => {
         if (!msg || typeof msg !== 'object') continue;
         if (msg.ev === 'status') {
           if (msg.status === 'auth_success' && ws && ws.readyState === WebSocket.OPEN) {
+            wasLive = true;
+            errorReported = false;
+            clearTimers();
             const target = metaRef.current;
             if (target) {
               subscribedTopic =
@@ -505,11 +561,22 @@ export const App: React.FC = () => {
                   : `T.${target.symbol}`;
               ws.send(JSON.stringify({ action: 'subscribe', params: subscribedTopic }));
             }
+            setLiveFeedError(null);
             setLiveSocketState('live');
           } else if (msg.status === 'auth_failed' || msg.status === 'error') {
-            setLiveSocketState('error');
+            reportError(
+              wasLive ? 'lost' : 'connect_failed',
+              msg.message || 'Upstream Massive feed returned an error'
+            );
           } else if (msg.status === 'disconnected') {
             setLiveSocketState('connecting');
+            if (disconnectTimer === null) {
+              const reasonMsg = msg.message || 'Upstream Massive stream disconnected';
+              disconnectTimer = window.setTimeout(() => {
+                disconnectTimer = null;
+                reportError('lost', reasonMsg);
+              }, 4_000);
+            }
           }
           continue;
         }
@@ -523,15 +590,24 @@ export const App: React.FC = () => {
     };
 
     ws.onerror = () => {
-      if (!closed) setLiveSocketState('error');
+      reportError(wasLive ? 'lost' : 'connect_failed', 'WebSocket transport error');
     };
 
-    ws.onclose = () => {
-      if (!closed) setLiveSocketState('idle');
+    ws.onclose = (event) => {
+      clearTimers();
+      if (!closed) {
+        const detail =
+          event.reason ||
+          (event.code && event.code !== 1000
+            ? `Connection closed (code ${event.code})`
+            : 'Live relay closed the connection');
+        reportError(wasLive ? 'lost' : 'connect_failed', detail);
+      }
     };
 
     return () => {
       closed = true;
+      clearTimers();
       if (ws) {
         if (subscribedTopic && ws.readyState === WebSocket.OPEN) {
           try {
@@ -547,7 +623,16 @@ export const App: React.FC = () => {
         }
       }
     };
-  }, [shouldStreamLive, symbol, preset, extendedHours, pauseReason, mode, responseMeta?.barSize]);
+  }, [
+    shouldStreamLive,
+    symbol,
+    preset,
+    extendedHours,
+    pauseReason,
+    mode,
+    responseMeta?.barSize,
+    liveReconnectNonce,
+  ]);
 
   // Keep view range anchored to latest bar when follow-tail is active
   useEffect(() => {
@@ -641,17 +726,6 @@ export const App: React.FC = () => {
     responseMeta?.timespan === 'minute' ||
     responseMeta?.timespan === 'hour';
 
-  const showWsStatusPill =
-    mode === 'live' &&
-    pauseReason === null &&
-    (liveSocketState === 'live' || liveSocketState === 'connecting' || liveSocketState === 'error');
-  const wsStatusLabel =
-    liveSocketState === 'live'
-      ? 'LIVE'
-      : liveSocketState === 'connecting'
-        ? 'CONNECTING'
-        : 'WS ERROR';
-
   return (
     <div className="app-shell">
       <header className="top-bar">
@@ -681,18 +755,6 @@ export const App: React.FC = () => {
 
           {mode === 'live' && (
             <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
-          )}
-
-          {showWsStatusPill && (
-            <span
-              className={`ws-status-pill ${liveSocketState}`}
-              role="status"
-              aria-live="polite"
-              title={`Live WebSocket status: ${wsStatusLabel}`}
-            >
-              <span className="ws-status-dot" aria-hidden="true" />
-              <span>{wsStatusLabel}</span>
-            </span>
           )}
         </div>
 
@@ -1043,6 +1105,23 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {liveFeedError && mode === 'live' && (
+        <LiveFeedErrorModal
+          error={liveFeedError}
+          timeZone={timeZone}
+          onReconnect={() => {
+            setLiveFeedError(null);
+            resumeFeed();
+            setLiveReconnectNonce((n) => n + 1);
+          }}
+          onSwitchHistorical={() => {
+            setLiveFeedError(null);
+            handleModeChange('historical');
+          }}
+          onDismiss={() => setLiveFeedError(null)}
+        />
+      )}
 
       {showHelpModal && <HelpModal onClose={() => setShowHelpModal(false)} />}
     </div>
