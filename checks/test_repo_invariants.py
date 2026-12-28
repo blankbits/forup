@@ -341,10 +341,16 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     )
     assert read_none["start_line"] == 1
     assert read_none["end_line"] == 200
+    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/app.py", "start_line": True})
+    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/app.py", "end_line": False})
 
     # search_repo & list_files work inside repo (including extended regex) and reject escapes.
     search_ok = mod._tool_search_repo(repo, {"pattern": "def add"})
     assert search_ok["match_count"] == 1
+    search_none = mod._tool_search_repo(repo, {"pattern": "def add", "path_glob": None})
+    assert search_none["match_count"] == 1
+    search_empty = mod._tool_search_repo(repo, {"pattern": "zzz_no_such_symbol_zzz"})
+    assert search_empty == {"match_count": 0, "truncated": False, "output": ""}
     search_alt = mod._tool_search_repo(repo, {"pattern": "def add|nonexistent_symbol"})
     assert search_alt["match_count"] == 1
     with patch.object(
@@ -356,8 +362,11 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "error" in timeout_res
     assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": "../secret.txt"})
     assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": ".git/config"})
+    assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": ":(top)apps"})
     list_ok = mod._tool_list_files(repo, {"directory": "apps/demo"})
     assert "apps/demo/app.py" in list_ok["files"]
+    list_none = mod._tool_list_files(repo, {"directory": None})
+    assert "apps/demo/app.py" in list_none["files"]
     assert "error" in mod._tool_list_files(repo, {"directory": ".."})
 
     # Make a change so merge-base diff is non-empty.
@@ -591,6 +600,33 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
             )
             == 1
         )
+
+    # _load_review_context redacts secret/env & 2025 lockbox diffs (mixed & all-redacted).
+    _git("checkout", "-b", "feat/secret-leak", "main")
+    secret_env = repo / "apps" / "demo" / ".env.local"
+    secret_env.write_text("TOP_SECRET_API_KEY=do_not_send_to_llm\n", encoding="utf-8")
+    lockbox_csv = repo / "data" / "year=2025" / "month=01" / "trades.csv"
+    lockbox_csv.parent.mkdir(parents=True, exist_ok=True)
+    lockbox_csv.write_text("px\n99999.01\n", encoding="utf-8")
+    _git("add", "-f", "apps/demo/.env.local", "data/year=2025/month=01/trades.csv")
+    _git("commit", "-m", "accidental secret and lockbox")
+    _, _, all_redacted_prompt = mod._load_review_context(repo, "origin/main", "HEAD")
+    assert "apps/demo/.env.local" in all_redacted_prompt
+    assert "data/year=2025/month=01/trades.csv" in all_redacted_prompt
+    assert "do_not_send_to_llm" not in all_redacted_prompt
+    assert "99999.01" not in all_redacted_prompt
+    assert "All changed file diffs redacted" in all_redacted_prompt
+
+    demo_file.write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+    _git("add", "apps/demo/app.py")
+    _git("commit", "-m", "mixed normal and redacted")
+    _, _, mixed_prompt = mod._load_review_context(repo, "origin/main", "HEAD")
+    assert "apps/demo/.env.local" in mixed_prompt
+    assert "data/year=2025/month=01/trades.csv" in mixed_prompt
+    assert "do_not_send_to_llm" not in mixed_prompt
+    assert "99999.01" not in mixed_prompt
+    assert "DIFF REDACTED" in mixed_prompt
+    assert "return a + b + 1" in mixed_prompt
 
 
 def test_shared_connection_alert_strip_contract() -> None:

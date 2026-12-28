@@ -63,7 +63,7 @@ _TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 },
                 "end_line": {
                     "type": "INTEGER",
-                    "description": "1-indexed inclusive end line (default 200).",
+                    "description": "1-indexed inclusive end line (default start_line + 199).",
                 },
             },
             "required": ["path"],
@@ -248,6 +248,8 @@ def _tool_read_file(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
         return {"error": f"File not found: {raw_path}"}
 
     start_raw = args.get("start_line")
+    if isinstance(start_raw, bool):
+        return {"error": "`start_line` must be an integer."}
     try:
         start_line = 1 if start_raw is None else int(start_raw)
     except (TypeError, ValueError):
@@ -255,6 +257,8 @@ def _tool_read_file(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     start_line = max(start_line, 1)
 
     end_raw = args.get("end_line")
+    if isinstance(end_raw, bool):
+        return {"error": "`end_line` must be an integer."}
     try:
         end_line = start_line + 199 if end_raw is None else int(end_raw)
     except (TypeError, ValueError):
@@ -299,6 +303,8 @@ def _validate_path_glob(repo_root: Path, path_glob: str) -> str:
         return ""
     if "\x00" in cleaned:
         raise ValueError("path_glob contains NUL byte.")
+    if cleaned.startswith(":"):
+        raise ValueError("Git pathspec magic is not allowed in path_glob.")
     if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
         raise ValueError("Absolute path_glob is not allowed.")
     parts = [p for p in cleaned.split("/") if p]
@@ -316,7 +322,8 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     pattern = args.get("pattern")
     if not isinstance(pattern, str) or not pattern:
         return {"error": "`pattern` must be a non-empty string."}
-    path_glob_raw = args.get("path_glob", "")
+    path_glob_raw = args.get("path_glob")
+    path_glob_raw = "" if path_glob_raw is None else path_glob_raw
     if not isinstance(path_glob_raw, str):
         return {"error": "`path_glob` must be a string."}
     try:
@@ -329,7 +336,7 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
         cmd.extend(["--", safe_glob])
     rc, stdout, stderr = _run_git(repo_root, cmd, timeout=20, strip=False)
     if rc == 1 and not stdout and not stderr:
-        return {"matches": [], "truncated": False}
+        return {"match_count": 0, "truncated": False, "output": ""}
     if rc != 0:
         return {"error": stderr or f"git grep failed with exit code {rc}"}
 
@@ -355,7 +362,8 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_list_files(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
-    directory_raw = args.get("directory", "")
+    directory_raw = args.get("directory")
+    directory_raw = "" if directory_raw is None else directory_raw
     if not isinstance(directory_raw, str):
         return {"error": "`directory` must be a string."}
     try:
@@ -612,13 +620,22 @@ def _load_review_context(
     if rc != 0:
         raise RuntimeError(f"git diff --stat failed: {stderr}")
 
-    rc, diff_out, stderr = _run_git(
-        repo_root,
-        ["diff", "--no-renames", base_sha, head_sha],
-        strip=False,
-    )
-    if rc != 0:
-        raise RuntimeError(f"git diff failed: {stderr}")
+    redacted = [p for p in changed_files if _is_secret_path(p) or _is_lockbox_data_path(p)]
+    if len(redacted) == len(changed_files):
+        diff_out = "[All changed file diffs redacted by secret/env or 2025 lockbox policy.]"
+    else:
+        diff_cmd = ["diff", "--no-renames", base_sha, head_sha]
+        if redacted:
+            diff_cmd.extend(["--", ".", *(f":(exclude,literal){p}" for p in redacted)])
+        rc, diff_out, stderr = _run_git(repo_root, diff_cmd, strip=False)
+        if rc != 0:
+            raise RuntimeError(f"git diff failed: {stderr}")
+        if redacted:
+            redacted_list = ", ".join(f"`{p}`" for p in redacted)
+            diff_out = (
+                f"[DIFF REDACTED for secret/env or 2025 lockbox path(s): {redacted_list}]\n\n"
+                + diff_out
+            )
 
     diff_out = _truncate_utf8(
         diff_out,
@@ -752,6 +769,8 @@ def run_review(
         candidates = response.get("candidates")
         if not isinstance(candidates, list) or not candidates:
             raise RuntimeError("Vertex AI returned no candidates.")
+        if not isinstance(candidates[0], dict):
+            raise TypeError("Vertex AI candidate must be an object.")
         content = candidates[0].get("content")
         if not isinstance(content, dict):
             raise TypeError("Vertex AI candidate missing `content`.")
