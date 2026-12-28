@@ -23,6 +23,10 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from forup_lake.paths import (
+    massive_reference_splits_rel_path,
+    massive_reference_tickers_rel_path,
+)
 from forup_lake.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -32,8 +36,8 @@ SPLITS_DATASET = "reference/splits_v1"
 TICKERS_DATASET = "reference/tickers_v3"
 REFERENCE_DATASETS: tuple[str, ...] = (SPLITS_DATASET, TICKERS_DATASET)
 
-SPLITS_BRONZE_REL_PATH = "bronze/reference/splits.json"
-TICKERS_BRONZE_REL_PATH = "bronze/reference/tickers.json"
+SPLITS_BRONZE_REL_PATH = massive_reference_splits_rel_path()
+TICKERS_BRONZE_REL_PATH = massive_reference_tickers_rel_path()
 REFERENCE_BRONZE_PREFIX = "bronze/reference/"
 REFERENCE_META_PREFIX = "_meta/reference"
 REFERENCE_SCHEMA_VERSION = "1"

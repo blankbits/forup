@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import math
 import tempfile
 import time
@@ -16,6 +15,7 @@ from forup_web import (
     compose_app_css,
     favicon_svg_bytes,
     parse_query_params,
+    send_bytes,
     send_error_json,
     send_json,
     serve_http_with_graceful_shutdown,
@@ -138,6 +138,7 @@ def _compute_pit_summary(
 
 
 class RefdataHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "forup-refdata/0.1"
     meta: RefdataClient
     static_root: Path = STATIC_DIR.resolve()
@@ -153,26 +154,23 @@ class RefdataHandler(BaseHTTPRequestHandler):
         *,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        cache_control = "no-store"
+        if extra_headers and "Cache-Control" in extra_headers:
+            cache_control = extra_headers["Cache-Control"]
+        if not extra_headers or (set(extra_headers) <= {"Cache-Control"}):
+            send_bytes(self, status, body, content_type, cache_control=cache_control)
+            return
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        if extra_headers:
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for key, value in extra_headers.items():
+            self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def _send_json(self, status: int, payload: dict[str, object]) -> None:
-        if self.command == "HEAD":
-            body = json.dumps(payload, indent=None, separators=(",", ":")).encode("utf-8")
-            self._send_bytes(
-                status,
-                body,
-                "application/json; charset=utf-8",
-                extra_headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-            )
-            return
         send_json(self, status, payload)
 
     def _send_error_json(
@@ -182,12 +180,6 @@ class RefdataHandler(BaseHTTPRequestHandler):
         *,
         extra: dict[str, object] | None = None,
     ) -> None:
-        if self.command == "HEAD":
-            payload: dict[str, object] = {"error": message}
-            if extra:
-                payload.update(extra)
-            self._send_json(status, payload)
-            return
         send_error_json(self, status, message, **(extra or {}))
 
     def _serve_static(self, filename: str) -> None:
@@ -247,6 +239,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {
                 "ok": True,
+                "status": "ok",
                 "service": "refdata",
                 "built_at_utc": manifest.get("built_at_utc"),
                 "universe_count": len(universes),
@@ -333,10 +326,13 @@ class RefdataHandler(BaseHTTPRequestHandler):
 
         raw_date = query.get("date", [None])[0]
         raw_cols = query.get("columns", [None])[0]
+        raw_q = (query.get("q", [""])[0] or "").strip() or None
         try:
             as_of_date = _parse_as_of_param(raw_date, cov_end)
             columns = _parse_columns_param(raw_cols)
-            tsv_text = str(self.meta.export_universe_tsv(uid, as_of_date, columns=columns))
+            tsv_text = str(
+                self.meta.export_universe_tsv(uid, as_of_date, columns=columns, query=raw_q)
+            )
         except CoverageError as exc:
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST,
@@ -370,11 +366,11 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
 
-        raw_symbol = query.get("symbol", [None])[0]
-        if raw_symbol is None or not raw_symbol.strip():
+        raw_ticker = query.get("ticker", [None])[0] or query.get("symbol", [None])[0]
+        if raw_ticker is None or not raw_ticker.strip():
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST,
-                "Missing required query parameter: symbol",
+                "Missing required query parameter: ticker",
             )
             return
 
@@ -384,7 +380,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
             return
 
-        sym = raw_symbol.strip().upper()
+        sym = raw_ticker.strip().upper()
         try:
             intervals = self.meta.symbol_history_rows(uid, sym)
         except ValueError as exc:
@@ -402,6 +398,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {
                 "universe_id": uid,
+                "ticker": sym,
                 "symbol": sym,
                 "as_of_date": as_of_date.isoformat() if as_of_date else None,
                 "intervals": intervals,
@@ -415,6 +412,8 @@ class RefdataHandler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         scope, universe_id, start_date, end_date, status, q = parsed
+        sort_by = (query.get("sort", [""])[0] or "").strip() or None
+        sort_dir = (query.get("dir", [""])[0] or "").strip() or None
 
         try:
             limit = _parse_int_param(
@@ -456,6 +455,8 @@ class RefdataHandler(BaseHTTPRequestHandler):
             end=end_date,
             status=status,
             query=q,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
             limit=limit,
             offset=offset,
         )

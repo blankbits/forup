@@ -10,8 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "duckdb>=1.1.0",
-    "exchange-calendars>=4.5.0",
-    "forup-lake",
+    "forup-lake[calendar]",
     "pyyaml>=6.0.2",
 ]
 

@@ -80,7 +80,7 @@ const state = {
   view: 'runs', // 'runs' | 'ingested'
   meta: null,
   runs: [],
-  search: '',
+  searchByView: { runs: '', ingested: '' },
   sortKey: DEFAULT_RUNS_SORT.key,
   sortDir: DEFAULT_RUNS_SORT.dir,
   selectedRunId: null,
@@ -94,7 +94,8 @@ const state = {
   ingestedPrefix: '',
   ingestedSortKey: DEFAULT_INGESTED_SORT.key,
   ingestedSortDir: DEFAULT_INGESTED_SORT.dir,
-  expandedFolders: new Set(['silver/', 'silver/us_stocks_sip/']),
+  expandedFolders: new Set(),
+  treeSeeded: false,
   // Estimator state
   estimateTimer: null,
   estimateAbort: null,
@@ -109,6 +110,7 @@ const els = {
   runsTbody: document.getElementById('runs-tbody'),
   tableEmpty: document.getElementById('table-empty'),
   searchInput: document.getElementById('search-input'),
+  searchClear: document.getElementById('search-clear'),
   searchCount: document.getElementById('search-count'),
   batchEtaPill: document.getElementById('batch-eta-pill'),
   btnClearHistory: document.getElementById('btn-clear-history'),
@@ -128,12 +130,18 @@ const els = {
   formError: document.getElementById('form-error'),
   backendPill: document.getElementById('backend-pill'),
   runName: document.getElementById('run-name'),
+  runDatesSection: document.getElementById('run-dates-section'),
+  refOnlyNote: document.getElementById('ref-only-note'),
+  runDatasetsLabel: document.getElementById('run-datasets-label'),
   dateRangeFields: document.getElementById('date-range-fields'),
   dateListFields: document.getElementById('date-list-fields'),
   runStart: document.getElementById('run-start'),
   runEnd: document.getElementById('run-end'),
   runDates: document.getElementById('run-dates'),
   datasetChecks: document.getElementById('dataset-checks'),
+  runTasksWrap: document.getElementById('run-tasks-wrap'),
+  runWorkersWrap: document.getElementById('run-workers-wrap'),
+  runForceWrap: document.getElementById('run-force-wrap'),
   runTasks: document.getElementById('run-tasks'),
   runWorkers: document.getElementById('run-workers'),
   runForce: document.getElementById('run-force'),
@@ -343,13 +351,15 @@ function renderBatchEtaPill(model) {
     els.batchEtaPill.classList.add('hidden');
     return;
   }
-  let totalRemainingSec = 0;
+  let maxExecutingRemainingSec = 0;
   for (const r of executing) {
-    totalRemainingSec += estimateRunRemainingSec(r, model);
+    maxExecutingRemainingSec = Math.max(maxExecutingRemainingSec, estimateRunRemainingSec(r, model));
   }
+  let queuedRemainingSec = 0;
   for (const r of queued) {
-    totalRemainingSec += estimateRunRemainingSec(r, model);
+    queuedRemainingSec += estimateRunRemainingSec(r, model);
   }
+  const totalRemainingSec = maxExecutingRemainingSec + queuedRemainingSec;
   const parts = [];
   if (executing.length > 0) parts.push(`${executing.length} running`);
   if (queued.length > 0) parts.push(`${queued.length} queued`);
@@ -400,7 +410,7 @@ async function apiJson(url, options = {}) {
 /* -------------------------------------------------------------------------- */
 
 function filteredRuns() {
-  const q = state.search.trim().toLowerCase();
+  const q = (state.searchByView.runs || '').trim().toLowerCase();
   const filtered = state.runs.filter((r) => {
     if (!q) return true;
     const hay = [
@@ -408,6 +418,7 @@ function filteredRuns() {
       r.name,
       r.status,
       ...(r.spec?.datasets || []),
+      ...(r.spec?.dates || []),
       r.spec?.start_date,
       r.spec?.end_date,
     ]
@@ -437,8 +448,8 @@ function filteredRuns() {
         break;
       }
       case 'dates':
-        va = a.spec?.start_date || '';
-        vb = b.spec?.start_date || '';
+        va = a.spec?.start_date || a.spec?.dates?.[0] || '';
+        vb = b.spec?.start_date || b.spec?.dates?.[0] || '';
         break;
       case 'progress': {
         const pa = a.summary?.discovered ? (a.summary.ingested + a.summary.skipped) / a.summary.discovered : 0;
@@ -502,7 +513,11 @@ function renderRunsTable() {
   if (state.view === 'runs') {
     els.searchCount.textContent = `${rows.length} / ${state.runs.length}`;
   }
-  els.btnClearHistory.disabled = state.runs.length === 0;
+  const finishedCount = state.runs.filter((r) => !isActiveStatus(r.status)).length;
+  els.btnClearHistory.disabled = finishedCount === 0;
+  els.btnClearHistory.title = finishedCount === 0
+    ? 'No finished runs to clear (active runs are never cancelled by Clear History)'
+    : `Clear ${finishedCount} finished run(s) from metadata under _meta/_runs/ (keeps all ingested Parquet data)`;
 
   document.querySelectorAll('th.sortable .sort-indicator').forEach((el) => {
     const th = el.closest('th');
@@ -588,9 +603,19 @@ function renderRunsTable() {
 /* Ingested Data Browser View                                                 */
 /* -------------------------------------------------------------------------- */
 
+function seedInitialTreeExpansion(node, depth = 0) {
+  if (!node) return;
+  if (depth < 2) {
+    state.expandedFolders.add(node.path);
+    for (const child of node.children || []) {
+      seedInitialTreeExpansion(child, depth + 1);
+    }
+  }
+}
+
 function renderStorageTreeNode(node, depth = 0) {
   const hasChildren = (node.children || []).length > 0;
-  const isExpanded = state.expandedFolders.has(node.path) || depth < 2;
+  const isExpanded = state.expandedFolders.has(node.path);
   const isRootDefault = node.path === '' || (node.path === 'silver/' && depth === 0);
   const isActive = state.ingestedPrefix === node.path || (isRootDefault && !state.ingestedPrefix);
   const padLeft = 6 + depth * 12;
@@ -642,10 +667,14 @@ function renderIngestedTable() {
   renderBreadcrumb();
 
   if (data.tree) {
+    if (!state.treeSeeded) {
+      seedInitialTreeExpansion(data.tree, 0);
+      state.treeSeeded = true;
+    }
     els.storageTree.innerHTML = renderStorageTreeNode(data.tree, 0);
   }
 
-  const q = state.search.trim().toLowerCase();
+  const q = (state.searchByView.ingested || '').trim().toLowerCase();
   let files = [...(data.files || [])];
   if (state.view === 'ingested' && q) {
     files = files.filter((f) => {
@@ -810,6 +839,48 @@ function openFileInspector(dataset, tradingDate) {
 /* New Run Modal & Dynamic Skip-Fraction Estimator                            */
 /* -------------------------------------------------------------------------- */
 
+function selectedDatasets() {
+  return Array.from(els.datasetChecks.querySelectorAll('input:checked')).map((el) => el.value);
+}
+
+function isOnlyReferenceSelected(datasets) {
+  if (!datasets.length) return false;
+  const refSet = new Set(
+    (state.meta?.datasets || []).filter((d) => d.kind === 'reference').map((d) => d.id)
+  );
+  return datasets.every((id) => refSet.has(id));
+}
+
+function syncNewRunModeUI() {
+  const datasets = selectedDatasets();
+  const refOnly = isOnlyReferenceSelected(datasets);
+  els.runDatesSection.classList.toggle('hidden', refOnly);
+  els.refOnlyNote.classList.toggle('hidden', !refOnly);
+  els.runTasksWrap.classList.toggle('hidden', refOnly);
+  els.runWorkersWrap.classList.toggle('hidden', refOnly);
+  els.runForceWrap.classList.toggle('hidden', refOnly);
+  els.runStart.disabled = refOnly;
+  els.runEnd.disabled = refOnly;
+  els.runDates.disabled = refOnly;
+  els.runTasks.disabled = refOnly;
+  els.runWorkers.disabled = refOnly;
+  els.runForce.disabled = refOnly;
+  const hasRef = datasets.some((id) =>
+    (state.meta?.datasets || []).some((d) => d.id === id && d.kind === 'reference')
+  );
+  if (refOnly) {
+    els.runDatasetsLabel.textContent = 'Datasets (Massive REST reference snapshots, raw JSON)';
+  } else if (hasRef) {
+    els.runDatasetsLabel.textContent = 'Datasets (Parquet flat files + REST reference snapshots)';
+  } else {
+    els.runDatasetsLabel.textContent = 'Datasets (full US market, lossless ZSTD Parquet)';
+  }
+}
+
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
 function renderNewRunOptions() {
   if (!state.meta) return;
   els.backendPill.textContent = state.meta.backend;
@@ -830,12 +901,14 @@ function renderNewRunOptions() {
       .join('');
     els.datasetChecks.querySelectorAll('input').forEach((inp) => {
       inp.addEventListener('change', () => {
+        syncNewRunModeUI();
         updateCliPreview();
         scheduleEstimate();
       });
     });
   }
 
+  syncNewRunModeUI();
   if (!els.runStart.value || !els.runEnd.value) {
     applyDatePreset('5d');
   } else {
@@ -857,7 +930,7 @@ function applyDatePreset(preset) {
     startStr = s.toISOString().slice(0, 10);
   } else if (preset === '30d') {
     const s = new Date(endDate);
-    s.setUTCDate(s.getUTCDate() - 30);
+    s.setUTCDate(s.getUTCDate() - 29);
     startStr = s.toISOString().slice(0, 10);
   } else if (preset === 'ytd') {
     startStr = `${endStr.slice(0, 4)}-01-01`;
@@ -877,32 +950,38 @@ function applyDatePreset(preset) {
 }
 
 function collectNewRunPayload() {
-  const datasets = Array.from(els.datasetChecks.querySelectorAll('input:checked')).map((el) => el.value);
+  const datasets = selectedDatasets();
+  const refOnly = isOnlyReferenceSelected(datasets);
   const payload = {
     name: els.runName.value.trim(),
     datasets,
-    tasks: Number(els.runTasks.value || 1),
-    workers: Number(els.runWorkers.value || 1),
-    force: els.runForce.checked,
+    tasks: refOnly ? 1 : Number(els.runTasks.value || 1),
+    workers: refOnly ? 1 : Number(els.runWorkers.value || 1),
+    force: refOnly ? false : els.runForce.checked,
     dry_run: els.runDryRun.checked,
   };
-  if (state.dateMode === 'list') {
-    payload.dates = els.runDates.value.trim();
-  } else {
-    payload.start_date = els.runStart.value;
-    payload.end_date = els.runEnd.value;
+  if (!refOnly) {
+    if (state.dateMode === 'list') {
+      payload.dates = els.runDates.value.trim();
+    } else {
+      payload.start_date = els.runStart.value;
+      payload.end_date = els.runEnd.value;
+    }
   }
   return payload;
 }
 
 function updateCliPreview() {
   const p = collectNewRunPayload();
+  const refOnly = isOnlyReferenceSelected(p.datasets || []);
   const parts = ['massive-ingest runs start'];
-  if (p.name) parts.push(`--name "${p.name}"`);
-  if (p.dates) {
-    parts.push(`--dates ${p.dates.replace(/,/g, ' ').replace(/\s+/g, ' ')}`);
-  } else if (p.start_date && p.end_date) {
-    parts.push(`--start ${p.start_date} --end ${p.end_date}`);
+  if (p.name) parts.push(`--name ${shellQuote(p.name)}`);
+  if (!refOnly) {
+    if (p.dates) {
+      parts.push(`--dates ${p.dates.replace(/,/g, ' ').replace(/\s+/g, ' ')}`);
+    } else if (p.start_date && p.end_date) {
+      parts.push(`--start ${p.start_date} --end ${p.end_date}`);
+    }
   }
   if (p.datasets?.length) parts.push(`--datasets ${p.datasets.join(' ')}`);
   if (p.tasks > 1) parts.push(`--tasks ${p.tasks}`);
@@ -1156,25 +1235,18 @@ async function handleRunAction(action, runId) {
 }
 
 async function handleClearHistory() {
-  if (state.runs.length === 0) return;
   const activeRuns = state.runs.filter((r) => isActiveStatus(r.status));
   const finishedRuns = state.runs.filter((r) => !isActiveStatus(r.status));
+  if (finishedRuns.length === 0) return;
 
-  let message;
-  let url = '/api/runs';
-  if (activeRuns.length === 0) {
-    message = `Clear all ${finishedRuns.length} run(s) from run history?\n\nOnly run metadata under _meta/_runs/ is removed. Ingested Silver Parquet data is NOT deleted.`;
-  } else if (finishedRuns.length > 0) {
-    message = `Clear ${finishedRuns.length} finished run(s) from history?\n\n${activeRuns.length} active run(s) will keep running. Ingested Silver Parquet data is NOT deleted.`;
-  } else {
-    message = `All ${activeRuns.length} run(s) are currently active.\n\nCancel active executions and clear ALL ${activeRuns.length} run(s) from history? Ingested Silver Parquet data is NOT deleted.`;
-    url = '/api/runs?include_active=1';
-  }
+  const message = activeRuns.length === 0
+    ? `Clear all ${finishedRuns.length} run(s) from run history?\n\nOnly run metadata under _meta/_runs/ is removed. Ingested Silver Parquet data is NOT deleted.`
+    : `Clear ${finishedRuns.length} finished run(s) from history?\n\n${activeRuns.length} active run(s) will keep running. Ingested Silver Parquet data is NOT deleted.`;
 
   if (!window.confirm(message)) return;
   try {
     showBanner('');
-    const res = await apiJson(url, { method: 'DELETE' });
+    const res = await apiJson('/api/runs', { method: 'DELETE' });
     const deletedIds = res.deleted_run_ids || [];
     if (state.selectedRunId && deletedIds.includes(state.selectedRunId)) {
       state.selectedRunId = null;
@@ -1266,12 +1338,28 @@ function scheduleQuietPoll() {
   }, delayMs);
 }
 
+function syncSearchUI() {
+  const val = state.searchByView[state.view] || '';
+  els.searchInput.value = val;
+  els.searchInput.placeholder = state.view === 'runs' ? 'Search runs…' : 'Filter table rows…';
+  if (els.searchClear) {
+    els.searchClear.classList.toggle('hidden', !val);
+  }
+}
+
+function closeModalById(id) {
+  document.getElementById(id)?.classList.add('hidden');
+  if (id === 'detail-modal') state.selectedRunId = null;
+}
+
 function switchView(view, { updateUrl = true } = {}) {
   state.view = view;
   state.lastInteractionMs = Date.now();
   state.pollingPausedForIdle = false;
   document.querySelectorAll('.view-tab-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === view);
+    const active = btn.dataset.view === view;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
   });
   els.runsView.classList.toggle('hidden', view !== 'runs');
   els.ingestedView.classList.toggle('hidden', view !== 'ingested');
@@ -1279,7 +1367,7 @@ function switchView(view, { updateUrl = true } = {}) {
   if (els.batchEtaPill && view !== 'runs') {
     els.batchEtaPill.classList.add('hidden');
   }
-  els.searchInput.placeholder = view === 'runs' ? 'Search runs…' : 'Filter table rows…';
+  syncSearchUI();
   if (updateUrl) syncStateToUrl();
   if (view === 'ingested') {
     state.lakeDirty = false;
@@ -1301,13 +1389,29 @@ function wireEvents() {
   });
 
   els.searchInput.addEventListener('input', () => {
-    state.search = els.searchInput.value;
+    state.searchByView[state.view] = els.searchInput.value;
+    if (els.searchClear) {
+      els.searchClear.classList.toggle('hidden', !els.searchInput.value);
+    }
     if (state.view === 'runs') {
       renderRunsTable();
     } else {
       renderIngestedTable();
     }
   });
+
+  if (els.searchClear) {
+    els.searchClear.addEventListener('click', () => {
+      state.searchByView[state.view] = '';
+      syncSearchUI();
+      if (state.view === 'runs') {
+        renderRunsTable();
+      } else {
+        renderIngestedTable();
+      }
+      els.searchInput.focus();
+    });
+  }
 
   document.querySelectorAll('th.sortable').forEach((th) => {
     th.addEventListener('click', () => {
@@ -1351,20 +1455,26 @@ function wireEvents() {
   });
 
   document.querySelectorAll('[data-close]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.close;
-      document.getElementById(id)?.classList.add('hidden');
-      if (id === 'detail-modal') state.selectedRunId = null;
-    });
+    btn.addEventListener('click', () => closeModalById(btn.dataset.close));
   });
 
   document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
     backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) {
-        backdrop.classList.add('hidden');
-        if (backdrop.id === 'detail-modal') state.selectedRunId = null;
-      }
+      if (ev.target === backdrop) closeModalById(backdrop.id);
     });
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    const openIds = ['help-modal', 'file-modal', 'detail-modal', 'new-run-modal'];
+    for (const id of openIds) {
+      const el = document.getElementById(id);
+      if (el && !el.classList.contains('hidden')) {
+        ev.preventDefault();
+        closeModalById(id);
+        return;
+      }
+    }
   });
 
   // Runs table actions
@@ -1384,17 +1494,24 @@ function wireEvents() {
     if (actionBtn) handleRunAction(actionBtn.dataset.action, actionBtn.dataset.runId);
   });
 
-  // Storage tree interactions
+  // Storage tree interactions (chevron toggles expand/collapse; row selects folder prefix)
   els.storageTree.addEventListener('click', (ev) => {
     const toggle = ev.target.closest('[data-tree-toggle]');
+    if (toggle) {
+      ev.stopPropagation();
+      const tp = toggle.dataset.treeToggle;
+      if (state.expandedFolders.has(tp)) {
+        state.expandedFolders.delete(tp);
+      } else {
+        state.expandedFolders.add(tp);
+      }
+      renderIngestedTable();
+      return;
+    }
     const nodeBtn = ev.target.closest('[data-tree-path]');
     if (!nodeBtn) return;
     const p = nodeBtn.dataset.treePath;
-    if (toggle && state.expandedFolders.has(p)) {
-      state.expandedFolders.delete(p);
-    } else {
-      state.expandedFolders.add(p);
-    }
+    state.expandedFolders.add(p);
     state.ingestedPrefix = p === 'silver/' ? '' : p;
     refreshIngested(false);
   });

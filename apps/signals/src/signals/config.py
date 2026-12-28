@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 from forup_lake.config import LakeStorageConfig as StorageConfig
+from forup_lake.config import ParquetConfig as BaseParquetConfig
+from forup_lake.config import env_int, env_str
 
 
 @dataclass(frozen=True)
@@ -18,7 +19,7 @@ class UniverseConfig:
 
 
 @dataclass(frozen=True)
-class ParquetConfig:
+class ParquetConfig(BaseParquetConfig):
     parquet_version: str = "V2"
     compression: str = "ZSTD"
     compression_level: int = 9
@@ -55,16 +56,6 @@ class SignalsConfig:
     detectors: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-def _env_str(name: str, default: str | None) -> str | None:
-    val = os.getenv(name, "").strip()
-    return val if val else default
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
-    return int(raw) if raw else default
-
-
 def load_config(config_path: Path | None = None) -> SignalsConfig:
     """Load `SignalsConfig` from YAML (optional) and apply `FORUP_*` env overrides."""
     raw: dict[str, Any] = {}
@@ -80,17 +71,10 @@ def load_config(config_path: Path | None = None) -> SignalsConfig:
     lt_raw = raw.get("level_touches") or raw.get("candidates") or {}
     d_raw = raw.get("detectors") or {}
 
-    storage = StorageConfig(
-        root_uri=_env_str("FORUP_STORAGE_URI", str(s_raw.get("root_uri", "./data"))) or "./data",
-        massive_uri=_env_str("FORUP_MASSIVE_URI", s_raw.get("massive_uri")),
-        refdata_uri=_env_str("FORUP_REFDATA_URI", s_raw.get("refdata_uri")),
-        derived_uri=_env_str("FORUP_DERIVED_URI", s_raw.get("derived_uri")),
-        signals_uri=_env_str("FORUP_SIGNALS_URI", s_raw.get("signals_uri")),
-        scratch_dir=_env_str("FORUP_SCRATCH_DIR", s_raw.get("scratch_dir")),
-    )
+    storage = StorageConfig.from_mapping(s_raw)
     universe = UniverseConfig(
         universe_id=(
-            _env_str("FORUP_UNIVERSE_ID", str(u_raw.get("universe_id", "SP500"))) or "SP500"
+            env_str("FORUP_UNIVERSE_ID", str(u_raw.get("universe_id", "SP500"))) or "SP500"
         ).upper(),
         warmup_td=int(u_raw.get("warmup_td", 60)),
     )
@@ -100,10 +84,10 @@ def load_config(config_path: Path | None = None) -> SignalsConfig:
         compression_level=int(p_raw.get("compression_level", 9)),
         row_group_size=int(p_raw.get("row_group_size", 500_000)),
         duckdb_memory_limit=(
-            _env_str("FORUP_DUCKDB_MEMORY_LIMIT", str(p_raw.get("duckdb_memory_limit", "4GB")))
+            env_str("FORUP_DUCKDB_MEMORY_LIMIT", str(p_raw.get("duckdb_memory_limit", "4GB")))
             or "4GB"
         ),
-        duckdb_threads=_env_int("FORUP_DUCKDB_THREADS", int(p_raw.get("duckdb_threads", 4))),
+        duckdb_threads=env_int("FORUP_DUCKDB_THREADS", int(p_raw.get("duckdb_threads", 4))),
     )
     tod = TodConfig(
         level_windows_td=tuple(int(x) for x in (t_raw.get("level_windows_td") or (1, 5, 20, 60))),

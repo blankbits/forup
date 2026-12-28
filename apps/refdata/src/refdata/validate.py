@@ -388,7 +388,7 @@ def validate_universe(
     try:
         rows = (
             meta.universe_history(uid, con=con)
-            .project("symbol, valid_from, valid_to, name")
+            .project("ticker, valid_from, valid_to, name")
             .fetchall()
         )
     finally:

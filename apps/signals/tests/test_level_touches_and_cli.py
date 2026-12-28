@@ -34,7 +34,7 @@ def _seed_refdata(refdata_root: Path) -> None:
         con.execute(
             """
             CREATE TABLE universe_memberships (
-                universe_id VARCHAR, symbol VARCHAR, valid_from DATE, valid_to DATE,
+                universe_id VARCHAR, ticker VARCHAR, valid_from DATE, valid_to DATE,
                 name VARCHAR, composite_figi VARCHAR, share_class_figi VARCHAR, cik VARCHAR
             );
             INSERT INTO universe_memberships VALUES

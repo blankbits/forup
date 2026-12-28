@@ -33,7 +33,11 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from forup_lake.paths import resolve_lake_uris
+from forup_lake.paths import (
+    massive_reference_splits_rel_path,
+    refdata_splits_rel_path,
+    resolve_lake_uris,
+)
 from forup_lake.storage import StorageBackend, create_storage_backend
 
 from refdata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
@@ -43,8 +47,8 @@ from refdata.figi import (
     match_bronze_ticker,
 )
 
-SPLITS_BRONZE_REL_PATH = "bronze/reference/splits.json"
-SPLITS_SILVER_REL_PATH = "silver/splits.parquet"
+SPLITS_BRONZE_REL_PATH = massive_reference_splits_rel_path()
+SPLITS_SILVER_REL_PATH = refdata_splits_rel_path()
 SPLITS_SCHEMA_VERSION = 1
 DAY_AGGS_REL_PREFIX = "silver/us_stocks_sip/day_aggs_v1"
 
@@ -207,7 +211,7 @@ def _parse_optional_float(value: object) -> float | None:
 def _load_memberships_for_resolution(
     refdata_storage: StorageBackend,
 ) -> list[tuple[str, str, dt.date, dt.date | None, str | None, str | None]]:
-    """Read `(universe_id, symbol, valid_from, valid_to, composite_figi, cik)` rows."""
+    """Read `(universe_id, ticker, valid_from, valid_to, composite_figi, cik)` rows."""
     if not refdata_storage.exists(MEMBERSHIPS_REL_PATH):
         raise FileNotFoundError(
             f"Missing universe memberships at {refdata_storage.uri_for(MEMBERSHIPS_REL_PATH)}. "
@@ -220,9 +224,9 @@ def _load_memberships_for_resolution(
         try:
             rows = con.execute(
                 """
-                SELECT universe_id, symbol, valid_from, valid_to, composite_figi, cik
+                SELECT universe_id, ticker, valid_from, valid_to, composite_figi, cik
                 FROM read_parquet(?)
-                ORDER BY universe_id, symbol, valid_from
+                ORDER BY universe_id, ticker, valid_from
                 """,
                 [str(local_parquet)],
             ).fetchall()

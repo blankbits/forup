@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 from forup_lake.config import LakeStorageConfig as StorageConfig
+from forup_lake.config import env_int, env_str
 
 from backtest_engine.lockbox import DEFAULT_RESEARCH_END_DATE
 
@@ -66,16 +66,6 @@ class EngineConfig:
     cv: CVDefaultsConfig = field(default_factory=CVDefaultsConfig)
 
 
-def _env_str(name: str, default: str | None) -> str | None:
-    val = os.getenv(name, "").strip()
-    return val if val else default
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
-    return int(raw) if raw else default
-
-
 def load_config(config_path: Path | None = None) -> EngineConfig:
     """Load `EngineConfig` from YAML (optional) and apply `FORUP_*` env overrides."""
     raw: dict[str, Any] = {}
@@ -91,18 +81,10 @@ def load_config(config_path: Path | None = None) -> EngineConfig:
     e_raw = raw.get("execution") or {}
     c_raw = raw.get("cv") or {}
 
-    storage = StorageConfig(
-        root_uri=_env_str("FORUP_STORAGE_URI", str(s_raw.get("root_uri", "./data"))) or "./data",
-        massive_uri=_env_str("FORUP_MASSIVE_URI", s_raw.get("massive_uri")),
-        refdata_uri=_env_str("FORUP_REFDATA_URI", s_raw.get("refdata_uri")),
-        derived_uri=_env_str("FORUP_DERIVED_URI", s_raw.get("derived_uri")),
-        signals_uri=_env_str("FORUP_SIGNALS_URI", s_raw.get("signals_uri")),
-        experiments_uri=_env_str("FORUP_EXPERIMENTS_URI", s_raw.get("experiments_uri")),
-        scratch_dir=_env_str("FORUP_SCRATCH_DIR", s_raw.get("scratch_dir")),
-    )
+    storage = StorageConfig.from_mapping(s_raw)
     universe = UniverseConfig(
         universe_id=(
-            _env_str("FORUP_UNIVERSE_ID", str(u_raw.get("universe_id", "SP500"))) or "SP500"
+            env_str("FORUP_UNIVERSE_ID", str(u_raw.get("universe_id", "SP500"))) or "SP500"
         ).upper(),
         candidates_version=int(u_raw.get("candidates_version", 1)),
         nbbo_features_version=int(u_raw.get("nbbo_features_version", 1)),
@@ -113,10 +95,10 @@ def load_config(config_path: Path | None = None) -> EngineConfig:
         compression_level=int(p_raw.get("compression_level", 9)),
         row_group_size=int(p_raw.get("row_group_size", 500_000)),
         duckdb_memory_limit=(
-            _env_str("FORUP_DUCKDB_MEMORY_LIMIT", str(p_raw.get("duckdb_memory_limit", "8GB")))
+            env_str("FORUP_DUCKDB_MEMORY_LIMIT", str(p_raw.get("duckdb_memory_limit", "8GB")))
             or "8GB"
         ),
-        duckdb_threads=_env_int("FORUP_DUCKDB_THREADS", int(p_raw.get("duckdb_threads", 4))),
+        duckdb_threads=env_int("FORUP_DUCKDB_THREADS", int(p_raw.get("duckdb_threads", 4))),
     )
 
     max_date_raw = l_raw.get("research_max_date")

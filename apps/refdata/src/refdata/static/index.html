@@ -16,13 +16,13 @@
           </div>
 
           <div class="tab-group" role="tablist" aria-label="Workspace view">
-            <button type="button" id="tab-universes" class="view-tab-btn active" data-view="universes">
+            <button type="button" id="tab-universes" class="view-tab-btn active" data-view="universes" role="tab" aria-selected="true">
               UNIVERSES
             </button>
-            <button type="button" id="tab-splits" class="view-tab-btn" data-view="splits">
+            <button type="button" id="tab-splits" class="view-tab-btn" data-view="splits" role="tab" aria-selected="false">
               SPLITS
             </button>
-            <button type="button" id="tab-changes" class="view-tab-btn" data-view="changes">
+            <button type="button" id="tab-changes" class="view-tab-btn" data-view="changes" role="tab" aria-selected="false">
               CHANGES
             </button>
           </div>
@@ -47,6 +47,19 @@
               class="toolbar-select"
               aria-label="Splits scope"
             ></select>
+            <select
+              id="splits-status-select"
+              class="toolbar-select"
+              aria-label="Splits validation status"
+            >
+              <option value="">ALL STATUS</option>
+              <option value="verified">VERIFIED</option>
+              <option value="verified_small_ratio">SMALL RATIO</option>
+              <option value="mismatch">MISMATCH</option>
+              <option value="unverified_no_bars">UNVERIFIED</option>
+              <option value="out_of_scope">OUT OF SCOPE</option>
+            </select>
+            <label class="date-label" for="splits-start-input">From</label>
             <input
               type="date"
               id="splits-start-input"
@@ -54,6 +67,7 @@
               aria-label="Start execution date"
               title="From execution date (inclusive)"
             />
+            <label class="date-label" for="splits-end-input">To</label>
             <input
               type="date"
               id="splits-end-input"
@@ -79,6 +93,7 @@
               <option value="REMOVED">REMOVED</option>
               <option value="RENAMED">RENAMED</option>
             </select>
+            <label class="date-label" for="changes-start-input">From</label>
             <input
               type="date"
               id="changes-start-input"
@@ -86,6 +101,7 @@
               aria-label="Start change date"
               title="From effective date (inclusive)"
             />
+            <label class="date-label" for="changes-end-input">To</label>
             <input
               type="date"
               id="changes-end-input"
@@ -364,7 +380,7 @@
                   <code>VOL FACTOR</code> is <code>split_to / split_from</code>. To adjust prior
                   date <code>d</code> to target date <code>T</code>, multiply factors where
                   <code>d &lt; execution_date &le; T</code>. Status badges reflect overnight bar
-                  jump checks: <code>verified</code>, <code>small_ratio</code>,
+                  jump checks: <code>verified</code>, <code>verified_small_ratio</code>,
                   <code>mismatch</code>, <code>unverified_no_bars</code>, and
                   <code>out_of_scope</code>.
                 </span>
@@ -375,10 +391,9 @@
               <div class="help-content">
                 <span class="help-item-title">Canonical TSV Export</span>
                 <span class="help-item-desc">
-                  In <strong>UNIVERSES</strong>, export downloads the full point-in-time constituent
-                  list matching <code>refdata export &lt;UNIVERSE&gt; --date YYYY-MM-DD</code>.
-                  In <strong>SPLITS</strong> and <strong>CHANGES</strong>, export downloads all
-                  matching rows for the selected filters and search query.
+                  Across <strong>UNIVERSES</strong>, <strong>SPLITS</strong>, and
+                  <strong>CHANGES</strong>, Copy/Download TSV exports all rows matching the active
+                  filters and search query. Clear the search box to export the full snapshot.
                 </span>
               </div>
             </div>

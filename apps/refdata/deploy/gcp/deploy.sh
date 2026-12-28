@@ -12,9 +12,10 @@ BUCKET_NAME="${BUCKET_NAME:-${PROJECT_ID}-forup-market-data}"
 AR_REPO="${AR_REPO:-forup}"
 SERVICE_NAME="${SERVICE_NAME:-refdata}"
 DOMAIN="${DOMAIN:-forup-r.cloud.run}"
-SA_NAME="${SA_NAME:-forup-massive-ingest}"
+SA_NAME="${SA_NAME:-forup-refdata}"
 SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
-IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/refdata:latest"
+TAG="${IMAGE_TAG:-$(git -C "${REPO_ROOT}" rev-parse --short HEAD)}"
+IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/refdata:${TAG}"
 
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit "${REPO_ROOT}" \
   --config="${APP_DIR}/cloudbuild.deploy.yaml" \

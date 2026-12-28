@@ -2,7 +2,7 @@
   {
     "name": "Backtest Engine",
     "url": "https://forup-be.cloud.run",
-    "description": "Inspect immutable backtest runs, multi-view performance metrics, cross-validation statistics, and holdout audit logs."
+    "description": "Inspect immutable backtest runs, detail metrics, and holdout lockbox audit logs."
   },
   {
     "name": "Refdata",

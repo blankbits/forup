@@ -374,12 +374,32 @@ class RefdataClient:
         composite_figi: str | None = None,
         status: str | None = None,
         query: str | None = None,
+        sort_by: str | None = None,
+        sort_dir: str | None = None,
         limit: int | None = None,
         offset: int = 0,
     ) -> tuple[list[dict[str, object]], int]:
-        """Return `(rows, total_matched)` from `silver/splits.parquet` with filters."""
+        """Return `(rows, total_matched)` from `silver/splits.parquet` with filters & sorting."""
         if not self.has_splits():
             return [], 0
+
+        _split_sort_cols = {
+            "execution_date": "s.execution_date",
+            "ticker": "s.ticker",
+            "composite_figi": "s.composite_figi",
+            "split_ratio": "s.split_ratio",
+            "price_factor": "s.price_factor",
+            "volume_factor": "s.volume_factor",
+            "adjustment_type": "s.adjustment_type",
+            "validation_status": "s.validation_status",
+            "observed_price_jump_ratio": "s.observed_price_jump_ratio",
+        }
+        order_col = _split_sort_cols.get((sort_by or "").strip(), "s.execution_date")
+        direction = "ASC" if (sort_dir or "").strip().lower() == "asc" else "DESC"
+        if not sort_by:
+            order_sql = "ORDER BY s.execution_date DESC, s.ticker ASC, s.split_id ASC"
+        else:
+            order_sql = f"ORDER BY {order_col} {direction} NULLS LAST, s.ticker ASC, s.split_id ASC"
 
         clauses: list[str] = []
         params: dict[str, object] = {
@@ -396,7 +416,7 @@ class RefdataClient:
                     SELECT 1
                     FROM read_parquet($memberships_path) m
                     WHERE m.universe_id = $universe_id
-                      AND upper(m.symbol) = upper(s.ticker)
+                      AND upper(m.ticker) = upper(s.ticker)
                       AND s.execution_date >= (m.valid_from - INTERVAL 120 DAY)
                       AND (m.valid_to IS NULL OR s.execution_date < m.valid_to)
                 )
@@ -450,7 +470,7 @@ class RefdataClient:
                        s.observed_price_jump_ratio, s.split_id
                 FROM read_parquet($splits_path) s
                 {where_sql}
-                ORDER BY s.execution_date DESC, s.ticker ASC, s.split_id ASC
+                {order_sql}
                 {limit_sql}
                 """,
                 params,
@@ -556,7 +576,7 @@ class RefdataClient:
         try:
             fetched = con.execute(
                 """
-                SELECT universe_id, symbol, composite_figi, share_class_figi, cik, name,
+                SELECT universe_id, ticker, composite_figi, share_class_figi, cik, name,
                        valid_from, valid_to
                 FROM read_parquet(?)
                 WHERE composite_figi = ?
@@ -576,6 +596,7 @@ class RefdataClient:
         as_of: dt.date | str,
         *,
         allow_out_of_coverage: bool = False,
+        query: str | None = None,
         con: duckdb.DuckDBPyConnection | None = None,
     ) -> duckdb.DuckDBPyRelation:
         """Return a DuckDB relation of active rows for `universe_id` on `as_of`."""
@@ -583,21 +604,36 @@ class RefdataClient:
         as_of_date = _coerce_date(as_of)
         self._check_coverage(uid, as_of_date, allow_out_of_coverage)
 
+        params: dict[str, object] = {
+            "parquet_path": self._local_table_path("universe_memberships"),
+            "universe_id": uid,
+            "as_of": as_of_date,
+        }
+        q_sql = ""
+        if query is not None and query.strip():
+            params["q"] = f"%{query.strip().lower()}%"
+            q_sql = """
+              AND (
+                  lower(ticker) LIKE $q
+                  OR lower(name) LIKE $q
+                  OR lower(coalesce(composite_figi, '')) LIKE $q
+                  OR lower(coalesce(share_class_figi, '')) LIKE $q
+                  OR lower(coalesce(cik, '')) LIKE $q
+              )
+            """
+
         conn = con if con is not None else self.connect()
         return conn.sql(
-            """
+            f"""
             SELECT *
             FROM read_parquet($parquet_path)
             WHERE universe_id = $universe_id
               AND valid_from <= $as_of
               AND (valid_to IS NULL OR $as_of < valid_to)
-            ORDER BY symbol
+              {q_sql}
+            ORDER BY ticker
             """,
-            params={
-                "parquet_path": self._local_table_path("universe_memberships"),
-                "universe_id": uid,
-                "as_of": as_of_date,
-            },
+            params=params,
         )
 
     def universe_members(
@@ -622,10 +658,10 @@ class RefdataClient:
                 con=con,
             )
             if id_type == "symbol":
-                rows = rel.project("symbol").fetchall()
+                rows = rel.project("ticker").fetchall()
                 return [str(row[0]) for row in rows]
 
-            rows = rel.project("symbol, composite_figi").fetchall()
+            rows = rel.project("ticker, composite_figi").fetchall()
             missing = [str(sym) for sym, figi in rows if not figi]
             if missing and strict_figi:
                 sample = ", ".join(missing[:10])
@@ -646,6 +682,7 @@ class RefdataClient:
         output_path: str | Path | None = None,
         *,
         columns: Sequence[str] | None = None,
+        query: str | None = None,
         allow_out_of_coverage: bool = False,
     ) -> str | Path:
         """Export active constituents for `universe_id` on `as_of` as a clean TSV.
@@ -666,6 +703,7 @@ class RefdataClient:
         uid = universe_id.upper()
         as_of_date = _coerce_date(as_of)
         db_cols = [col for col in selected if col != "as_of_date"]
+        proj_cols = ["ticker AS symbol" if col == "symbol" else col for col in db_cols]
 
         con = self.connect()
         try:
@@ -673,12 +711,13 @@ class RefdataClient:
                 uid,
                 as_of_date,
                 allow_out_of_coverage=allow_out_of_coverage,
+                query=query,
                 con=con,
             )
-            fetched = rel.project(", ".join(db_cols)).fetchall() if db_cols else [()] * 0
-            if not db_cols:
+            fetched = rel.project(", ".join(proj_cols)).fetchall() if proj_cols else []
+            if not proj_cols:
                 # Special case: caller requested only `as_of_date`.
-                row_count = len(rel.project("symbol").fetchall())
+                row_count = len(rel.project("ticker").fetchall())
                 fetched = [() for _ in range(row_count)]
         finally:
             con.close()
@@ -745,7 +784,7 @@ class RefdataClient:
             SELECT *
             FROM read_parquet($parquet_path)
             WHERE {where_sql}
-            ORDER BY valid_from, symbol
+            ORDER BY valid_from, ticker
             """,
             params=params,
         )
@@ -794,7 +833,7 @@ class RefdataClient:
                 con=con,
             )
             fetched = rel.project(
-                "universe_id, symbol, composite_figi, share_class_figi, cik, name, "
+                "universe_id, ticker, composite_figi, share_class_figi, cik, name, "
                 "valid_from, valid_to"
             ).fetchall()
         finally:
@@ -829,23 +868,23 @@ class RefdataClient:
         sym = symbol.strip().upper()
         self.universe_coverage(uid)
         if not sym:
-            raise ValueError("symbol must be non-empty")
+            raise ValueError("ticker must be non-empty")
 
         con = self.connect()
         try:
             fetched = con.sql(
                 """
-                SELECT universe_id, symbol, composite_figi, share_class_figi, cik, name,
+                SELECT universe_id, ticker, composite_figi, share_class_figi, cik, name,
                        valid_from, valid_to
                 FROM read_parquet($parquet_path)
                 WHERE universe_id = $universe_id
-                  AND upper(symbol) = $symbol
+                  AND upper(ticker) = $ticker
                 ORDER BY valid_from
                 """,
                 params={
                     "parquet_path": self._local_table_path("universe_memberships"),
                     "universe_id": uid,
-                    "symbol": sym,
+                    "ticker": sym,
                 },
             ).fetchall()
         finally:
@@ -885,10 +924,10 @@ class RefdataClient:
         try:
             rows = con.execute(
                 """
-                SELECT symbol, valid_from, valid_to, name, composite_figi, share_class_figi, cik
+                SELECT ticker, valid_from, valid_to, name, composite_figi, share_class_figi, cik
                 FROM read_parquet(?)
                 WHERE universe_id = ?
-                ORDER BY valid_from, symbol
+                ORDER BY valid_from, ticker
                 """,
                 [memberships_path, uid],
             ).fetchall()

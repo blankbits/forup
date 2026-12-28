@@ -163,6 +163,27 @@ code {
   white-space: nowrap;
 }
 
+.filter-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.filter-clear:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;

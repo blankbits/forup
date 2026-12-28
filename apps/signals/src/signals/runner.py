@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from forup_lake.calendar import is_trading_day, trading_days_in_range
+from forup_lake.cli_utils import parse_trading_dates as parse_trading_dates
 from forup_lake.manifest import StageManifest, hash_input_fingerprints
 from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import StorageBackend, create_storage_backend
@@ -36,40 +36,6 @@ class DetectorRunSummary:
     total_bytes: int
     cancelled: bool = False
     failures: list[str] = field(default_factory=list)
-
-
-def parse_trading_dates(
-    *,
-    dates: list[str] | None = None,
-    start: dt.date | None = None,
-    end: dt.date | None = None,
-) -> list[dt.date]:
-    """Resolve date tokens/ranges (`YYYY-MM-DD` or `A..B`) into sorted NYSE trading days."""
-    resolved: set[dt.date] = set()
-    if dates:
-        for token in dates:
-            for part in str(token).split(","):
-                item = part.strip()
-                if not item:
-                    continue
-                if ".." in item:
-                    lo_s, hi_s = item.split("..", 1)
-                    lo = dt.date.fromisoformat(lo_s.strip())
-                    hi = dt.date.fromisoformat(hi_s.strip())
-                    resolved.update(trading_days_in_range(lo, hi))
-                else:
-                    d = dt.date.fromisoformat(item)
-                    if is_trading_day(d):
-                        resolved.add(d)
-
-    if start is not None or end is not None:
-        if start is None or end is None:
-            raise ValueError("Both --start and --end must be specified together.")
-        resolved.update(trading_days_in_range(start, end))
-
-    if not resolved:
-        raise ValueError("No valid NYSE trading dates resolved from arguments.")
-    return sorted(resolved)
 
 
 class SignalsRunner:

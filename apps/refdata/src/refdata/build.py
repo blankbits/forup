@@ -23,12 +23,12 @@ from pathlib import Path
 
 import duckdb
 from forup_lake.catalog import validate_parquet_columns
-from forup_lake.paths import resolve_lake_uris
+from forup_lake.paths import refdata_memberships_rel_path, resolve_lake_uris
 from forup_lake.storage import create_storage_backend
 
 FORMAT_VERSION = 2
 SCHEMA_VERSION = 1
-MEMBERSHIPS_REL_PATH = "silver/universe_memberships.parquet"
+MEMBERSHIPS_REL_PATH = refdata_memberships_rel_path()
 MANIFEST_REL_PATH = "_meta/manifest.json"
 MEMBERSHIPS_CSV_COLUMNS = [
     "symbol",
@@ -236,7 +236,7 @@ def _write_memberships_parquet(intervals: list[MembershipInterval], dest_path: P
             """
             CREATE TABLE universe_memberships (
                 universe_id VARCHAR NOT NULL,
-                symbol VARCHAR NOT NULL,
+                ticker VARCHAR NOT NULL,
                 valid_from DATE NOT NULL,
                 valid_to DATE,
                 name VARCHAR NOT NULL,
@@ -270,7 +270,7 @@ def _write_memberships_parquet(intervals: list[MembershipInterval], dest_path: P
             COPY (
                 SELECT *
                 FROM universe_memberships
-                ORDER BY universe_id, symbol, valid_from
+                ORDER BY universe_id, ticker, valid_from
             ) TO '{dest_path_sql}' (
                 FORMAT PARQUET,
                 COMPRESSION ZSTD,

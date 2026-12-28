@@ -25,4 +25,5 @@ RUN uv sync --frozen --no-dev --package forup-refdata --extra gcs
 
 WORKDIR /workspace/apps/refdata
 
-ENTRYPOINT ["python3", "main.py"]
+ENTRYPOINT ["refdata"]
+CMD ["serve", "--host", "0.0.0.0"]

@@ -96,7 +96,7 @@ def test_id_type_figi_strict_and_non_strict(tmp_path: Path) -> None:
         """
         CREATE TABLE universe_memberships (
             universe_id VARCHAR,
-            symbol VARCHAR,
+            ticker VARCHAR,
             valid_from DATE,
             valid_to DATE,
             name VARCHAR,
@@ -175,7 +175,7 @@ def test_register_views_joins_with_silver_day_aggs(built_refdata: Path, tmp_path
         FROM read_parquet('{aggs_path}') d
         JOIN universe_memberships m
           ON m.universe_id = 'SP500'
-         AND m.symbol = d.ticker
+         AND m.ticker = d.ticker
          AND d.date >= m.valid_from
          AND (m.valid_to IS NULL OR d.date < m.valid_to)
         ORDER BY d.date, d.ticker

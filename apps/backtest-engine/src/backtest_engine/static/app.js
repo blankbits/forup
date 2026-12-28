@@ -1,8 +1,19 @@
-// Minimal read-only Backtest Engine placeholder client (zero background polling).
+// Minimal read-only Backtest Engine ledger client (zero background polling).
 (function () {
   'use strict';
 
-  const elTbody = document.getElementById('runs-tbody');
+  const elTabRuns = document.getElementById('tab-runs');
+  const elTabLockbox = document.getElementById('tab-lockbox');
+  const elPanelRuns = document.getElementById('panel-runs');
+  const elPanelLockbox = document.getElementById('panel-lockbox');
+  const elRunsTbody = document.getElementById('runs-tbody');
+  const elLockboxTbody = document.getElementById('lockbox-tbody');
+  const elBackdrop = document.getElementById('detail-backdrop');
+  const elDetailTitle = document.getElementById('detail-title');
+  const elDetailBody = document.getElementById('detail-body');
+  const elDetailClose = document.getElementById('detail-close');
+
+  let lockboxLoaded = false;
 
   function esc(val) {
     return String(val ?? '')
@@ -12,9 +23,9 @@
       .replace(/"/g, '&quot;');
   }
 
-  function fmtNum(val) {
+  function fmtNum(val, digits) {
     if (val === null || val === undefined || Number.isNaN(Number(val))) return '—';
-    return Number(val).toFixed(2);
+    return Number(val).toFixed(digits === undefined ? 2 : digits);
   }
 
   function signClass(val) {
@@ -23,37 +34,164 @@
     return n > 0 ? 'pos' : n < 0 ? 'neg' : '';
   }
 
+  function setTab(tab) {
+    const isRuns = tab === 'runs';
+    elTabRuns.classList.toggle('active', isRuns);
+    elTabLockbox.classList.toggle('active', !isRuns);
+    elTabRuns.setAttribute('aria-selected', String(isRuns));
+    elTabLockbox.setAttribute('aria-selected', String(!isRuns));
+    elPanelRuns.classList.toggle('hidden', !isRuns);
+    elPanelLockbox.classList.toggle('hidden', isRuns);
+    if (!isRuns && !lockboxLoaded) {
+      loadLockbox();
+    }
+  }
+
+  function renderErrorRow(tbody, cols, message, onRetryId) {
+    tbody.innerHTML =
+      '<tr><td colspan="' +
+      cols +
+      '" class="empty-cell">' +
+      esc(message) +
+      ' <button id="' +
+      onRetryId +
+      '" class="btn-link" type="button">Retry</button></td></tr>';
+    const btn = document.getElementById(onRetryId);
+    if (btn) {
+      btn.addEventListener('click', onRetryId === 'retry-runs' ? loadRuns : loadLockbox);
+    }
+  }
+
   async function loadRuns() {
+    elRunsTbody.innerHTML = '<tr><td colspan="7" class="empty-cell">Loading…</td></tr>';
     try {
       const resp = await fetch('/api/runs');
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const data = await resp.json();
       const runs = data.runs || [];
       if (runs.length === 0) {
-        elTbody.innerHTML = '<tr><td colspan="6" class="empty-cell">No runs.</td></tr>';
+        elRunsTbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No runs recorded.</td></tr>';
         return;
       }
-      elTbody.innerHTML = runs
+      elRunsTbody.innerHTML = runs
         .map(function (r) {
           const tw = ((r.headline_metrics || {}).trade_weighted || {}).combined || {};
-          const rawSr = (tw.raw || {}).sharpe_annualized;
+          const raw = tw.raw || {};
+          const rawSr = raw.sharpe_annualized;
           const resSr = (tw.market_residual || {}).sharpe_annualized;
+          const nTrades = raw.n_trades ?? tw.n_trades ?? r.trade_count;
           return (
-            '<tr>' +
+            '<tr class="clickable-row" data-run-id="' +
+            esc(r.run_id) +
+            '">' +
             '<td class="mono">' + esc(r.run_id) + '</td>' +
             '<td class="mono">' + esc(r.strategy_id) + '</td>' +
             '<td class="mono muted">' + esc(r.run_mode) + '</td>' +
             '<td class="mono muted">' + esc(r.date_start) + '..' + esc(r.date_end) + '</td>' +
+            '<td class="col-num muted">' + (nTrades === undefined || nTrades === null ? '—' : esc(nTrades)) + '</td>' +
             '<td class="col-num ' + signClass(rawSr) + '">' + fmtNum(rawSr) + '</td>' +
             '<td class="col-num ' + signClass(resSr) + '">' + fmtNum(resSr) + '</td>' +
             '</tr>'
           );
         })
         .join('');
-    } catch (_err) {
-      elTbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Unavailable.</td></tr>';
+    } catch (err) {
+      renderErrorRow(elRunsTbody, 7, 'Unavailable (' + (err.message || 'error') + ').', 'retry-runs');
     }
   }
+
+  async function loadLockbox() {
+    elLockboxTbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Loading…</td></tr>';
+    try {
+      const resp = await fetch('/api/lockbox');
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const data = await resp.json();
+      lockboxLoaded = true;
+      const audits = data.audits || [];
+      if (audits.length === 0) {
+        elLockboxTbody.innerHTML =
+          '<tr><td colspan="6" class="empty-cell">No 2025 lockbox unlocks recorded (lockbox intact).</td></tr>';
+        return;
+      }
+      elLockboxTbody.innerHTML = audits
+        .map(function (a) {
+          return (
+            '<tr>' +
+            '<td class="mono muted">' + esc(a.created_at_utc) + '</td>' +
+            '<td class="mono">' + esc(a.run_id) + '</td>' +
+            '<td class="mono">' + esc(a.family_id) + '</td>' +
+            '<td class="mono">' + esc(a.strategy_id) + '</td>' +
+            '<td class="mono">' + esc(a.authorized_by) + '</td>' +
+            '<td>' + esc(a.reason) + '</td>' +
+            '</tr>'
+          );
+        })
+        .join('');
+    } catch (err) {
+      renderErrorRow(elLockboxTbody, 6, 'Unavailable (' + (err.message || 'error') + ').', 'retry-lockbox');
+    }
+  }
+
+  function closeDetail() {
+    elBackdrop.classList.add('hidden');
+  }
+
+  async function openRunDetail(runId) {
+    elDetailTitle.textContent = runId;
+    elDetailBody.innerHTML = '<div class="muted">Loading…</div>';
+    elBackdrop.classList.remove('hidden');
+    try {
+      const resp = await fetch('/api/runs/' + encodeURIComponent(runId));
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const data = await resp.json();
+      const entry = data.entry || {};
+      const report = data.report || {};
+      const metaRows = [
+        ['Family', entry.family_id],
+        ['Strategy', entry.strategy_id],
+        ['Mode', entry.run_mode],
+        ['Dates', (entry.date_start || '') + '..' + (entry.date_end || '')],
+        ['Trials (M)', entry.trial_count_m],
+        ['Created', entry.created_at_utc],
+      ];
+      const metaHtml =
+        '<div class="detail-grid">' +
+        metaRows
+          .map(function (kv) {
+            return (
+              '<div class="detail-kv"><span class="detail-k">' +
+              esc(kv[0]) +
+              '</span><span class="mono">' +
+              esc(kv[1] ?? '—') +
+              '</span></div>'
+            );
+          })
+          .join('') +
+        '</div>';
+      const jsonBlock =
+        '<pre class="detail-json">' + esc(JSON.stringify(report, null, 2)) + '</pre>';
+      elDetailBody.innerHTML = metaHtml + jsonBlock;
+    } catch (err) {
+      elDetailBody.innerHTML =
+        '<div class="neg">Failed to load run detail (' + esc(err.message || 'error') + ').</div>';
+    }
+  }
+
+  elTabRuns.addEventListener('click', function () { setTab('runs'); });
+  elTabLockbox.addEventListener('click', function () { setTab('lockbox'); });
+  elRunsTbody.addEventListener('click', function (ev) {
+    const tr = ev.target.closest('tr[data-run-id]');
+    if (tr) openRunDetail(tr.getAttribute('data-run-id'));
+  });
+  elDetailClose.addEventListener('click', closeDetail);
+  elBackdrop.addEventListener('click', function (ev) {
+    if (ev.target === elBackdrop) closeDetail();
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && !elBackdrop.classList.contains('hidden')) {
+      closeDetail();
+    }
+  });
 
   loadRuns();
 })();

@@ -11,9 +11,11 @@ import datetime as dt
 from pathlib import Path
 
 import duckdb
+from forup_lake.paths import refdata_memberships_rel_path
 
 from massive_ingest.config import resolve_refdata_uri
-from massive_ingest.universe import MEMBERSHIPS_REL_PATH
+
+MEMBERSHIPS_REL_PATH = refdata_memberships_rel_path()
 
 
 def silver_glob(storage_root: str | Path, dataset: str) -> str:
@@ -79,11 +81,11 @@ def query_universe_ticks(
         SELECT t.*
         FROM read_parquet($glob, hive_partitioning=true) AS t
         SEMI JOIN (
-            SELECT symbol, valid_from, valid_to
+            SELECT ticker, valid_from, valid_to
             FROM read_parquet($memberships_path)
             WHERE upper(universe_id) = $universe_id
         ) AS m
-          ON t.ticker = m.symbol
+          ON t.ticker = m.ticker
          AND CAST(t.date AS DATE) >= CAST(m.valid_from AS DATE)
          AND (m.valid_to IS NULL OR CAST(t.date AS DATE) < CAST(m.valid_to AS DATE))
         WHERE t.date BETWEEN $start_date AND $end_date

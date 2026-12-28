@@ -22,7 +22,7 @@ def _expected_hash(payload: dict[str, object]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def test_stage_config_hashes_match_candidate_pipeline_receipts() -> None:
+def test_stage_config_hashes_are_stable() -> None:
     cfg = DerivedMarketDataConfig()
     assert cfg.stage_config_hash("trades_1s") == _expected_hash(
         {

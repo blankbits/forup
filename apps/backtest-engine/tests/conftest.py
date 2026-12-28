@@ -46,7 +46,7 @@ def populate_synthetic_day(
     trades_1s_rows: list[tuple[Any, ...]] | None = None,
     bench_ret_per_s: float = 0.0,
 ) -> None:
-    """Populate minimal Parquet partitions matching `candidate-pipeline` & `massive-ingest`."""
+    """Populate minimal Parquet partitions matching derived, signals, and massive layers."""
     massive_root = lake_root / "massive"
     derived_root = lake_root / "derived"
     signals_root = lake_root / "signals"

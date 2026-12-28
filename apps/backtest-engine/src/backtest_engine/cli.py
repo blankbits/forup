@@ -14,12 +14,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import logging
 import os
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from forup_lake.cli_utils import configure_logging, parse_iso_date, run_with_signal_cancel
 from forup_lake.storage import create_storage_backend
 
 from backtest_engine.config import EngineConfig, load_config
@@ -31,15 +31,6 @@ from backtest_engine.metrics import sanitize_json
 from backtest_engine.web import serve
 
 
-def _configure_logging(level_name: str) -> None:
-    level = getattr(logging, level_name.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s | %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%S%z",
-    )
-
-
 def _default_config_path() -> Path | None:
     env_cfg = os.getenv("FORUP_CONFIG_PATH", "").strip()
     if env_cfg:
@@ -48,7 +39,6 @@ def _default_config_path() -> Path | None:
             return cand
     for cand in (
         Path("config/engine.yaml"),
-        Path("/app/config/engine.yaml"),
         Path(__file__).resolve().parents[2] / "config" / "engine.yaml",
     ):
         if cand.is_file():
@@ -58,7 +48,7 @@ def _default_config_path() -> Path | None:
 
 def _parse_date(value: str) -> dt.date:
     try:
-        return dt.date.fromisoformat(value)
+        return parse_iso_date(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"Expected YYYY-MM-DD date, got: {value}") from exc
 
@@ -240,7 +230,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_srv = sub.add_parser("serve", help="Run read-only scale-to-zero Ledger Web UX.")
     p_srv.add_argument("--host", default="127.0.0.1")
-    p_srv.add_argument("--port", type=int, default=8080)
+    p_srv.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080") or "8080"))
     p_srv.set_defaults(func=_cmd_serve)
 
     return parser
@@ -249,8 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    _configure_logging(args.log_level)
-    rc = int(args.func(args))
+    configure_logging(level=args.log_level)
+    if args.command == "serve":
+        rc = int(args.func(args))
+    else:
+        rc = int(run_with_signal_cancel(lambda _ev: args.func(args)))
     if rc != 0:
         raise SystemExit(rc)
 

@@ -28,7 +28,7 @@ def _make_refdata(
     memberships = [
         MembershipInterval(
             universe_id="SP500",
-            symbol=ticker,
+            ticker=ticker,
             valid_from=day - dt.timedelta(days=30),
             valid_to=None,
             composite_figi=figi,
@@ -39,7 +39,7 @@ def _make_refdata(
         memberships.append(
             MembershipInterval(
                 universe_id="SP500",
-                symbol=ticker,
+                ticker=ticker,
                 valid_from=day + dt.timedelta(days=10),
                 valid_to=None,
                 composite_figi=figi,

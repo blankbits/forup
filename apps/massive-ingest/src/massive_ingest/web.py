@@ -25,10 +25,13 @@ from zoneinfo import ZoneInfo
 
 from forup_lake.paths import massive_dataset_rel_path as silver_relative_path
 from forup_lake.storage import create_storage_backend
+from forup_web import DEFAULT_CONTENT_TYPES as _MIME_TYPES
 from forup_web import (
     compose_app_css,
     favicon_svg_bytes,
+    method_not_allowed,
     parse_query_params,
+    send_bytes,
     send_error_json,
     send_json,
     serve_http_with_graceful_shutdown,
@@ -50,16 +53,6 @@ from massive_ingest.universe import parse_dates_spec
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MARKET_TZ = ZoneInfo("America/New_York")
-
-_MIME_TYPES: dict[str, str] = {
-    ".html": "text/html; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".ico": "image/x-icon",
-    ".png": "image/png",
-}
 
 DATASET_CATALOG: list[dict[str, Any]] = [
     {
@@ -515,7 +508,7 @@ class _MassiveIngestAppState:
             "total_rows": sum(int(r["row_count"]) for r in matched),
             "total_silver_bytes": sum(int(r["silver_size_bytes"]) for r in matched),
             "reference_snapshots": idx.get("reference_snapshots", []),
-            "tree": _build_storage_tree(matched),
+            "tree": _build_storage_tree(idx["records"]),
             "files": matched,
         }
 
@@ -679,46 +672,17 @@ class _MassiveIngestAppState:
 
 
 class MassiveIngestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = "forup-massive-ingest/0.3"
     app: _MassiveIngestAppState
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
 
-    def _send_bytes(
-        self,
-        status: int,
-        body: bytes,
-        content_type: str,
-        *,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        if extra_headers:
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
-
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-        if self.command == "HEAD":
-            body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            self._send_bytes(
-                status,
-                body,
-                "application/json; charset=utf-8",
-                extra_headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-            )
-            return
         send_json(self, status, payload)
 
     def _send_error_json(self, status: int, message: str) -> None:
-        if self.command == "HEAD":
-            self._send_json(status, {"error": message})
-            return
         send_error_json(self, status, message)
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -739,11 +703,12 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
 
     def _serve_static(self, filename: str) -> None:
         if filename == "favicon.svg":
-            self._send_bytes(
+            send_bytes(
+                self,
                 HTTPStatus.OK,
                 favicon_svg_bytes(),
                 "image/svg+xml",
-                extra_headers={"Cache-Control": "public, max-age=86400"},
+                cache_control="public, max-age=86400",
             )
             return
         candidate = (self.app.static_root / filename).resolve()
@@ -759,11 +724,12 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
             if candidate.suffix.lower() in {".html", ".js", ".css"}
             else "public, max-age=300"
         )
-        self._send_bytes(
+        send_bytes(
+            self,
             HTTPStatus.OK,
             body,
             mime,
-            extra_headers={"Cache-Control": cache},
+            cache_control=cache,
         )
 
     def _handle_start_run(self) -> None:
@@ -859,6 +825,7 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ok": True,
+                    "status": "ok",
                     "service": "massive-ingest",
                     "backend": self.app.manager.backend_name,
                     "storage_uri": self.app.storage.root_uri,
@@ -988,6 +955,12 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
                 return
 
         self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        method_not_allowed(self, "GET, HEAD, POST, DELETE")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        method_not_allowed(self, "GET, HEAD, POST, DELETE")
 
 
 def _make_handler(

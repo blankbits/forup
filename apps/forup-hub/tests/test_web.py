@@ -130,7 +130,7 @@ def test_assets_and_api_endpoints(live_server) -> None:
     assert status == 200
     assert headers["content-type"].startswith("application/json")
     health = json.loads(body)
-    assert health == {"status": "ok", "service": "forup-hub", "app_count": 5}
+    assert health == {"ok": True, "status": "ok", "service": "forup-hub", "app_count": 5}
 
 
 def test_head_404_and_405(live_server) -> None:

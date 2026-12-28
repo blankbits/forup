@@ -9,7 +9,7 @@ steps:
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/refdata
     entrypoint: /workspace/.venv/bin/ruff
-    args: ["check", "src", "tests", "main.py"]
+    args: ["check", "src", "tests"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim

@@ -17,8 +17,11 @@ import argparse
 import csv
 import datetime as dt
 import json
+import os
 import sys
 from pathlib import Path
+
+from forup_lake.cli_utils import configure_logging, parse_iso_date
 
 from refdata.build import build_refdata, default_seeds_root
 from refdata.client import DEFAULT_EXPORT_COLUMNS, CoverageError, RefdataClient
@@ -30,7 +33,7 @@ from refdata.web import serve
 
 def _parse_date(value: str) -> dt.date:
     try:
-        return dt.date.fromisoformat(value)
+        return parse_iso_date(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(f"Expected YYYY-MM-DD date, got: {value}") from exc
 
@@ -375,7 +378,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_serve = sub.add_parser("serve", help="Run the HTTP web viewer for browsing universes.")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1).")
-    p_serve.add_argument("--port", type=int, default=8080, help="Bind port (default 8080).")
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("PORT", "8080") or "8080"),
+        help="Bind port (default $PORT or 8080).",
+    )
     p_serve.add_argument(
         "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
     )
@@ -492,6 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    configure_logging()
     return int(args.func(args))
 
 

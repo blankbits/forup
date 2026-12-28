@@ -15,6 +15,7 @@ const state = {
   splitsAvailable: false,
   splitsSummary: null,
   splitsScope: 'SP500',
+  splitsStatus: '',
   splitsStart: '',
   splitsEnd: '',
   splitsFilterText: '',
@@ -52,6 +53,7 @@ const el = {
   universeSelect: document.getElementById('universe-select'),
   dateInput: document.getElementById('date-input'),
   splitsScopeSelect: document.getElementById('splits-scope-select'),
+  splitsStatusSelect: document.getElementById('splits-status-select'),
   splitsStartInput: document.getElementById('splits-start-input'),
   splitsEndInput: document.getElementById('splits-end-input'),
   changesUniverseSelect: document.getElementById('changes-universe-select'),
@@ -201,6 +203,7 @@ function showBanner(bannerEl, msg) {
 function buildSplitsExportUrl() {
   const params = new URLSearchParams();
   params.set('scope', state.splitsScope || 'ALL');
+  if (state.splitsStatus) params.set('status', state.splitsStatus);
   if (state.splitsStart) params.set('start', state.splitsStart);
   if (state.splitsEnd) params.set('end', state.splitsEnd);
   if (state.splitsFilterText.trim()) params.set('q', state.splitsFilterText.trim());
@@ -224,24 +227,24 @@ function updateExportControls() {
   if (state.view === 'universes') {
     if (!state.activeUniverseId || !state.asOfDate) {
       el.btnDownloadTsv.setAttribute('href', '#');
-      el.btnDownloadTsv.title = 'Download full canonical TSV file';
-      el.btnCopyTsv.title = 'Copy full canonical TSV to clipboard';
+      el.btnDownloadTsv.title = 'Download canonical TSV file';
+      el.btnCopyTsv.title = 'Copy canonical TSV to clipboard';
       return;
     }
     const uid = encodeURIComponent(state.activeUniverseId);
-    const dt = encodeURIComponent(state.asOfDate);
-    el.btnDownloadTsv.setAttribute('href', `/api/universes/${uid}/export.tsv?date=${dt}`);
+    const params = new URLSearchParams({ date: state.asOfDate });
+    const q = state.universesFilterText.trim();
+    if (q) params.set('q', q);
+    el.btnDownloadTsv.setAttribute('href', `/api/universes/${uid}/export.tsv?${params.toString()}`);
     el.btnDownloadTsv.setAttribute(
       'download',
       `${state.activeUniverseId.toLowerCase()}_${state.asOfDate}.tsv`
     );
-    const filteredNote = state.universesFilterText.trim()
-      ? ' (exports all constituents, ignoring search filter)'
-      : '';
+    const qNote = q ? ' matching current search' : '';
     el.btnDownloadTsv.title =
-      `Download full canonical TSV for ${state.activeUniverseId} on ${state.asOfDate}${filteredNote}`;
+      `Download${qNote} canonical TSV for ${state.activeUniverseId} on ${state.asOfDate}`;
     el.btnCopyTsv.title =
-      `Copy full canonical TSV for ${state.activeUniverseId} on ${state.asOfDate}${filteredNote}`;
+      `Copy${qNote} canonical TSV for ${state.activeUniverseId} on ${state.asOfDate}`;
   } else if (state.view === 'splits') {
     if (!state.splitsAvailable) {
       el.btnDownloadTsv.setAttribute('href', '#');
@@ -624,6 +627,7 @@ async function loadMembers(universeId, asOfDate) {
   state.membersAbort = controller;
 
   showBanner(el.errorBanner, '');
+  el.filterCount.textContent = 'Loading…';
 
   try {
     const url = `/api/universes/${encodeURIComponent(universeId)}/members?date=${encodeURIComponent(
@@ -669,11 +673,15 @@ async function loadSplits({ append = false } = {}) {
   state.splitsAbort = controller;
 
   showBanner(el.splitsErrorBanner, '');
+  if (!append) el.filterCount.textContent = 'Loading…';
   const offset = append ? state.splitsRows.length : 0;
   const params = new URLSearchParams();
   params.set('scope', state.splitsScope || 'ALL');
   params.set('limit', String(SPLITS_PAGE_SIZE));
   params.set('offset', String(offset));
+  params.set('sort', state.splitsSortKey || 'execution_date');
+  params.set('dir', state.splitsSortDir || 'desc');
+  if (state.splitsStatus) params.set('status', state.splitsStatus);
   if (state.splitsStart) params.set('start', state.splitsStart);
   if (state.splitsEnd) params.set('end', state.splitsEnd);
   if (state.splitsFilterText.trim()) params.set('q', state.splitsFilterText.trim());
@@ -716,12 +724,14 @@ async function loadChanges() {
   state.changesAbort = controller;
 
   showBanner(el.changesErrorBanner, '');
+  el.filterCount.textContent = 'Loading…';
   const params = new URLSearchParams();
   if (state.changesAction && state.changesAction !== 'ALL') {
     params.set('action', state.changesAction);
   }
   if (state.changesStart) params.set('start', state.changesStart);
   if (state.changesEnd) params.set('end', state.changesEnd);
+  if (state.changesFilterText.trim()) params.set('q', state.changesFilterText.trim());
   const qs = params.toString();
   const url = `/api/universes/${encodeURIComponent(state.changesUniverseId)}/changes${
     qs ? `?${qs}` : ''
@@ -790,6 +800,9 @@ function setView(nextView) {
   el.tabUniverses.classList.toggle('active', isUni);
   el.tabSplits.classList.toggle('active', isSplits);
   el.tabChanges.classList.toggle('active', isChanges);
+  el.tabUniverses.setAttribute('aria-selected', String(isUni));
+  el.tabSplits.setAttribute('aria-selected', String(isSplits));
+  el.tabChanges.setAttribute('aria-selected', String(isChanges));
   el.universesControls.classList.toggle('hidden', !isUni);
   el.splitsControls.classList.toggle('hidden', !isSplits);
   el.changesControls.classList.toggle('hidden', !isChanges);
@@ -954,7 +967,7 @@ async function openSymbolHistory(symbol, explicitUniverseId) {
   el.historyModal.classList.remove('hidden');
 
   try {
-    const params = new URLSearchParams({ symbol });
+    const params = new URLSearchParams({ ticker: symbol });
     if (state.asOfDate && state.view === 'universes') params.set('as_of', state.asOfDate);
     const url = `/api/universes/${encodeURIComponent(uid)}/history?${params.toString()}`;
     const res = await fetch(url, { signal: controller.signal });
@@ -1161,8 +1174,20 @@ function bindEvents() {
       state.splitsSortDir = key === 'execution_date' ? 'desc' : 'asc';
     }
     syncUrlParams();
-    renderSplitsTable();
+    if (state.splitsTruncated) {
+      loadSplits();
+    } else {
+      renderSplitsTable();
+    }
   });
+
+  if (el.splitsStatusSelect) {
+    el.splitsStatusSelect.addEventListener('change', () => {
+      state.splitsStatus = el.splitsStatusSelect.value || '';
+      updateExportControls();
+      loadSplits();
+    });
+  }
 
   el.changesHeadRow.addEventListener('click', (event) => {
     const th = event.target.closest('th.sortable');

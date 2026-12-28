@@ -280,7 +280,7 @@ def test_on_demand_tod_baselines_rollup_split_and_bars_fallback(tmp_path: Path) 
         memberships=[
             MembershipInterval(
                 universe_id="SP500",
-                symbol="TST",
+                ticker="TST",
                 valid_from=dt.date(2020, 1, 1),
                 valid_to=None,
                 composite_figi=figi,

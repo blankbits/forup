@@ -16,8 +16,8 @@
           </div>
 
           <div class="tab-group" role="tablist" aria-label="Workspace view">
-            <button type="button" class="view-tab-btn active" data-view="runs">RUNS</button>
-            <button type="button" class="view-tab-btn" data-view="ingested">INGESTED</button>
+            <button type="button" class="view-tab-btn active" role="tab" aria-selected="true" data-view="runs">RUNS</button>
+            <button type="button" class="view-tab-btn" role="tab" aria-selected="false" data-view="ingested">INGESTED</button>
           </div>
 
           <span
@@ -38,6 +38,13 @@
               spellcheck="false"
               aria-label="Search"
             />
+            <button
+              type="button"
+              id="search-clear"
+              class="filter-clear hidden"
+              title="Clear search"
+              aria-label="Clear search"
+            >&times;</button>
             <span id="search-count" class="filter-count">0 / 0</span>
           </div>
 
@@ -191,7 +198,7 @@
             />
           </div>
 
-          <div class="form-section">
+          <div id="run-dates-section" class="form-section">
             <div class="form-label-row">
               <span class="form-label">Dates</span>
               <div class="segmented">
@@ -228,13 +235,17 @@
             </div>
           </div>
 
+          <div id="ref-only-note" class="alert-banner inline-alert hidden">
+            Reference datasets fetch the latest full-market snapshot from Massive REST as raw JSON under <code>bronze/reference/</code>. Date ranges and parallel shards do not apply.
+          </div>
+
           <div class="form-section">
-            <span class="form-label">Datasets (full US market, lossless ZSTD Parquet)</span>
+            <span id="run-datasets-label" class="form-label">Datasets (full US market, lossless ZSTD Parquet)</span>
             <div id="dataset-checks" class="dataset-grid"></div>
           </div>
 
           <div class="grid-3">
-            <div class="form-row compact">
+            <div id="run-tasks-wrap" class="form-row compact">
               <label class="form-sublabel" for="run-tasks">Parallel Tasks</label>
               <input
                 type="number"
@@ -245,7 +256,7 @@
                 value="1"
               />
             </div>
-            <div class="form-row compact">
+            <div id="run-workers-wrap" class="form-row compact">
               <label class="form-sublabel" for="run-workers">Workers / Task</label>
               <input
                 type="number"
@@ -257,7 +268,7 @@
               />
             </div>
             <div class="options-col">
-              <label class="check-inline">
+              <label id="run-force-wrap" class="check-inline">
                 <input type="checkbox" id="run-force" />
                 <span>Force re-ingest</span>
               </label>
@@ -376,10 +387,10 @@
               <div class="help-content">
                 <span class="help-item-title">Clear History Button</span>
                 <span class="help-item-desc">
-                  Runs <code>massive-ingest runs clear</code> to delete run history records under
-                  <code>_meta/_runs/</code>. Active runs keep running unless only active runs exist
-                  and you confirm cancelling them. Ingested Silver Parquet data in GCS is
-                  <strong>never</strong> deleted. The <code>RUNS</code> view polls adaptively
+                  Runs <code>massive-ingest runs clear</code> to delete finished run history records
+                  under <code>_meta/_runs/</code>. Active runs are never cancelled by Clear History
+                  (use Delete on an individual run to cancel it). Ingested Silver Parquet data in
+                  GCS is <strong>never</strong> deleted. The <code>RUNS</code> view polls adaptively
                   (3s while active, 60s when idle, paused when the tab is hidden or after 10 min
                   idle so Cloud Run scales to zero). Reloading the tab or switching to
                   <code>INGESTED</code> refreshes the GCS lake index.

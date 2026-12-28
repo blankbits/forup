@@ -14,11 +14,15 @@
           <div class="brand-mark">
             <span>BACKTEST ENGINE</span>
           </div>
+          <nav class="tab-group" role="tablist" aria-label="Ledger views">
+            <button id="tab-runs" class="tab-btn active" type="button" role="tab" aria-selected="true">RUNS</button>
+            <button id="tab-lockbox" class="tab-btn" type="button" role="tab" aria-selected="false">LOCKBOX</button>
+          </nav>
         </div>
       </header>
 
       <main class="workspace-main">
-        <section class="table-panel" aria-label="Backtest runs">
+        <section id="panel-runs" class="table-panel" aria-label="Backtest runs">
           <div class="table-scroll">
             <table class="data-table">
               <thead>
@@ -27,13 +31,36 @@
                   <th>STRATEGY</th>
                   <th>MODE</th>
                   <th>DATES</th>
-                  <th class="col-num">RAW SR</th>
-                  <th class="col-num">RESID SR</th>
+                  <th class="col-num" title="Total trade count (trade-weighted combined)">N</th>
+                  <th class="col-num" title="Trade-weighted combined annualized Sharpe Ratio (raw)">RAW SR</th>
+                  <th class="col-num" title="Trade-weighted combined annualized Sharpe Ratio (market residual)">RESID SR</th>
                 </tr>
               </thead>
               <tbody id="runs-tbody">
                 <tr>
-                  <td colspan="6" class="empty-cell">No runs.</td>
+                  <td colspan="7" class="empty-cell">Loading…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="panel-lockbox" class="table-panel hidden" aria-label="2025 Holdout Lockbox Audit">
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>TIMESTAMP (UTC)</th>
+                  <th>RUN</th>
+                  <th>FAMILY</th>
+                  <th>STRATEGY</th>
+                  <th>AUTHORIZED BY</th>
+                  <th>REASON</th>
+                </tr>
+              </thead>
+              <tbody id="lockbox-tbody">
+                <tr>
+                  <td colspan="6" class="empty-cell">Loading…</td>
                 </tr>
               </tbody>
             </table>
@@ -41,6 +68,17 @@
         </section>
       </main>
     </div>
+
+    <div id="detail-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="detail-title" class="mono">Run Detail</h2>
+          <button id="detail-close" class="btn-icon" type="button" aria-label="Close">×</button>
+        </div>
+        <div id="detail-body" class="modal-body">Loading…</div>
+      </div>
+    </div>
+
     <script src="/assets/app.js"></script>
   </body>
 </html>

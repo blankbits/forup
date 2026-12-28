@@ -224,88 +224,18 @@ class IngestionPipeline:
         if s3_datasets and self._source is None:
             raise RuntimeError("MassiveS3Client source is required for flat-file datasets.")
 
-        discovered_items: list[
-            tuple[DatasetSpec, RemoteFlatFile, DatasetManifest, dict[str, int]]
-        ] = []
-
-        for dataset_name in s3_datasets:
-            assert self._source is not None
-            spec = get_dataset_spec(dataset_name)
-            manifest = DatasetManifest.load(spec.prefix, self._storage)
-            silver_sizes = self._storage.list_files_with_sizes(f"silver/{spec.prefix}/")
-
-            logger.info(
-                "Listing Massive files | dataset=%s start=%s end=%s",
-                spec.prefix,
-                start_date,
-                end_date,
-            )
-            remote_files = self._source.list_files(spec.prefix, start_date, end_date)
-            if explicit_dates is not None:
-                remote_files = [rf for rf in remote_files if rf.trading_date in explicit_dates]
-            for remote in remote_files:
-                discovered_items.append((spec, remote, manifest, silver_sizes))
-
-        # Shard on the immutable discovered set so staggered task starts never skip
-        # or duplicate files when an earlier shard commits receipts before a later shard boots.
-        discovered_items.sort(key=lambda entry: (entry[1].trading_date, entry[0].prefix))
-        ref_planned = len(ref_datasets) if shard_index == 0 else 0
-        summary.discovered = len(discovered_items) + len(ref_datasets)
-        summary.pending_total += len(ref_datasets)
-
-        shard_items: list[_WorkItem] = []
-        for idx, (spec, remote, manifest, silver_sizes) in enumerate(discovered_items):
-            silver_rel = silver_relative_path(spec.prefix, remote.trading_date)
-            should_ingest, reason = manifest.check_existing(
-                trading_date=remote.trading_date,
-                source_etag=remote.etag,
-                schema_version=spec.schema_version,
-                silver_rel_path=silver_rel,
-                silver_sizes=silver_sizes,
-                force=force,
-            )
-            if not should_ingest:
-                logger.debug(
-                    "Skipping verified file | dataset=%s date=%s reason=%s",
-                    spec.prefix,
-                    remote.trading_date,
-                    reason,
-                )
-                summary.skipped += 1
-                continue
-
-            summary.pending_total += 1
-            if idx % shard_count != shard_index:
-                continue
-
-            if not dry_run:
-                if reason in {"empty_silver", "corrupt_parquet", "size_mismatch"}:
-                    if self._storage.delete_file(silver_rel):
-                        logger.warning(
-                            "Removed corrupt/partial Silver file before re-ingest | "
-                            "path=%s reason=%s",
-                            silver_rel,
-                            reason,
-                        )
-                elif reason == "new" and silver_rel in silver_sizes:
-                    ok, v_reason = self._storage.verify_parquet_file(silver_rel)
-                    if not ok and self._storage.delete_file(silver_rel):
-                        logger.warning(
-                            "Removed corrupt unreceipted Silver file before re-ingest | "
-                            "path=%s reason=%s",
-                            silver_rel,
-                            v_reason,
-                        )
-
-            shard_items.append(
-                _WorkItem(
-                    spec=spec,
-                    remote=remote,
-                    reason=reason,
-                    manifest=manifest,
-                )
-            )
-
+        shard_items, ref_planned = self._discover_and_shard_items(
+            s3_datasets=s3_datasets,
+            ref_datasets=ref_datasets,
+            start_date=start_date,
+            end_date=end_date,
+            explicit_dates=explicit_dates,
+            shard_index=shard_index,
+            shard_count=shard_count,
+            force=force,
+            dry_run=dry_run,
+            summary=summary,
+        )
         summary.shard_planned = len(shard_items) + ref_planned
 
         logger.info(
@@ -347,51 +277,13 @@ class IngestionPipeline:
             return summary
 
         if shard_index == 0 and ref_datasets:
-            for ref_ds in ref_datasets:
-                if cancel_event is not None and cancel_event.is_set():
-                    summary.cancelled = True
-                    break
-                if run_tracker is not None:
-                    ctrl = run_tracker.check_control()
-                    if ctrl == "pause":
-                        summary.paused = True
-                        break
-                    if ctrl == "cancel":
-                        summary.cancelled = True
-                        break
-                    run_tracker.set_phase(ref_ds, "reference", "syncing_reference")
-                try:
-                    res = sync_reference_dataset(
-                        ref_ds,
-                        self._storage,
-                        cancel_event=cancel_event,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    if should_cancel():
-                        summary.cancelled = True
-                        break
-                    msg = f"{ref_ds}: {exc}"
-                    logger.exception("Failed syncing reference dataset %s", msg)
-                    summary.failed += 1
-                    summary.failures.append(msg)
-                    if run_tracker is not None:
-                        run_tracker.record_failed(
-                            dataset=ref_ds,
-                            trading_date="reference",
-                            error=str(exc),
-                        )
-                    continue
-                summary.ingested += 1
-                summary.total_rows += res.record_count
-                summary.total_silver_bytes += res.bronze_size_bytes
-                if run_tracker is not None:
-                    run_tracker.record_ingested(
-                        dataset=ref_ds,
-                        trading_date="reference",
-                        reason="reference_sync",
-                        rows=res.record_count,
-                        silver_bytes=res.bronze_size_bytes,
-                    )
+            self._sync_reference_datasets(
+                ref_datasets=ref_datasets,
+                summary=summary,
+                run_tracker=run_tracker,
+                cancel_event=cancel_event,
+                should_cancel=should_cancel,
+            )
 
         duckdb_threads_per_worker = max(1, self._config.parquet.duckdb_threads // effective_workers)
         manifest_lock = threading.Lock()
@@ -758,6 +650,159 @@ class IngestionPipeline:
                 run_tracker.finish(status="completed")
 
         return summary
+
+    def _discover_and_shard_items(
+        self,
+        *,
+        s3_datasets: list[str],
+        ref_datasets: list[str],
+        start_date: dt.date,
+        end_date: dt.date,
+        explicit_dates: frozenset[dt.date] | None,
+        shard_index: int,
+        shard_count: int,
+        force: bool,
+        dry_run: bool,
+        summary: SyncSummary,
+    ) -> tuple[list[_WorkItem], int]:
+        discovered_items: list[
+            tuple[DatasetSpec, RemoteFlatFile, DatasetManifest, dict[str, int]]
+        ] = []
+
+        for dataset_name in s3_datasets:
+            assert self._source is not None
+            spec = get_dataset_spec(dataset_name)
+            manifest = DatasetManifest.load(spec.prefix, self._storage)
+            silver_sizes = self._storage.list_files_with_sizes(f"silver/{spec.prefix}/")
+
+            logger.info(
+                "Listing Massive files | dataset=%s start=%s end=%s",
+                spec.prefix,
+                start_date,
+                end_date,
+            )
+            remote_files = self._source.list_files(spec.prefix, start_date, end_date)
+            if explicit_dates is not None:
+                remote_files = [rf for rf in remote_files if rf.trading_date in explicit_dates]
+            for remote in remote_files:
+                discovered_items.append((spec, remote, manifest, silver_sizes))
+
+        # Shard on the immutable discovered set so staggered task starts never skip
+        # or duplicate files when an earlier shard commits receipts before a later shard boots.
+        discovered_items.sort(key=lambda entry: (entry[1].trading_date, entry[0].prefix))
+        ref_planned = len(ref_datasets) if shard_index == 0 else 0
+        summary.discovered = len(discovered_items) + len(ref_datasets)
+        summary.pending_total += len(ref_datasets)
+
+        shard_items: list[_WorkItem] = []
+        for idx, (spec, remote, manifest, silver_sizes) in enumerate(discovered_items):
+            silver_rel = silver_relative_path(spec.prefix, remote.trading_date)
+            should_ingest, reason = manifest.check_existing(
+                trading_date=remote.trading_date,
+                source_etag=remote.etag,
+                schema_version=spec.schema_version,
+                silver_rel_path=silver_rel,
+                silver_sizes=silver_sizes,
+                force=force,
+            )
+            if not should_ingest:
+                logger.debug(
+                    "Skipping verified file | dataset=%s date=%s reason=%s",
+                    spec.prefix,
+                    remote.trading_date,
+                    reason,
+                )
+                summary.skipped += 1
+                continue
+
+            summary.pending_total += 1
+            if idx % shard_count != shard_index:
+                continue
+
+            if not dry_run:
+                if reason in {"empty_silver", "corrupt_parquet", "size_mismatch"}:
+                    if self._storage.delete_file(silver_rel):
+                        logger.warning(
+                            "Removed corrupt/partial Silver file before re-ingest | "
+                            "path=%s reason=%s",
+                            silver_rel,
+                            reason,
+                        )
+                elif reason == "new" and silver_rel in silver_sizes:
+                    ok, v_reason = self._storage.verify_parquet_file(silver_rel)
+                    if not ok and self._storage.delete_file(silver_rel):
+                        logger.warning(
+                            "Removed corrupt unreceipted Silver file before re-ingest | "
+                            "path=%s reason=%s",
+                            silver_rel,
+                            v_reason,
+                        )
+
+            shard_items.append(
+                _WorkItem(
+                    spec=spec,
+                    remote=remote,
+                    reason=reason,
+                    manifest=manifest,
+                )
+            )
+
+        return shard_items, ref_planned
+
+    def _sync_reference_datasets(
+        self,
+        *,
+        ref_datasets: list[str],
+        summary: SyncSummary,
+        run_tracker: RunShardTracker | None,
+        cancel_event: threading.Event | None,
+        should_cancel: Callable[[], bool],
+    ) -> None:
+        for ref_ds in ref_datasets:
+            if cancel_event is not None and cancel_event.is_set():
+                summary.cancelled = True
+                break
+            if run_tracker is not None:
+                ctrl = run_tracker.check_control()
+                if ctrl == "pause":
+                    summary.paused = True
+                    break
+                if ctrl == "cancel":
+                    summary.cancelled = True
+                    break
+                run_tracker.set_phase(ref_ds, "reference", "syncing_reference")
+            try:
+                res = sync_reference_dataset(
+                    ref_ds,
+                    self._storage,
+                    cancel_event=cancel_event,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if should_cancel():
+                    summary.cancelled = True
+                    break
+                msg = f"{ref_ds}: {exc}"
+                logger.exception("Failed syncing reference dataset %s", msg)
+                summary.failed += 1
+                summary.failures.append(msg)
+                if run_tracker is not None:
+                    run_tracker.record_failed(
+                        dataset=ref_ds,
+                        trading_date="reference",
+                        error=str(exc),
+                    )
+                continue
+            summary.ingested += 1
+            summary.total_rows += res.record_count
+            summary.total_silver_bytes += res.bronze_size_bytes
+            if run_tracker is not None:
+                run_tracker.record_ingested(
+                    dataset=ref_ds,
+                    trading_date="reference",
+                    reason="reference_sync",
+                    rows=res.record_count,
+                    silver_bytes=res.bronze_size_bytes,
+                )
 
     def _should_stream_s3(self, remote: RemoteFlatFile, *, keep_bronze: bool) -> bool:
         if keep_bronze:

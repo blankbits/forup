@@ -5,13 +5,21 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
+from forup_web import (
+    compose_app_css,
+    favicon_svg_bytes,
+    method_not_allowed,
+    send_bytes,
+    send_error_json,
+    serve_http_with_graceful_shutdown,
+)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_CATALOG_PATH = PACKAGE_DIR / "apps.json"
@@ -43,7 +51,7 @@ def load_apps(catalog_path: Path | None = None) -> list[dict[str, str]]:
 def render_index_html(apps: list[dict[str, str]]) -> str:
     """Server-side render the two-column `forup` app index HTML."""
     rows_html = "\n".join(
-        "                <tr>\n"
+        '                <tr class="app-row">\n'
         '                  <td class="cell-app">'
         f'<a class="app-link" href="{html.escape(app["url"], quote=True)}">'
         f'{html.escape(app["name"])}</a></td>\n'
@@ -99,7 +107,7 @@ def _make_handler(
     index_bytes = render_index_html(apps).encode("utf-8")
     apps_payload = json.dumps({"apps": apps}).encode("utf-8")
     health_payload = json.dumps(
-        {"status": "ok", "service": "forup-hub", "app_count": len(apps)}
+        {"ok": True, "status": "ok", "service": "forup-hub", "app_count": len(apps)}
     ).encode("utf-8")
 
     class ForupHubHandler(BaseHTTPRequestHandler):
@@ -108,65 +116,50 @@ def _make_handler(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_bytes(
-            self,
-            status: HTTPStatus,
-            body: bytes,
-            content_type: str,
-            *,
-            cache_control: str = "no-store",
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", cache_control)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-
-        def _send_error_json(self, status: HTTPStatus, message: str) -> None:
-            payload = json.dumps({"error": message}).encode("utf-8")
-            self._send_bytes(status, payload, "application/json; charset=utf-8")
-
         def _dispatch(self) -> None:
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
-                self._send_bytes(
+                send_bytes(
+                    self,
                     HTTPStatus.OK,
                     index_bytes,
                     "text/html; charset=utf-8",
                     cache_control="no-store",
                 )
             elif path in ("/favicon.svg", "/assets/favicon.svg"):
-                self._send_bytes(
+                send_bytes(
+                    self,
                     HTTPStatus.OK,
                     favicon_bytes,
                     "image/svg+xml",
                     cache_control="public, max-age=86400",
                 )
             elif path == "/assets/app.css":
-                self._send_bytes(
+                send_bytes(
+                    self,
                     HTTPStatus.OK,
                     css_bytes,
                     "text/css; charset=utf-8",
                     cache_control="public, max-age=300",
                 )
             elif path == "/api/apps":
-                self._send_bytes(
+                send_bytes(
+                    self,
                     HTTPStatus.OK,
                     apps_payload,
                     "application/json; charset=utf-8",
                     cache_control="no-store",
                 )
             elif path == "/api/health":
-                self._send_bytes(
+                send_bytes(
+                    self,
                     HTTPStatus.OK,
                     health_payload,
                     "application/json; charset=utf-8",
                     cache_control="no-store",
                 )
             else:
-                self._send_error_json(HTTPStatus.NOT_FOUND, f"Not found: {path}")
+                send_error_json(self, HTTPStatus.NOT_FOUND, f"Not found: {path}")
 
         def do_GET(self) -> None:  # noqa: N802
             self._dispatch()
@@ -175,7 +168,7 @@ def _make_handler(
             self._dispatch()
 
         def _method_not_allowed(self) -> None:
-            self._send_error_json(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
+            method_not_allowed(self, "GET, HEAD")
 
         do_POST = _method_not_allowed  # noqa: N815
         do_PUT = _method_not_allowed  # noqa: N815
@@ -211,9 +204,12 @@ def serve(
 
 
 def main(argv: list[str] | None = None) -> None:
+    default_port = int(os.environ.get("PORT", "8080") or "8080")
     parser = argparse.ArgumentParser(description="Serve the forup app index Web UX.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    parser.add_argument(
+        "--port", type=int, default=default_port, help=f"Bind port (default: {default_port})"
+    )
     args = parser.parse_args(argv)
     serve(host=args.host, port=args.port)
 

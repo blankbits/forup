@@ -14,7 +14,7 @@ def main() -> None:
     parser.add_argument("--dataset", default="us_stocks_sip/trades_v1")
     parser.add_argument("--ticker", default="AAPL")
     parser.add_argument("--universe", default=None, help="Optional refdata universe ID.")
-    parser.add_argument("--refdata", default=None, help="Optional refdata refdata URI.")
+    parser.add_argument("--refdata", default=None, help="Optional refdata URI.")
     parser.add_argument("--start", required=True, help="Start date YYYY-MM-DD")
     parser.add_argument("--end", required=True, help="End date YYYY-MM-DD")
     parser.add_argument("--limit", type=int, default=20)

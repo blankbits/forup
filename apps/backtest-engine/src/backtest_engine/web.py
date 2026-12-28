@@ -6,7 +6,6 @@ zero background polling, graceful SIGTERM shutdown, and safe run_id validation.
 
 from __future__ import annotations
 
-import json
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,7 +13,14 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from forup_lake.storage import create_storage_backend
-from forup_web import compose_app_css, favicon_svg_bytes, serve_http_with_graceful_shutdown
+from forup_web import (
+    compose_app_css,
+    favicon_svg_bytes,
+    method_not_allowed,
+    send_bytes,
+    send_json,
+    serve_http_with_graceful_shutdown,
+)
 
 from backtest_engine.config import ParquetConfig, load_config
 from backtest_engine.ledger import ExperimentLedger, validate_run_id
@@ -60,25 +66,8 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send_bytes(
-            self,
-            status: HTTPStatus,
-            body: bytes,
-            content_type: str,
-            *,
-            cache_control: str = "no-store",
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", cache_control)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-
-        def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-            body = json.dumps(sanitize_json(payload), separators=(",", ":")).encode("utf-8")
-            self._send_bytes(status, body, "application/json; charset=utf-8")
+        def _send_sanitized(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+            send_json(self, status, sanitize_json(payload))
 
         def _dispatch(self) -> None:
             parsed = urlparse(self.path)
@@ -87,7 +76,8 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
 
             if path in static_files:
                 fname, content_type, cache_control = static_files[path]
-                self._send_bytes(
+                send_bytes(
+                    self,
                     HTTPStatus.OK,
                     static_bytes[fname],
                     content_type,
@@ -97,9 +87,10 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
 
             if path == "/api/health":
                 runs = ledger.list_runs()
-                self._send_json(
+                self._send_sanitized(
                     HTTPStatus.OK,
                     {
+                        "ok": True,
                         "status": "ok",
                         "service": "backtest-engine",
                         "read_only": True,
@@ -115,14 +106,14 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                 try:
                     limit = _parse_limit(qs.get("limit", [None])[0])
                 except ValueError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    self._send_sanitized(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
                 runs = ledger.list_runs(
                     family_id=family_id,
                     strategy_id=strategy_id,
                     limit=limit,
                 )
-                self._send_json(
+                self._send_sanitized(
                     HTTPStatus.OK,
                     {"runs": [r.to_dict() for r in runs], "total": len(runs)},
                 )
@@ -133,14 +124,18 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                 try:
                     run_id = validate_run_id(raw_id)
                 except ValueError:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Run not found: {raw_id}"})
+                    self._send_sanitized(
+                        HTTPStatus.NOT_FOUND, {"error": f"Run not found: {raw_id}"}
+                    )
                     return
                 found = ledger.get_run(run_id)
                 if found is None:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Run not found: {run_id}"})
+                    self._send_sanitized(
+                        HTTPStatus.NOT_FOUND, {"error": f"Run not found: {run_id}"}
+                    )
                     return
                 entry, report = found
-                self._send_json(
+                self._send_sanitized(
                     HTTPStatus.OK,
                     {"entry": entry.to_dict(), "report": report},
                 )
@@ -149,13 +144,13 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
             if path == "/api/lockbox":
                 family_id = (qs.get("family_id", [None])[0] or "").strip() or None
                 audits = ledger.list_lockbox_audits(family_id=family_id)
-                self._send_json(
+                self._send_sanitized(
                     HTTPStatus.OK,
                     {"audits": [a.to_dict() for a in audits], "total": len(audits)},
                 )
                 return
 
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
+            self._send_sanitized(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})
 
         def do_GET(self) -> None:  # noqa: N802
             self._dispatch()
@@ -164,10 +159,7 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
             self._dispatch()
 
         def _method_not_allowed(self) -> None:
-            self._send_json(
-                HTTPStatus.METHOD_NOT_ALLOWED,
-                {"error": "Read-only ledger server: method not allowed"},
-            )
+            method_not_allowed(self, "GET, HEAD")
 
         do_POST = _method_not_allowed  # noqa: N815
         do_PUT = _method_not_allowed  # noqa: N815

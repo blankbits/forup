@@ -12,16 +12,24 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
-import logging
 import os
-import signal
 import sys
-import threading
 from dataclasses import replace
 from pathlib import Path
 
+from forup_lake.cli_utils import (
+    configure_logging as _configure_logging,
+)
+from forup_lake.cli_utils import (
+    format_bytes as _format_bytes,
+)
+from forup_lake.cli_utils import (
+    parse_iso_date as _parse_date,
+)
+from forup_lake.cli_utils import (
+    run_with_signal_cancel as _run_with_signal_cancel,
+)
 from forup_lake.manifest import StageManifest
 from forup_lake.storage import create_storage_backend
 
@@ -39,15 +47,6 @@ from derived_market_data.pipeline import (
 from derived_market_data.validate import validate_derived_dates
 
 
-def _configure_logging(level_name: str) -> None:
-    level = getattr(logging, level_name.upper(), logging.INFO)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s | %(message)s",
-        datefmt="%Y-%m-%dT%H:%M:%S%z",
-    )
-
-
 def _default_config_path() -> Path | None:
     env_cfg = os.getenv("FORUP_CONFIG_PATH", "").strip()
     if env_cfg:
@@ -56,28 +55,11 @@ def _default_config_path() -> Path | None:
             return cand
     for cand in (
         Path("config/pipeline.yaml"),
-        Path("/app/config/pipeline.yaml"),
         Path(__file__).resolve().parents[2] / "config" / "pipeline.yaml",
     ):
         if cand.is_file():
             return cand
     return None
-
-
-def _parse_date(value: str) -> dt.date:
-    try:
-        return dt.date.fromisoformat(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"Expected YYYY-MM-DD date, got: {value}") from exc
-
-
-def _format_bytes(num_bytes: int) -> str:
-    size = float(num_bytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024 or unit == "TB":
-            return f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{num_bytes} B"
 
 
 def _apply_cli_overrides(
@@ -94,29 +76,6 @@ def _apply_cli_overrides(
         universe = replace(universe, universe_id=str(universe_id).upper())
 
     return replace(config, storage=storage, universe=universe)
-
-
-def _run_with_signal_cancel(fn):
-    cancel_event = threading.Event()
-    is_main = threading.current_thread() is threading.main_thread()
-    prev_term = None
-    prev_int = None
-
-    def _handle_signal(signum: int, _frame: object) -> None:
-        logging.getLogger(__name__).warning("Received signal %s; stopping cleanly", signum)
-        cancel_event.set()
-
-    if is_main:
-        prev_term = signal.getsignal(signal.SIGTERM)
-        prev_int = signal.getsignal(signal.SIGINT)
-        signal.signal(signal.SIGTERM, _handle_signal)
-        signal.signal(signal.SIGINT, _handle_signal)
-    try:
-        return fn(cancel_event)
-    finally:
-        if is_main:
-            signal.signal(signal.SIGTERM, prev_term)
-            signal.signal(signal.SIGINT, prev_int)
 
 
 def _print_summary(summary: StageRunSummary) -> None:
@@ -326,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    _configure_logging(args.log_level)
+    _configure_logging(level=args.log_level)
 
     cfg_path = args.config if args.config is not None else _default_config_path()
     config = _apply_cli_overrides(load_config(cfg_path), args)

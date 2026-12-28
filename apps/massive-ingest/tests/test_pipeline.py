@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import gzip
+import json
 from pathlib import Path
 
 import duckdb
@@ -25,7 +26,65 @@ from massive_ingest.query import (
     query_universe_ticks,
 )
 
-from .test_universe import write_test_refdata
+
+def write_test_refdata(refdata_dir: Path) -> Path:
+    """Create a minimal refdata Parquet + manifest layout with SP500 and NDX."""
+    silver_dir = refdata_dir / "silver"
+    meta_dir = refdata_dir / "_meta"
+    silver_dir.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+
+    parquet_path = silver_dir / "universe_memberships.parquet"
+    con = duckdb.connect(database=":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE universe_memberships (
+                universe_id VARCHAR NOT NULL,
+                ticker VARCHAR NOT NULL,
+                valid_from DATE NOT NULL,
+                valid_to DATE,
+                name VARCHAR NOT NULL,
+                composite_figi VARCHAR,
+                share_class_figi VARCHAR,
+                cik VARCHAR
+            )
+            """
+        )
+        rows = [
+            ("SP500", "AAPL", dt.date(2026, 12, 1), None, "Apple Inc.", None, None, None),
+            (
+                "SP500",
+                "OLD",
+                dt.date(2026, 12, 1),
+                dt.date(2026, 12, 21),
+                "Old Co",
+                None,
+                None,
+                None,
+            ),
+            ("SP500", "NEW", dt.date(2026, 12, 21), None, "New Co", None, None, None),
+            ("NDX", "AAPL", dt.date(2026, 12, 1), None, "Apple Inc.", None, None, None),
+            ("NDX", "QQQX", dt.date(2026, 12, 1), None, "QQQX Corp", None, None, None),
+        ]
+        con.executemany("INSERT INTO universe_memberships VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        con.execute(
+            f"COPY universe_memberships TO '{parquet_path}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+    finally:
+        con.close()
+
+    manifest = {
+        "format_version": 2,
+        "schema_version": 1,
+        "tables": {"universe_memberships": "silver/universe_memberships.parquet"},
+        "universes": {
+            "SP500": {"coverage_start": "2026-12-01", "coverage_end": "2026-12-22"},
+            "NDX": {"coverage_start": "2026-12-01", "coverage_end": "2026-12-22"},
+        },
+    }
+    (meta_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return refdata_dir
 
 
 class FakeMassiveSource:

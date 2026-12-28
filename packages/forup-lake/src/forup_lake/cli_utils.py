@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable, Sequence
 from typing import TypeVar
 
-from forup_lake.calendar import trading_days_in_range
+from forup_lake.calendar import is_trading_day, trading_days_in_range
 
 T = TypeVar("T")
 
@@ -72,18 +72,38 @@ def run_with_signal_cancel(fn: Callable[[threading.Event], T]) -> T:
 
 
 def parse_trading_dates(
+    *,
+    dates: Sequence[str | dt.date] | None = None,
     start: dt.date | None = None,
     end: dt.date | None = None,
-    explicit_dates: Sequence[dt.date | str] | None = None,
-    *,
-    calendar: str = "XNYS",
 ) -> list[dt.date]:
-    """Resolve explicit dates or an inclusive `[start, end]` range to sorted XNYS trading days."""
-    if explicit_dates:
-        parsed = sorted({parse_iso_date(d) if isinstance(d, str) else d for d in explicit_dates})
-        return parsed
-    if start is None or end is None:
-        raise ValueError("Provide either explicit dates or both start and end dates.")
-    if start > end:
-        raise ValueError(f"start ({start}) must be <= end ({end}).")
-    return trading_days_in_range(start, end, calendar=calendar)
+    """Resolve date tokens/ranges (`YYYY-MM-DD` or `A..B`) into sorted NYSE trading days."""
+    resolved: set[dt.date] = set()
+    if dates:
+        for token in dates:
+            if isinstance(token, dt.date):
+                if is_trading_day(token):
+                    resolved.add(token)
+                continue
+            for part in str(token).split(","):
+                item = part.strip()
+                if not item:
+                    continue
+                if ".." in item:
+                    lo_s, hi_s = item.split("..", 1)
+                    lo = parse_iso_date(lo_s)
+                    hi = parse_iso_date(hi_s)
+                    resolved.update(trading_days_in_range(lo, hi))
+                else:
+                    d = parse_iso_date(item)
+                    if is_trading_day(d):
+                        resolved.add(d)
+
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise ValueError("Both --start and --end must be specified together.")
+        resolved.update(trading_days_in_range(start, end))
+
+    if not resolved:
+        raise ValueError("No valid NYSE trading dates resolved from arguments.")
+    return sorted(resolved)

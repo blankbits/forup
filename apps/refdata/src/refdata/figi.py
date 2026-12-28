@@ -23,13 +23,13 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from forup_lake.paths import resolve_lake_uris
+from forup_lake.paths import massive_reference_tickers_rel_path, resolve_lake_uris
 from forup_lake.storage import StorageBackend, create_storage_backend
 
 from refdata.build import MEMBERSHIPS_CSV_COLUMNS, load_universe_seed
 
 OPENFIGI_URL = "https://api.openfigi.com/v3/mapping"
-TICKERS_BRONZE_REL_PATH = "bronze/reference/tickers.json"
+TICKERS_BRONZE_REL_PATH = massive_reference_tickers_rel_path()
 ALLOWED_SECURITY_TYPES = {"Common Stock", "REIT", "Depositary Receipt"}
 PREFERRED_SECURITY_TYPES = {"Common Stock", "REIT"}
 
