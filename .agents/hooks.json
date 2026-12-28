@@ -7,7 +7,19 @@
           {
             "type": "command",
             "command": "python3 ../checks/pre_push_guard.py",
-            "timeout": 45
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../checks/pre_push_guard.py",
+            "timeout": 15
           }
         ]
       }

@@ -20,6 +20,8 @@ Pass each reviewer subagent:
 4. **Consumer fan-out flag**: explicitly state if `packages/*`, `catalog/datasets.yaml`, **or any Parquet writer in `apps/*`** changed output columns, semantics, or config hashes so the reviewer audits `datasets.yaml`, `docs/data-catalog.md`, `forup_lake.testing`, and all consuming `apps/*` across Python and Node.
 5. This rubric verbatim (especially the scoping, evidence, and negative rules).
 
+> **Automatic push gate:** `PostToolUse` on `invoke_subagent` automatically stamps the current diff fingerprint for [`checks/pre_push_guard.py`](../../../checks/pre_push_guard.py). Any subsequent file edit, addition, or deletion invalidates the stamp until a fresh review subagent runs on the updated diff.
+
 ### Diff-Size Triage
 - **Small / single-app (`<= ~400 LOC`)**: 1 fresh `research` subagent.
 - **Large or cross-cutting (`> ~500 LOC`, or `packages/*` + multiple `apps/*`)**: split into parallel fresh-context `research` subagents by domain (e.g., *Python / Data / Infra* and *Node / TS / Web UI*) so attention does not dilute.
