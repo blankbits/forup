@@ -24,12 +24,14 @@ COPY --from=builder /workspace/apps/price-ladder-viewer/dist apps/price-ladder-v
 COPY --from=builder \
   /workspace/apps/price-ladder-viewer/server.js \
   /workspace/apps/price-ladder-viewer/historicalStore.js \
+  /workspace/apps/price-ladder-viewer/liveVapBackfill.js \
   apps/price-ladder-viewer/
 
 # Verify @duckdb/node-api native addon and forup-node-lake ESM resolution in the runtime image.
 RUN cd apps/price-ladder-viewer \
   && node -e "import('@duckdb/node-api').then(async ({DuckDBInstance}) => { const db = await DuckDBInstance.create(':memory:'); const c = await db.connect(); c.closeSync(); })" \
-  && node -e "import('./historicalStore.js').then(m => { if (typeof m.createHistoricalStore !== 'function') process.exit(1); })"
+  && node -e "import('./historicalStore.js').then(m => { if (typeof m.createHistoricalStore !== 'function') process.exit(1); })" \
+  && node -e "import('./liveVapBackfill.js').then(m => { if (typeof m.createLiveVapBackfiller !== 'function') process.exit(1); })"
 
 WORKDIR /workspace/apps/price-ladder-viewer
 EXPOSE 8080
