@@ -49,6 +49,7 @@ interface PriceLadderPanelProps {
   dropEdge: 'before' | 'after' | null;
   appMode: AppMode;
   feedMode: FeedSourceMode;
+  isPaused?: boolean;
   historicalAvailability: HistoricalAvailability | null;
   historicalAvailError: string | null;
   historicalStartEpochMs: number | null;
@@ -95,6 +96,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   dropEdge,
   appMode,
   feedMode,
+  isPaused = false,
   historicalAvailability,
   historicalAvailError,
   historicalStartEpochMs,
@@ -275,6 +277,9 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       setBootstrapError(null);
       return;
     }
+    if (isPaused) {
+      return;
+    }
 
     const ctrl = new AbortController();
     const qs = new URLSearchParams({
@@ -389,7 +394,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => {
       ctrl.abort();
     };
-  }, [ladderId, spec.symbol, spec.assetClass, appMode, feedMode, resumeEpoch, liveBootstrapRetryNonce]);
+  }, [ladderId, spec.symbol, spec.assetClass, appMode, feedMode, isPaused, resumeEpoch, liveBootstrapRetryNonce]);
 
   // Clear stale HUD / prints when switching top-level mode
   useEffect(() => {
@@ -1131,7 +1136,15 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                     : connectionStatus.state
                 }`}
               />
-              {appMode === 'historical' ? 'L1' : hud ? (hud.isL1Only ? 'L1' : 'L2') : '—'}
+              {appMode === 'historical'
+                ? histStatus === 'no-data'
+                  ? 'No data'
+                  : 'L1'
+                : hud
+                  ? hud.isL1Only
+                    ? 'L1'
+                    : 'L2'
+                  : '—'}
             </span>
             {totalCount > 1 && (
               <>

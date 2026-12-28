@@ -51,7 +51,7 @@ def load_apps(catalog_path: Path | None = None) -> list[dict[str, str]]:
 def render_index_html(apps: list[dict[str, str]]) -> str:
     """Server-side render the two-column `forup` app index HTML."""
     rows_html = "\n".join(
-        '                <tr class="app-row">\n'
+        f'                <tr class="app-row" data-href="{html.escape(app["url"], quote=True)}">\n'
         '                  <td class="cell-app">'
         f'<a class="app-link" href="{html.escape(app["url"], quote=True)}">'
         f'{html.escape(app["name"])}</a></td>\n'
@@ -94,6 +94,7 @@ def render_index_html(apps: list[dict[str, str]]) -> str:
         </section>
       </main>
     </div>
+    <script src="/assets/app.js" defer></script>
   </body>
 </html>
 """
@@ -102,6 +103,7 @@ def render_index_html(apps: list[dict[str, str]]) -> str:
 def _make_handler(
     apps: list[dict[str, str]],
     css_bytes: bytes,
+    js_bytes: bytes,
     favicon_bytes: bytes,
 ) -> type[BaseHTTPRequestHandler]:
     index_bytes = render_index_html(apps).encode("utf-8")
@@ -140,6 +142,14 @@ def _make_handler(
                     HTTPStatus.OK,
                     css_bytes,
                     "text/css; charset=utf-8",
+                    cache_control="public, max-age=300",
+                )
+            elif path == "/assets/app.js":
+                send_bytes(
+                    self,
+                    HTTPStatus.OK,
+                    js_bytes,
+                    "text/javascript; charset=utf-8",
                     cache_control="public, max-age=300",
                 )
             elif path == "/api/apps":
@@ -187,8 +197,9 @@ def create_server(
     """Create a `ThreadingHTTPServer` serving the `forup` app index."""
     apps = load_apps(catalog_path)
     css_bytes = compose_app_css((STATIC_DIR / "app.css").read_bytes())
+    js_bytes = (STATIC_DIR / "app.js").read_bytes()
     favicon_bytes = favicon_svg_bytes()
-    handler = _make_handler(apps, css_bytes, favicon_bytes)
+    handler = _make_handler(apps, css_bytes, js_bytes, favicon_bytes)
     return ThreadingHTTPServer((host, port), handler)
 
 

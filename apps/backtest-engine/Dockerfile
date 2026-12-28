@@ -21,8 +21,11 @@ COPY packages/forup-lake/src ./packages/forup-lake/src
 COPY packages/forup-web/src ./packages/forup-web/src
 COPY apps/backtest-engine ./apps/backtest-engine
 
-RUN uv sync --frozen --no-dev --package forup-backtest-engine --extra gcs
+RUN uv sync --frozen --no-dev --package forup-backtest-engine --extra gcs \
+    && useradd --create-home --shell /bin/sh app \
+    && chown -R app:app /workspace
 
+USER app
 WORKDIR /workspace/apps/backtest-engine
 
 ENTRYPOINT ["backtest-engine"]

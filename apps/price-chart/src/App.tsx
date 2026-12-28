@@ -257,10 +257,10 @@ export const App: React.FC = () => {
   // Fetch Historical GCS availability when entering Historical mode
   useEffect(() => {
     if (mode !== 'historical' || histAvailability) return;
-    let cancelled = false;
+    const ctrl = new AbortController();
     setHistAvailError(null);
     setHistAvailLoading(true);
-    fetch('/api/historical/availability')
+    fetch('/api/historical/availability', { signal: ctrl.signal })
       .then(async (res) => {
         const data = (await res.json()) as HistoricalAvailability;
         if (!res.ok) {
@@ -271,7 +271,7 @@ export const App: React.FC = () => {
         return data;
       })
       .then((data: HistoricalAvailability) => {
-        if (cancelled) return;
+        if (ctrl.signal.aborted) return;
         setHistAvailLoading(false);
         if (data?.ok && data.maxDate) {
           setHistAvailability(data);
@@ -294,7 +294,7 @@ export const App: React.FC = () => {
         }
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (!ctrl.signal.aborted) {
           setHistAvailLoading(false);
           const rawMsg = err instanceof Error ? err.message : String(err);
           const status = (err as { status?: number })?.status ?? null;
@@ -311,7 +311,7 @@ export const App: React.FC = () => {
         }
       });
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
   }, [mode, histAvailability, todayEt, histAvailRetryNonce]);
 
@@ -606,7 +606,17 @@ export const App: React.FC = () => {
               }
               setLiveWsAlert(null);
               setLiveSocketState('live');
-            } else if (msg.status === 'auth_failed' || msg.status === 'error') {
+            } else if (msg.status === 'auth_failed') {
+              closed = true;
+              clearTimers();
+              reportError(wasLive ? 'lost' : 'connect_failed');
+              try {
+                sock.close();
+              } catch {
+                // ignore
+              }
+              return;
+            } else if (msg.status === 'error') {
               reportError(wasLive ? 'lost' : 'connect_failed');
             } else if (msg.status === 'disconnected') {
               setLiveSocketState('connecting');
@@ -675,7 +685,6 @@ export const App: React.FC = () => {
     shouldStreamLive,
     symbol,
     preset,
-    extendedHours,
     pauseReason,
     mode,
     responseMeta?.symbol,
@@ -1070,10 +1079,10 @@ export const App: React.FC = () => {
       <section className="info-ribbon" aria-label="Chart summary and hover readout">
         <div className="info-left">
           <span className="info-symbol">{symbol}</span>
-          {displayBar && (
+          {responseMeta?.symbol === symbol && displayBar && (
             <span className="info-price">{formatPrice(displayBar.c, priceDecimals)}</span>
           )}
-          {displayBar && changeBasePrice !== null && (
+          {responseMeta?.symbol === symbol && displayBar && changeBasePrice !== null && (
             <span
               className={`info-change ${
                 periodDelta > 0 ? 'up' : periodDelta < 0 ? 'down' : 'flat'
@@ -1098,10 +1107,18 @@ export const App: React.FC = () => {
               Pre-market
             </span>
           )}
+          {responseMeta?.truncated && (
+            <span
+              className="status-pill status-pill-warn"
+              title="Response reached the maximum page limit and may be truncated"
+            >
+              Truncated
+            </span>
+          )}
         </div>
 
         <div className="info-right">
-          {hoverBar && responseMeta ? (
+          {hoverBar && responseMeta?.symbol === symbol ? (
             <div className="ohlcv-readout">
               <span className="ohlcv-ts">
                 {formatBarCrosshairLabel(hoverBar, responseMeta.timespan, timeZone)}

@@ -495,5 +495,21 @@ describe('inferPriceDecimals & formatPrice', () => {
     expect(updated[1]).toMatchObject({ o: 100.4, h: 102.5, l: 99.9, c: 101.6, v: 950, n: 20 });
     expect(updated[2].t).toBe(t0 + 120_000);
   });
+
+  it('ignores non-price-setting trade conditions (odd-lot 37, bunched sold 30, average price 2)', () => {
+    const t0 = Date.parse('2024-06-14T14:30:00Z');
+    const baseBars: OhlcvBar[] = [
+      { t: t0, tradingDate: '2024-06-14', o: 100, h: 101, l: 99, c: 100.5, v: 500, n: 12 },
+    ];
+    const opts = { symbol: 'SPY', timespan: 'minute' as const, bucketSec: 60, extendedHours: false };
+    for (const cond of [2, 10, 22, 30, 32, 33, 37]) {
+      const next = applyLiveEventToBars(
+        baseBars,
+        { ev: 'T', sym: 'SPY', p: 150, s: 10, t: t0 + 5_000, c: [cond] },
+        opts
+      );
+      expect(next).toBe(baseBars);
+    }
+  });
 });
 

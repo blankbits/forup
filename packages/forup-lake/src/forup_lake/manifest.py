@@ -124,16 +124,19 @@ def _fingerprint_from_blob_metadata(meta: dict[str, str]) -> StageFingerprint | 
     trading_date = meta.get("trading_date", "").strip()
     if not trading_date or "schema_version" not in meta or "config_hash" not in meta:
         return None
-    return StageFingerprint(
-        trading_date=trading_date,
-        schema_version=int(meta["schema_version"]),
-        config_hash=str(meta["config_hash"]),
-        inputs_hash=str(meta.get("inputs_hash", "")),
-        row_count=int(meta.get("row_count", 0) or 0),
-        distinct_instruments=int(meta.get("distinct_instruments", 0) or 0),
-        output_size_bytes=int(meta.get("output_size_bytes", 0) or 0),
-        built_at_utc=str(meta.get("built_at_utc", "")),
-    )
+    try:
+        return StageFingerprint(
+            trading_date=trading_date,
+            schema_version=int(meta["schema_version"]),
+            config_hash=str(meta["config_hash"]),
+            inputs_hash=str(meta.get("inputs_hash", "")),
+            row_count=int(meta.get("row_count", 0) or 0),
+            distinct_instruments=int(meta.get("distinct_instruments", 0) or 0),
+            output_size_bytes=int(meta.get("output_size_bytes", 0) or 0),
+            built_at_utc=str(meta.get("built_at_utc", "")),
+        )
+    except (ValueError, TypeError):
+        return None
 
 
 class StageManifest:
@@ -155,6 +158,9 @@ class StageManifest:
 
     @classmethod
     def load(cls, stage: str, storage: StorageBackend) -> StageManifest:
+        import logging
+
+        logger = logging.getLogger(__name__)
         manifest = cls(stage=stage, storage=storage)
         listed = storage.list_metadata(manifest.days_prefix)
         for rel_path, blob_meta in listed.items():
@@ -167,8 +173,11 @@ class StageManifest:
             raw_text = storage.read_text(rel_path)
             if not raw_text:
                 continue
-            receipt = StageReceipt.from_dict(json.loads(raw_text))
-            manifest.fingerprints[receipt.trading_date] = receipt.to_fingerprint()
+            try:
+                receipt = StageReceipt.from_dict(json.loads(raw_text))
+                manifest.fingerprints[receipt.trading_date] = receipt.to_fingerprint()
+            except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+                logger.warning("Ignoring corrupted stage receipt %s: %s", rel_path, exc)
         return manifest
 
     def check_existing(

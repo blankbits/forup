@@ -681,6 +681,7 @@ async function loadMembers(universeId, asOfDate) {
     renderUniversesTable();
   } catch (err) {
     if (err.name === 'AbortError') return;
+    el.filterCount.textContent = '—';
     showBanner(`Network error loading constituents: ${err.message}`, () =>
       loadMembers(universeId, asOfDate)
     );
@@ -737,6 +738,7 @@ async function loadSplits({ append = false } = {}) {
     renderHelpSplitsValidation();
   } catch (err) {
     if (err.name === 'AbortError') return;
+    if (!append) el.filterCount.textContent = '—';
     showBanner(`Network error loading splits: ${err.message}`, () => loadSplits({ append }));
   }
 }
@@ -788,6 +790,7 @@ async function loadChanges() {
     renderChangesTable();
   } catch (err) {
     if (err.name === 'AbortError') return;
+    el.filterCount.textContent = '—';
     showBanner(`Network error loading changes: ${err.message}`, () => loadChanges());
   }
 }
@@ -818,6 +821,10 @@ function selectUniverse(universeId, requestedDate, { load = true } = {}) {
 
 function setView(nextView) {
   if (nextView === 'splits' && !state.splitsAvailable) return;
+  if (state.splitsDebounceTimer) {
+    clearTimeout(state.splitsDebounceTimer);
+    state.splitsDebounceTimer = null;
+  }
   if (nextView === 'splits' || nextView === 'changes') {
     state.view = nextView;
   } else {
@@ -1071,10 +1078,15 @@ function closeHistoryModal() {
   el.historyModal.classList.add('hidden');
 }
 
+let copyTsvResetTimer = null;
+
 async function copyTsvToClipboard() {
   const url = el.btnDownloadTsv.getAttribute('href');
   if (!url || url === '#') return;
-  const original = el.btnCopyTsv.textContent;
+  if (copyTsvResetTimer) {
+    clearTimeout(copyTsvResetTimer);
+    copyTsvResetTimer = null;
+  }
   el.btnCopyTsv.disabled = true;
   try {
     const res = await fetch(url);
@@ -1082,12 +1094,13 @@ async function copyTsvToClipboard() {
     const tsv = await res.text();
     await navigator.clipboard.writeText(tsv);
     el.btnCopyTsv.textContent = 'Copied!';
-    setTimeout(() => {
-      el.btnCopyTsv.textContent = original;
+    copyTsvResetTimer = setTimeout(() => {
+      copyTsvResetTimer = null;
+      el.btnCopyTsv.textContent = 'Copy TSV';
     }, 1500);
   } catch (err) {
     showBanner(`Could not copy TSV: ${err.message}`);
-    el.btnCopyTsv.textContent = original;
+    el.btnCopyTsv.textContent = 'Copy TSV';
   } finally {
     el.btnCopyTsv.disabled = false;
   }
@@ -1336,9 +1349,15 @@ async function init() {
       reqScope === 'ALL' || state.universes.some((u) => u.universe_id === reqScope)
         ? reqScope
         : initialUni.universe_id;
-    state.splitsStatus = reqStatus;
+    const validStatuses = new Set(
+      el.splitsStatusSelect
+        ? Array.from(el.splitsStatusSelect.options, (opt) => opt.value)
+        : ['']
+    );
+    const cleanStatus = validStatuses.has(reqStatus) ? reqStatus : '';
+    state.splitsStatus = cleanStatus;
     if (el.splitsStatusSelect) {
-      el.splitsStatusSelect.value = reqStatus;
+      el.splitsStatusSelect.value = cleanStatus;
     }
     state.changesUniverseId = initialUni.universe_id;
     state.changesAction = ['ALL', 'ADDED', 'REMOVED', 'RENAMED'].includes(reqAction)
@@ -1376,7 +1395,7 @@ async function init() {
         state.universesSortDir = reqDir;
       }
       populateUniverseSelects();
-      selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end);
+      selectUniverse(initialUni.universe_id, reqDate || initialUni.coverage_end, { load: false });
       setView('universes');
     }
   } catch (err) {

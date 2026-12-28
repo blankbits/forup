@@ -326,4 +326,86 @@ describe('forup-node-lake extra helpers', () => {
 
     factory.destroyAllHubs();
   });
+
+  it('rejects traversal in formatLakeObjectUri, exposes getIsoMondayDate, treats authTimeout as retryable, and enforces WS Origin', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { getIsoMondayDate } = await import('../src/browser.js');
+    const { attachRelayWebSocketServer } = await import('../src/httpServer.js');
+
+    assert.equal(getIsoMondayDate('2024-06-14'), '2024-06-10'); // Friday -> Monday
+    assert.equal(getIsoMondayDate('2024-06-16'), '2024-06-10'); // Sunday -> Monday
+    assert.equal(getIsoMondayDate('2024-06-10'), '2024-06-10'); // Monday -> Monday
+
+    assert.throws(
+      () => formatLakeObjectUri(null, '/root/../secret/data.parquet', '/root', 'http://127.0.0.1:9999/'),
+      /escapes/i
+    );
+
+    // authTimeout must NOT set permanent hub.authFailed = true
+    class TimeoutSocket {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        this.handlers = new Map();
+      }
+      on(ev, fn) {
+        this.handlers.set(ev, fn);
+      }
+      emit(ev, ...args) {
+        const fn = this.handlers.get(ev);
+        if (fn) fn(...args);
+      }
+      send() {}
+      close() {}
+    }
+    const factory = createUpstreamHubFactory({
+      WebSocket: TimeoutSocket,
+      idleCloseMs: 60_000,
+      authTimeoutMs: 25,
+      getEventTopicKeys: () => [],
+    });
+    const received = [];
+    const hub = factory.getOrCreateHub('wss://upstream.test', 'key-timeout');
+    hub.addClient({
+      readyState: 1,
+      send(raw) {
+        received.push(JSON.parse(raw));
+      },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hub.authFailed, false);
+    assert.equal(received[0]?.[0]?.status, 'error');
+    factory.destroyAllHubs();
+
+    // attachRelayWebSocketServer rejects mismatched Origin with 403
+    const server = new EventEmitter();
+    const wss = { handleUpgrade() { throw new Error('should not upgrade'); }, emit() {} };
+    attachRelayWebSocketServer({
+      server,
+      wss,
+      WebSocket: TimeoutSocket,
+      resolveUpstreamUrl: () => 'wss://socket.massive.com/stocks',
+      getOrCreateHub: () => { throw new Error('should not connect'); },
+      serverApiKey: 'test',
+      authTimeoutMs: 1000,
+    });
+    const writes = [];
+    let destroyed = false;
+    const socket = {
+      write(chunk) {
+        writes.push(chunk);
+      },
+      destroy() {
+        destroyed = true;
+      },
+    };
+    server.emit(
+      'upgrade',
+      { url: '/ws/feed', headers: { host: 'localhost:8080', origin: 'https://evil.example' } },
+      socket,
+      Buffer.alloc(0)
+    );
+    assert.equal(destroyed, true);
+    assert.match(writes.join(''), /^HTTP\/1\.1 403 /);
+  });
 });

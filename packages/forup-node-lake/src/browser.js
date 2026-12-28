@@ -42,6 +42,15 @@ export function getNyDateString(epochMs) {
   return nyDateFormatter.format(new Date(epochMs));
 }
 
+export function getIsoMondayDate(dateStr) {
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay();
+  const diffToMon = dow === 0 ? -6 : 1 - dow;
+  dt.setUTCDate(dt.getUTCDate() + diffToMon);
+  return dt.toISOString().slice(0, 10);
+}
+
 export function formatCompactNumber(value) {
   const abs = Math.abs(value);
   if (abs >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;

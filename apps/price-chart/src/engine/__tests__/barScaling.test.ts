@@ -109,4 +109,13 @@ describe('barScaling', () => {
       tradingDays: 2,
     });
   });
+
+  it('estimates trading days in O(1) for extreme date ranges', () => {
+    const start = performance.now();
+    const count = estimateTradingDays('0001-01-01', '9999-12-31');
+    const elapsedMs = performance.now() - start;
+    expect(count).toBeGreaterThan(2_600_000);
+    expect(count).toBeLessThan(2_610_000);
+    expect(elapsedMs).toBeLessThan(50);
+  });
 });

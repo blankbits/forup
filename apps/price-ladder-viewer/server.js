@@ -44,7 +44,7 @@ const SYMBOL_RE = /^[A-Z0-9.:/_-]{1,32}$/;
 
 function resolveUpstreamUrl(reqUrl) {
   const parsed = new URL(reqUrl, 'http://localhost');
-  const assetClass = parsed.searchParams.get('assetClass') || 'stocks';
+  const assetClass = (parsed.searchParams.get('assetClass') || 'stocks').trim().toLowerCase();
   const feed = parsed.searchParams.get('feed') === 'delayed' ? 'delayed' : 'realtime';
   const exchange = (parsed.searchParams.get('exchange') || '').toLowerCase();
 
@@ -499,10 +499,11 @@ async function handleBootstrap(req, res, url) {
       message: `REST bootstrap not implemented for ${assetClass}.`,
     });
   } catch (err) {
+    console.error('[bootstrap]', rawSymbol, err?.message || err);
     sendJson(res, 502, {
       ok: false,
       status: 502,
-      message: `Bootstrap request failed: ${err?.message || String(err)}`,
+      message: 'Bootstrap request failed due to an upstream error.',
     });
   }
 }
@@ -557,7 +558,7 @@ async function handleHistoricalRequest(url, res) {
     console.error('[historical]', url.pathname, err?.message || err);
     sendJson(res, 502, {
       ok: false,
-      message: `Historical data error: ${err?.message || String(err)}`,
+      message: 'Historical data service error.',
     });
   }
 }
@@ -649,7 +650,7 @@ async function handleVapBackfill(req, res, url) {
     sendJson(res, 502, {
       ok: false,
       status: 502,
-      message: `Live VAP backfill failed: ${err?.message || String(err)}`,
+      message: 'Live VAP backfill failed due to an upstream error.',
     });
   }
 }

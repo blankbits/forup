@@ -113,6 +113,7 @@ export function scanLocalParquetDates(datasetDir) {
     } catch {
       return;
     }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -121,7 +122,10 @@ export function scanLocalParquetDates(datasetDir) {
         const normalized = fullPath.split(path.sep).join('/');
         const match = DATE_PATH_RE.exec(normalized);
         if (match) {
-          map.set(match[1], fullPath);
+          const existing = map.get(match[1]);
+          if (!existing || entry.name === 'data.parquet') {
+            map.set(match[1], fullPath);
+          }
         }
       }
     }
@@ -146,6 +150,9 @@ export function formatLakeObjectUri(gsInfo, rawPath, localBase, httpBaseUrl) {
   if (httpBaseUrl) {
     const base = String(httpBaseUrl).replace(/\/+$/, '');
     const rel = localBase && path.isAbsolute(rawPath) ? path.relative(localBase, rawPath) : rawPath;
+    if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../')) {
+      throw new Error(`Object path escapes local storage base: ${rawPath}`);
+    }
     return `${base}/${encodeObjectPath(rel.replace(/^\/+/, '').split(path.sep).join('/'))}`;
   }
   if (gsInfo) {

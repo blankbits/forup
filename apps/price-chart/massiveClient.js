@@ -284,9 +284,10 @@ export function createMassiveClient(options = {}) {
       return {
         ok: false,
         status: 502,
-        message: `Massive API request failed: ${err?.message || String(err)}`,
+        message: 'Massive API request failed. Retry shortly.',
       };
     }
+    const truncated = Boolean(nextUrl);
 
     let bars = [];
     for (let i = 0; i < rawResults.length; i++) {
@@ -330,6 +331,7 @@ export function createMassiveClient(options = {}) {
       extendedHours: Boolean(extendedHours),
       extendedFallback,
       fallbackToDaily: false,
+      truncated,
       fromDate,
       toDate,
       tradingDays: summary.tradingDays,

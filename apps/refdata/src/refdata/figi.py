@@ -153,9 +153,9 @@ def normalize_company_name(name: str) -> str:
         tok = _TOKEN_ABBREVS.get(raw_tok, raw_tok)
         if tok in _STOP_TOKENS:
             continue
-        if len(tok) == 1 and tok in {"A", "B", "C"} and tokens:
-            continue
         tokens.append(tok)
+    if len(tokens) >= 2 and tokens[-1] in {"A", "B", "C"}:
+        tokens.pop()
     return " ".join(tokens)
 
 
@@ -418,7 +418,9 @@ def _midpoint_date(valid_from: dt.date, valid_to: dt.date | None, fallback_end: 
 
 
 def _write_memberships_csv(path: Path, rows: list[dict[str, str]]) -> None:
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    import threading
+
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         with tmp.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(

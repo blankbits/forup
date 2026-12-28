@@ -146,3 +146,12 @@ def test_aggregate_path_stats_helpers() -> None:
 
     with pytest.raises(ValueError, match="model_names length"):
         aggregate_path_romano_wolf(rws, ["only_one"])
+
+
+def test_dsr_rejects_non_finite_denominator(monkeypatch: pytest.MonkeyPatch) -> None:
+    import backtest_engine.stats as stats_mod
+
+    monkeypatch.setattr(stats_mod.scipy_stats, "skew", lambda *_a, **_kw: float("nan"))
+    sample = np.array([0.01, -0.02, 0.015, 0.005, -0.01], dtype=float)
+    with pytest.raises(ValueError, match="Non-finite DSR denominator"):
+        compute_deflated_sharpe_ratio(sample, trial_count_m=1)

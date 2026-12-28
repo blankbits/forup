@@ -338,16 +338,17 @@ class RefdataClient:
 
     def register_views(self, con: duckdb.DuckDBPyConnection) -> duckdb.DuckDBPyConnection:
         """Register Silver metadata Parquet tables as DuckDB views on `con`."""
-        parquet_sql = self._local_table_path("universe_memberships").replace("'", "''")
+        from forup_lake.duckdb_utils import quote_sql_str
+
+        parquet_sql = quote_sql_str(self._local_table_path("universe_memberships"))
         con.execute(
             f"CREATE OR REPLACE VIEW universe_memberships AS "
-            f"SELECT * FROM read_parquet('{parquet_sql}')"
+            f"SELECT * FROM read_parquet({parquet_sql})"
         )
         if self.has_splits():
-            splits_sql = self._local_table_path("splits").replace("'", "''")
+            splits_sql = quote_sql_str(self._local_table_path("splits"))
             con.execute(
-                f"CREATE OR REPLACE VIEW splits AS "
-                f"SELECT * FROM read_parquet('{splits_sql}')"
+                f"CREATE OR REPLACE VIEW splits AS SELECT * FROM read_parquet({splits_sql})"
             )
         return con
 
@@ -775,7 +776,9 @@ class RefdataClient:
 
         dest = Path(output_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        import threading
+
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         try:
             tmp.write_text(tsv_text, encoding="utf-8")
             os.replace(tmp, dest)

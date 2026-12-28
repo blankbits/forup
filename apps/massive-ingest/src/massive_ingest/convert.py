@@ -208,7 +208,9 @@ def _run_duckdb_conversion(
 
     parquet_path.parent.mkdir(parents=True, exist_ok=True)
     temp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_parquet = parquet_path.with_name(f"{parquet_path.name}.tmp")
+    tmp_parquet = parquet_path.with_name(
+        f"{parquet_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
     tmp_parquet.unlink(missing_ok=True)
 
     threads = int(duckdb_threads if duckdb_threads is not None else parquet_config.duckdb_threads)
@@ -326,7 +328,6 @@ def _run_duckdb_conversion(
         )
     except Exception:
         tmp_parquet.unlink(missing_ok=True)
-        parquet_path.unlink(missing_ok=True)
         raise
     finally:
         done_event.set()

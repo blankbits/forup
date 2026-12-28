@@ -36,6 +36,7 @@ from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
 from forup_lake.duckdb_utils import (
     configure_duckdb_from_config,
     parquet_copy_options_from_config,
+    settled_bar_exprs,
 )
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.duckdb_utils import sql_path_list as _sql_path_list
@@ -82,29 +83,6 @@ def _parquet_copy_options(config: DerivedMarketDataConfig) -> str:
     return parquet_copy_options_from_config(config.parquet)
 
 
-def _settled_bar_exprs(
-    con: duckdb.DuckDBPyConnection, bar_sql: str
-) -> tuple[str, str, str, str]:
-    """Return `(settled_high, settled_low, settled_close, settled_volume)` SQL expressions.
-
-    Supports both v3 lossless sparse override columns (`settled_*_override`) and legacy
-    v1/v2 dense `settled_*` columns seamlessly.
-    """
-    cols = {
-        str(r[0])
-        for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({bar_sql})").fetchall()
-    }
-    if "settled_high_override" in cols:
-        return (
-            "CASE WHEN b.has_later_corrected_trade THEN b.settled_high_override ELSE b.high END",
-            "CASE WHEN b.has_later_corrected_trade THEN b.settled_low_override ELSE b.low END",
-            "CASE WHEN b.has_later_corrected_trade THEN b.settled_close_override ELSE b.close END",
-            "CASE WHEN b.has_later_corrected_trade "
-            "THEN COALESCE(b.settled_volume_override, 0) ELSE b.volume END",
-        )
-    return ("b.settled_high", "b.settled_low", "b.settled_close", "b.settled_volume")
-
-
 def discover_prior_baseline_inputs(
     trading_date: dt.date,
     max_window_td: int,
@@ -129,21 +107,6 @@ def discover_prior_baseline_inputs(
         fallback_rel_fn=trades_1s_rel_path,
         known_file_sizes=known_file_sizes,
     )
-
-
-def _build_split_factors_rows(
-    active_figis: list[str],
-    hist_days: list[dt.date],
-    target_date: dt.date,
-    refdata: RefdataSnapshot,
-) -> list[tuple[str, dt.date, float, float, bool]]:
-    """Precompute `(composite_figi, hist_date, price_adj, vol_adj, adjusted_any)` table."""
-    rows: list[tuple[str, dt.date, float, float, bool]] = []
-    for figi in active_figis:
-        for h_day in hist_days:
-            p_adj, v_adj, flag = refdata.split_factors(figi, h_day, target_date)
-            rows.append((figi, h_day, p_adj, v_adj, flag))
-    return rows
 
 
 def _level_window_exprs(level_windows: tuple[int, ...]) -> tuple[str, str]:
@@ -314,13 +277,13 @@ def build_session_levels_for_date(
             )
 
             if prior_available:
-                active_figis = [figi for figi, _sym in active_members]
+                active_figis_set = {figi for figi, _sym in active_members}
                 sparse_factor_rows = [
-                    row
-                    for row in _build_split_factors_rows(
-                        active_figis, hist_days, trading_date, refdata
+                    (figi, d, p_adj, v_adj, flag)
+                    for d, figi, p_adj, v_adj, flag in refdata.split_factor_rows(
+                        hist_days, trading_date
                     )
-                    if row[4]
+                    if figi in active_figis_set
                 ]
                 con.execute(
                     """
@@ -392,7 +355,9 @@ def build_session_levels_for_date(
                 # Fallback for any prior date built without rth_daily_summary rollups.
                 for h_day, local_bar in fallback_entries:
                     bar_sql = _quote_sql_str(str(local_bar))
-                    sh_expr, sl_expr, sc_expr, sv_expr = _settled_bar_exprs(con, bar_sql)
+                    sh_expr, sl_expr, sc_expr, sv_expr, sdv_expr = settled_bar_exprs(
+                        con, bar_sql, table_alias="b"
+                    )
                     con.execute(
                         f"""
                         INSERT INTO daily_rth
@@ -406,16 +371,7 @@ def build_session_levels_for_date(
                             ) * COALESCE(sf.price_adj, 1.0) AS adj_close,
                             COALESCE(SUM({sv_expr}), 0)::DOUBLE
                                 * COALESCE(sf.vol_adj, 1.0) AS adj_vol,
-                            COALESCE(
-                                SUM(
-                                    CASE
-                                        WHEN b.volume > 0
-                                        THEN b.dollar_volume * (({sv_expr})::DOUBLE / b.volume)
-                                        ELSE 0.0
-                                    END
-                                ),
-                                0.0
-                            )::DOUBLE AS dollar_vol,
+                            COALESCE(SUM({sdv_expr}), 0.0)::DOUBLE AS dollar_vol,
                             COALESCE(sf.split_adjusted, false) AS split_adjusted
                         FROM read_parquet({bar_sql}) AS b
                         SEMI JOIN active_members AS am

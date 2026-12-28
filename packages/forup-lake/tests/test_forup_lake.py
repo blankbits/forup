@@ -458,3 +458,121 @@ def test_bars_scope_members_rename_and_reuse_guards() -> None:
     assert ("F_NEW2", "MID") not in scoped_set
     assert ("F_ADD", "ADD") in scoped_set
 
+
+def test_local_storage_resolve_rejects_traversal(tmp_path: Path) -> None:
+    root = tmp_path / "lake"
+    root.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("nope", encoding="utf-8")
+
+    storage = LocalStorage(root)
+    with pytest.raises(ValueError, match="escapes storage root"):
+        storage.read_text("../secret.txt")
+
+    link = root / "escape.txt"
+    link.symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes storage root"):
+        storage.read_text("escape.txt")
+
+
+def test_gcs_verify_parquet_file_returns_io_error() -> None:
+    from unittest.mock import MagicMock
+
+    from forup_lake.storage import GCSStorage
+
+    gcs = object.__new__(GCSStorage)
+    gcs.bucket_name = "test-bucket"
+    gcs.prefix = "massive"
+    gcs._prefix = "massive"
+    blob = MagicMock()
+    blob.size = 123
+    blob.download_as_bytes.side_effect = OSError("transient network error")
+    bucket = MagicMock()
+    bucket.get_blob.return_value = blob
+    gcs._bucket = bucket
+
+    ok, reason = gcs.verify_parquet_file("silver/x/data.parquet", expected_size=123)
+    assert ok is False
+    assert reason == "io_error"
+
+
+def test_active_members_prefers_newest_valid_from() -> None:
+    from forup_lake.refdata import MembershipInterval, RefdataSnapshot
+
+    snap = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "OLD", dt.date(2020, 1, 1), None, "BBG_SAME"),
+            MembershipInterval("SP500", "NEW", dt.date(2023, 6, 1), None, "BBG_SAME"),
+        ],
+        splits=[],
+        memberships_sha256="msha",
+        splits_sha256="ssha",
+    )
+    assert snap.active_members(dt.date(2024, 6, 14)) == [("BBG_SAME", "NEW")]
+
+
+def test_settled_bar_exprs_and_slice_contiguous_shard(tmp_path: Path) -> None:
+    from forup_lake.duckdb_utils import settled_bar_exprs, slice_contiguous_shard
+
+    assert slice_contiguous_shard([0, 1, 2, 3, 4], 0, 2) == [0, 1, 2]
+    assert slice_contiguous_shard([0, 1, 2, 3, 4], 1, 2) == [3, 4]
+    assert slice_contiguous_shard([0, 1], 2, 3) == []
+
+    p_no_ov = tmp_path / "no_ov.parquet"
+    p_with_ov = tmp_path / "with_ov.parquet"
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            COPY (
+                SELECT
+                    100.0::DOUBLE AS high,
+                    90.0::DOUBLE AS low,
+                    95.0::DOUBLE AS close,
+                    1000::BIGINT AS volume,
+                    95000.0::DOUBLE AS dollar_volume,
+                    TRUE AS has_later_corrected_trade,
+                    NULL::DOUBLE AS settled_high_override,
+                    NULL::DOUBLE AS settled_low_override,
+                    NULL::DOUBLE AS settled_close_override,
+                    500::BIGINT AS settled_volume_override
+            ) TO {quote_sql_str(str(p_no_ov))} (FORMAT PARQUET)
+            """
+        )
+        no_ov_sql = quote_sql_str(str(p_no_ov))
+        _sh, _sl, _sc, _sv, sdv_no_ov = settled_bar_exprs(con, no_ov_sql, table_alias="b")
+        row = con.execute(
+            f"SELECT {sdv_no_ov} FROM read_parquet({no_ov_sql}) b"
+        ).fetchone()
+        assert row == (pytest.approx(47500.0),)
+
+        con.execute(
+            f"""
+            COPY (
+                SELECT
+                    250.0::DOUBLE AS high,
+                    90.0::DOUBLE AS low,
+                    95.0::DOUBLE AS close,
+                    600::BIGINT AS volume,
+                    135000.0::DOUBLE AS dollar_volume,
+                    TRUE AS has_later_corrected_trade,
+                    100.0::DOUBLE AS settled_high_override,
+                    NULL::DOUBLE AS settled_low_override,
+                    NULL::DOUBLE AS settled_close_override,
+                    100::BIGINT AS settled_volume_override,
+                    9500.0::DOUBLE AS settled_dollar_volume_override
+            ) TO {quote_sql_str(str(p_with_ov))} (FORMAT PARQUET)
+            """
+        )
+        with_ov_sql = quote_sql_str(str(p_with_ov))
+        _sh2, _sl2, _sc2, _sv2, sdv_with_ov = settled_bar_exprs(
+            con, with_ov_sql, table_alias="b"
+        )
+        row_ov = con.execute(
+            f"SELECT {sdv_with_ov} FROM read_parquet({with_ov_sql}) b"
+        ).fetchone()
+        assert row_ov == (pytest.approx(9500.0),)
+    finally:
+        con.close()
+

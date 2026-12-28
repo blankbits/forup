@@ -187,13 +187,22 @@ def serve_http_with_graceful_shutdown(
     host, port = server.server_address[0], server.server_address[1]
     print(f"{label} listening on http://{host}:{port}", flush=True)
 
+    stop_event = threading.Event()
     prev_sigterm = None
     in_main_thread = threading.current_thread() is threading.main_thread()
+    watcher: threading.Thread | None = None
     if in_main_thread:
         prev_sigterm = signal.getsignal(signal.SIGTERM)
 
+        def _watch_stop() -> None:
+            if stop_event.wait():
+                server.shutdown()
+
+        watcher = threading.Thread(target=_watch_stop, daemon=True)
+        watcher.start()
+
         def _handle_sigterm(_signum: int, _frame: Any) -> None:
-            threading.Thread(target=server.shutdown, daemon=True).start()
+            stop_event.set()
 
         signal.signal(signal.SIGTERM, _handle_sigterm)
 
@@ -202,6 +211,9 @@ def serve_http_with_graceful_shutdown(
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
+        if watcher is not None:
+            watcher.join(timeout=1.0)
         if callable(on_shutdown):
             on_shutdown()
         server.server_close()

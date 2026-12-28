@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 
 def quote_sql_str(value: str) -> str:
@@ -83,6 +85,75 @@ def configure_duckdb_from_config(
         memory_limit=parquet_cfg.duckdb_memory_limit,
         temp_dir=temp_dir,
         preserve_insertion_order=preserve_insertion_order,
+    )
+
+
+def slice_contiguous_shard(items: Sequence[_T], shard_index: int, shard_count: int) -> list[_T]:
+    """Partition `items` into `shard_count` contiguous slices and return `shard_index`."""
+    if shard_count <= 1:
+        return list(items)
+    n = len(items)
+    base, rem = divmod(n, shard_count)
+    start = shard_index * base + min(shard_index, rem)
+    end = start + base + (1 if shard_index < rem else 0)
+    return list(items[start:end])
+
+
+def settled_bar_exprs(
+    con: Any,
+    bar_sql: str,
+    *,
+    table_alias: str = "",
+) -> tuple[str, str, str, str, str]:
+    """Return `(settled_high, settled_low, settled_close, settled_volume, settled_dollar_volume)`.
+
+    Supports v3 lossless sparse override columns (including exact `settled_dollar_volume_override`
+    when present, with proportional ratio fallback for earlier v3 files) and legacy v1/v2 dense
+    `settled_*` columns seamlessly.
+    """
+    p = f"{table_alias}." if table_alias else ""
+    cols = {
+        str(r[0])
+        for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({bar_sql})").fetchall()
+    }
+    if "settled_high_override" in cols:
+        sh = (
+            f"CASE WHEN {p}has_later_corrected_trade "
+            f"THEN {p}settled_high_override ELSE {p}high END"
+        )
+        sl = (
+            f"CASE WHEN {p}has_later_corrected_trade "
+            f"THEN {p}settled_low_override ELSE {p}low END"
+        )
+        sc = (
+            f"CASE WHEN {p}has_later_corrected_trade "
+            f"THEN {p}settled_close_override ELSE {p}close END"
+        )
+        sv = (
+            f"CASE WHEN {p}has_later_corrected_trade "
+            f"THEN COALESCE({p}settled_volume_override, 0) ELSE {p}volume END"
+        )
+        if "settled_dollar_volume_override" in cols:
+            sdv = (
+                f"CASE WHEN {p}has_later_corrected_trade "
+                f"THEN COALESCE({p}settled_dollar_volume_override, 0.0) ELSE {p}dollar_volume END"
+            )
+        else:
+            sdv = (
+                f"CASE WHEN {p}volume > 0 "
+                f"THEN {p}dollar_volume * (({sv})::DOUBLE / {p}volume) ELSE 0.0 END"
+            )
+        return (sh, sl, sc, sv, sdv)
+    sdv = (
+        f"CASE WHEN {p}volume > 0 "
+        f"THEN {p}dollar_volume * (({p}settled_volume)::DOUBLE / {p}volume) ELSE 0.0 END"
+    )
+    return (
+        f"{p}settled_high",
+        f"{p}settled_low",
+        f"{p}settled_close",
+        f"{p}settled_volume",
+        sdv,
     )
 
 

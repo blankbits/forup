@@ -144,6 +144,7 @@ def _cmd_validate(args: argparse.Namespace, config: DerivedMarketDataConfig) -> 
         config=config,
         derived_storage=derived_storage,
         require_all=bool(args.require_all),
+        allow_empty=bool(args.allow_empty),
     )
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
@@ -281,6 +282,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-all",
         action="store_true",
         help="Fail if any of the 5 foundational tables is missing on a checked date.",
+    )
+    p_val.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Exit 0 when zero derived files exist for the requested dates.",
     )
 
     return parser

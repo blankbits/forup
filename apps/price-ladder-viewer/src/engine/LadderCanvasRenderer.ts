@@ -335,6 +335,10 @@ export class LadderCanvasRenderer {
 
     const bestBidTick = header.bestBidTick;
     const bestAskTick = header.bestAskTick;
+    const refTick =
+      bestBidTick >= 0 && bestAskTick >= 0
+        ? Math.round((bestBidTick + bestAskTick) / 2)
+        : header.centerTick;
     let highRowY = -1;
     let lowRowY = -1;
 
@@ -411,10 +415,6 @@ export class LadderCanvasRenderer {
       }
 
       // Marker column badges (H / L / O); suppressed on hovered row when +Nt/-Nt renders
-      const refTick =
-        bestBidTick >= 0 && bestAskTick >= 0
-          ? Math.round((bestBidTick + bestAskTick) / 2)
-          : header.centerTick;
       const hoverDiffTicks = i === this.hoverRowIndex ? tick - refTick : 0;
       if (hoverDiffTicks === 0) {
         ctx.textAlign = 'center';
@@ -537,7 +537,6 @@ export class LadderCanvasRenderer {
         ctx.lineTo(w, y + rowH - 0.5);
         ctx.stroke();
 
-        const refTick = bestBidTick >= 0 && bestAskTick >= 0 ? Math.round((bestBidTick + bestAskTick) / 2) : header.centerTick;
         const diffTicks = tick - refTick;
         if (diffTicks !== 0) {
           const distLabel = `${diffTicks > 0 ? '+' : ''}${diffTicks}t`;

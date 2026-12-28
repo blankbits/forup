@@ -403,3 +403,35 @@ def test_cv_dsr_record_ledger_false_still_counts_batch_trials(tmp_path: Path) ->
     assert d1["trial_count_m"] == 2
     assert d1["effective_trials_m_eff"] > 1.0
     assert ledger.list_runs() == []
+
+
+def test_run_cv_rejects_duplicate_strategy_ids_and_ledger_direct_lookup(
+    synthetic_lake: tuple[Path, EngineConfig],
+) -> None:
+    _, cfg = synthetic_lake
+    massive = create_storage_backend(cfg.storage.resolved_massive_uri())
+    derived = create_storage_backend(cfg.storage.resolved_derived_uri())
+    signals = create_storage_backend(cfg.storage.resolved_signals_uri())
+    experiments = create_storage_backend(cfg.storage.resolved_experiments_uri())
+    loader = MarketDataLoader(cfg, massive, derived, signals)
+    ledger = ExperimentLedger(experiments, cfg.parquet)
+    runner = BacktestRunner(cfg, loader, ledger=ledger)
+
+    with pytest.raises(ValueError, match="strategy_id"):
+        runner.run_cv(
+            [
+                FixedSideStub(strategy_id="dup", family_id="fam_dup", side=1),
+                FixedSideStub(strategy_id="dup", family_id="fam_dup", side=-1),
+            ],
+            dt.date(2024, 1, 2),
+            dt.date(2024, 1, 3),
+        )
+
+    rep = runner.run_single(
+        FixedSideStub(strategy_id="direct_s1", family_id="fam_direct"),
+        dt.date(2024, 1, 2),
+        dt.date(2024, 1, 3),
+    )
+    loaded = ledger.get_run(rep.run_id)
+    assert loaded is not None
+    assert loaded[0].run_id == rep.run_id

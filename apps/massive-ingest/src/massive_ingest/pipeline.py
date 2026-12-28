@@ -397,7 +397,7 @@ class IngestionPipeline:
             failed_this_pass: list[_WorkItem] = []
 
             if effective_workers == 1 or len(remaining) <= 1:
-                # Overlap Silver upload with downloading/converting next item (borrowed from reup).
+                # Overlap Silver upload with downloading/converting next item.
                 in_flight: tuple[_WorkItem, Future[ManifestEntry]] | None = None
 
                 def _drain_upload(
@@ -733,7 +733,7 @@ class IngestionPipeline:
                         )
                 elif reason == "new" and silver_rel in silver_sizes:
                     ok, v_reason = self._storage.verify_parquet_file(silver_rel)
-                    if not ok and self._storage.delete_file(silver_rel):
+                    if not ok and v_reason != "io_error" and self._storage.delete_file(silver_rel):
                         logger.warning(
                             "Removed corrupt unreceipted Silver file before re-ingest | "
                             "path=%s reason=%s",
@@ -1077,4 +1077,3 @@ class IngestionPipeline:
         raise last_exc
 
 
-# Ensure unused imports check stays clean if StorageConfig is referenced elsewhere.

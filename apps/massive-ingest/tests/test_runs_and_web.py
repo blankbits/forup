@@ -1022,3 +1022,17 @@ def test_web_start_run_rejects_option_injection(web_env, monkeypatch) -> None:
         ]
     ]
 
+
+def test_cloud_run_job_backend_rejects_invalid_execution_name(monkeypatch) -> None:
+    from massive_ingest.runs_backends import CloudRunJobBackend
+
+    backend = CloudRunJobBackend(project_id="test-proj", region="us-east1", job_name="test-job")
+    monkeypatch.setattr(
+        backend,
+        "_get_session",
+        lambda: (_ for _ in ()).throw(AssertionError("should not call GCP API")),
+    )
+    for bad_name in ("../../secrets", "projects/a/locations/b/jobs/c?evil=1", "not-a-valid-name"):
+        assert backend.get_status(execution_name=bad_name, pid=None).state == "unknown"
+        backend.cancel(execution_name=bad_name, pid=None)
+

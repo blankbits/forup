@@ -81,6 +81,7 @@ export interface BarsResponse {
   extendedHours: boolean;
   extendedFallback: boolean;
   fallbackToDaily: boolean;
+  truncated?: boolean;
   fromDate: string;
   toDate: string;
   tradingDays: number;

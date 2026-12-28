@@ -201,6 +201,8 @@ def compute_deflated_sharpe_ratio(
         sr0 = sr_std_trials * ((1.0 - _EULER_MASCHERONI) * z1 + _EULER_MASCHERONI * z2)
 
     denom_sq = 1.0 - skew * sr + ((kurt - 1.0) / 4.0) * (sr * sr)
+    if not math.isfinite(denom_sq):
+        raise ValueError(f"Non-finite DSR denominator inputs (skew={skew}, kurt={kurt}, sr={sr})")
     denom = math.sqrt(max(1e-12, denom_sq))
     z_stat = (sr - sr0) * math.sqrt(float(n - 1)) / denom
     dsr = float(scipy_stats.norm.cdf(z_stat))

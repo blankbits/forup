@@ -63,12 +63,24 @@
     }
   }
 
+  let runsController = null;
+  let runsSeq = 0;
+  let lockboxController = null;
+  let lockboxSeq = 0;
+
   async function loadRuns() {
+    if (runsController) {
+      runsController.abort();
+    }
+    const seq = ++runsSeq;
+    const controller = new AbortController();
+    runsController = controller;
     elRunsTbody.innerHTML = '<tr><td colspan="7" class="empty-cell">Loading…</td></tr>';
     try {
-      const resp = await fetch('/api/runs');
+      const resp = await fetch('/api/runs', { signal: controller.signal });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const data = await resp.json();
+      if (seq !== runsSeq) return;
       alertStrip.clear();
       const runs = data.runs || [];
       if (runs.length === 0) {
@@ -98,6 +110,8 @@
         })
         .join('');
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== runsSeq) return;
       const classified = window.ForupAlertStrip.classifyError(
         err,
         'GCP',
@@ -110,15 +124,26 @@
         onRetry: loadRuns,
       });
       renderErrorRow(elRunsTbody, 7, 'Unavailable (' + (err.message || 'error') + ').', 'retry-runs');
+    } finally {
+      if (runsController === controller) {
+        runsController = null;
+      }
     }
   }
 
   async function loadLockbox() {
+    if (lockboxController) {
+      lockboxController.abort();
+    }
+    const seq = ++lockboxSeq;
+    const controller = new AbortController();
+    lockboxController = controller;
     elLockboxTbody.innerHTML = '<tr><td colspan="6" class="empty-cell">Loading…</td></tr>';
     try {
-      const resp = await fetch('/api/lockbox');
+      const resp = await fetch('/api/lockbox', { signal: controller.signal });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const data = await resp.json();
+      if (seq !== lockboxSeq) return;
       alertStrip.clear();
       lockboxLoaded = true;
       const audits = data.audits || [];
@@ -142,6 +167,8 @@
         })
         .join('');
     } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== lockboxSeq) return;
       const classified = window.ForupAlertStrip.classifyError(
         err,
         'GCP',
@@ -154,6 +181,10 @@
         onRetry: loadLockbox,
       });
       renderErrorRow(elLockboxTbody, 6, 'Unavailable (' + (err.message || 'error') + ').', 'retry-lockbox');
+    } finally {
+      if (lockboxController === controller) {
+        lockboxController = null;
+      }
     }
   }
 

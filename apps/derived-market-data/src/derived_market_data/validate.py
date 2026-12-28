@@ -85,6 +85,7 @@ def validate_derived_dates(
     config: DerivedMarketDataConfig,
     derived_storage: StorageBackend,
     require_all: bool = False,
+    allow_empty: bool = False,
 ) -> ValidationReport:
     """Run catalog, uniqueness, causality, and monotonicity invariants across all 5 tables."""
     issues: list[ValidationIssue] = []
@@ -107,14 +108,14 @@ def validate_derived_dates(
                     tables_checked += 1
                     bars_local = _stage_unique(derived_storage, bars_rel, tmp)
                     bars_sql = _quote_sql_str(str(bars_local))
-                    missing = validate_parquet_schema(bars_local, "derived.bars.trades_1s")
-                    if missing:
+                    schema_errs = validate_parquet_schema(bars_local, "derived.bars.trades_1s")
+                    if schema_errs:
                         issues.append(
                             ValidationIssue(
                                 "trades_1s",
                                 day_iso,
-                                "catalog_columns",
-                                f"Missing catalog columns: {missing}",
+                                "catalog_schema",
+                                f"Catalog schema violations: {schema_errs}",
                             )
                         )
                     else:
@@ -522,6 +523,16 @@ def validate_derived_dates(
                     )
         finally:
             con.close()
+
+    if unique_dates and tables_checked == 0 and not allow_empty and not require_all:
+        issues.append(
+            ValidationIssue(
+                "all",
+                unique_dates[0].isoformat(),
+                "missing_outputs",
+                f"No derived output files found for {len(unique_dates)} requested date(s).",
+            )
+        )
 
     return ValidationReport(
         dates_checked=len(unique_dates),

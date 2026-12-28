@@ -61,7 +61,11 @@ export function createDuckDbLakeClient({
           return cachedToken;
         }
         const res = await getBearerToken();
-        cachedToken = String(res?.token || '').trim();
+        const token = String(res?.token || '').trim();
+        if (!token) {
+          throw new Error('Bearer token provider returned an empty token');
+        }
+        cachedToken = token;
         cachedTokenExpiryMs =
           typeof res?.expiryMs === 'number' && Number.isFinite(res.expiryMs)
             ? res.expiryMs
@@ -122,8 +126,15 @@ export function createDuckDbLakeClient({
       ? `${gsInfo.prefix}/silver/${dataset}/`
       : `silver/${dataset}/`;
 
+    const MAX_PAGES = 1000;
+    const seenTokens = new Set();
     let pageToken = '';
+    let pages = 0;
     do {
+      if (pages >= MAX_PAGES) {
+        throw new Error(`GCS list exceeded maximum pagination limit for ${dataset}`);
+      }
+      pages++;
       const qs = new URLSearchParams({
         prefix,
         fields: 'items(name,size),nextPageToken',
@@ -141,22 +152,28 @@ export function createDuckDbLakeClient({
       }
       const resp = await fetchImpl(url, fetchOpts);
       if (!resp.ok) {
-        const body = await resp.text().catch(() => '');
-        throw new Error(
-          `GCS list failed for ${dataset} (HTTP ${resp.status}): ${body.slice(0, 200)}`
-        );
+        throw new Error(`GCS list failed for ${dataset} (HTTP ${resp.status})`);
       }
       const data = await resp.json();
-      const items = Array.isArray(data?.items) ? data.items : [];
+      const items = Array.isArray(data?.items) ? data.items.slice() : [];
+      items.sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || '')));
       for (const item of items) {
         const name = typeof item?.name === 'string' ? item.name : '';
         if (!name.endsWith('.parquet')) continue;
         const match = DATE_PATH_RE.exec(name);
         if (match) {
-          map.set(match[1], name);
+          const existing = map.get(match[1]);
+          if (!existing || name.endsWith('/data.parquet')) {
+            map.set(match[1], name);
+          }
         }
       }
-      pageToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : '';
+      const nextToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : '';
+      if (nextToken && seenTokens.has(nextToken)) {
+        throw new Error(`GCS list returned repeated pageToken for ${dataset}`);
+      }
+      if (nextToken) seenTokens.add(nextToken);
+      pageToken = nextToken;
     } while (pageToken);
 
     return map;
@@ -179,6 +196,11 @@ export function createDuckDbLakeClient({
       release = resolve;
     });
     await prev;
+
+    if (!Number.isInteger(threads) || threads <= 0) {
+      release();
+      throw new Error(`Invalid DuckDB threads value: ${String(threads)}`);
+    }
 
     let conn = null;
     try {

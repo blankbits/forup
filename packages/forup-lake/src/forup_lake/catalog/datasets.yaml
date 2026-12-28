@@ -90,7 +90,7 @@ datasets:
       - {name: ask_exchange, type: SMALLINT, description: National best ask exchange code}
       - {name: tape, type: TINYINT, description: "SIP tape identifier (1=A, 2=B, 3=C)"}
       - {name: quote_updates, type: UINTEGER, description: Eligible quote updates in bucket}
-      - {name: is_locked, type: BOOLEAN, description: True when ask <= bid (locked or crossed)}
+      - {name: is_locked, type: BOOLEAN, description: "True when bid_price == ask_price (locked quote; crossed quotes with bid_price > ask_price are excluded upstream)"}
 
   - id: massive.silver.minute_aggs_v1
     tier: raw
@@ -488,7 +488,7 @@ datasets:
       - {name: trade_vs_mid_bps, type: DOUBLE, description: Trigger close minus quote midpoint (bps)}
       - {name: level_vs_mid_bps, type: DOUBLE, description: Primary level price minus quote midpoint (bps)}
       - {name: quote_updates, type: UINTEGER, description: Eligible quote updates in matched bucket}
-      - {name: is_locked, type: BOOLEAN, description: True when quote is locked or crossed (ask <= bid)}
+      - {name: is_locked, type: BOOLEAN, description: "True when bid_price == ask_price (locked quote; crossed quotes with bid_price > ask_price are excluded upstream)"}
 
   - id: experiments.ledger_runs
     tier: experiments

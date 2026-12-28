@@ -5,13 +5,17 @@ import {
   isValidTimeZone,
 } from 'forup-node-lake/browser';
 import {
-  BAR_SIZE_OPTIONS,
-  type AppMode,
-  type BarSizeId,
-  type BarTimespan,
-  type OhlcvBar,
-  type PeriodPresetId,
-  type ViewRange,
+  estimateTradingDays,
+  getMaxTradingDaysForBarSize,
+  resolveBarSpec,
+} from '../../barScaling.js';
+import type {
+  AppMode,
+  BarSizeId,
+  BarTimespan,
+  OhlcvBar,
+  PeriodPresetId,
+  ViewRange,
 } from '../types/chart';
 
 export { DEFAULT_TIME_ZONE, TIME_ZONE_OPTIONS, getNyDateString, isValidTimeZone };
@@ -38,20 +42,11 @@ export function estimatePeriodTradingDays(
     case '1y':
       return 252;
     case 'custom': {
+      const d = estimateTradingDays(customFrom, customTo);
       if (!/^\d{4}-\d{2}-\d{2}$/.test(customFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(customTo)) {
         return 60;
       }
-      const [fy, fm, fd] = customFrom.split('-').map(Number);
-      const [ty, tm, td] = customTo.split('-').map(Number);
-      const start = Date.UTC(fy, fm - 1, fd);
-      const end = Date.UTC(ty, tm - 1, td);
-      if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return 1;
-      let count = 0;
-      for (let t = start; t <= end; t += 86_400_000) {
-        const dow = new Date(t).getUTCDay();
-        if (dow !== 0 && dow !== 6) count++;
-      }
-      return Math.max(1, count);
+      return Math.max(1, d);
     }
     default:
       return 60;
@@ -63,29 +58,9 @@ export function defaultBarSizeForPeriod(
   customFrom = '',
   customTo = ''
 ): BarSizeId {
-  switch (preset) {
-    case 'today':
-    case '1td':
-      return '1m';
-    case '5td':
-      return '5m';
-    case '20td':
-      return '30m';
-    case '60td':
-    case '1y':
-      return '1D';
-    case 'custom': {
-      const d = estimatePeriodTradingDays(preset, customFrom, customTo);
-      if (d <= 1) return '1m';
-      if (d <= 5) return '5m';
-      if (d <= 15) return '15m';
-      if (d <= 35) return '30m';
-      if (d <= 400) return '1D';
-      return '1W';
-    }
-    default:
-      return '1D';
-  }
+  const tradingDayCount =
+    preset === 'custom' ? estimatePeriodTradingDays(preset, customFrom, customTo) : 60;
+  return resolveBarSpec({ preset, tradingDayCount }).barSize;
 }
 
 export function isBarSizeAllowed(
@@ -93,9 +68,7 @@ export function isBarSizeAllowed(
   mode: AppMode,
   tradingDays: number
 ): boolean {
-  const opt = BAR_SIZE_OPTIONS.find((o) => o.id === barSize);
-  if (!opt) return false;
-  const max = mode === 'historical' ? opt.maxTradingDaysHistorical : opt.maxTradingDaysLive;
+  const max = getMaxTradingDaysForBarSize(barSize, mode);
   return max === null || tradingDays <= max;
 }
 

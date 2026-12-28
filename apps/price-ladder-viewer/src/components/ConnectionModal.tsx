@@ -15,6 +15,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   onClose,
 }) => {
   const [draft, setDraft] = useState<FeedConnectionConfig>(config);
+  const [urlError, setUrlError] = useState<string | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -122,8 +123,16 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
                 type="text"
                 placeholder="wss://example.com/ws"
                 value={draft.customWsUrl}
-                onChange={(e) => setDraft({ ...draft, customWsUrl: e.target.value })}
+                onChange={(e) => {
+                  setDraft({ ...draft, customWsUrl: e.target.value });
+                  if (urlError) setUrlError(null);
+                }}
               />
+              {urlError && (
+                <div className="info-callout info-callout-warn" role="alert">
+                  {urlError}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -136,6 +145,16 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             type="button"
             className="btn btn-primary"
             onClick={() => {
+              if (draft.mode === 'custom-ws') {
+                const trimmed = draft.customWsUrl.trim();
+                if (!trimmed.startsWith('ws://') && !trimmed.startsWith('wss://')) {
+                  setUrlError('WebSocket URL must start with ws:// or wss://');
+                  return;
+                }
+                onApply({ ...draft, customWsUrl: trimmed, route: 'relay', apiKey: '' });
+                onClose();
+                return;
+              }
               onApply({ ...draft, route: 'relay', apiKey: '' });
               onClose();
             }}

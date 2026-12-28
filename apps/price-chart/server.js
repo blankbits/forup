@@ -103,7 +103,7 @@ const server = http.createServer(async (req, res) => {
       console.error('[live] bars error:', err?.message || err);
       sendJson(res, 502, {
         ok: false,
-        message: `Live bars error: ${err?.message || String(err)}`,
+        message: 'Unable to load live bars right now.',
       });
     }
     return;
@@ -122,7 +122,7 @@ const server = http.createServer(async (req, res) => {
       console.error('[historical] availability error:', err?.message || err);
       sendJson(res, 502, {
         ok: false,
-        message: `Historical availability error: ${err?.message || String(err)}`,
+        message: 'Unable to load historical availability right now.',
       });
     }
     return;
@@ -149,7 +149,7 @@ const server = http.createServer(async (req, res) => {
       console.error('[historical] bars error:', err?.message || err);
       sendJson(res, 502, {
         ok: false,
-        message: `Historical bars error: ${err?.message || String(err)}`,
+        message: 'Unable to load historical bars right now.',
       });
     }
     return;

@@ -900,7 +900,7 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
             logger.warning("GET %s failed: %s", path, exc)
             self._send_error_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
-                f"Storage or control plane unavailable: {exc}",
+                "Storage or control plane unavailable",
             )
             return
 

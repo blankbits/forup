@@ -120,6 +120,11 @@ def test_assets_and_api_endpoints(live_server) -> None:
     assert headers["content-type"].startswith("text/css")
     assert b"--bg-root: #070a0f" in body
 
+    status, headers, body = _request(host, port, "GET", "/assets/app.js")
+    assert status == 200
+    assert "javascript" in headers["content-type"]
+    assert b"data-href" in body
+
     status, headers, body = _request(host, port, "GET", "/api/apps")
     assert status == 200
     assert headers["content-type"].startswith("application/json")

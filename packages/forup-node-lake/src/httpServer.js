@@ -343,8 +343,9 @@ export function createUpstreamHubFactory({
 
       this.authTimer = setTimeout(() => {
         if (!this.authenticated && this.upstream === ws) {
-          this.authFailed = true;
-          this.broadcastAll([{ ev: 'status', status: 'auth_failed', message: 'Upstream auth timed out' }]);
+          this.broadcastAll([
+            { ev: 'status', status: 'error', message: 'Upstream auth timed out' },
+          ]);
           ws.close();
         }
       }, authTimeoutMs);
@@ -573,8 +574,33 @@ export function attachRelayWebSocketServer({
   authTimeoutMs = 15_000,
   connectedMessage = 'Connected to relay',
   missingKeyMessage = 'Missing market data API key',
+  allowedOrigins = null,
 }) {
   server.on('upgrade', (request, socket, head) => {
+    const originHeader = request.headers?.origin;
+    if (typeof originHeader === 'string' && originHeader.trim()) {
+      let originOk = false;
+      try {
+        const originHost = new URL(originHeader.trim()).host.toLowerCase();
+        const reqHost =
+          typeof request.headers?.host === 'string'
+            ? request.headers.host.trim().toLowerCase()
+            : '';
+        if (allowedOrigins && allowedOrigins.has(originHeader.trim().toLowerCase())) {
+          originOk = true;
+        } else if (reqHost && originHost === reqHost) {
+          originOk = true;
+        }
+      } catch {
+        originOk = false;
+      }
+      if (!originOk) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
     const upstreamUrl = resolveUpstreamUrl(request.url || '/');
     if (!upstreamUrl) {
       socket.destroy();

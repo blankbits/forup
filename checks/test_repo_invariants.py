@@ -92,6 +92,12 @@ def test_node_favicons_match_canonical_forup_web_asset() -> None:
 
 def test_backtest_engine_2025_lockbox_literal_guard() -> None:
     allowlist = {"lockbox.py", "config.py"}
+    guard_re = re.compile(
+        r"2025-"
+        r"|\b2025(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\b"
+        r"|\bdate(?:time)?\(\s*2025\b"
+        r"|\.year\s*[=!<>]+\s*2025\b"
+    )
     violations: list[str] = []
     scan_roots = (
         APPS_DIR / "backtest-engine" / "src",
@@ -106,12 +112,7 @@ def test_backtest_engine_2025_lockbox_literal_guard() -> None:
                 stripped = line.strip()
                 if stripped.startswith("#"):
                     continue
-                if (
-                    '"2025-' in line
-                    or "'2025-" in line
-                    or "date(2025," in line
-                    or "datetime(2025," in line
-                ):
+                if guard_re.search(line):
                     violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
     assert not violations, (
         f"Unguarded 2025 literal found in lockbox-protected apps: {violations}"

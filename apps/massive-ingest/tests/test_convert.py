@@ -276,3 +276,26 @@ def test_convert_quotes_1s_nbbo_cleaning_causality_and_tiebreak(tmp_path: Path) 
         assert "DELTA_BINARY_PACKED" in by_col["bucket_end_ts"]
     finally:
         con.close()
+
+
+def test_convert_preserves_existing_parquet_on_failure(tmp_path: Path) -> None:
+    import pytest
+
+    parquet_out = tmp_path / "out" / "data.parquet"
+    parquet_out.parent.mkdir(parents=True, exist_ok=True)
+    sentinel = b"EXISTING_VALID_PARQUET_SENTINEL"
+    parquet_out.write_bytes(sentinel)
+
+    bad_gz = tmp_path / "corrupt.csv.gz"
+    bad_gz.write_bytes(b"not-a-valid-gzip-stream")
+
+    with pytest.raises((duckdb.Error, OSError, ValueError)):
+        convert_csv_gz_to_parquet(
+            csv_gz_path=bad_gz,
+            parquet_path=parquet_out,
+            spec=get_dataset_spec("us_stocks_sip/day_aggs_v1"),
+            parquet_config=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+            temp_dir=tmp_path / "tmp",
+        )
+    assert parquet_out.exists()
+    assert parquet_out.read_bytes() == sentinel

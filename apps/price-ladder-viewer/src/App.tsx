@@ -269,7 +269,12 @@ export const App: React.FC = () => {
     }
   }, [appMode]);
 
-  // Keep worker synced to active top-level mode before opening any live stream
+  // Keep worker synced to active top-level mode synchronously before child effects run
+  const initialModeSyncedRef = useRef(false);
+  if (!initialModeSyncedRef.current) {
+    initialModeSyncedRef.current = true;
+    feedHub.setAppMode(appMode);
+  }
   useEffect(() => {
     feedHub.setAppMode(appMode);
   }, [appMode]);
@@ -291,9 +296,9 @@ export const App: React.FC = () => {
   // Load historical trading date availability whenever Historical mode is active
   useEffect(() => {
     if (appMode !== 'historical' || historicalAvailability) return;
-    let cancelled = false;
+    const ctrl = new AbortController();
     setHistoricalAvailError(null);
-    fetch('/api/historical/availability')
+    fetch('/api/historical/availability', { signal: ctrl.signal })
       .then(async (res) => {
         const data = await res.json();
         if (!res.ok) {
@@ -302,7 +307,7 @@ export const App: React.FC = () => {
         return data;
       })
       .then((data) => {
-        if (cancelled) return;
+        if (ctrl.signal.aborted) return;
         if (data?.ok && Array.isArray(data.dates)) {
           setHistoricalAvailability(data as HistoricalAvailability);
           setHistoricalAvailError(null);
@@ -314,13 +319,13 @@ export const App: React.FC = () => {
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!ctrl.signal.aborted) {
           const msg = err instanceof Error ? err.message : String(err);
           setHistoricalAvailError(msg);
         }
       });
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
   }, [appMode, historicalAvailability, histAvailRetryNonce]);
 
@@ -349,7 +354,6 @@ export const App: React.FC = () => {
     const unsubClock = feedHub.subscribeHistoricalClock((nextClock) => {
       setHistClockState(nextClock);
     });
-    feedHub.setAppMode(appMode);
     feedHub.setConfig(config);
     return () => {
       unsubStatus();
@@ -965,9 +969,9 @@ export const App: React.FC = () => {
             <h2>No Price Ladders Open</h2>
             <p>Enter any symbol in the top bar or launch one below to view side-by-side market activity.</p>
             <div className="empty-quick-grid">
-              {(appMode === 'historical'
-                ? QUICK_LAUNCH_SYMBOLS.filter((sym) => sym !== 'ESH7' && sym !== 'NQH7')
-                : QUICK_LAUNCH_SYMBOLS
+              {(appMode === 'live' && config.mode === 'custom-ws'
+                ? QUICK_LAUNCH_SYMBOLS
+                : QUICK_LAUNCH_SYMBOLS.filter((sym) => sym !== 'ESH7' && sym !== 'NQH7')
               ).map((sym) => (
                 <button
                   key={sym}
@@ -996,6 +1000,7 @@ export const App: React.FC = () => {
               dropEdge={dropTarget?.id === slot.id ? dropTarget.edge : null}
               appMode={appMode}
               feedMode={config.mode}
+              isPaused={pauseReason !== null}
               historicalAvailability={historicalAvailability}
               historicalAvailError={historicalAvailError}
               historicalStartEpochMs={histStartEpochMs}

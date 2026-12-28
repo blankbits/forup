@@ -344,5 +344,53 @@ describe('historicalStore (Parquet V2 + HTTP Range + splits + fallback)', () => 
     expect(week.l).toBeCloseTo(expectedLow, 5);
     expect(week.v).toBe(expectedVol);
   });
+
+  it('uses Monday week_start for unadjusted 1W bars and skips cache when splits.parquet is unreadable', async () => {
+    const store = createHistoricalStore({
+      storageUri: massiveDir,
+      refdataUri: refdataDir,
+    });
+    const wkUnadj = await store.getBars({
+      symbol: 'NVDA',
+      preset: 'custom',
+      from: '2024-01-02',
+      to: '2024-01-05',
+      barSize: '1W',
+      adjusted: false,
+    });
+    expect(wkUnadj.ok).toBe(true);
+    expect(wkUnadj.bars).toHaveLength(1);
+    expect(wkUnadj.bars[0].tradingDate).toBe('2024-01-01');
+
+    // Corrupt splits.parquet -> degraded read must NOT be cached across calls.
+    const badRef = path.join(tmpDir, 'refdata-bad');
+    fs.mkdirSync(path.join(badRef, 'silver'), { recursive: true });
+    const badSplitsPath = path.join(badRef, 'silver', 'splits.parquet');
+    fs.writeFileSync(badSplitsPath, 'NOT_A_PARQUET_FILE');
+
+    const degradedStore = createHistoricalStore({
+      storageUri: massiveDir,
+      refdataUri: badRef,
+      splitsErrorCacheMs: 0,
+    });
+    const first = await degradedStore.getBars({
+      symbol: 'NVDA',
+      preset: '60td',
+      asOf: '2024-01-05',
+      adjusted: true,
+    });
+    expect(first.ok).toBe(true);
+    // Replace corrupt file with valid fixture splits.parquet; next call must NOT return stale cached result.
+    fs.copyFileSync(path.join(refdataDir, 'silver', 'splits.parquet'), badSplitsPath);
+    const second = await degradedStore.getBars({
+      symbol: 'NVDA',
+      preset: '60td',
+      asOf: '2024-01-05',
+      adjusted: true,
+    });
+    expect(second.ok).toBe(true);
+    const jan2 = second.bars.find((b: { tradingDate: string }) => b.tradingDate === '2024-01-02');
+    expect(jan2.c).toBeCloseTo(48.2, 5);
+  });
 });
 

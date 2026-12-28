@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import datetime as dt
+import logging
 import math
 import shutil
 import tempfile
@@ -36,6 +37,8 @@ from refdata.client import (
     CoverageError,
     RefdataClient,
 )
+
+logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_SPLITS_LIMIT = 2000
@@ -230,10 +233,11 @@ class RefdataHandler(BaseHTTPRequestHandler):
             manifest = self.meta.manifest()
             universes = manifest.get("universes", {})
             has_splits = self.meta.has_splits()
-        except Exception as exc:
+        except Exception:
+            logger.exception("Health check failed: manifest unavailable")
             self._send_error_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
-                f"Manifest unavailable: {exc}",
+                "Manifest unavailable",
                 extra={"ok": False, "status": "error", "service": "refdata"},
             )
             return
@@ -683,10 +687,11 @@ class RefdataHandler(BaseHTTPRequestHandler):
                     if action == "changes.tsv":
                         self._handle_changes_export_tsv(raw_uid, query)
                         return
-        except Exception as exc:
+        except Exception:
+            logger.exception("Refdata dispatch failed: %s", path)
             self._send_error_json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
-                f"Refdata storage unavailable: {exc}",
+                "Refdata storage unavailable",
             )
             return
 
@@ -738,4 +743,10 @@ def serve(
 ) -> None:
     """Run the refdata HTTP server until interrupted."""
     server = create_server(storage_uri=storage_uri, host=host, port=port, auto_build=auto_build)
-    serve_http_with_graceful_shutdown(server, label="Refdata Viewer")
+    meta = getattr(server.RequestHandlerClass, "meta", None)
+    close_fn = getattr(meta, "close", None)
+    serve_http_with_graceful_shutdown(
+        server,
+        label="Refdata Viewer",
+        on_shutdown=close_fn if callable(close_fn) else None,
+    )

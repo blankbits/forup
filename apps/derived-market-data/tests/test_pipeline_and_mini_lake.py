@@ -155,3 +155,19 @@ def test_validate_detects_tod_mismatch_and_60td_collapse(tmp_path: Path) -> None
     rules = {i.rule for i in report.issues}
     assert "tod_volume_reconciliation" in rules
     assert "no_early_close_60td_collapse" in rules
+
+
+def test_validate_derived_dates_missing_outputs_unless_allow_empty(tmp_path: Path) -> None:
+    empty_derived = LocalStorage(tmp_path / "empty_derived")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    dates = [dt.date(2024, 6, 14)]
+
+    report_fail = validate_derived_dates(dates, config=cfg, derived_storage=empty_derived)
+    assert report_fail.ok is False
+    assert any(issue.rule == "missing_outputs" for issue in report_fail.issues)
+
+    report_ok = validate_derived_dates(
+        dates, config=cfg, derived_storage=empty_derived, allow_empty=True
+    )
+    assert report_ok.ok is True
+    assert report_ok.tables_checked == 0

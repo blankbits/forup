@@ -418,5 +418,40 @@ describe('liveVapBackfill', () => {
     expect(seenUrls[1]).not.toContain('apiKey=');
     expect(seenUrls.some((u) => u.includes('evil.example'))).toBe(false);
   });
+
+  it('enforces shared maxTotalPages across concurrent immutable slices', async () => {
+    const startNs = nsFromIso('2026-01-15T02:00:00.000Z'); // 21:00 EST
+    const untilNs = startNs + 15n * 3600n * 1_000_000_000n; // many immutable slices
+    const nowMs = Date.parse('2026-01-16T00:00:00.000Z');
+    let totalCalls = 0;
+
+    const backfiller = createLiveVapBackfiller({
+      perJobConcurrency: 4,
+      maxGlobalConcurrency: 4,
+      maxTotalPages: 3,
+      fetchFn: (async () => {
+        totalCalls++;
+        await new Promise((r) => setTimeout(r, 5));
+        return new Response(
+          JSON.stringify({
+            results: [{ price: 100.0, size: 1, correction: 0 }],
+            next_url: 'https://api.massive.com/v3/trades/SPY?cursor=more',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }) as unknown as typeof fetch,
+      nowMsFn: () => nowMs,
+    });
+
+    const res = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.truncated).toBe(true);
+    expect(totalCalls).toBeLessThanOrEqual(3);
+  });
 });
 

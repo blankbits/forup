@@ -23,7 +23,11 @@ COPY packages/forup-web/src ./packages/forup-web/src
 COPY apps/massive-ingest ./apps/massive-ingest
 
 RUN uv sync --frozen --no-dev --package forup-massive-ingest --extra gcs \
-    && python3 -c "import duckdb; duckdb.sql('INSTALL httpfs')"
+    && useradd --create-home --shell /bin/sh app \
+    && chown -R app:app /workspace
+
+USER app
+RUN python3 -c "import duckdb; duckdb.sql('INSTALL httpfs')"
 
 WORKDIR /workspace/apps/massive-ingest
 

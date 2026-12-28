@@ -370,11 +370,17 @@ function renderBatchEtaPill(model) {
   els.batchEtaPill.classList.remove('hidden');
 }
 
-function showBanner(msg, onRetry) {
+let activeBannerSource = null;
+
+function showBanner(msg, onRetry, source = 'general') {
   if (!msg) {
-    alertStrip.clear();
+    if (source === 'general' || activeBannerSource === source) {
+      activeBannerSource = null;
+      alertStrip.clear();
+    }
     return;
   }
+  activeBannerSource = source;
   const classified = window.ForupAlertStrip.classifyError(msg, 'GCP');
   alertStrip.show({
     source: classified.source,
@@ -458,8 +464,12 @@ function filteredRuns() {
         vb = b.spec?.start_date || b.spec?.dates?.[0] || '';
         break;
       case 'progress': {
-        const pa = a.summary?.discovered ? (a.summary.ingested + a.summary.skipped) / a.summary.discovered : 0;
-        const pb = b.summary?.discovered ? (b.summary.ingested + b.summary.skipped) / b.summary.discovered : 0;
+        const pa = a.summary?.discovered
+          ? ((a.summary.ingested || 0) + (a.summary.skipped || 0)) / a.summary.discovered
+          : 0;
+        const pb = b.summary?.discovered
+          ? ((b.summary.ingested || 0) + (b.summary.skipped || 0)) / b.summary.discovered
+          : 0;
         va = pa;
         vb = pb;
         break;
@@ -774,14 +784,14 @@ async function refreshIngested(force = false) {
     params.set('prefix', state.ingestedPrefix);
   }
   try {
-    showBanner('');
+    showBanner('', null, 'ingested');
     const data = await apiJson(`/api/ingested?${params.toString()}`, { signal: controller.signal });
     if (seq !== state.ingestedSeq) return;
     state.ingested = data;
     renderIngestedTable();
   } catch (err) {
     if (err?.name === 'AbortError' || seq !== state.ingestedSeq) return;
-    showBanner(`Failed loading ingested files: ${err.message}`, () => refreshIngested(force));
+    showBanner(`Failed loading ingested files: ${err.message}`, () => refreshIngested(force), 'ingested');
   } finally {
     if (state.ingestedAbort === controller) state.ingestedAbort = null;
   }
@@ -964,14 +974,22 @@ function applyDatePreset(preset) {
   scheduleEstimate();
 }
 
+function clampInt(raw, minVal, maxVal) {
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n)) return minVal;
+  return Math.max(minVal, Math.min(maxVal, n));
+}
+
 function collectNewRunPayload() {
   const datasets = selectedDatasets();
   const refOnly = isOnlyReferenceSelected(datasets);
+  const tasksMax = Number(els.runTasks.max) || 64;
+  const workersMax = Number(els.runWorkers.max) || 32;
   const payload = {
     name: els.runName.value.trim(),
     datasets,
-    tasks: refOnly ? 1 : Number(els.runTasks.value || 1),
-    workers: refOnly ? 1 : Number(els.runWorkers.value || 1),
+    tasks: refOnly ? 1 : clampInt(els.runTasks.value || 1, 1, tasksMax),
+    workers: refOnly ? 1 : clampInt(els.runWorkers.value || 1, 1, workersMax),
     force: refOnly ? false : els.runForce.checked,
     dry_run: els.runDryRun.checked,
   };
@@ -1115,8 +1133,10 @@ async function fetchEstimate() {
 
 function renderRunDetail(run) {
   els.detailTitle.textContent = run.name || run.run_id;
-  els.detailStatusBadge.className = `status-pill status-${run.status}`;
-  els.detailStatusBadge.textContent = run.status;
+  const rawStatus = String(run.status || 'unknown').toLowerCase();
+  const safeStatus = Object.hasOwn(STATUS_SORT_RANK, rawStatus) ? rawStatus : 'unknown';
+  els.detailStatusBadge.className = `status-pill status-${safeStatus}`;
+  els.detailStatusBadge.textContent = rawStatus;
 
   const s = run.summary || {};
   const shardRows = (run.shards || [])
@@ -1254,7 +1274,7 @@ async function handleRunAction(action, runId) {
     if (!ok) return;
   }
   try {
-    showBanner('');
+    showBanner('', null, 'runs');
     if (action === 'delete') {
       await apiJson(`/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' });
       if (state.selectedRunId === runId) {
@@ -1265,11 +1285,11 @@ async function handleRunAction(action, runId) {
       await apiJson(`/api/runs/${encodeURIComponent(runId)}/${action}`, { method: 'POST' });
     }
     await refreshRuns();
-    if (state.selectedRunId === runId) {
+    if (state.selectedRunId === runId && els.detailModal.classList.contains('hidden')) {
       await openRunDetail(runId);
     }
   } catch (err) {
-    showBanner(`${action.toUpperCase()} failed: ${err.message}`);
+    showBanner(`${action.toUpperCase()} failed: ${err.message}`, null, 'runs');
   }
 }
 
@@ -1284,7 +1304,7 @@ async function handleClearHistory() {
 
   if (!window.confirm(message)) return;
   try {
-    showBanner('');
+    showBanner('', null, 'runs');
     const res = await apiJson('/api/runs', { method: 'DELETE' });
     const deletedIds = res.deleted_run_ids || [];
     if (state.selectedRunId && deletedIds.includes(state.selectedRunId)) {
@@ -1293,7 +1313,7 @@ async function handleClearHistory() {
     }
     await refreshRuns();
   } catch (err) {
-    showBanner(`CLEAR HISTORY failed: ${err.message}`);
+    showBanner(`CLEAR HISTORY failed: ${err.message}`, null, 'runs');
   }
 }
 
@@ -1306,7 +1326,7 @@ async function refreshMeta(force = false) {
     state.meta = await apiJson(`/api/meta${force ? '?refresh=1' : ''}`);
     renderNewRunOptions();
   } catch (err) {
-    showBanner(`Failed loading metadata: ${err.message}`, () => refreshMeta(force));
+    showBanner(`Failed loading metadata: ${err.message}`, () => refreshMeta(force), 'meta');
   }
 }
 
@@ -1344,6 +1364,10 @@ async function refreshSelectedRunDetail() {
     ) {
       els.detailBody.innerHTML = `<div class="alert-banner inline-alert">${esc(err.message)}</div>`;
     }
+  } finally {
+    if (state.detailAbort === controller) {
+      state.detailAbort = null;
+    }
   }
 }
 
@@ -1353,13 +1377,13 @@ async function refreshRuns() {
   try {
     const data = await apiJson('/api/runs');
     state.runs = data.runs || [];
-    showBanner('');
+    showBanner('', null, 'runs');
     renderRunsTable();
     if (state.selectedRunId && !els.detailModal.classList.contains('hidden')) {
       refreshSelectedRunDetail();
     }
   } catch (err) {
-    showBanner(`Failed fetching runs: ${err.message}`, () => refreshRuns());
+    showBanner(`Failed fetching runs: ${err.message}`, () => refreshRuns(), 'runs');
   } finally {
     state.pollInFlight = false;
   }
@@ -1397,9 +1421,15 @@ function closeModalById(id) {
     state.selectedRunId = null;
     if (state.detailAbort) state.detailAbort.abort();
   }
-  if (id === 'new-run-modal' && state.estimateTimer) {
-    clearTimeout(state.estimateTimer);
-    state.estimateTimer = null;
+  if (id === 'new-run-modal') {
+    if (state.estimateTimer) {
+      clearTimeout(state.estimateTimer);
+      state.estimateTimer = null;
+    }
+    if (state.estimateAbort) {
+      state.estimateAbort.abort();
+      state.estimateAbort = null;
+    }
   }
 }
 

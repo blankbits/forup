@@ -23,7 +23,10 @@ from forup_lake.calendar import (
     session_info,
 )
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
-from forup_lake.duckdb_utils import configure_duckdb_from_config
+from forup_lake.duckdb_utils import (
+    configure_duckdb_from_config,
+    settled_bar_exprs,
+)
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.duckdb_utils import sql_path_list as _sql_path_list
 from forup_lake.paths import tod_10s_daily_rel_path, trades_1s_rel_path
@@ -46,20 +49,6 @@ def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: SignalsConfig, temp_dir: Path
 ) -> None:
     configure_duckdb_from_config(con, config.parquet, temp_dir, preserve_insertion_order=False)
-
-
-def _settled_volume_expr(con: duckdb.DuckDBPyConnection, bar_sql: str) -> str:
-    """Return settled volume SQL expression for v3 sparse overrides or legacy v1/v2 schemas."""
-    cols = {
-        str(r[0])
-        for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({bar_sql})").fetchall()
-    }
-    if "settled_high_override" in cols:
-        return (
-            "CASE WHEN b.has_later_corrected_trade "
-            "THEN COALESCE(b.settled_volume_override, 0) ELSE b.volume END"
-        )
-    return "b.settled_volume"
 
 
 def _build_v10s_pool_pairs(num_bins: int, pool_radius: int) -> list[tuple[int, int]]:
@@ -141,21 +130,6 @@ def discover_prior_tod_inputs(
         fallback_rel_fn=trades_1s_rel_path,
         known_file_sizes=known_file_sizes,
     )
-
-
-def _build_split_factors_rows(
-    active_figis: list[str],
-    hist_days: list[dt.date],
-    target_date: dt.date,
-    refdata: RefdataSnapshot,
-) -> list[tuple[str, dt.date, float, float, bool]]:
-    """Precompute `(composite_figi, hist_date, price_adj, vol_adj, adjusted_any)` rows."""
-    rows: list[tuple[str, dt.date, float, float, bool]] = []
-    for figi in active_figis:
-        for h_day in hist_days:
-            p_adj, v_adj, flag = refdata.split_factors(figi, h_day, target_date)
-            rows.append((figi, h_day, p_adj, v_adj, flag))
-    return rows
 
 
 def _map_rate_bin(
@@ -300,12 +274,11 @@ def compute_tod_baselines_for_points(
             )
 
         # Keep only non-identity split rows (typically 0-50 rows across 60td instead of ~30k).
+        needed_figis_set = set(needed_figis)
         sparse_split_rows = [
-            row
-            for row in _build_split_factors_rows(
-                needed_figis, hist_days, trading_date, refdata
-            )
-            if row[4]
+            (figi, d, p_adj, v_adj, flag)
+            for d, figi, p_adj, v_adj, flag in refdata.split_factor_rows(hist_days, trading_date)
+            if figi in needed_figis_set
         ]
 
         needed_by_figi: dict[str, list[tuple[int, int]]] = {}
@@ -472,7 +445,9 @@ def compute_tod_baselines_for_points(
 
                 for h_day, local_bar in fallback_entries:
                     bar_sql = _quote_sql_str(str(local_bar))
-                    sv_expr = _settled_volume_expr(con, bar_sql)
+                    _sh, _sl, _sc, sv_expr, _sdv = settled_bar_exprs(
+                        con, bar_sql, table_alias="b"
+                    )
                     con.execute(
                         f"""
                         INSERT INTO sparse_bins

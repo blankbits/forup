@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -79,10 +80,24 @@ class CloudRunJobBackend:
         self._project_id = project_id
         self._region = region
         self._job_name = job_name
-        self._session: Any | None = None
+        self._local = threading.local()
+        self._exec_re = re.compile(
+            rf"^projects/{re.escape(project_id)}/locations/{re.escape(region)}"
+            rf"/jobs/{re.escape(job_name)}/executions/[A-Za-z0-9_-]+$"
+        )
+
+    def _validate_execution_name(self, execution_name: str | None) -> str | None:
+        if not execution_name:
+            return None
+        cleaned = execution_name.lstrip("/")
+        if not self._exec_re.fullmatch(cleaned):
+            logger.warning("Ignoring invalid Cloud Run execution_name: %r", execution_name)
+            return None
+        return cleaned
 
     def _get_session(self) -> Any:
-        if self._session is None:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
             import google.auth  # pyright: ignore[reportMissingImports]
             from google.auth.transport.requests import (  # pyright: ignore[reportMissingImports]
                 AuthorizedSession,
@@ -91,8 +106,9 @@ class CloudRunJobBackend:
             creds, _ = google.auth.default(
                 scopes=["https://www.googleapis.com/auth/cloud-platform"]
             )
-            self._session = AuthorizedSession(creds)
-        return self._session
+            sess = AuthorizedSession(creds)
+            self._local.session = sess
+        return sess
 
     def launch(self, cli_args: list[str], *, tasks: int, run_id: str) -> LaunchResult:
         del run_id
@@ -129,9 +145,10 @@ class CloudRunJobBackend:
         pid: int | None,
     ) -> BackendStatus:
         del pid
-        if not execution_name:
+        cleaned = self._validate_execution_name(execution_name)
+        if not cleaned:
             return BackendStatus(state="unknown")
-        url = f"https://run.googleapis.com/v2/{execution_name.lstrip('/')}"
+        url = f"https://run.googleapis.com/v2/{cleaned}"
         resp = self._get_session().get(url, timeout=15)
         if resp.status_code == 404:
             return BackendStatus(state="unknown")
@@ -152,20 +169,21 @@ class CloudRunJobBackend:
 
     def cancel(self, *, execution_name: str | None, pid: int | None) -> None:
         del pid
-        if not execution_name:
+        cleaned = self._validate_execution_name(execution_name)
+        if not cleaned:
             return
-        url = f"https://run.googleapis.com/v2/{execution_name.lstrip('/')}:cancel"
+        url = f"https://run.googleapis.com/v2/{cleaned}:cancel"
         try:
             resp = self._get_session().post(url, json={}, timeout=20)
             if resp.status_code >= 400 and resp.status_code not in {404, 409}:
                 logger.warning(
                     "Cloud Run cancel returned %s for %s: %s",
                     resp.status_code,
-                    execution_name,
+                    cleaned,
                     resp.text[:300],
                 )
         except STORAGE_ERRORS as exc:
-            logger.warning("Failed cancelling Cloud Run execution %s: %s", execution_name, exc)
+            logger.warning("Failed cancelling Cloud Run execution %s: %s", cleaned, exc)
 
 
 class LocalProcessBackend:

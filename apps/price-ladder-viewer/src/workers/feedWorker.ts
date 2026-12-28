@@ -185,6 +185,7 @@ interface LadderViewport {
   historical: LadderHistoricalQueue | null;
   liveBootstrapDone: boolean;
   lastBootstrapTradeMs: number;
+  lastQuoteTimestampMs: number;
   preBootstrapTrades: NormalizedTrade[];
 }
 
@@ -193,6 +194,7 @@ interface ClusterSocket {
   ws: WebSocket | null;
   state: ConnectionState;
   authenticated: boolean;
+  authFailed: boolean;
   subscribedSymbols: Set<string>;
   reconnectTimer: number | null;
   reconnectAttempt: number;
@@ -319,7 +321,13 @@ function syncClusterSubscriptions(assetClass: AssetClass): void {
   if (symbols.length === 0) {
     if (existing) {
       if (existing.reconnectTimer !== null) self.clearTimeout(existing.reconnectTimer);
-      existing.ws?.close();
+      if (existing.ws) {
+        existing.ws.onopen = null;
+        existing.ws.onmessage = null;
+        existing.ws.onerror = null;
+        existing.ws.onclose = null;
+        existing.ws.close();
+      }
       sockets.delete(assetClass);
     }
     return;
@@ -354,6 +362,7 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
     ws: null,
     state: 'connecting',
     authenticated: false,
+    authFailed: false,
     subscribedSymbols: new Set(),
     reconnectTimer: null,
     reconnectAttempt: attempt,
@@ -388,6 +397,7 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
   try {
     ws = new WebSocket(targetUrl);
   } catch (err) {
+    sockets.delete(assetClass);
     sock.state = 'error';
     postStatus(assetClass, 'error', `WebSocket error: ${String(err)}`);
     return;
@@ -396,6 +406,7 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
   sock.ws = ws;
 
   ws.onopen = () => {
+    if (sockets.get(assetClass) !== sock) return;
     sock.state = 'authenticating';
     if (currentConfig.mode === 'custom-ws' && !currentConfig.apiKey.trim()) {
       sock.reconnectAttempt = 0;
@@ -410,7 +421,7 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
   };
 
   ws.onmessage = (event) => {
-    if (appMode !== 'live') return;
+    if (sockets.get(assetClass) !== sock || appMode !== 'live') return;
     const t0 = performance.now();
     const receivedAtMs = Date.now();
     const raw = typeof event.data === 'string' ? event.data : '';
@@ -430,16 +441,30 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
           sock.state = 'connected';
           postStatus(assetClass, 'connected', `Authenticated (${assetClass.toUpperCase()})`);
           syncClusterSubscriptions(assetClass);
-        } else if (ev.status === 'auth_failed' || ev.status === 'error') {
+        } else if (ev.status === 'auth_failed') {
+          sock.authFailed = true;
           sock.state = 'error';
-          postStatus(assetClass, 'error', ev.message || 'Feed authentication or plan error');
+          postStatus(assetClass, 'error', ev.message || 'Feed authentication failed');
+          try {
+            ws.close();
+          } catch {
+            // ignore close error
+          }
+          break;
+        } else if (ev.status === 'error') {
+          sock.state = 'error';
+          postStatus(assetClass, 'error', ev.message || 'Feed error');
         }
         continue;
       }
 
       for (const vp of ladders.values()) {
+        if (vp.spec.assetClass !== assetClass) continue;
         if (vp.spec.symbol.toUpperCase() !== ev.symbol) continue;
         if (ev.kind === 'quote') {
+          if (ev.timestampMs > vp.lastQuoteTimestampMs) {
+            vp.lastQuoteTimestampMs = ev.timestampMs;
+          }
           vp.engine.applyQuote(ev);
         } else if (ev.kind === 'trade') {
           if (!vp.liveBootstrapDone) {
@@ -463,6 +488,7 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
   };
 
   ws.onerror = () => {
+    if (sockets.get(assetClass) !== sock) return;
     sock.state = 'error';
     postStatus(assetClass, 'error', `Connection error on ${assetClass} feed`);
   };
@@ -471,7 +497,9 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
     sock.ws = null;
     sock.authenticated = false;
     sock.subscribedSymbols.clear();
-    if (sockets.get(assetClass) !== sock || appMode !== 'live' || isPaused) return;
+    if (sockets.get(assetClass) !== sock || appMode !== 'live' || isPaused || sock.authFailed) {
+      return;
+    }
     sock.state = 'disconnected';
     postStatus(
       assetClass,
@@ -505,6 +533,7 @@ function restartFeeds(): void {
       vp.historical = null;
       vp.liveBootstrapDone = false;
       vp.lastBootstrapTradeMs = 0;
+      vp.lastQuoteTimestampMs = 0;
       vp.preBootstrapTrades = [];
       vp.initializedCenter = false;
       vp.dirty = true;
@@ -526,6 +555,7 @@ function restartFeeds(): void {
     vp.historical = null;
     vp.liveBootstrapDone = currentConfig.mode === 'custom-ws';
     vp.lastBootstrapTradeMs = 0;
+    vp.lastQuoteTimestampMs = 0;
     vp.preBootstrapTrades = [];
     vp.engine.resetAll();
     vp.initializedCenter = false;
@@ -764,6 +794,7 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         historical: null,
         liveBootstrapDone: currentConfig.mode === 'custom-ws',
         lastBootstrapTradeMs: 0,
+        lastQuoteTimestampMs: 0,
         preBootstrapTrades: [],
       };
       ladders.set(msg.ladderId, vp);
@@ -838,7 +869,13 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const vp = ladders.get(msg.ladderId);
       if (!vp) return;
       vp.engine.resetSession();
-      vp.engine.applyBootstrap(msg.payload);
+      const payloadToApply =
+        msg.payload.quote &&
+        vp.lastQuoteTimestampMs > 0 &&
+        msg.payload.quote.timestampMs < vp.lastQuoteTimestampMs
+          ? { ...msg.payload, quote: null }
+          : msg.payload;
+      vp.engine.applyBootstrap(payloadToApply);
       vp.liveBootstrapDone = true;
       vp.lastBootstrapTradeMs = msg.payload.lastTradeMs ?? 0;
       if (vp.preBootstrapTrades.length > 0) {
@@ -895,6 +932,7 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const nowMs = Date.now();
       const nowPerf = performance.now();
       vp.engine.resetAll();
+      vp.lastQuoteTimestampMs = 0;
 
       // Normalize receivedAtMs to current wall clock so flashes & ghost trails match live mode
       const normalizedBootstrap: BootstrapPayload = {
@@ -971,8 +1009,9 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const vp = ladders.get(msg.ladderId);
       if (!vp || !vp.historical) return;
       const h = vp.historical;
-      if (msg.chunk.events.length > 0) {
-        h.queue.push(...msg.chunk.events);
+      const chunkEvents = msg.chunk.events;
+      for (let i = 0; i < chunkEvents.length; i++) {
+        h.queue.push(chunkEvents[i]);
       }
       h.nextFromNs = msg.chunk.nextFromNs;
       h.hasMore = msg.chunk.hasMore;

@@ -115,7 +115,11 @@ class LocalStorage:
 
     def _resolve(self, relative_path: str) -> Path:
         clean = relative_path.lstrip("/")
-        return self._root / clean
+        root = self._root.resolve()
+        target = (root / clean).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"Path escapes storage root: {relative_path!r}")
+        return target
 
     def uri_for(self, relative_path: str) -> str:
         return str(self._resolve(relative_path))
@@ -360,6 +364,10 @@ class GCSStorage:
         content: str,
         metadata: dict[str, str] | None = None,
     ) -> str:
+        from google.api_core.exceptions import (  # pyright: ignore[reportMissingImports]
+            PreconditionFailed,
+        )
+
         blob = self._bucket.blob(self._blob_name(relative_path))
         if metadata:
             blob.metadata = {str(k): str(v) for k, v in metadata.items()}
@@ -370,12 +378,10 @@ class GCSStorage:
                 content_type=content_type,
                 if_generation_match=0,
             )
-        except Exception as exc:
-            if type(exc).__name__ == "PreconditionFailed":
-                raise FileExistsError(
-                    f"Immutable object already exists: {self.uri_for(relative_path)}"
-                ) from exc
-            raise
+        except PreconditionFailed as exc:
+            raise FileExistsError(
+                f"Immutable object already exists: {self.uri_for(relative_path)}"
+            ) from exc
         return self.uri_for(relative_path)
 
     def list_files(self, relative_prefix: str) -> list[str]:
@@ -435,6 +441,10 @@ class GCSStorage:
         relative_path: str,
         expected_size: int | None = None,
     ) -> tuple[bool, str]:
+        from google.api_core.exceptions import (  # pyright: ignore[reportMissingImports]
+            GoogleAPIError,
+        )
+
         blob = self._bucket.get_blob(self._blob_name(relative_path))
         if blob is None:
             return False, "missing"
@@ -446,8 +456,8 @@ class GCSStorage:
         try:
             head = blob.download_as_bytes(start=0, end=3)
             tail = blob.download_as_bytes(start=size - 4, end=size - 1)
-        except Exception:
-            return False, "corrupt_parquet"
+        except (GoogleAPIError, OSError):
+            return False, "io_error"
         if head != _PARQUET_MAGIC or tail != _PARQUET_MAGIC:
             return False, "corrupt_parquet"
         return True, "ok"

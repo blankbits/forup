@@ -583,7 +583,7 @@ export function createLiveVapBackfiller(options = {}) {
     const runWorker = async () => {
       while (true) {
         if (signal?.aborted || firstError) return;
-        if (pagesFetched >= maxTotalPages || nowMsFn() >= budget.deadlineMs) {
+        if (budget.totalPages >= maxTotalPages || nowMsFn() >= budget.deadlineMs) {
           truncated = true;
           return;
         }
@@ -605,10 +605,6 @@ export function createLiveVapBackfiller(options = {}) {
           let entry = inFlightSlices.get(cacheKey);
           if (!entry) {
             const controller = new AbortController();
-            const sliceBudget = {
-              totalPages: 0,
-              deadlineMs: nowMsFn() + maxDurationMs,
-            };
             const promise = (async () => {
               await globalSemaphore.acquire(controller.signal);
               try {
@@ -617,7 +613,7 @@ export function createLiveVapBackfiller(options = {}) {
                   apiKey,
                   slice,
                   signal: controller.signal,
-                  budget: sliceBudget,
+                  budget,
                 });
                 if (!res.truncated) {
                   setCachedSlice(cacheKey, res);

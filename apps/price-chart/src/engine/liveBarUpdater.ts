@@ -1,6 +1,6 @@
 import type { BarTimespan, OhlcvBar } from '../types/chart';
 import { isNyRthBar } from '../../barScaling.js';
-import { getNyDateString } from './chartMath';
+import { getIsoMondayDate, getNyDateString } from 'forup-node-lake/browser';
 
 export interface MassiveLiveEvent {
   ev?: string;
@@ -17,19 +17,24 @@ export interface MassiveLiveEvent {
   o?: number;
   h?: number;
   l?: number;
-  c?: number;
+  c?: number | number[];
   v?: number;
 }
 
 const isNyRth = isNyRthBar;
+const getMondayWeekStart = getIsoMondayDate;
+// SIP conditions that must not set live OHLC: average-price (2), derivatively-priced (10),
+// prior-reference-price (22), out-of-seq/late (30, 32, 33), odd-lot (37).
+const NON_PRICE_SETTING_CONDITIONS = new Set([2, 10, 22, 30, 32, 33, 37]);
 
-function getMondayWeekStart(tradingDate: string): string {
-  const [y, m, d] = tradingDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  const dow = dt.getUTCDay(); // 0=Sun, 1=Mon, ...
-  const diffToMon = dow === 0 ? -6 : 1 - dow;
-  dt.setUTCDate(dt.getUTCDate() + diffToMon);
-  return dt.toISOString().slice(0, 10);
+function isPriceEligibleTrade(event: MassiveLiveEvent): boolean {
+  if (!Array.isArray(event.c)) return true;
+  for (let i = 0; i < event.c.length; i++) {
+    if (NON_PRICE_SETTING_CONDITIONS.has(Number(event.c[i]))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -61,6 +66,9 @@ export function applyLiveEventToBars(
       return bars as OhlcvBar[];
     }
     if (!options.extendedHours && !isNyRth(ts, 60)) {
+      return bars as OhlcvBar[];
+    }
+    if (!isPriceEligibleTrade(event)) {
       return bars as OhlcvBar[];
     }
 

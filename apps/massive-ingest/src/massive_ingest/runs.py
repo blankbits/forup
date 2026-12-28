@@ -426,7 +426,7 @@ class RunShardTracker:
             if control == "cancel":
                 return "cancel"
             return control if control in {"run", "pause"} else "run"
-        except (OSError, json.JSONDecodeError, ValueError, KeyError) as exc:
+        except (*STORAGE_ERRORS, json.JSONDecodeError, ValueError, KeyError) as exc:
             logger.warning("Failed reading run control for %s: %s", self.run_id, exc)
             return "run"
 
@@ -571,7 +571,10 @@ class RunManager:
         raw = self._storage.read_text(run_record_path(rid))
         if not raw:
             raise FileNotFoundError(f"Run not found: {rid}")
-        return RunRecord.from_dict(json.loads(raw))
+        try:
+            return RunRecord.from_dict(json.loads(raw))
+        except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"Corrupted run record for {rid}: {exc}") from exc
 
     def _load_shards(
         self,
@@ -1299,9 +1302,18 @@ class RunManager:
                                 resumes_used,
                                 max_resumes,
                             )
-                            self.resume_run(run_id)
-                            last_log_ts = 0.0
-                            continue
+                            try:
+                                self.resume_run(run_id)
+                                last_log_ts = 0.0
+                                continue
+                            except Exception as exc:
+                                logger.exception(
+                                    "Auto-resume failed for run %s (%s): %s",
+                                    run_id,
+                                    label,
+                                    exc,
+                                )
+                                state["error"] = f"auto-resume failed: {exc}"
 
                         failed.append(
                             {

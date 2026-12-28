@@ -16,6 +16,7 @@ export type PauseReason = 'hidden' | 'inactive' | null;
 
 export function isValidTimeZone(tz: string): boolean;
 export function getNyDateString(epochMs: number): string;
+export function getIsoMondayDate(dateStr: string): string;
 export function nyWallClockToUtcMs(
   dateStr: string,
   hour?: number,

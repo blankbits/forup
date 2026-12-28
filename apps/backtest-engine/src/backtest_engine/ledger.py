@@ -422,6 +422,17 @@ class ExperimentLedger:
     def get_run(self, run_id: str) -> tuple[LedgerEntry, dict[str, Any] | None] | None:
         """Fetch `(LedgerEntry, report_dict)` for `run_id`, or `None` if absent."""
         clean_id = validate_run_id(run_id)
+        if len(clean_id) >= 8 and clean_id[:8].isdigit():
+            direct_rel = f"_ledger/runs/{clean_id[:4]}/{clean_id[4:6]}/{clean_id}.json"
+            raw = self.storage.read_text(direct_rel)
+            if raw:
+                entry = LedgerEntry.from_dict(json.loads(raw))
+                report: dict[str, Any] | None = None
+                if entry.report_rel_path:
+                    rep_raw = self.storage.read_text(entry.report_rel_path)
+                    if rep_raw:
+                        report = json.loads(rep_raw)
+                return entry, report
         listed = self.storage.list_metadata("_ledger/runs/")
         target_suffix = f"/{clean_id}.json"
         for rel in listed:
@@ -430,7 +441,7 @@ class ExperimentLedger:
                 if not raw:
                     return None
                 entry = LedgerEntry.from_dict(json.loads(raw))
-                report: dict[str, Any] | None = None
+                report = None
                 if entry.report_rel_path:
                     rep_raw = self.storage.read_text(entry.report_rel_path)
                     if rep_raw:

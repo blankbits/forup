@@ -223,7 +223,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
             # session_levels
             lvl_path = der_dir / session_levels_rel_path(day)
             lvl_path.parent.mkdir(parents=True, exist_ok=True)
-            prev_day = (day - dt.timedelta(days=1)).isoformat()
+            prev_day = (day - dt.timedelta(days=3 if day.weekday() == 0 else 1)).isoformat()
             l_rows = [
                 f"(DATE '{day.isoformat()}', '{figi}', '{sym}', {open_ns}::BIGINT, "
                 f"{open_ns + 23400 * _NS_PER_SEC}::BIGINT, 23400::INTEGER, false, "

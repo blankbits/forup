@@ -108,7 +108,7 @@ Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Ma
 | `ask_exchange` | `SMALLINT` | National best ask exchange code |
 | `tape` | `TINYINT` | SIP tape identifier (1=A, 2=B, 3=C) |
 | `quote_updates` | `UINTEGER` | Eligible quote updates in bucket |
-| `is_locked` | `BOOLEAN` | True when ask <= bid (locked or crossed) |
+| `is_locked` | `BOOLEAN` | True when bid_price == ask_price (locked quote; crossed quotes with bid_price > ask_price are excluded upstream) |
 
 ### `massive.silver.minute_aggs_v1`
 
@@ -486,7 +486,7 @@ Causal NBBO microstructure snapshot attached to each level_touches event.
 | `trade_vs_mid_bps` | `DOUBLE` | Trigger close minus quote midpoint (bps) |
 | `level_vs_mid_bps` | `DOUBLE` | Primary level price minus quote midpoint (bps) |
 | `quote_updates` | `UINTEGER` | Eligible quote updates in matched bucket |
-| `is_locked` | `BOOLEAN` | True when quote is locked or crossed (ask <= bid) |
+| `is_locked` | `BOOLEAN` | True when bid_price == ask_price (locked quote; crossed quotes with bid_price > ask_price are excluded upstream) |
 
 ### `experiments.ledger_runs`
 

@@ -100,10 +100,9 @@ class SignalsRunner:
         detector = self.registry.get(detector_name)
         ordered_dates = sorted(set(dates))
         # Balanced contiguous date slice maximizes rolling 60td rollup cache hits across days.
-        q, rem = divmod(len(ordered_dates), shard_count)
-        start_idx = shard_index * q + min(shard_index, rem)
-        end_idx = start_idx + q + (1 if shard_index < rem else 0)
-        shard_dates = ordered_dates[start_idx:end_idx]
+        from forup_lake.duckdb_utils import slice_contiguous_shard
+
+        shard_dates = slice_contiguous_shard(ordered_dates, shard_index, shard_count)
 
         manifest = StageManifest.load(detector.name, self.signals_storage)
         output_sizes = self.signals_storage.list_files_with_sizes(
@@ -157,16 +156,19 @@ class SignalsRunner:
                     break
 
                 out_rel = detector.output_rel_path(day, self.config)
-                inputs_hash = hash_input_fingerprints(detector.input_fingerprints(day, ctx))
-                should_build, reason = manifest.check_existing(
-                    day,
-                    schema_version=detector.schema_version,
-                    config_hash=cfg_hash,
-                    inputs_hash=inputs_hash,
-                    output_rel_path=out_rel,
-                    output_sizes=output_sizes,
-                    force=force,
-                )
+                if force:
+                    should_build, reason = True, "forced"
+                else:
+                    inputs_hash = hash_input_fingerprints(detector.input_fingerprints(day, ctx))
+                    should_build, reason = manifest.check_existing(
+                        day,
+                        schema_version=detector.schema_version,
+                        config_hash=cfg_hash,
+                        inputs_hash=inputs_hash,
+                        output_rel_path=out_rel,
+                        output_sizes=output_sizes,
+                        force=False,
+                    )
                 if not should_build:
                     skipped += 1
                     LOGGER.debug("Skipping %s %s (%s)", detector.name, day.isoformat(), reason)

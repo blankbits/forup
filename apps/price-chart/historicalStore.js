@@ -17,6 +17,7 @@ import {
   toBigIntOrNull,
   toNum,
 } from 'forup-node-lake';
+import { getIsoMondayDate } from 'forup-node-lake/browser';
 import {
   BAR_SIZES,
   computePeriodSummary,
@@ -56,15 +57,6 @@ const TRADING_DAY_SLICE = {
 function dateToUtcMidnightMs(dateStr) {
   const [y, m, d] = dateStr.split('-').map(Number);
   return Date.UTC(y, m - 1, d);
-}
-
-function getIsoMondayDate(dateStr) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  const dow = dt.getUTCDay();
-  const diffToMon = dow === 0 ? -6 : 1 - dow;
-  dt.setUTCDate(dt.getUTCDate() + diffToMon);
-  return dt.toISOString().slice(0, 10);
 }
 
 export function aggregateDailyBarsToWeekly(dailyBars) {
@@ -148,6 +140,8 @@ export function createHistoricalStore(options = {}) {
     typeof options.availabilityCacheMs === 'number'
       ? options.availabilityCacheMs
       : AVAILABILITY_CACHE_MS;
+  const splitsErrorCacheMs =
+    typeof options.splitsErrorCacheMs === 'number' ? options.splitsErrorCacheMs : 60_000;
 
   const lakeClient = createDuckDbLakeClient({
     DuckDBInstance,
@@ -225,7 +219,7 @@ export function createHistoricalStore(options = {}) {
   async function loadSplitsMap() {
     const now = Date.now();
     if (splitsCache && now < splitsCache.expiresAtMs) {
-      return splitsCache.byTicker;
+      return { byTicker: splitsCache.byTicker, degraded: Boolean(splitsCache.degraded) };
     }
 
     const splitsUri = resolveSplitsUri();
@@ -233,8 +227,8 @@ export function createHistoricalStore(options = {}) {
     const byTicker = new Map();
 
     if (!splitsUri) {
-      splitsCache = { expiresAtMs: now + SPLITS_CACHE_MS, byTicker };
-      return byTicker;
+      splitsCache = { expiresAtMs: now + SPLITS_CACHE_MS, byTicker, degraded: false };
+      return { byTicker, degraded: false };
     }
 
     try {
@@ -271,13 +265,15 @@ export function createHistoricalStore(options = {}) {
         }
       });
     } catch {
-      // Splits enrichment is optional; degrade gracefully if file is missing or unreadable
-      splitsCache = { expiresAtMs: now + 60_000, byTicker };
-      return byTicker;
+      // Splits enrichment failed transiently; avoid caching unadjusted bars under adjusted=1
+      if (splitsErrorCacheMs > 0) {
+        splitsCache = { expiresAtMs: now + splitsErrorCacheMs, byTicker, degraded: true };
+      }
+      return { byTicker, degraded: true };
     }
 
-    splitsCache = { expiresAtMs: now + SPLITS_CACHE_MS, byTicker };
-    return byTicker;
+    splitsCache = { expiresAtMs: now + SPLITS_CACHE_MS, byTicker, degraded: false };
+    return { byTicker, degraded: false };
   }
 
   function applySplitAdjustments(bars, splitsForTicker, windowEndDate) {
@@ -538,14 +534,16 @@ export function createHistoricalStore(options = {}) {
 
     let bars = [];
     let splitsApplied = false;
+    let splitsDegraded = false;
     if (barSpec.dataset === 'day_aggs_v1' && barSpec.timespan === 'day') {
       bars = await queryDailyBars();
     } else if (barSpec.dataset === 'day_aggs_v1' && barSpec.timespan === 'week') {
       if (adjusted) {
         let dailyBars = await queryDailyBars();
         if (dailyBars.length > 0) {
-          const splitsByTicker = await loadSplitsMap();
-          const tickerSplits = splitsByTicker.get(cleanSym);
+          const splitsResult = await loadSplitsMap();
+          splitsDegraded = splitsResult.degraded;
+          const tickerSplits = splitsResult.byTicker.get(cleanSym);
           if (tickerSplits) {
             dailyBars = applySplitAdjustments(dailyBars, tickerSplits, windowEndDate);
           }
@@ -590,7 +588,7 @@ export function createHistoricalStore(options = {}) {
           return reader
             .getRowObjects()
             .map((r) => {
-              const tradingDate = formatIsoDate(r.first_date || r.week_start);
+              const tradingDate = formatIsoDate(r.week_start || r.first_date);
               if (!isValidDateString(tradingDate)) return null;
               return {
                 t: dateToUtcMidnightMs(tradingDate),
@@ -663,8 +661,9 @@ export function createHistoricalStore(options = {}) {
     }
 
     if (adjusted && !splitsApplied && bars.length > 0) {
-      const splitsByTicker = await loadSplitsMap();
-      const tickerSplits = splitsByTicker.get(cleanSym);
+      const splitsResult = await loadSplitsMap();
+      splitsDegraded = splitsResult.degraded;
+      const tickerSplits = splitsResult.byTicker.get(cleanSym);
       if (tickerSplits) {
         bars = applySplitAdjustments(bars, tickerSplits, windowEndDate);
       }
@@ -693,7 +692,9 @@ export function createHistoricalStore(options = {}) {
       bars,
     };
 
-    cacheSet(cacheKey, payload);
+    if (!(adjusted && splitsDegraded)) {
+      cacheSet(cacheKey, payload);
+    }
     return payload;
   }
 

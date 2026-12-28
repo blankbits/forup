@@ -388,7 +388,9 @@ class NBBOQuoteExecutionModel:
                     if active_hooks.borrow_cost_hook
                     else 0.0
                 )
-                fill = TradeFill(**{**fill.__dict__, "fee_bps": fee_bps, "borrow_bps": borrow_bps})
+                from dataclasses import replace
+
+                fill = replace(fill, fee_bps=fee_bps, borrow_bps=borrow_bps)
             fills.append(fill)
 
         return ExecutionDayResult(

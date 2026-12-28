@@ -6,6 +6,7 @@ zero background polling, graceful SIGTERM shutdown, and safe run_id validation.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from http import HTTPStatus
@@ -99,17 +100,21 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                 try:
                     now = time.monotonic()
                     with health_cache_lock:
-                        if (now - float(health_cache["ts"])) >= health_cache_ttl_s or (
-                            float(health_cache["ts"]) == 0.0
-                        ):
-                            health_cache["count"] = ledger.count_run_files()
-                            health_cache["ts"] = now
+                        cached_ts = float(health_cache["ts"])
+                        needs_refresh = cached_ts == 0.0 or (now - cached_ts) >= health_cache_ttl_s
                         run_count = int(health_cache["count"])
-                except Exception as exc:
+                    if needs_refresh:
+                        refreshed = ledger.count_run_files()
+                        with health_cache_lock:
+                            health_cache["count"] = refreshed
+                            health_cache["ts"] = now
+                        run_count = refreshed
+                except Exception:
+                    logging.getLogger(__name__).exception("Ledger health check failed")
                     send_error_json(
                         self,
                         HTTPStatus.SERVICE_UNAVAILABLE,
-                        f"Ledger storage unavailable: {exc}",
+                        "Ledger storage unavailable",
                     )
                     return
                 self._send_sanitized(

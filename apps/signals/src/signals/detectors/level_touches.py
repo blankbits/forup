@@ -692,7 +692,7 @@ def _compute_first_touch_events(
                     key = (side, w)
                     if armed[key]:
                         continue
-                    dist_away = abs(b_close - l_px) / l_px
+                    dist_away = abs(b_close - l_px) / l_px if l_px > 0 else 0.0
                     if dist_away >= excursion_frac:
                         started = away_since[key]
                         if started is None:

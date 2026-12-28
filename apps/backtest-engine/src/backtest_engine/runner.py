@@ -1073,6 +1073,14 @@ class BacktestRunner:
         strat_list = [strategies] if not isinstance(strategies, Sequence) else list(strategies)
         if not strat_list:
             raise ValueError("At least one strategy is required")
+        seen_ids: set[str] = set()
+        dup_ids: list[str] = []
+        for s in strat_list:
+            if s.strategy_id in seen_ids and s.strategy_id not in dup_ids:
+                dup_ids.append(s.strategy_id)
+            seen_ids.add(s.strategy_id)
+        if dup_ids:
+            raise ValueError(f"Duplicate strategy_id values in run_cv: {sorted(dup_ids)}")
 
         days = trading_days_in_range(start_date, end_date)
         if not days:

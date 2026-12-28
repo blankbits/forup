@@ -189,17 +189,19 @@ export function addCalendarDays(dateStr, delta) {
  */
 export function estimateTradingDays(fromDate, toDate) {
   if (!isValidDateString(fromDate) || !isValidDateString(toDate)) return 0;
-  const [fy, fm, fd] = fromDate.split('-').map(Number);
-  const [ty, tm, td] = toDate.split('-').map(Number);
-  const start = Date.UTC(fy, fm - 1, fd);
-  const end = Date.UTC(ty, tm - 1, td);
+  const start = Date.parse(`${fromDate}T00:00:00.000Z`);
+  const end = Date.parse(`${toDate}T00:00:00.000Z`);
   if (end < start) return 0;
-  let count = 0;
-  for (let t = start; t <= end; t += 86_400_000) {
-    const dow = new Date(t).getUTCDay();
-    if (dow !== 0 && dow !== 6) count++;
+  const totalDays = Math.floor((end - start) / 86_400_000) + 1;
+  const fullWeeks = Math.floor(totalDays / 7);
+  const rem = totalDays % 7;
+  const startDow = new Date(start).getUTCDay();
+  let extra = 0;
+  for (let i = 0; i < rem; i++) {
+    const dow = (startDow + i) % 7;
+    if (dow !== 0 && dow !== 6) extra++;
   }
-  return count;
+  return fullWeeks * 5 + extra;
 }
 
 /**

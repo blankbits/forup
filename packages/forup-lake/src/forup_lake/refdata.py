@@ -6,7 +6,7 @@ import datetime as dt
 import hashlib
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -187,13 +187,18 @@ class RefdataSnapshot:
 
     def active_members(self, trading_date: dt.date) -> list[tuple[str, str]]:
         """Return sorted `(composite_figi, ticker)` active on `trading_date`."""
-        pairs: dict[str, str] = {}
+        pairs: dict[str, tuple[dt.date, str]] = {}
         for iv in self.memberships:
             if iv.valid_from <= trading_date and (
                 iv.valid_to is None or trading_date < iv.valid_to
             ):
-                pairs[iv.composite_figi] = iv.ticker
-        return sorted(pairs.items(), key=lambda x: (x[1], x[0]))
+                prev = pairs.get(iv.composite_figi)
+                if prev is None or iv.valid_from >= prev[0]:
+                    pairs[iv.composite_figi] = (iv.valid_from, iv.ticker)
+        return sorted(
+            ((figi, tkr) for figi, (_vf, tkr) in pairs.items()),
+            key=lambda x: (x[1], x[0]),
+        )
 
     def bars_scope_members(
         self,
@@ -251,3 +256,17 @@ class RefdataSnapshot:
                 vol_adj *= sp.volume_factor
                 adjusted = True
         return price_adj, vol_adj, adjusted
+
+    def split_factor_rows(
+        self,
+        hist_dates: Sequence[dt.date],
+        target_date: dt.date,
+    ) -> list[tuple[dt.date, str, float, float, bool]]:
+        """Build `(hist_date, composite_figi, price_adj, vol_adj, adjusted)` rows for DuckDB."""
+        rows: list[tuple[dt.date, str, float, float, bool]] = []
+        for figi in self._splits_by_figi:
+            for d in hist_dates:
+                p_adj, v_adj, is_adj = self.split_factors(figi, d, target_date)
+                if is_adj:
+                    rows.append((d, figi, p_adj, v_adj, True))
+        return rows

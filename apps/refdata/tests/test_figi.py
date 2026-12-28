@@ -273,3 +273,11 @@ def test_resolve_universe_figis_massive_reads_offline_bronze(tmp_path: Path) -> 
     csv_text = (seed_dir / "memberships.csv").read_text(encoding="utf-8")
     assert "BBG000MM2P62" in csv_text
     assert "0001326801" in csv_text
+
+
+def test_normalize_company_name_preserves_interior_single_letter() -> None:
+    from refdata.figi import normalize_company_name
+
+    assert normalize_company_name("J C PENNEY CO INC") == "J C PENNEY"
+    assert normalize_company_name("Alphabet Inc Class A") == "ALPHABET"
+    assert normalize_company_name("ACME CORP B") == "ACME"
