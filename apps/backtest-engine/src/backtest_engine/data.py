@@ -22,8 +22,8 @@ from typing import Any
 
 import duckdb
 import numpy as np
-from forup_lake.calendar import SessionInfo, session_info, trading_days_in_range
-from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
+from forup_lake.calendar import SessionBounds, session_bounds, trading_days_in_range
+from forup_lake.duckdb_utils import configure_duckdb_from_config
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import (
     ew_benchmark_rel_path,
@@ -46,20 +46,12 @@ class CausalityViolationError(RuntimeError):
     """Raised when an input feature row violates `timestamp <= signal_ts_ns` causality."""
 
 
-
-
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection,
     config: EngineConfig,
     temp_dir: Path,
 ) -> None:
-    _forup_configure_duckdb(
-        con,
-        threads=config.parquet.duckdb_threads,
-        memory_limit=config.parquet.duckdb_memory_limit,
-        temp_dir=temp_dir,
-        preserve_insertion_order=False,
-    )
+    configure_duckdb_from_config(con, config.parquet, temp_dir, preserve_insertion_order=False)
 
 
 def _is_finite_positive(val: float | None) -> bool:
@@ -127,7 +119,7 @@ class DayQuotes:
     def from_ticker_map(
         cls,
         trading_date: dt.date,
-        session: SessionInfo,
+        session: SessionBounds,
         quotes_by_ticker: dict[str, list[QuoteSnapshot]],
         *,
         rth_only: bool = True,
@@ -240,7 +232,7 @@ class DaySlice:
     """Strictly causal strategy input slice for one trading day (`<= signal_ts_ns`)."""
 
     trading_date: dt.date
-    session: SessionInfo
+    session: SessionBounds
     candidates: tuple[dict[str, Any], ...]
 
 
@@ -260,7 +252,11 @@ class MarketDataLoader:
         self.config = config
         self.massive_storage = massive_storage
         self.derived_storage = derived_storage
-        self.signals_storage = signals_storage if signals_storage is not None else derived_storage
+        if signals_storage is None:
+            raise ValueError(
+                "MarketDataLoader requires explicit signals_storage (no derived_storage fallback)"
+            )
+        self.signals_storage = signals_storage
         self._lockbox_auth = lockbox_auth
         self._lockbox_audit_recorded = lockbox_audit_recorded
 
@@ -297,7 +293,7 @@ class MarketDataLoader:
     ) -> DaySlice:
         """Load causal `level_touches` (optionally left-joined with `level_touches_nbbo`)."""
         self._guard_dates([trading_date])
-        sess = session_info(trading_date)
+        sess = session_bounds(trading_date)
         cand_rel = level_touches_rel_path(
             trading_date, version=self.config.universe.candidates_version
         )
@@ -387,7 +383,7 @@ class MarketDataLoader:
     ) -> DayQuotes:
         """Load sparse 1s NBBO `quotes_v1` restricted to RTH when configured."""
         self._guard_dates([trading_date])
-        sess = session_info(trading_date)
+        sess = session_bounds(trading_date)
         quotes_rel = massive_dataset_rel_path("us_stocks_sip/quotes_v1", trading_date)
         if not self.massive_storage.exists(quotes_rel):
             raise FileNotFoundError(
@@ -479,7 +475,7 @@ class MarketDataLoader:
     def load_day_benchmark(self, trading_date: dt.date) -> DayBenchmark:
         """Load dense 1-second equal-weight universe benchmark (`ew_sp500_1s`)."""
         self._guard_dates([trading_date])
-        sess = session_info(trading_date)
+        sess = session_bounds(trading_date)
         rel = ew_benchmark_rel_path(
             trading_date, universe_id=self.config.universe.universe_id
         )

@@ -11,7 +11,8 @@ REGION="${REGION:-us-east1}"
 AR_REPO="${AR_REPO:-forup}"
 SERVICE_NAME="${SERVICE_NAME:-forup-hub}"
 DOMAIN="${DOMAIN:-forup-hub.cloud.run}"
-IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/forup-hub:latest"
+IMAGE_TAG="${IMAGE_TAG:-$(git -C "${REPO_ROOT}" rev-parse --short HEAD)}"
+IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/forup-hub:${IMAGE_TAG}"
 
 CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud builds submit "${REPO_ROOT}" \
   --config="${APP_DIR}/cloudbuild.deploy.yaml" \

@@ -45,23 +45,28 @@ Do **not** add GitHub Actions workflows (`blankbits` has an Actions billing lock
 steps:
   - id: install
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/<kebab-case-name>
+    dir: .
     entrypoint: bash
     args:
       - -ceu
       - |
-        uv venv .venv
-        uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
+        uv sync --frozen --package forup-<kebab-case-name> --extra dev
 
   - id: lint
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/<kebab-case-name>
+    dir: .
     entrypoint: .venv/bin/ruff
-    args: ["check", "src", "tests"]
+    args: ["check", "apps/<kebab-case-name>/src", "apps/<kebab-case-name>/tests"]
+
+  - id: typecheck
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: .
+    entrypoint: .venv/bin/pyright
+    args: ["--project", "pyproject.toml", "--pythonpath", ".venv/bin/python", "apps/<kebab-case-name>/src"]
 
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
-    dir: apps/<kebab-case-name>
+    dir: .
     entrypoint: .venv/bin/pytest
     args: ["-v"]
 

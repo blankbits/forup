@@ -172,3 +172,169 @@ def test_cli_does_not_swallow_keyboard_interrupt(monkeypatch) -> None:
     with pytest.raises(KeyboardInterrupt):
         bt_cli.main(["plan-cv"])
 
+
+def test_loader_mini_lake_nbbo_and_explicit_signals_storage(tmp_path: Path) -> None:
+    from forup_lake.storage import LocalStorage
+    from forup_lake.testing import MINI_LAKE_DATES, build_mini_lake
+
+    from backtest_engine.config import EngineConfig
+    from backtest_engine.data import MarketDataLoader
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = EngineConfig()
+    with pytest.raises(ValueError, match="signals_storage"):
+        MarketDataLoader(cfg, LocalStorage(lake / "massive"), LocalStorage(lake / "derived"))
+
+    loader = MarketDataLoader(
+        cfg,
+        LocalStorage(lake / "massive"),
+        LocalStorage(lake / "derived"),
+        LocalStorage(lake / "signals"),
+    )
+    sl = loader.load_day_slice(MINI_LAKE_DATES[-1], include_nbbo=True)
+    assert len(sl.candidates) == 1
+    assert sl.candidates[0]["nbbo_bid_size"] == 10
+    assert sl.candidates[0]["nbbo_quote_updates"] == 5
+
+
+def test_tick_replay_hook_overrides_fill_prices() -> None:
+    import datetime as dt
+
+    from forup_lake.calendar import NS_PER_SECOND, session_bounds
+
+    from backtest_engine.config import QuoteHygieneConfig
+    from backtest_engine.data import DayQuotes, QuoteSnapshot
+    from backtest_engine.execution import ExecutionHooks, NBBOQuoteExecutionModel
+    from backtest_engine.strategy import FixedHorizonExit, OrderIntent
+
+    day = dt.date(2024, 6, 14)
+    sess = session_bounds(day)
+    sig_ts = sess.rth_open_ts_ns + 60 * NS_PER_SECOND
+    entry_ts = sig_ts + NS_PER_SECOND
+    exit_ts = entry_ts + 60 * NS_PER_SECOND
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                QuoteSnapshot(entry_ts, entry_ts, 100.0, 100.1, 10, 10, False),
+                QuoteSnapshot(exit_ts, exit_ts, 100.2, 100.3, 10, 10, False),
+            ]
+        },
+    )
+    intent = OrderIntent(
+        event_id="e1",
+        trading_date=day,
+        composite_figi="BBG000000001",
+        ticker="AAA",
+        signal_ts_ns=sig_ts,
+        side=1,
+        exit_spec=FixedHorizonExit(60),
+    )
+    res = NBBOQuoteExecutionModel(QuoteHygieneConfig()).simulate_day(
+        [intent],
+        quotes,
+        sess,
+        hooks=ExecutionHooks(tick_replay_hook=lambda _i, _s: (99.5, 101.5)),
+    )
+    assert len(res.fills) == 1
+    assert res.fills[0].entry_price == pytest.approx(99.5)
+    assert res.fills[0].exit_price == pytest.approx(101.5)
+    assert "tick_replay_hook" in res.fills[0].exit_anomalies
+
+
+def test_cv_dsr_snapshots_prior_m_and_preserves_m_eff(tmp_path: Path) -> None:
+    """DSR snapshots prior_m per family before recording and keeps m_eff < n_strats."""
+    import datetime as dt
+    from collections import Counter
+
+    import numpy as np
+    from forup_lake.storage import LocalStorage
+    from forup_lake.testing import build_mini_lake
+    from stubs import FixedSideStub
+
+    from backtest_engine.config import EngineConfig
+    from backtest_engine.cv import CPCVPlan
+    from backtest_engine.data import MarketDataLoader
+    from backtest_engine.ledger import ExperimentLedger
+    from backtest_engine.runner import BacktestRunner
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = EngineConfig()
+    loader = MarketDataLoader(
+        cfg,
+        LocalStorage(lake / "massive"),
+        LocalStorage(lake / "derived"),
+        LocalStorage(lake / "signals"),
+    )
+    ledger = ExperimentLedger(LocalStorage(tmp_path / "experiments"))
+    runner = BacktestRunner(cfg, loader, ledger=ledger)
+
+    s1 = FixedSideStub(strategy_id="s1", family_id="fam_a", horizon_s=60)
+    s2 = FixedSideStub(strategy_id="s2", family_id="fam_a", horizon_s=60)
+    days = [dt.date(2024, 6, 10) + dt.timedelta(days=i) for i in range(5)]
+    daily_mat = np.column_stack(
+        [
+            np.array([0.001, 0.002, -0.001, 0.003, 0.0015]),
+            np.array([0.001, 0.002, -0.001, 0.003, 0.0015]),
+        ]
+    )
+    plan = CPCVPlan.walk_forward(right_embargo_td=0, left_purge_td=0, reason="test")
+    empty_skips: dict[str, Counter[str]] = {"s1": Counter(), "s2": Counter()}
+    empty_anoms: dict[str, Counter[str]] = {"s1": Counter(), "s2": Counter()}
+
+    rep1 = runner._assemble_cv_reports(
+        [s1, s2],
+        days,
+        plan,
+        batch_run_id="batch_1",
+        now_utc=dt.datetime(2026, 1, 1, tzinfo=dt.UTC),
+        git_sha="abc123",
+        git_dirty=False,
+        uses_lockbox=False,
+        benchmarks_by_day={},
+        oos_trades_by_strat={"s1": [], "s2": []},
+        skips_by_strat=empty_skips,
+        anoms_by_strat=empty_anoms,
+        eval_dates_oos=days,
+        daily_matrix_for_tests=daily_mat,
+        cv_path_rows=[],
+        pbo_dict=None,
+        n_bootstrap=20,
+        record_ledger=True,
+    )
+    d1 = rep1.reports["s1"].stats_summary["dsr_residual"]
+    d2 = rep1.reports["s2"].stats_summary["dsr_residual"]
+    # Identical series => m_eff ~= 1.0 (< n_strats == 2), same prior_m == 0 => order-independent.
+    assert d1["trial_count_m"] == 2
+    assert d2["trial_count_m"] == 2
+    assert d1["effective_trials_m_eff"] == pytest.approx(1.0, abs=1e-5)
+    assert d2["effective_trials_m_eff"] == pytest.approx(d1["effective_trials_m_eff"], abs=1e-9)
+
+    # Next batch in the same family sees prior_m == 2 => m_eff = 2 + 1 = 3.0, trial_count_m = 4.
+    rep2 = runner._assemble_cv_reports(
+        [s1, s2],
+        days,
+        plan,
+        batch_run_id="batch_2",
+        now_utc=dt.datetime(2026, 1, 2, tzinfo=dt.UTC),
+        git_sha="abc123",
+        git_dirty=False,
+        uses_lockbox=False,
+        benchmarks_by_day={},
+        oos_trades_by_strat={"s1": [], "s2": []},
+        skips_by_strat=empty_skips,
+        anoms_by_strat=empty_anoms,
+        eval_dates_oos=days,
+        daily_matrix_for_tests=daily_mat,
+        cv_path_rows=[],
+        pbo_dict=None,
+        n_bootstrap=20,
+        record_ledger=True,
+    )
+    d1b = rep2.reports["s1"].stats_summary["dsr_residual"]
+    d2b = rep2.reports["s2"].stats_summary["dsr_residual"]
+    assert d1b["trial_count_m"] == 4
+    assert d2b["trial_count_m"] == 4
+    assert d1b["effective_trials_m_eff"] == pytest.approx(3.0, abs=1e-5)
+    assert d2b["effective_trials_m_eff"] == pytest.approx(d1b["effective_trials_m_eff"], abs=1e-9)

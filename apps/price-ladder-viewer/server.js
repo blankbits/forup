@@ -6,6 +6,7 @@ import {
   AUTH_TIMEOUT_MS,
   IDLE_CLOSE_MS,
   WS_HEARTBEAT_MS,
+  attachRelayWebSocketServer,
   createUpstreamHubFactory,
   installGracefulShutdown,
   sendJson,
@@ -580,7 +581,14 @@ async function handleVapBackfill(req, res, url) {
     if (abortCtrl.signal.aborted || res.writableEnded) return;
     sendJson(
       res,
-      result.ok ? 200 : result.status === 401 || result.status === 403 ? result.status : 502,
+      result.ok
+        ? 200
+        : result.status === 400 ||
+            result.status === 401 ||
+            result.status === 403 ||
+            result.status === 429
+          ? result.status
+          : 502,
       result
     );
   } catch (err) {
@@ -594,10 +602,31 @@ async function handleVapBackfill(req, res, url) {
   }
 }
 
+function parseRequestUrl(req) {
+  const host = typeof req.headers.host === 'string' && req.headers.host.trim() ? req.headers.host.trim() : 'localhost';
+  try {
+    return new URL(req.url || '/', `http://${host}`);
+  } catch {
+    try {
+      return new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return null;
+    }
+  }
+}
+
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  const url = parseRequestUrl(req);
+  if (!url) {
+    sendJson(res, 400, { ok: false, message: 'Bad Request' });
+    return;
+  }
 
   if (url.pathname === '/api/health') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET, HEAD' });
+      return;
+    }
     sendJson(res, 200, {
       ok: true,
       status: 'ok',
@@ -613,18 +642,35 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/bootstrap' && req.method === 'GET') {
+  if (url.pathname === '/api/bootstrap') {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
+      return;
+    }
     void handleBootstrap(req, res, url);
     return;
   }
 
-  if (url.pathname === '/api/vap-backfill' && req.method === 'GET') {
+  if (url.pathname === '/api/vap-backfill') {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
+      return;
+    }
     void handleVapBackfill(req, res, url);
     return;
   }
 
-  if (url.pathname.startsWith('/api/historical/') && req.method === 'GET') {
+  if (url.pathname.startsWith('/api/historical/')) {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
+      return;
+    }
     void handleHistoricalRequest(url, res);
+    return;
+  }
+
+  if (url.pathname.startsWith('/api/')) {
+    sendJson(res, 404, { ok: false, message: `Unknown API route: ${url.pathname}` });
     return;
   }
 
@@ -634,108 +680,38 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ noServer: true });
 const heartbeatInterval = startWsHeartbeat(wss, WS_HEARTBEAT_MS);
 
-server.on('upgrade', (request, socket, head) => {
-  const url = new URL(request.url || '/', 'http://localhost');
-  if (url.pathname !== '/ws/feed') {
-    socket.destroy();
-    return;
-  }
-
-  const provider = (url.searchParams.get('provider') || 'massive').toLowerCase();
-  if (provider !== 'massive') {
-    socket.destroy();
-    return;
-  }
-
-  const upstreamUrl = resolveUpstreamUrl(request.url || '/ws/feed');
-  if (!upstreamUrl) {
-    socket.destroy();
-    return;
-  }
-
-  wss.handleUpgrade(request, socket, head, (clientWs) => {
-    let attachedHub = null;
-    clientWs.isAlive = true;
-    clientWs.on('pong', () => {
-      clientWs.isAlive = true;
-    });
-
-    const authTimer = setTimeout(() => {
-      if (!attachedHub && clientWs.readyState === WebSocket.OPEN) {
-        clientWs.close(1008, 'Authentication timeout');
-      }
-    }, AUTH_TIMEOUT_MS);
-
-    clientWs.send(
-      JSON.stringify([{ ev: 'status', status: 'connected', message: 'Connected to relay' }])
-    );
-
-    clientWs.on('message', (data) => {
-      let msg;
-      try {
-        msg = JSON.parse(data.toString());
-      } catch {
-        return;
-      }
-      if (!msg || typeof msg !== 'object') return;
-
-      if (msg.action === 'auth') {
-        const providedKey = typeof msg.params === 'string' ? msg.params.trim() : '';
-        const effectiveKey = providedKey || SERVER_MASSIVE_API_KEY;
-        if (!effectiveKey) {
-          clientWs.send(
-            JSON.stringify([
-              {
-                ev: 'status',
-                status: 'auth_failed',
-                message: 'Missing market data API key',
-              },
-            ])
-          );
-          return;
-        }
-
-        clearTimeout(authTimer);
-        const nextHub = getOrCreateHub(upstreamUrl, effectiveKey);
-        if (attachedHub && attachedHub !== nextHub) {
-          attachedHub.removeClient(clientWs);
-          attachedHub = null;
-        }
-        if (!attachedHub) {
-          attachedHub = nextHub;
-          attachedHub.addClient(clientWs);
-        }
-        return;
-      }
-
-      if (!attachedHub) return;
-
-      if (msg.action === 'subscribe') {
-        attachedHub.subscribe(clientWs, msg.params);
-      } else if (msg.action === 'unsubscribe') {
-        attachedHub.unsubscribe(clientWs, msg.params);
-      }
-    });
-
-    clientWs.on('close', () => {
-      clearTimeout(authTimer);
-      if (attachedHub) {
-        const hub = attachedHub;
-        attachedHub = null;
-        hub.removeClient(clientWs);
-      }
-    });
-  });
+attachRelayWebSocketServer({
+  server,
+  wss,
+  WebSocket,
+  resolveUpstreamUrl: (rawUrl) => {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl || '/', 'http://localhost');
+    } catch {
+      return null;
+    }
+    if (parsed.pathname !== '/ws/feed') return null;
+    const provider = (parsed.searchParams.get('provider') || 'massive').toLowerCase();
+    if (provider !== 'massive') return null;
+    return resolveUpstreamUrl(rawUrl || '/ws/feed');
+  },
+  getOrCreateHub,
+  serverApiKey: SERVER_MASSIVE_API_KEY,
+  authTimeoutMs: AUTH_TIMEOUT_MS,
 });
 
 installGracefulShutdown({
   server,
   wss,
   heartbeatInterval,
-  onCleanup: destroyAllHubs,
+  onCleanup: () => {
+    destroyAllHubs();
+    historicalStore.close();
+  },
   label: 'price-ladder-viewer',
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`Price Ladder Viewer listening at http://localhost:${PORT}`);
+  console.log(`Price Ladder Viewer listening at http://${HOST}:${PORT}`);
 });

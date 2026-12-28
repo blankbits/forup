@@ -457,7 +457,7 @@ def stage_local_input(
     """Return a local path directly for `LocalStorage`, or download from GCS into `local_dir`."""
     if not storage.root_uri.startswith("gs://"):
         return Path(storage.uri_for(relative_path))
-    target = local_dir / (filename or Path(relative_path).name)
+    target = local_dir / (filename or relative_path.replace("/", "__"))
     return storage.download_file(relative_path, target)
 
 

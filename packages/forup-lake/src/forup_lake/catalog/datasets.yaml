@@ -44,7 +44,7 @@ datasets:
     owner: apps/massive-ingest
     domain_prefix: massive
     rel_path_template: silver/us_stocks_sip/trades_v1/year={year}/month={month}/date={date}/data.parquet
-    schema_version: 1
+    schema_version: 2
     format: parquet
     partitioning: year/month/date
     grain: (ticker, sip_timestamp, sequence_number, id)
@@ -53,11 +53,18 @@ datasets:
     description: Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
     columns:
       - {name: ticker, type: VARCHAR, description: Exchange ticker symbol as reported on trade date}
-      - {name: sip_timestamp, type: BIGINT, description: Nanosecond UTC SIP timestamp}
-      - {name: price, type: DOUBLE, description: Trade execution price}
-      - {name: size, type: BIGINT, description: Trade share size}
       - {name: conditions, type: VARCHAR, description: CTA/UTP condition codes}
-      - {name: correction, type: INTEGER, description: SIP correction indicator (0, 1, 7, 8, 10, 11, 12)}
+      - {name: correction, type: SMALLINT, description: SIP correction indicator (0, 1, 7, 8, 10, 11, 12)}
+      - {name: exchange, type: SMALLINT, description: Reporting exchange identifier}
+      - {name: id, type: VARCHAR, description: Trade identifier}
+      - {name: participant_timestamp, type: BIGINT, description: Nanosecond UTC participant timestamp}
+      - {name: price, type: DOUBLE, description: Trade execution price}
+      - {name: sequence_number, type: BIGINT, description: Exchange sequence number}
+      - {name: sip_timestamp, type: BIGINT, description: Nanosecond UTC SIP timestamp}
+      - {name: size, type: UINTEGER, description: Trade share size}
+      - {name: tape, type: TINYINT, description: SIP tape identifier (1=A, 2=B, 3=C)}
+      - {name: trf_id, type: SMALLINT, description: Trade reporting facility identifier}
+      - {name: trf_timestamp, type: BIGINT, description: Nanosecond UTC TRF timestamp}
 
   - id: massive.silver.quotes_v1
     tier: raw
@@ -90,7 +97,7 @@ datasets:
     owner: apps/massive-ingest
     domain_prefix: massive
     rel_path_template: silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet
-    schema_version: 1
+    schema_version: 2
     format: parquet
     partitioning: year/month/date
     grain: (ticker, window_start)
@@ -105,13 +112,14 @@ datasets:
       - {name: low, type: DOUBLE, description: Bar low price}
       - {name: close, type: DOUBLE, description: Bar close price}
       - {name: volume, type: BIGINT, description: Bar share volume}
+      - {name: transactions, type: UINTEGER, description: Trade count inside bar}
 
   - id: massive.silver.day_aggs_v1
     tier: raw
     owner: apps/massive-ingest
     domain_prefix: massive
     rel_path_template: silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet
-    schema_version: 1
+    schema_version: 2
     format: parquet
     partitioning: year/month/date
     grain: (ticker, window_start)
@@ -126,6 +134,7 @@ datasets:
       - {name: low, type: DOUBLE, description: Session low price}
       - {name: close, type: DOUBLE, description: Session close price}
       - {name: volume, type: BIGINT, description: Session share volume}
+      - {name: transactions, type: UINTEGER, description: Trade count inside session}
 
   - id: refdata.silver.universe_memberships
     tier: refdata
@@ -143,6 +152,9 @@ datasets:
       - {name: universe_id, type: VARCHAR, description: Universe identifier (e.g. SP500)}
       - {name: ticker, type: VARCHAR, description: Active ticker symbol during interval}
       - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: share_class_figi, type: VARCHAR, description: OpenFIGI share-class identifier}
+      - {name: cik, type: VARCHAR, description: SEC Central Index Key}
+      - {name: name, type: VARCHAR, description: Security/company display name}
       - {name: valid_from, type: DATE, description: Inclusive interval start date}
       - {name: valid_to, type: DATE, description: Exclusive interval end date (NULL if still active)}
 
@@ -163,11 +175,18 @@ datasets:
       - refdata.silver.universe_memberships
     description: Validated corporate stock splits with exact PIT price_factor and volume_factor adjustments.
     columns:
+      - {name: split_id, type: VARCHAR, description: Deterministic split record identifier}
       - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
       - {name: ticker, type: VARCHAR, description: Ticker symbol at execution_date}
       - {name: execution_date, type: DATE, description: Split effective date}
+      - {name: split_from, type: DOUBLE, description: Pre-split share ratio denominator}
+      - {name: split_to, type: DOUBLE, description: Post-split share ratio numerator}
+      - {name: split_ratio, type: DOUBLE, description: split_to / split_from ratio}
       - {name: price_factor, type: DOUBLE, description: Multiplicative PIT price adjustment factor}
       - {name: volume_factor, type: DOUBLE, description: Multiplicative PIT volume adjustment factor}
+      - {name: adjustment_type, type: VARCHAR, description: forward_split, reverse_split, or stock_dividend}
+      - {name: validation_status, type: VARCHAR, description: Offline bar validation status}
+      - {name: source, type: VARCHAR, description: Source identifier (e.g. massive)}
 
   - id: derived.bars.trades_1s
     tier: derived_core
@@ -306,12 +325,20 @@ datasets:
       - {name: prev_close, type: DOUBLE, description: Split-adjusted prior session close}
       - {name: high_1td, type: DOUBLE, description: Split-adjusted prior 1td high}
       - {name: low_1td, type: DOUBLE, description: Split-adjusted prior 1td low}
+      - {name: high_1td_date, type: DATE, description: Date setting high_1td}
+      - {name: low_1td_date, type: DATE, description: Date setting low_1td}
       - {name: high_5td, type: DOUBLE, description: Split-adjusted prior 5td high}
       - {name: low_5td, type: DOUBLE, description: Split-adjusted prior 5td low}
+      - {name: high_5td_date, type: DATE, description: Date setting high_5td}
+      - {name: low_5td_date, type: DATE, description: Date setting low_5td}
       - {name: high_20td, type: DOUBLE, description: Split-adjusted prior 20td high}
       - {name: low_20td, type: DOUBLE, description: Split-adjusted prior 20td low}
+      - {name: high_20td_date, type: DATE, description: Date setting high_20td}
+      - {name: low_20td_date, type: DATE, description: Date setting low_20td}
       - {name: high_60td, type: DOUBLE, description: Split-adjusted prior 60td high}
       - {name: low_60td, type: DOUBLE, description: Split-adjusted prior 60td low}
+      - {name: high_60td_date, type: DATE, description: Date setting high_60td}
+      - {name: low_60td_date, type: DATE, description: Date setting low_60td}
       - {name: avg_range_pct_20td, type: DOUBLE, description: Mean (high-low)/close over prior 20td}
       - {name: split_adjusted_any, type: BOOLEAN, description: True if any prior bar was split-adjusted}
 
@@ -372,12 +399,18 @@ datasets:
       - {name: ticker, type: VARCHAR, description: Active ticker symbol}
       - {name: signal_ts_ns, type: BIGINT, description: Signal UTC timestamp (ns)}
       - {name: quote_bucket_end_ts, type: BIGINT, description: Matched NBBO quote bucket end (UTC ns)}
-      - {name: quote_age_ms, type: BIGINT, description: Quote staleness relative to signal_ts_ns (ms)}
+      - {name: quote_last_sip_ts, type: BIGINT, description: Latest quote SIP timestamp inside bucket (UTC ns)}
+      - {name: quote_age_ms, type: DOUBLE, description: Quote staleness relative to signal_ts_ns (ms)}
       - {name: bid_price, type: DOUBLE, description: Best bid price}
       - {name: ask_price, type: DOUBLE, description: Best ask price}
       - {name: mid_price, type: DOUBLE, description: Quote midpoint price}
+      - {name: bid_size, type: UINTEGER, description: Best bid size (round lots)}
+      - {name: ask_size, type: UINTEGER, description: Best ask size (round lots)}
       - {name: spread_bps, type: DOUBLE, description: Relative spread in basis points}
       - {name: bid_ask_imbalance, type: DOUBLE, description: (bid_size - ask_size) / (bid_size + ask_size)}
+      - {name: trade_vs_mid_bps, type: DOUBLE, description: Trigger close minus quote midpoint (bps)}
+      - {name: level_vs_mid_bps, type: DOUBLE, description: Primary level price minus quote midpoint (bps)}
+      - {name: quote_updates, type: UINTEGER, description: Eligible quote updates in matched bucket}
       - {name: is_locked, type: BOOLEAN, description: True when quote is locked or crossed (ask <= bid)}
 
   - id: experiments.ledger_runs

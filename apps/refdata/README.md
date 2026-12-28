@@ -41,7 +41,7 @@ seeds/sp500/
 
 ```bash
 # From repo root (recommended)
-uv sync --frozen --package refdata --extra dev
+uv sync --frozen --package forup-refdata --extra dev
 source .venv/bin/activate
 
 # Compile canonical seed CSVs -> Silver ZSTD Parquet + manifest (100% offline)

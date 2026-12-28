@@ -10,15 +10,18 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 from forup_lake.storage import create_storage_backend
 from forup_web import (
     compose_app_css,
     compose_app_js,
     favicon_svg_bytes,
+    first_query_param,
     method_not_allowed,
+    parse_query_params,
     send_bytes,
+    send_error_json,
     send_json,
     serve_http_with_graceful_shutdown,
 )
@@ -73,7 +76,7 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
         def _dispatch(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
-            qs = parse_qs(parsed.query)
+            qs = parse_query_params(parsed.query)
 
             if path in static_files:
                 fname, content_type, cache_control = static_files[path]
@@ -87,7 +90,15 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/health":
-                runs = ledger.list_runs()
+                try:
+                    run_count = ledger.count_run_files()
+                except Exception as exc:
+                    send_error_json(
+                        self,
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        f"Ledger storage unavailable: {exc}",
+                    )
+                    return
                 self._send_sanitized(
                     HTTPStatus.OK,
                     {
@@ -96,18 +107,18 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                         "service": "backtest-engine",
                         "read_only": True,
                         "storage_uri": ledger.storage.root_uri,
-                        "run_count": len(runs),
+                        "run_count": run_count,
                     },
                 )
                 return
 
             if path == "/api/runs":
-                family_id = (qs.get("family_id", [None])[0] or "").strip() or None
-                strategy_id = (qs.get("strategy_id", [None])[0] or "").strip() or None
+                family_id = (first_query_param(qs, "family_id") or "").strip() or None
+                strategy_id = (first_query_param(qs, "strategy_id") or "").strip() or None
                 try:
-                    limit = _parse_limit(qs.get("limit", [None])[0])
+                    limit = _parse_limit(first_query_param(qs, "limit"))
                 except ValueError as exc:
-                    self._send_sanitized(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    send_error_json(self, HTTPStatus.BAD_REQUEST, str(exc))
                     return
                 runs = ledger.list_runs(
                     family_id=family_id,

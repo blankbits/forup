@@ -169,4 +169,72 @@ describe('forup-node-lake extra helpers', () => {
       'http://127.0.0.1:9999/silver/a%3D1/f.parquet'
     );
   });
+
+  it('preserves GCP source on 429, converts NY wall clock, handles malformed URI & DuckDB errors', async () => {
+    const { nyWallClockToUtcMs } = await import('../src/browser.js');
+    const { createDuckDbLakeClient } = await import('../src/duckdbClient.js');
+
+    assert.deepEqual(
+      classifyConnectionError({ source: 'GCP', status: 429, message: 'HTTP 429 Too Many Requests' }),
+      { source: 'GCP', severity: 'warn', message: 'HTTP 429 Too Many Requests' }
+    );
+
+    // 2024-01-15 09:30:00 ET (EST = UTC-5) -> 14:30:00Z
+    assert.equal(nyWallClockToUtcMs('2024-01-15', 9, 30, 0), Date.UTC(2024, 0, 15, 14, 30, 0));
+    // 2024-07-15 09:30:00 ET (EDT = UTC-4) -> 13:30:00Z
+    assert.equal(nyWallClockToUtcMs('2024-07-15', 9, 30, 0), Date.UTC(2024, 6, 15, 13, 30, 0));
+
+    // Malformed percent-encoding returns 400 instead of throwing URIError.
+    let statusCode = 0;
+    let body = '';
+    const fakeRes = {
+      writeHead(code) {
+        statusCode = code;
+      },
+      end(chunk) {
+        body = String(chunk || '');
+      },
+    };
+    serveStaticFile({ method: 'GET', url: '/%ZZ' }, fakeRes, '/tmp');
+    assert.equal(statusCode, 400);
+    assert.equal(body, 'Bad Request');
+
+    // ensureDuckDb clears rejected promise; closeSync throw does not deadlock queryChain.
+    let createCalls = 0;
+    let throwOnClose = true;
+    const fakeDb = {
+      async connect() {
+        return {
+          async run() {},
+          closeSync() {
+            if (throwOnClose) {
+              throwOnClose = false;
+              throw new Error('close boom');
+            }
+          },
+        };
+      },
+      closeSync() {},
+    };
+    const fakeDuckDb = {
+      async create() {
+        createCalls += 1;
+        if (createCalls === 1) throw new Error('transient init failure');
+        return fakeDb;
+      },
+    };
+    const client = createDuckDbLakeClient({
+      DuckDBInstance: fakeDuckDb,
+      isRemoteHttp: false,
+      getHttpScope: () => '',
+      getAuthToken: async () => null,
+    });
+    await assert.rejects(() => client.withDuckDb(async () => 1), /transient init failure/);
+    const r1 = await client.withDuckDb(async () => 'first-ok');
+    const r2 = await client.withDuckDb(async () => 'second-ok');
+    assert.equal(r1, 'first-ok');
+    assert.equal(r2, 'second-ok');
+    assert.equal(createCalls, 2);
+  });
 });
+

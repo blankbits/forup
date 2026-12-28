@@ -13,13 +13,19 @@ RUN cd apps/price-chart && bun install --frozen-lockfile
 COPY apps/price-chart apps/price-chart
 RUN cd apps/price-chart && bun run build
 
+FROM oven/bun:1 AS prod-deps
+WORKDIR /workspace
+COPY packages/forup-node-lake packages/forup-node-lake
+COPY apps/price-chart/package.json apps/price-chart/bun.lock apps/price-chart/
+RUN cd apps/price-chart && bun install --frozen-lockfile --production
+
 FROM node:22-slim
 ENV NODE_ENV=production PORT=8080
 WORKDIR /workspace
 
 COPY packages/forup-node-lake packages/forup-node-lake
 COPY --from=builder /workspace/apps/price-chart/package.json /workspace/apps/price-chart/bun.lock apps/price-chart/
-COPY --from=builder /workspace/apps/price-chart/node_modules apps/price-chart/node_modules
+COPY --from=prod-deps /workspace/apps/price-chart/node_modules apps/price-chart/node_modules
 COPY --from=builder /workspace/apps/price-chart/dist apps/price-chart/dist
 COPY --from=builder \
   /workspace/apps/price-chart/server.js \

@@ -24,10 +24,8 @@ Classification rules:
 from __future__ import annotations
 
 import datetime as dt
-import re
 import tempfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -36,15 +34,29 @@ import duckdb
 from forup_lake.paths import resolve_lake_uris
 from forup_lake.storage import StorageBackend, create_storage_backend
 
+from refdata._common import (
+    DAY_AGGS_REL_PREFIX,
+    MINUTE_AGGS_REL_PREFIX,
+    stage_day_aggs_paths,
+)
+from refdata._common import list_day_aggs_files as _list_day_aggs_files
+from refdata._common import minute_aggs_rel_path as _minute_aggs_rel_path
 from refdata.client import RefdataClient
 
 DEFAULT_CALENDAR_SYMBOL = "SPY"
 DEFAULT_MAX_HALT_DAYS = 2
 DEFAULT_MAX_DELIST_LAG_DAYS = 0
 
-DAY_AGGS_REL_PREFIX = "silver/us_stocks_sip/day_aggs_v1"
-MINUTE_AGGS_REL_PREFIX = "silver/us_stocks_sip/minute_aggs_v1"
-_DATE_IN_PATH_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})/")
+__all__ = [
+    "DAY_AGGS_REL_PREFIX",
+    "MINUTE_AGGS_REL_PREFIX",
+    "DEFAULT_CALENDAR_SYMBOL",
+    "DEFAULT_MAX_HALT_DAYS",
+    "DEFAULT_MAX_DELIST_LAG_DAYS",
+    "IntervalFinding",
+    "ValidationReport",
+    "validate_universe",
+]
 
 
 @dataclass(frozen=True)
@@ -234,35 +246,6 @@ def classify_interval_gaps(
     return findings
 
 
-def _list_day_aggs_files(
-    massive_storage: StorageBackend,
-    *,
-    start_date: dt.date,
-    end_date: dt.date,
-) -> list[tuple[dt.date, str]]:
-    """Discover `(trading_date, rel_path)` pairs under `silver/us_stocks_sip/day_aggs_v1`."""
-    out: list[tuple[dt.date, str]] = []
-    for rel in massive_storage.list_files(DAY_AGGS_REL_PREFIX):
-        if not rel.endswith(".parquet"):
-            continue
-        match = _DATE_IN_PATH_RE.search(rel)
-        if not match:
-            continue
-        day = dt.date.fromisoformat(match.group(1))
-        if start_date <= day <= end_date:
-            out.append((day, rel))
-    out.sort(key=lambda item: item[0])
-    return out
-
-
-def _minute_aggs_rel_path(iso_date: str) -> str:
-    day = dt.date.fromisoformat(iso_date)
-    return (
-        f"{MINUTE_AGGS_REL_PREFIX}/year={day:%Y}/month={day:%m}/"
-        f"date={day:%Y-%m-%d}/data.parquet"
-    )
-
-
 def _count_minute_bars_in_lake(
     massive_storage: StorageBackend,
     symbol: str,
@@ -273,7 +256,7 @@ def _count_minute_bars_in_lake(
     if not massive_storage.exists(rel):
         return None
     is_gcs = massive_storage.root_uri.startswith("gs://")
-    with tempfile.TemporaryDirectory(prefix="mm_min_chk_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="refdata_min_chk_") as tmpdir:
         if is_gcs:
             local_path = Path(tmpdir) / "data.parquet"
             massive_storage.download_file(rel, local_path)
@@ -297,32 +280,10 @@ def _load_symbol_dates_from_lake(
     unique_symbols: list[str],
 ) -> dict[str, set[str]]:
     """Scan `day_aggs_v1` Silver Parquet files in DuckDB for `(ticker, date)` presence."""
-    is_gcs = massive_storage.root_uri.startswith("gs://")
     sym_dates: dict[str, set[str]] = defaultdict(set)
 
-    with tempfile.TemporaryDirectory(prefix="mm_val_day_aggs_") as tmpdir:
-        local_paths: list[str] = []
-        if is_gcs:
-            jobs: list[tuple[str, Path]] = []
-            for day, rel in day_files:
-                dest = (
-                    Path(tmpdir)
-                    / f"year={day:%Y}"
-                    / f"month={day:%m}"
-                    / f"date={day:%Y-%m-%d}"
-                    / "data.parquet"
-                )
-                jobs.append((rel, dest))
-                local_paths.append(str(dest))
-            with ThreadPoolExecutor(max_workers=min(24, max(1, len(jobs)))) as pool:
-                futures = [
-                    pool.submit(massive_storage.download_file, rel, dest)
-                    for rel, dest in jobs
-                ]
-                for fut in futures:
-                    fut.result()
-        else:
-            local_paths = [massive_storage.uri_for(rel) for _day, rel in day_files]
+    with tempfile.TemporaryDirectory(prefix="refdata_val_day_aggs_") as tmpdir:
+        local_paths = stage_day_aggs_paths(massive_storage, day_files, tmpdir)
 
         con = duckdb.connect(database=":memory:")
         try:
@@ -334,8 +295,9 @@ def _load_symbol_dates_from_lake(
             rows = con.execute(
                 """
                 SELECT DISTINCT d.ticker AS ticker,
-                       CAST(d.date AS VARCHAR) AS trading_date
-                FROM read_parquet(?, hive_partitioning=true) AS d
+                       regexp_extract(d.filename, 'date=([0-9]{4}-[0-9]{2}-[0-9]{2})', 1)
+                           AS trading_date
+                FROM read_parquet(?, filename=true) AS d
                 SEMI JOIN scope_syms AS s ON d.ticker = s.ticker
                 """,
                 [local_paths],

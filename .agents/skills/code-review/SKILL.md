@@ -2,52 +2,76 @@
 name: code-review
 description: >-
   Run a fresh-context, read-only code review on the current git diff before
-  committing or pushing non-trivial changes in blankbits/forup. Covers DRY
-  reuse of shared packages, data/terminology/domain correctness, canonical
-  software engineering design, and docs/lockfile/trigger materiality.
+  committing or pushing non-trivial changes in blankbits/forup. Uses core
+  engineering lenses plus conditional quant/data-lake and web/async-Node
+  lenses, strict evidence rules, and regression-vs-pre-existing separation.
 ---
 
 # `forup` Code Review Agent
 
-Always run this review in a **fresh, read-only context** (spawn a `research` subagent via `invoke_subagent`) rather than reviewing code inside the authoring context window.
+Always run this review in a **fresh, read-only context** (spawn one or more `research` subagents via `invoke_subagent`) rather than reviewing code inside the authoring context window.
 
 ## How to Invoke
 
-Pass the subagent:
-- The diff command to inspect (e.g., `git diff origin/main...HEAD` or `git diff --cached` plus `git diff`).
-- The exact scope/intent of the change in 1–2 sentences.
-- The rubric below verbatim (especially the negative rules).
+Pass each reviewer subagent:
+1. **Intent** (1–2 sentences): what the change is supposed to do and what it must not break.
+2. **Diff & untracked scope**: the diff command (e.g., `git diff $(git merge-base origin/main HEAD)...HEAD`, or `git diff --cached` plus `git diff`) **and** explicit instruction to run `git status --short` and read untracked files.
+3. **Verification already run**: exact lint, typecheck, invariant, and test commands already executed (and their status).
+4. **Consumer fan-out flag**: explicitly state if `packages/*` or `catalog/datasets.yaml` changed so the reviewer audits all consuming `apps/*` across Python and Node.
+5. This rubric verbatim (especially the scoping, evidence, and negative rules).
 
-## Review Lenses (Check Only These Four)
+### Diff-Size Triage
+- **Small / single-app (`<= ~400 LOC`)**: 1 fresh `research` subagent.
+- **Large or cross-cutting (`> ~500 LOC`, or `packages/*` + multiple `apps/*`)**: split into parallel fresh-context `research` subagents by domain (e.g., *Python / Data / Infra* and *Node / TS / Web UI*) so attention does not dilute.
 
-1. **DRY & Existing Shared Primitives**
-   - Before accepting any new helper, grep `packages/forup-lake`, `packages/forup-web`, and `packages/forup-node-lake` for an existing equivalent (e.g., storage/URI resolution, DuckDB config, calendar/NY date helpers, HTTP/static helpers, CSS tokens, WS relay/idle helpers).
-   - Flag dead exports, unused types, orphaned CSS rules, or leftover compatibility shims created by refactors in the diff.
+## Scoping & Verification Protocol
 
-2. **Data, Terminology & Domain Correctness**
-   - Canonical column & entity naming: `ticker` in Parquet/lake schemas (flag new `symbol` drift in schemas/cross-app contracts), `td` for trading days, `s` for intraday seconds.
-   - `FORUP_STORAGE_URI` always points to the lake root (`gs://blankbits-forup-market-data` or `./data`), never a domain subpath (`/massive`, `/refdata`, `/derived`, `/signals`, `/experiments`).
-   - Trading units and causality: US equities NBBO round lots (×100) vs exact share prints, DST-safe `America/New_York` RTH `[09:30, 16:00)` bounds before intraday bucketing, no lookahead leakage, strict `2025` OOS lockbox compliance.
-   - HTTP/API contract consistency: standard `/api/health` (`ok: true, status: "ok", service`), `405` with `Allow` header, unknown `/api/*` returning `404` JSON (not SPA `index.html`).
+Before raising any finding, the reviewer must:
+1. Run `git status --short` and inspect `--stat` to see every modified and untracked file.
+2. Read root `AGENTS.md` and the touched app's `apps/<app>/AGENTS.md` (plus `docs/research-methodology.md` when quant/backtest logic changes).
+3. Read **full enclosing functions, direct callers, and companion tests**—never infer bugs solely from a diff hunk.
+4. Cite exact verified `path:line` evidence and a concrete failing input, sequence, race order, or broken invariant. Drop speculative claims.
 
-3. **Canonical Software Engineering Design**
-   - Shallow pass-through wrappers that add indirection without abstraction (*A Philosophy of Software Design*).
-   - Swallowed errors/signals, unvalidated subprocess/SQL inputs, or silent fallbacks (*Code Complete* / *The Pragmatic Programmer*).
-   - Cross-domain ownership or least-privilege IAM leaks (e.g., writing outside the app's declared GCS prefix or reusing an over-privileged service account).
-   - God-file growth: flag adding major new responsibilities to files already >800 lines without decomposing.
+## Core Lenses (Always Check)
 
-4. **Docs, Lockfiles & Trigger Materiality**
-   - If the diff adds/renames/deletes files, entrypoints, CLI flags, env vars, dependencies, or dataset schemas, require matching updates to `README.md`, `AGENTS.md`, `datasets.yaml` + `docs/data-catalog.md`, `uv.lock` / `bun.lock`, and Cloud Build configs/substitutions.
+1. **Correctness, Boundaries & Regression Risk**
+   - Logic bugs, off-by-one/null-handling defects, swallowed exceptions or signals, unvalidated SQL/subprocess/path inputs.
+   - New branches, bug fixes, or changed contracts have focused regression tests.
+   - Cohesion and responsibility boundaries: flag tangling unrelated concerns (e.g., HTTP routing + SQL + domain logic) rather than raw file line counts.
 
-## Negative Rules (What to IGNORE)
+2. **Shared Primitives & Consumer Parity**
+   - Before accepting a new helper, search `packages/*` for an existing canonical primitive (storage/URI, DuckDB, calendar/NY time, HTTP/static, WS relay, alert strip, CSS tokens, idle/reconnect helpers).
+   - When `packages/*` or `catalog/datasets.yaml` changes, verify all downstream consumers across Python and Node apps stay compatible.
+   - Flag dead exports, unused parameters/flags, orphaned CSS, or leftover shims introduced by the diff.
 
-- Do **NOT** report formatting, import order, whitespace, or lint issues already covered by `ruff`, `biome`, `pyright`, or `tsc`.
-- Do **NOT** invent speculative theoretical edge cases without a concrete failing input or execution path.
-- Do **NOT** suggest unrelated refactors outside files touched by the diff.
+3. **Security, Secrets & Packaging Parity**
+   - No API keys, tokens, or auth headers leaked into logs, error JSON, WS broadcasts, or committed files.
+   - Least-privilege IAM and GCP project/region boundaries respected (never touching unrelated projects/regions).
+   - New files, entrypoints, CLI flags, env vars, or dependencies are reflected in `Dockerfile` `COPY`, `cloudbuild*.yaml` triggers/steps, lockfiles, and semantic `README.md` / `AGENTS.md` sections.
+
+## Conditional Domain Lenses (Activate Only for Matching Paths)
+
+- **Quant & Data Lake** (`packages/forup-lake/`, `apps/{derived-market-data,signals,backtest-engine,refdata,massive-ingest}/`):
+  - **Causality & PIT rigor**: no lookahead leakage (`<= bucket_end_ts`, prior-day `d < trading_date`, `T -> T+1s` fills, CPCV purge/embargo, in-fold detrending); `composite_figi` identity across ticker renames; split adjustments strictly `<= as_of_date`; immutable experiment ledger and cumulative trial count (`M`, `M_eff`).
+  - **Units, precision & lockbox**: trading units (e.g., round lots vs exact shares), DST-safe `America/New_York` session bounds, int64 ns/ms timestamp precision, NaN/Inf/zero-division handling, SIP correction sensitivity flags, and strict `2025` OOS lockbox compliance (including default-date/semantic paths).
+  - **Local-vs-GCS & schema parity**: flat GCS prefix listing (trailing `/`), blob `metadata` vs local drops, temp staging filename collisions (`*/data.parquet`), missing-input fail-closed behavior (`require_splits`), and catalog (`datasets.yaml`) ↔ writer ↔ reader (Python & Node) column/type/version parity.
+
+- **Web, Async Node & Frontend** (`packages/{forup-web,forup-node-lake}/`, `apps/{price-chart,price-ladder-viewer,forup-hub}/`, `*/web.py`, `*/static/*`):
+  - **Async lifecycle & resources**: request abort/cancellation propagation, DuckDB connection/lock/promise poisoning and shutdown cleanup, WS reconnect/heartbeat/timer/listener leaks, Cloud Run `min-instances=0` scale-to-zero and hidden-tab idle pause.
+  - **Frontend state, retry & safety**: stale-response races on rapid symbol/date/timeframe changes (`AbortController` or nonce), broken or unbounded retry flows, DOM XSS (`innerHTML` with untrusted text) in vanilla JS, React hook dependency/closure bugs, modal Escape/focus/ARIA semantics, keyboard hijacking.
+  - **HTTP/API contracts**: health endpoints avoid expensive N+1 storage I/O and handle errors cleanly; `405` includes `Allow`; unknown `/api/*` returns JSON `404` (not SPA HTML); consistent error payload shapes.
+
+## Negative Rules (What to Ignore)
+
+- Do **NOT** report formatting, whitespace, import order, or lint/type errors already blocked by CI **for that exact file** (check actual CI scope—unlinted vanilla JS, disabled rules, and `warn`-only checks are still in scope).
+- Do **NOT** block or inflate severity for pre-existing issues outside the diff; record severe nearby bugs at most as a 1-line `[Pre-existing Note]`.
+- Do **NOT** suggest unrelated refactors or restyle code untouched by the diff.
 
 ## Required Output Format
 
-Return only verified findings grounded in exact `path/to/file:line` evidence (omit empty sections):
+Begin with a compact **Coverage Summary** (3–5 lines: files/domains inspected, `AGENTS.md`/docs read, verification commands checked) even when clean.
+
+Then return only verified, diff-introduced findings (omit empty sections; cap `[Cleanup]` at 3):
 
 | Severity | Lens | Location | Issue & Concrete Fix |
 | :--- | :--- | :--- | :--- |
@@ -56,8 +80,13 @@ Return only verified findings grounded in exact `path/to/file:line` evidence (om
 | `[Cleanup]` | ... | `path:line` | ... |
 
 Severities:
-- **`[Blocker]`**: Bug, data/lockbox violation, security flaw, broken contract/CI/lockfile — author **must** fix before pushing.
-- **`[Warning]`**: Real maintainability, DRY, or design regression with concrete cost.
+- **`[Blocker]`**: Bug, data/math/lockbox violation, security flaw, broken contract/CI/packaging — must fix before pushing.
+- **`[Warning]`**: Real maintainability, DRY, lifecycle, or design regression with concrete cost.
 - **`[Cleanup]`**: Small dead code or minor doc/comment mismatch introduced by the diff.
+- **`[Pre-existing Note]`** (optional bullet list outside the table, max 3): verified pre-existing defects spotted adjacent to the diff; never blocks the push.
 
-If no issues are found, state `No findings — safe to proceed.`
+If no diff-introduced issues are found, write the Coverage Summary followed by: `No findings — safe to proceed.`
+
+## Maintenance: Graduate & Prune
+
+When the review agent flags the same deterministic defect class twice (e.g., missing `Dockerfile` `COPY`, forbidden path suffix, schema mismatch, `/api/*` returning HTML), encode it in `checks/test_repo_invariants.py`, Ruff/Biome, or a shared contract test—and **prune** the redundant prose from this file so it stays sharp and concise.

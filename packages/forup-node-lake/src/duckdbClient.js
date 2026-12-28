@@ -164,7 +164,10 @@ export function createDuckDbLakeClient({
 
   async function ensureDuckDb() {
     if (!instancePromise) {
-      instancePromise = DuckDBInstance.create(':memory:');
+      instancePromise = DuckDBInstance.create(':memory:').catch((err) => {
+        instancePromise = null;
+        throw err;
+      });
     }
     return instancePromise;
   }
@@ -211,7 +214,11 @@ export function createDuckDbLakeClient({
       return await fn(conn);
     } finally {
       if (conn) {
-        conn.closeSync();
+        try {
+          conn.closeSync();
+        } catch {
+          // ensure queryChain release even if closeSync throws
+        }
       }
       release();
     }

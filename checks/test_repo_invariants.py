@@ -1,7 +1,7 @@
 """Mechanical repository invariant checks for `blankbits/forup`.
 
 Run from repo root:
-  packages/forup-lake/.venv/bin/pytest -v checks/test_repo_invariants.py
+  .venv/bin/pytest -v checks/test_repo_invariants.py
 """
 
 from __future__ import annotations
@@ -93,23 +93,28 @@ def test_node_favicons_match_canonical_forup_web_asset() -> None:
 def test_backtest_engine_2025_lockbox_literal_guard() -> None:
     allowlist = {"lockbox.py", "config.py"}
     violations: list[str] = []
-    bt_src = APPS_DIR / "backtest-engine" / "src"
-    for py_file in bt_src.rglob("*.py"):
-        if py_file.name in allowlist:
-            continue
-        for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
+    scan_roots = (
+        APPS_DIR / "backtest-engine" / "src",
+        APPS_DIR / "signals" / "src",
+        APPS_DIR / "derived-market-data" / "src",
+    )
+    for root in scan_roots:
+        for py_file in root.rglob("*.py"):
+            if root == APPS_DIR / "backtest-engine" / "src" and py_file.name in allowlist:
                 continue
-            if (
-                '"2025-' in line
-                or "'2025-" in line
-                or "date(2025," in line
-                or "datetime(2025," in line
-            ):
-                violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
+            for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), start=1):
+                stripped = line.strip()
+                if stripped.startswith("#"):
+                    continue
+                if (
+                    '"2025-' in line
+                    or "'2025-" in line
+                    or "date(2025," in line
+                    or "datetime(2025," in line
+                ):
+                    violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
     assert not violations, (
-        f"Unguarded 2025 literal outside lockbox/config in backtest-engine: {violations}"
+        f"Unguarded 2025 literal found in lockbox-protected apps: {violations}"
     )
 
 
@@ -271,6 +276,19 @@ def test_pre_push_guard_script() -> None:
     )
     assert json.loads(proc.stdout) == {"decision": "allow"}
 
+    # Verify shlex parser avoids commit-message false positives and catches /usr/bin/git push.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("pre_push_guard", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod._is_git_push_command("git status") is False
+    assert mod._is_git_push_command('git commit -m "fix git push guard"') is False
+    assert mod._is_git_push_command("git push origin main") is True
+    assert mod._is_git_push_command("/usr/bin/git -C /repo push origin main") is True
+    assert mod._is_git_push_command("FOO=1 git status && /usr/bin/git push") is True
+
 
 def test_shared_connection_alert_strip_contract() -> None:
     theme_css = (
@@ -315,3 +333,63 @@ def test_shared_connection_alert_strip_contract() -> None:
             f"apps/{py_app} web.py must compose shared alert_strip.js via compose_app_js"
         )
 
+
+def test_datasets_yaml_no_symbol_column() -> None:
+    from forup_lake.catalog import load_catalog
+
+    violations: list[str] = []
+    for spec in load_catalog():
+        for col in spec.columns:
+            if col.name == "symbol":
+                violations.append(f"{spec.id}: symbol")
+    assert not violations, (
+        f"Canonical lake schemas must use 'ticker', not 'symbol': {violations}"
+    )
+
+
+def test_no_forbidden_lake_subpaths_in_deploy_and_docker() -> None:
+    bad_re = re.compile(
+        r"FORUP_STORAGE_URI[^\n]*(?:blankbits-forup-market-data|/data)/(massive|refdata|derived|signals|experiments)(?:/|\b)"
+    )
+    targets: list[Path] = []
+    targets.extend(sorted(REPO_ROOT.glob("cloudbuild*.yaml")))
+    targets.extend(sorted(APPS_DIR.glob("*/cloudbuild*.yaml")))
+    targets.extend(sorted(APPS_DIR.glob("*/Dockerfile")))
+    targets.extend(sorted(APPS_DIR.glob("*/deploy/gcp/*.sh")))
+
+    violations: list[str] = []
+    for path in targets:
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.strip().startswith("#"):
+                continue
+            if bad_re.search(line):
+                violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
+    assert not violations, (
+        f"FORUP_STORAGE_URI must point to the lake root, not a domain subpath: {violations}"
+    )
+
+
+def test_node_dockerfiles_copy_imported_root_js() -> None:
+    import_re = re.compile(r"""(?:from|import)\s+['"]\./([^'"]+\.js)['"]""")
+    for app_dir in _app_dirs():
+        server_js = app_dir / "server.js"
+        dockerfile = app_dir / "Dockerfile"
+        if not server_js.is_file() or not dockerfile.is_file():
+            continue
+        docker_text = dockerfile.read_text(encoding="utf-8")
+        seen: set[str] = set()
+        queue: list[str] = ["server.js"]
+        while queue:
+            rel_name = queue.pop(0)
+            if rel_name in seen:
+                continue
+            seen.add(rel_name)
+            js_path = app_dir / rel_name
+            assert js_path.is_file(), f"Imported file missing: {js_path.relative_to(REPO_ROOT)}"
+            assert f"apps/{app_dir.name}/{rel_name}" in docker_text, (
+                f"{dockerfile.relative_to(REPO_ROOT)} missing COPY for apps/{app_dir.name}/{rel_name}"
+            )
+            for match in import_re.finditer(js_path.read_text(encoding="utf-8")):
+                dep = match.group(1)
+                if dep not in seen:
+                    queue.append(dep)

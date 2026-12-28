@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   AUTH_TIMEOUT_MS,
+  attachRelayWebSocketServer,
   createUpstreamHubFactory,
   installGracefulShutdown,
   sendJson,
@@ -48,10 +49,31 @@ const { getOrCreateHub, destroyAllHubs } = createUpstreamHubFactory({
   allowTopic: (key) => key.startsWith('T.') || key.startsWith('AM.'),
 });
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+function parseRequestUrl(req) {
+  const host = typeof req.headers.host === 'string' && req.headers.host.trim() ? req.headers.host.trim() : 'localhost';
+  try {
+    return new URL(req.url || '/', `http://${host}`);
+  } catch {
+    try {
+      return new URL(req.url || '/', 'http://localhost');
+    } catch {
+      return null;
+    }
+  }
+}
 
-  if (url.pathname === '/api/health' && (req.method === 'GET' || req.method === 'HEAD')) {
+const server = http.createServer(async (req, res) => {
+  const url = parseRequestUrl(req);
+  if (!url) {
+    sendJson(res, 400, { ok: false, message: 'Bad Request' });
+    return;
+  }
+
+  if (url.pathname === '/api/health') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET, HEAD' });
+      return;
+    }
     sendJson(res, 200, {
       ok: true,
       status: 'ok',
@@ -68,7 +90,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/live/bars' && req.method === 'GET') {
+  if (url.pathname === '/api/live/bars') {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
+      return;
+    }
     try {
       const rawHeaderKey = req.headers['x-feed-api-key'];
       const apiKeyOverride = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
@@ -93,7 +119,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/historical/availability' && req.method === 'GET') {
+  if (url.pathname === '/api/historical/availability') {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
+      return;
+    }
     try {
       const refresh = url.searchParams.get('refresh') === '1';
       const data = await historicalStore.getAvailability(refresh);
@@ -108,7 +138,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/historical/bars' && req.method === 'GET') {
+  if (url.pathname === '/api/historical/bars') {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
+      return;
+    }
     try {
       const result = await historicalStore.getBars({
         symbol: url.searchParams.get('symbol') || '',
@@ -131,101 +165,45 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname.startsWith('/api/')) {
+    sendJson(res, 404, { ok: false, message: `Unknown API route: ${url.pathname}` });
+    return;
+  }
+
   serveStaticFile(req, res, DIST_DIR, { buildHint: 'Run bun run build first.' });
 });
 
 const wss = new WebSocketServer({ noServer: true });
 const heartbeatInterval = startWsHeartbeat(wss);
 
-server.on('upgrade', (request, socket, head) => {
-  const url = new URL(request.url || '/', 'http://localhost');
-  if (url.pathname !== '/ws/live') {
-    socket.destroy();
-    return;
-  }
-
-  wss.handleUpgrade(request, socket, head, (clientWs) => {
-    /** @type {ReturnType<typeof getOrCreateHub> | null} */
-    let attachedHub = null;
-    clientWs.isAlive = true;
-    clientWs.on('pong', () => {
-      clientWs.isAlive = true;
-    });
-
-    const authTimer = setTimeout(() => {
-      if (!attachedHub && clientWs.readyState === WebSocket.OPEN) {
-        clientWs.close(1008, 'Authentication timeout');
-      }
-    }, AUTH_TIMEOUT_MS);
-
-    clientWs.send(
-      JSON.stringify([{ ev: 'status', status: 'connected', message: 'Connected to live relay' }])
-    );
-
-    clientWs.on('message', (data) => {
-      let msg;
-      try {
-        msg = JSON.parse(data.toString());
-      } catch {
-        return;
-      }
-      if (!msg || typeof msg !== 'object') return;
-
-      if (msg.action === 'auth') {
-        const providedKey = typeof msg.params === 'string' ? msg.params.trim() : '';
-        const effectiveKey = providedKey || SERVER_MASSIVE_API_KEY;
-        if (!effectiveKey) {
-          clientWs.send(
-            JSON.stringify([
-              {
-                ev: 'status',
-                status: 'auth_failed',
-                message: 'Missing Massive API key on server',
-              },
-            ])
-          );
-          return;
-        }
-
-        clearTimeout(authTimer);
-        const nextHub = getOrCreateHub(UPSTREAM_STOCKS_WS_URL, effectiveKey);
-        if (attachedHub && attachedHub !== nextHub) {
-          attachedHub.removeClient(clientWs);
-          attachedHub = null;
-        }
-
-        if (!attachedHub) {
-          attachedHub = nextHub;
-          attachedHub.addClient(clientWs);
-        }
-        return;
-      }
-
-      if (!attachedHub) return;
-
-      if (msg.action === 'subscribe') {
-        attachedHub.subscribe(clientWs, msg.params);
-      } else if (msg.action === 'unsubscribe') {
-        attachedHub.unsubscribe(clientWs, msg.params);
-      }
-    });
-
-    clientWs.on('close', () => {
-      clearTimeout(authTimer);
-      if (attachedHub) {
-        const hub = attachedHub;
-        attachedHub = null;
-        hub.removeClient(clientWs);
-      }
-    });
-  });
+attachRelayWebSocketServer({
+  server,
+  wss,
+  WebSocket,
+  resolveUpstreamUrl: (rawUrl) => {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl || '/', 'http://localhost');
+    } catch {
+      return null;
+    }
+    return parsed.pathname === '/ws/live' ? UPSTREAM_STOCKS_WS_URL : null;
+  },
+  getOrCreateHub,
+  serverApiKey: SERVER_MASSIVE_API_KEY,
+  authTimeoutMs: AUTH_TIMEOUT_MS,
+  connectedMessage: 'Connected to live relay',
+  missingKeyMessage: 'Missing Massive API key on server',
 });
 
 installGracefulShutdown({
   server,
   wss,
   heartbeatInterval,
-  onCleanup: destroyAllHubs,
+  onCleanup: () => {
+    destroyAllHubs();
+    historicalStore.close();
+  },
   label: 'price-chart',
 });
 

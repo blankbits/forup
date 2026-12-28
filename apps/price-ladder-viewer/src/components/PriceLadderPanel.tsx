@@ -46,6 +46,7 @@ interface PriceLadderPanelProps {
   onHistoricalStatusChange: (ladderId: string, status: 'loading' | 'valid' | 'no-data') => void;
   timeZone: string;
   resumeEpoch?: number;
+  liveBootstrapRetryNonce?: number;
   connectionStatus: { state: ConnectionState; message: string };
   onBootstrapError?: (ladderId: string, message: string | null) => void;
   onFocus: () => void;
@@ -58,13 +59,6 @@ interface PriceLadderPanelProps {
   onDragLeave: () => void;
   onDrop: (e: React.DragEvent<HTMLElement>) => void;
   onDragEnd: () => void;
-  onTelemetrySample?: (sample: {
-    fps: number;
-    paintMs: number;
-    msgPerSec: number;
-    workerProcessUs: number;
-    wireLatencyMs: number;
-  }) => void;
 }
 
 const DEFAULT_SHOW_TAPE = true;
@@ -98,6 +92,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   onHistoricalStatusChange,
   timeZone,
   resumeEpoch = 0,
+  liveBootstrapRetryNonce = 0,
   connectionStatus,
   onBootstrapError,
   onFocus,
@@ -110,7 +105,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   onDragLeave,
   onDrop,
   onDragEnd,
-  onTelemetrySample,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -133,7 +127,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const [histStatus, setHistStatus] = useState<'loading' | 'valid' | 'no-data'>('loading');
   const [histNoDataDetail, setHistNoDataDetail] = useState<string | null>(null);
   const [localReloadToken, setLocalReloadToken] = useState(0);
-  const [liveBootstrapSeq] = useState(0);
 
   const histTradingDateRef = useRef<string>('');
   const histAbortRef = useRef<AbortController | null>(null);
@@ -374,7 +367,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     return () => {
       ctrl.abort();
     };
-  }, [ladderId, spec.symbol, spec.assetClass, appMode, feedMode, resumeEpoch, liveBootstrapSeq]);
+  }, [ladderId, spec.symbol, spec.assetClass, appMode, feedMode, resumeEpoch, liveBootstrapRetryNonce]);
 
   // Clear stale HUD / prints when switching top-level mode
   useEffect(() => {
@@ -613,7 +606,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
     );
   }, [ladderId, display]);
 
-  // Throttled 10Hz HUD + telemetry refresh
+  // Throttled 10Hz HUD refresh
   useEffect(() => {
     const id = window.setInterval(() => {
       const h = latestHeaderRef.current;
@@ -622,27 +615,27 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         if (showTape) {
           setPrints(latestPrintsRef.current);
         }
-        const tel = rendererRef.current?.getTelemetry();
-        if (tel) {
-          onTelemetrySample?.({
-            fps: tel.fps,
-            paintMs: tel.paintMs,
-            msgPerSec: h.msgPerSec,
-            workerProcessUs: h.workerProcessUs,
-            wireLatencyMs: h.wireLatencyMs,
-          });
-        }
       }
     }, 100);
     return () => window.clearInterval(id);
-  }, [showTape, onTelemetrySample]);
+  }, [showTape]);
 
   // Spacebar instant center when focused
   useEffect(() => {
     if (!focused) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'SELECT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'BUTTON' ||
+        tag === 'A'
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) return;
       if (e.code === 'Space') {
         e.preventDefault();
         recenterNow();

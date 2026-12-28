@@ -30,6 +30,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
+from forup_lake.duckdb_utils import (
+    configure_duckdb,
+    parquet_copy_options,
+)
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.storage import verify_local_parquet
 
 from massive_ingest.config import ParquetConfig
@@ -68,10 +73,6 @@ def _read_csv_gz_header(csv_gz_path: Path) -> list[str]:
 
 def _quote_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
-
-
-def _quote_sql_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def _build_nbbo_1s_select_sql(
@@ -211,11 +212,14 @@ def _run_duckdb_conversion(
     tmp_parquet.unlink(missing_ok=True)
 
     threads = int(duckdb_threads if duckdb_threads is not None else parquet_config.duckdb_threads)
-    con.execute(f"SET memory_limit = {_quote_sql_str(parquet_config.duckdb_memory_limit)}")
-    con.execute(f"SET threads = {max(threads, 1)}")
-    con.execute(f"SET temp_directory = {_quote_sql_str(str(temp_dir))}")
     preserve_order = skip_sort and not use_nbbo_1s
-    con.execute(f"SET preserve_insertion_order = {'true' if preserve_order else 'false'}")
+    configure_duckdb(
+        con,
+        memory_limit=parquet_config.duckdb_memory_limit,
+        threads=max(threads, 1),
+        temp_dir=temp_dir,
+        preserve_insertion_order=preserve_order,
+    )
 
     types_clause = ""
     if active_types:
@@ -225,16 +229,13 @@ def _run_duckdb_conversion(
         )
         types_clause = f", types={{{pairs}}}"
 
-    parquet_version = parquet_config.parquet_version.upper()
-    compression = parquet_config.compression.upper()
-    copy_options = [
-        "FORMAT PARQUET",
-        f"PARQUET_VERSION {parquet_version}",
-        f"COMPRESSION {_quote_sql_str(compression)}",
-        f"ROW_GROUP_SIZE {int(parquet_config.row_group_size)}",
-    ]
-    if compression == "ZSTD":
-        copy_options.append(f"COMPRESSION_LEVEL {int(parquet_config.compression_level)}")
+    copy_opts_sql = parquet_copy_options(
+        parquet_version=parquet_config.parquet_version,
+        compression=parquet_config.compression,
+        compression_level=parquet_config.compression_level,
+        row_group_size=parquet_config.row_group_size,
+    )
+    copy_options = [copy_opts_sql]
 
     if use_nbbo_1s:
         select_sql = _build_nbbo_1s_select_sql(

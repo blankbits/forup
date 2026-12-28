@@ -35,9 +35,8 @@ Exact column definitions live in [`docs/data-catalog.md`](../../docs/data-catalo
 ## Quickstart
 
 ```bash
-cd apps/derived-market-data
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ../../packages/forup-lake -e ".[gcs,dev]"
+uv sync --frozen --package forup-derived-market-data --extra gcs --extra dev
+source .venv/bin/activate
 
 # Stage-by-stage execution (idempotent & Cloud Run Job shardable)
 derived-market-data build-bars --start 2024-06-10 --end 2024-06-14 --include-warmup

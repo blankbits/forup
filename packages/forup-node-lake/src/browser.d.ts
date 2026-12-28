@@ -5,6 +5,7 @@ export const DEFAULT_TIME_ZONE: string;
 
 export interface TimeZoneOption {
   id: string;
+  value: string;
   label: string;
   short: string;
 }
@@ -15,6 +16,12 @@ export type PauseReason = 'hidden' | 'inactive' | null;
 
 export function isValidTimeZone(tz: string): boolean;
 export function getNyDateString(epochMs: number): string;
+export function nyWallClockToUtcMs(
+  dateStr: string,
+  hour?: number,
+  minute?: number,
+  second?: number
+): number;
 export function formatCompactNumber(value: number): string;
 
 export function shouldPauseForIdle(params: {

@@ -22,7 +22,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
-from zoneinfo import ZoneInfo
 
 from forup_lake.paths import massive_dataset_rel_path as silver_relative_path
 from forup_lake.storage import create_storage_backend
@@ -41,6 +40,7 @@ from forup_web import (
 
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
 from massive_ingest.datasets import DATASET_REGISTRY, get_dataset_spec
+from massive_ingest.dates import parse_dates_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.nyse_calendar import estimate_trading_dates as _estimate_trading_dates
 from massive_ingest.reference import (
@@ -51,11 +51,9 @@ from massive_ingest.reference import (
     list_reference_receipts,
 )
 from massive_ingest.runs import RunManager, validate_run_id
-from massive_ingest.universe import parse_dates_spec
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-MARKET_TZ = ZoneInfo("America/New_York")
 
 DATASET_CATALOG: list[dict[str, Any]] = [
     {

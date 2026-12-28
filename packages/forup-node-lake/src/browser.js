@@ -10,16 +10,15 @@ export const IDLE_CHECK_INTERVAL_MS = 15_000;
 export const DEFAULT_TIME_ZONE = 'America/New_York';
 
 export const TIME_ZONE_OPTIONS = [
-  { id: 'America/New_York', label: 'Eastern (ET)', short: 'ET' },
-  { id: 'America/Chicago', label: 'Central (CT)', short: 'CT' },
-  { id: 'America/Denver', label: 'Mountain (MT)', short: 'MT' },
-  { id: 'America/Los_Angeles', label: 'Pacific (PT)', short: 'PT' },
-  { id: 'UTC', label: 'UTC', short: 'UTC' },
-  { id: 'Europe/London', label: 'London (GMT/BST)', short: 'LON' },
-  { id: 'Europe/Berlin', label: 'Frankfurt (CET/CEST)', short: 'CET' },
-  { id: 'Asia/Tokyo', label: 'Tokyo (JST)', short: 'JST' },
-  { id: 'Asia/Hong_Kong', label: 'Hong Kong (HKT)', short: 'HKT' },
-  { id: 'Asia/Singapore', label: 'Singapore (SGT)', short: 'SGT' },
+  { id: 'America/New_York', value: 'America/New_York', label: 'Eastern (ET)', short: 'ET' },
+  { id: 'America/Chicago', value: 'America/Chicago', label: 'Central (CT)', short: 'CT' },
+  { id: 'America/Los_Angeles', value: 'America/Los_Angeles', label: 'Pacific (PT)', short: 'PT' },
+  { id: 'UTC', value: 'UTC', label: 'UTC', short: 'UTC' },
+  { id: 'Europe/London', value: 'Europe/London', label: 'London (GMT/BST)', short: 'LON' },
+  { id: 'Europe/Berlin', value: 'Europe/Berlin', label: 'Frankfurt (CET/CEST)', short: 'CET' },
+  { id: 'Asia/Tokyo', value: 'Asia/Tokyo', label: 'Tokyo (JST)', short: 'JST' },
+  { id: 'Asia/Hong_Kong', value: 'Asia/Hong_Kong', label: 'Hong Kong (HKT)', short: 'HKT' },
+  { id: 'Australia/Sydney', value: 'Australia/Sydney', label: 'Sydney (AET)', short: 'SYD' },
 ];
 
 export function isValidTimeZone(tz) {
@@ -198,7 +197,7 @@ export function classifyConnectionError({
     lower.includes('too many requests');
 
   let resolvedSource = String(source || 'GCP').toUpperCase() === 'MASSIVE' ? 'MASSIVE' : 'GCP';
-  if (lower.includes('massive') || lower.includes('polygon') || isRateLimit) {
+  if (lower.includes('massive') || lower.includes('polygon')) {
     resolvedSource = 'MASSIVE';
   } else if (
     lower.includes('gcs') ||
@@ -234,3 +233,42 @@ export function computeReconnectDelayMs(attempt, baseMs = 1000, maxMs = 15_000) 
   const safeMax = Math.max(safeBase, Number.isFinite(maxMs) ? maxMs : 15_000);
   return Math.min(safeMax, Math.round(safeBase * 1.8 ** safeAttempt));
 }
+
+const nyWallPartsFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hourCycle: 'h23',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
+export function nyWallClockToUtcMs(dateStr, hour = 0, minute = 0, second = 0) {
+  const [y, m, d] = String(dateStr).split('-').map(Number);
+  const targetWallMs = Date.UTC(y, m - 1, d, hour, minute, second, 0);
+  let guess = targetWallMs;
+  for (let i = 0; i < 4; i++) {
+    const parts = nyWallPartsFormatter.formatToParts(new Date(guess));
+    const map = {};
+    for (const part of parts) {
+      if (part.type !== 'literal') map[part.type] = Number(part.value);
+    }
+    const wallHour = map.hour === 24 ? 0 : map.hour;
+    const seenWallMs = Date.UTC(
+      map.year,
+      map.month - 1,
+      map.day,
+      wallHour,
+      map.minute,
+      map.second,
+      0
+    );
+    const diff = targetWallMs - seenWallMs;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return guess;
+}
+

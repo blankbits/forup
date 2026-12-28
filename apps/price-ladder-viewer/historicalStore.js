@@ -5,7 +5,7 @@ import {
   DEFAULT_LAKE_URI,
   NS_PER_MS,
   createDuckDbLakeClient,
-  encodeObjectPath,
+  formatLakeObjectUri,
   nsToMs,
   parseGsUri,
   parseYearMonthDay,
@@ -85,15 +85,9 @@ export function createHistoricalStore(options = {}) {
   const boundsCache = new Map();
 
   function formatStorageUri(dataset, dateStr, objOrLocalPath) {
-    if (options.httpBaseUrl) {
-      const base = options.httpBaseUrl.replace(/\/+$/, '');
-      const rel = objOrLocalPath.replace(/^\/+/, '');
-      return `${base}/${encodeObjectPath(rel)}`;
+    if (options.httpBaseUrl || gsInfo || objOrLocalPath) {
+      return formatLakeObjectUri(gsInfo, objOrLocalPath, localRoot, options.httpBaseUrl);
     }
-    if (gsInfo) {
-      return `https://storage.googleapis.com/${gsInfo.bucket}/${encodeObjectPath(objOrLocalPath)}`;
-    }
-    if (objOrLocalPath) return objOrLocalPath;
     const { year, month } = parseYearMonthDay(dateStr);
     return path.join(
       localRoot,
@@ -812,5 +806,6 @@ export function createHistoricalStore(options = {}) {
     validate,
     getSession,
     getChunk,
+    close: () => lakeClient.close(),
   };
 }

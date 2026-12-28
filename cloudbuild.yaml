@@ -17,5 +17,19 @@ steps:
         uv sync --frozen --package forup-lake --extra dev
         .venv/bin/pytest -v checks/test_repo_invariants.py
 
+  - id: biome-lint
+    name: oven/bun:1
+    entrypoint: bun
+    args:
+      [
+        "x",
+        "@biomejs/biome@2.6.12",
+        "lint",
+        "--config-path=.",
+        "--diagnostic-level=error",
+        "packages",
+        "apps",
+      ]
+
 options:
   logging: CLOUD_LOGGING_ONLY

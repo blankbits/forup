@@ -24,15 +24,15 @@ import datetime as dt
 import hashlib
 import json
 import math
-import re
 import tempfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import duckdb
+from forup_lake.catalog import validate_parquet_schema
+from forup_lake.duckdb_utils import parquet_copy_options, quote_sql_str
 from forup_lake.paths import (
     massive_reference_splits_rel_path,
     refdata_splits_rel_path,
@@ -40,6 +40,11 @@ from forup_lake.paths import (
 )
 from forup_lake.storage import StorageBackend, create_storage_backend
 
+from refdata._common import (
+    DAY_AGGS_REL_PREFIX,
+    stage_day_aggs_paths,
+)
+from refdata._common import list_day_aggs_files as _list_day_aggs_files
 from refdata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
 from refdata.figi import (
     TICKERS_BRONZE_REL_PATH,
@@ -50,7 +55,19 @@ from refdata.figi import (
 SPLITS_BRONZE_REL_PATH = massive_reference_splits_rel_path()
 SPLITS_SILVER_REL_PATH = refdata_splits_rel_path()
 SPLITS_SCHEMA_VERSION = 1
-DAY_AGGS_REL_PREFIX = "silver/us_stocks_sip/day_aggs_v1"
+
+__all__ = [
+    "DAY_AGGS_REL_PREFIX",
+    "SPLITS_BRONZE_REL_PATH",
+    "SPLITS_SILVER_REL_PATH",
+    "SPLITS_SCHEMA_VERSION",
+    "NormalizedSplit",
+    "SplitsSyncResult",
+    "SplitsValidationReport",
+    "SplitValidationFinding",
+    "sync_splits",
+    "validate_splits",
+]
 
 DEFAULT_JUMP_TOLERANCE = 1.25  # +/-25% overnight move tolerance on split execution_date
 DEFAULT_SMALL_RATIO_LO = 0.95
@@ -63,8 +80,6 @@ MAX_OVERNIGHT_GAP_CALENDAR_DAYS = 10
 DEFAULT_KNOWN_NON_SPLIT_JUMPS_PATH = (
     Path(__file__).resolve().parents[2] / "seeds" / "known_non_split_jumps.json"
 )
-
-_DATE_IN_PATH_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})/")
 
 
 @dataclass(frozen=True)
@@ -217,7 +232,7 @@ def _load_memberships_for_resolution(
             f"Missing universe memberships at {refdata_storage.uri_for(MEMBERSHIPS_REL_PATH)}. "
             "Run `refdata build` first."
         )
-    with tempfile.TemporaryDirectory(prefix="mm_splits_ref_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="refdata_splits_ref_") as tmpdir:
         local_parquet = Path(tmpdir) / "universe_memberships.parquet"
         refdata_storage.download_file(MEMBERSHIPS_REL_PATH, local_parquet)
         con = duckdb.connect(database=":memory:")
@@ -452,31 +467,6 @@ def normalize_and_resolve_splits(
     return records, unresolved_in_scope
 
 
-def _list_day_aggs_files(
-    massive_storage: StorageBackend,
-    *,
-    start_date: dt.date | None = None,
-    end_date: dt.date | None = None,
-) -> list[tuple[dt.date, str]]:
-    """Discover `(trading_date, rel_path)` pairs under `silver/us_stocks_sip/day_aggs_v1`."""
-    files = massive_storage.list_files(DAY_AGGS_REL_PREFIX)
-    out: list[tuple[dt.date, str]] = []
-    for rel in files:
-        if not rel.endswith(".parquet"):
-            continue
-        m = _DATE_IN_PATH_RE.search(rel)
-        if not m:
-            continue
-        day = dt.date.fromisoformat(m.group(1))
-        if start_date is not None and day < start_date:
-            continue
-        if end_date is not None and day > end_date:
-            continue
-        out.append((day, rel))
-    out.sort(key=lambda item: item[0])
-    return out
-
-
 def validate_splits_against_day_aggs(
     splits: list[NormalizedSplit],
     membership_rows: list[tuple[str, str, dt.date, dt.date | None, str | None, str | None]],
@@ -530,30 +520,8 @@ def validate_splits_against_day_aggs(
 
     # Load unadjusted (date, ticker, open, close) for in-scope symbols.
     # For local storage, read directly; for GCS, stage the small (~350 KB/day) files into tmpdir.
-    is_gcs = massive_storage.root_uri.startswith("gs://")
-    with tempfile.TemporaryDirectory(prefix="mm_day_aggs_") as tmpdir:
-        local_paths: list[str] = []
-        if is_gcs:
-            download_jobs: list[tuple[str, Path]] = []
-            for day, rel in day_files:
-                dest = (
-                    Path(tmpdir)
-                    / f"year={day:%Y}"
-                    / f"month={day:%m}"
-                    / f"date={day:%Y-%m-%d}"
-                    / "data.parquet"
-                )
-                download_jobs.append((rel, dest))
-                local_paths.append(str(dest))
-            with ThreadPoolExecutor(max_workers=min(24, max(1, len(download_jobs)))) as pool:
-                futures = [
-                    pool.submit(massive_storage.download_file, rel, dest)
-                    for rel, dest in download_jobs
-                ]
-                for fut in futures:
-                    fut.result()
-        else:
-            local_paths = [massive_storage.uri_for(rel) for _day, rel in day_files]
+    with tempfile.TemporaryDirectory(prefix="refdata_day_aggs_") as tmpdir:
+        local_paths = stage_day_aggs_paths(massive_storage, day_files, tmpdir)
 
         con = duckdb.connect(database=":memory:")
         try:
@@ -565,11 +533,14 @@ def validate_splits_against_day_aggs(
                 )
             rows = con.execute(
                 """
-                SELECT CAST(d.date AS DATE) AS trading_date,
+                SELECT CAST(
+                           regexp_extract(d.filename, 'date=([0-9]{4}-[0-9]{2}-[0-9]{2})', 1)
+                           AS DATE
+                       ) AS trading_date,
                        d.ticker AS ticker,
                        d.open,
                        d.close
-                FROM read_parquet(?, hive_partitioning=true) AS d
+                FROM read_parquet(?, filename=true) AS d
                 SEMI JOIN scope_syms AS s ON d.ticker = s.ticker
                 WHERE d.open > 0 AND d.close > 0
                 ORDER BY trading_date, ticker
@@ -835,18 +806,15 @@ def _write_splits_parquet(records: list[NormalizedSplit], dest_path: Path) -> No
                     for r in records
                 ],
             )
-        dest_sql = str(dest_path).replace("'", "''")
+        dest_sql = quote_sql_str(str(dest_path))
+        copy_opts = parquet_copy_options()
         con.execute(
             f"""
             COPY (
                 SELECT *
                 FROM splits
                 ORDER BY composite_figi NULLS LAST, execution_date, split_id
-            ) TO '{dest_sql}' (
-                FORMAT PARQUET,
-                COMPRESSION ZSTD,
-                COMPRESSION_LEVEL 3
-            )
+            ) TO {dest_sql} ({copy_opts})
             """
         )
     finally:
@@ -908,13 +876,11 @@ def sync_splits(
     storage_uri: str | Path | None = None,
     massive_uri: str | Path | None = None,
     universe_id: str = "SP500",
-    use_cached_bronze: bool = True,
     validate_bars: bool = True,
     start_date: dt.date | None = None,
     end_date: dt.date | None = None,
 ) -> SplitsSyncResult:
     """Compile Silver `splits.parquet` strictly offline from `massive/bronze/reference/`."""
-    del use_cached_bronze  # Retained as harmless backward-compatible parameter; always offline.
     resolved_refdata = (
         str(storage_uri) if storage_uri is not None else resolve_lake_uris().refdata_uri
     )
@@ -964,16 +930,12 @@ def sync_splits(
     resolver = _MembershipResolver(membership_rows, universe_id=universe_id)
     in_scope_count = sum(1 for r in records if resolver.is_in_scope(r.ticker, r.execution_date))
 
-    with tempfile.TemporaryDirectory(prefix="mm_splits_out_") as tmpdir:
-        from forup_lake.catalog import validate_parquet_columns
-
+    with tempfile.TemporaryDirectory(prefix="refdata_splits_out_") as tmpdir:
         local_parquet = Path(tmpdir) / "splits.parquet"
         _write_splits_parquet(records, local_parquet)
-        missing_cols = validate_parquet_columns(local_parquet, "refdata.silver.splits")
-        if missing_cols:
-            raise RuntimeError(
-                f"splits.parquet schema drift — missing catalog columns: {missing_cols}"
-            )
+        schema_errors = validate_parquet_schema(local_parquet, "refdata.silver.splits")
+        if schema_errors:
+            raise RuntimeError(f"splits.parquet schema drift: {schema_errors}")
         silver_uri = refdata_storage.upload_file(local_parquet, SPLITS_SILVER_REL_PATH)
 
     manifest_uri = _update_manifest_with_splits(
@@ -1022,7 +984,7 @@ def validate_splits(
         )
 
     membership_rows = _load_memberships_for_resolution(refdata_storage)
-    with tempfile.TemporaryDirectory(prefix="mm_splits_val_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="refdata_splits_val_") as tmpdir:
         local_splits = Path(tmpdir) / "splits.parquet"
         refdata_storage.download_file(SPLITS_SILVER_REL_PATH, local_splits)
         con = duckdb.connect(database=":memory:")

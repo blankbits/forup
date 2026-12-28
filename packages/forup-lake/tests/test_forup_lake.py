@@ -228,3 +228,42 @@ def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
         output_rel_path=trades_1s_rel_path(day),
     )
     assert should_build is False and reason == "up_to_date"
+
+
+def test_stage_local_input_gcs_avoids_data_parquet_collision(tmp_path: Path) -> None:
+    from forup_lake.storage import stage_local_input
+
+    class _FakeGCS:
+        root_uri = "gs://test-bucket/derived"
+
+        def __init__(self) -> None:
+            self.payloads = {
+                "bars/trades_1s/v=3/year=2024/month=06/date=2024-06-14/data.parquet": b"bars",
+                "baselines/session_levels/v=1/year=2024/month=06/date=2024-06-14/data.parquet": (
+                    b"levels"
+                ),
+            }
+
+        def uri_for(self, relative_path: str) -> str:
+            return f"{self.root_uri}/{relative_path}"
+
+        def download_file(self, relative_path: str, local_path: Path) -> Path:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            local_path.write_bytes(self.payloads[relative_path])
+            return local_path
+
+    fake = _FakeGCS()
+    bars_p = stage_local_input(
+        fake,  # type: ignore[arg-type]
+        "bars/trades_1s/v=3/year=2024/month=06/date=2024-06-14/data.parquet",
+        tmp_path,
+    )
+    levels_p = stage_local_input(
+        fake,  # type: ignore[arg-type]
+        "baselines/session_levels/v=1/year=2024/month=06/date=2024-06-14/data.parquet",
+        tmp_path,
+    )
+    assert bars_p != levels_p
+    assert bars_p.read_bytes() == b"bars"
+    assert levels_p.read_bytes() == b"levels"
+

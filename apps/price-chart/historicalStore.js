@@ -100,7 +100,7 @@ export function createHistoricalStore(options = {}) {
   const gsInfo = parseGsUri(rawUri);
   const refGsInfo = parseGsUri(rawRefUri);
   const isGcs = Boolean(gsInfo);
-  const isRemoteHttp = Boolean(options.httpBaseUrl) || isGcs;
+  const isRemoteHttp = Boolean(options.httpBaseUrl) || isGcs || Boolean(refGsInfo);
   const localRoot = isGcs ? '' : path.resolve(rawUri);
   const localRefRoot = refGsInfo ? '' : path.resolve(rawRefUri);
   const envDuckDb = resolveEnvDuckDbOptions('384MB', 6);
@@ -154,6 +154,10 @@ export function createHistoricalStore(options = {}) {
     const now = Date.now();
     if (!forceRefresh && availabilityCache && now < availabilityCache.expiresAtMs) {
       return availabilityCache;
+    }
+    if (forceRefresh) {
+      queryCache.clear();
+      splitsCache = null;
     }
 
     let days;
@@ -635,5 +639,6 @@ export function createHistoricalStore(options = {}) {
     refdataUri: rawRefUri,
     getAvailability,
     getBars,
+    close: () => lakeClient.close(),
   };
 }

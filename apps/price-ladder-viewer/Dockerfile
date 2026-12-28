@@ -13,13 +13,19 @@ RUN cd apps/price-ladder-viewer && bun install --frozen-lockfile
 COPY apps/price-ladder-viewer apps/price-ladder-viewer
 RUN cd apps/price-ladder-viewer && bun run build
 
+FROM oven/bun:1 AS prod-deps
+WORKDIR /workspace
+COPY packages/forup-node-lake packages/forup-node-lake
+COPY apps/price-ladder-viewer/package.json apps/price-ladder-viewer/bun.lock apps/price-ladder-viewer/
+RUN cd apps/price-ladder-viewer && bun install --frozen-lockfile --production
+
 FROM node:22-slim
 ENV NODE_ENV=production PORT=8080
 WORKDIR /workspace
 
 COPY packages/forup-node-lake packages/forup-node-lake
 COPY --from=builder /workspace/apps/price-ladder-viewer/package.json /workspace/apps/price-ladder-viewer/bun.lock apps/price-ladder-viewer/
-COPY --from=builder /workspace/apps/price-ladder-viewer/node_modules apps/price-ladder-viewer/node_modules
+COPY --from=prod-deps /workspace/apps/price-ladder-viewer/node_modules apps/price-ladder-viewer/node_modules
 COPY --from=builder /workspace/apps/price-ladder-viewer/dist apps/price-ladder-viewer/dist
 COPY --from=builder \
   /workspace/apps/price-ladder-viewer/server.js \

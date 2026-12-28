@@ -1,6 +1,6 @@
 """Run control plane for starting, monitoring, pausing, resuming, and deleting ingest runs.
 
-Stores lock-free run state under `<FORUP_STORAGE_URI>/_meta/_runs/<run_id>/`:
+Stores lock-free run state under `<FORUP_STORAGE_URI>/massive/_meta/_runs/<run_id>/`:
 - `run.json`                 Run specification, CLI command, control flag (`run|pause|cancel`),
                              execution handle (Cloud Run execution name or local PID), status.
 - `shards/shard-NNNN.json`   Per-shard progress counters, current file/phase, and recent events.
@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 from forup_lake.storage import StorageBackend, create_storage_backend
 
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
+from massive_ingest.dates import parse_dates_spec
 from massive_ingest.runs_backends import (
     BackendStatus as BackendStatus,
 )
@@ -48,7 +49,6 @@ from massive_ingest.runs_backends import (
 from massive_ingest.runs_backends import (
     create_execution_backend as create_execution_backend,
 )
-from massive_ingest.universe import parse_dates_spec
 
 if TYPE_CHECKING:
     from massive_ingest.massive_s3 import MassiveSource
@@ -207,9 +207,7 @@ def build_ingest_cli_args(spec: RunSpec, *, run_id: str, generation: int) -> lis
 
 
 def format_cli_command(cli_args: Sequence[str], *, tasks: int = 1) -> str:
-    prefix = ["massive-ingest"]
     if tasks > 1:
-        prefix.append(f"# ({tasks} Cloud Run tasks)")
         return f"massive-ingest {shlex.join(cli_args)}  # tasks={tasks}"
     return f"massive-ingest {shlex.join(cli_args)}"
 

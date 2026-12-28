@@ -49,6 +49,7 @@ from forup_lake.cli_utils import (
 from forup_lake.storage import create_storage_backend
 
 from massive_ingest.config import PipelineConfig, RunControlConfig, load_config
+from massive_ingest.dates import parse_dates_spec
 from massive_ingest.manifest import DatasetManifest
 from massive_ingest.reference import (
     REFERENCE_DATASETS,
@@ -57,7 +58,6 @@ from massive_ingest.reference import (
     sync_reference_dataset,
 )
 from massive_ingest.runs import RunManager, RunShardTracker, RunSpec, build_batch_plan
-from massive_ingest.universe import parse_dates_spec
 
 if TYPE_CHECKING:
     from massive_ingest.massive_s3 import MassiveSource
@@ -718,7 +718,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Serve the Massive Ingest monitoring & control Web UX.",
     )
     _add_global_flags(serve_parser, is_subparser=True)
-    serve_parser.add_argument("--host", default="0.0.0.0")
+    serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "8080")))
     serve_parser.add_argument("--backend", choices=("auto", "cloud_run", "local"), default=None)
 

@@ -169,6 +169,7 @@ export const App: React.FC = () => {
   const [liveWsAlert, setLiveWsAlert] = useState<ConnectionAlert | null>(null);
   const [barsErrorAlert, setBarsErrorAlert] = useState<ConnectionAlert | null>(null);
   const [histAvailAlert, setHistAvailAlert] = useState<ConnectionAlert | null>(null);
+  const [histAvailLoading, setHistAvailLoading] = useState(false);
   const [dismissedAlertKey, setDismissedAlertKey] = useState<string | null>(null);
   const [liveReconnectNonce, setLiveReconnectNonce] = useState<number>(0);
   const [barsRetryNonce, setBarsRetryNonce] = useState<number>(0);
@@ -301,7 +302,7 @@ export const App: React.FC = () => {
     if (mode !== 'historical' || histAvailability) return;
     let cancelled = false;
     setHistAvailError(null);
-    setHistAvailAlert(null);
+    setHistAvailLoading(true);
     fetch('/api/historical/availability')
       .then(async (res) => {
         const data = (await res.json()) as HistoricalAvailability;
@@ -314,6 +315,7 @@ export const App: React.FC = () => {
       })
       .then((data: HistoricalAvailability) => {
         if (cancelled) return;
+        setHistAvailLoading(false);
         if (data?.ok && data.maxDate) {
           setHistAvailability(data);
           setHistAvailAlert(null);
@@ -336,6 +338,7 @@ export const App: React.FC = () => {
       })
       .catch((err: unknown) => {
         if (!cancelled) {
+          setHistAvailLoading(false);
           const rawMsg = err instanceof Error ? err.message : String(err);
           const status = (err as { status?: number })?.status ?? null;
           setHistAvailError(rawMsg);
@@ -418,7 +421,6 @@ export const App: React.FC = () => {
     const controller = new AbortController();
     setLoading(true);
     setErrorMsg(null);
-    setBarsErrorAlert(null);
     setHoverBar(null);
     setHoverBarIndex(null);
 
@@ -1035,18 +1037,16 @@ export const App: React.FC = () => {
         const visibleAlert = rawAlert && alertKey !== dismissedAlertKey ? rawAlert : null;
         const isRetrying =
           (Boolean(liveWsAlert) && liveSocketState === 'connecting') ||
-          (Boolean(barsErrorAlert) && loading);
+          (Boolean(barsErrorAlert) && loading) ||
+          (Boolean(histAvailAlert) && histAvailLoading);
         const handleRetry = () => {
           setDismissedAlertKey(null);
           if (liveWsAlert) {
-            setLiveWsAlert(null);
             resumeFeed();
             setLiveReconnectNonce((n) => n + 1);
           } else if (barsErrorAlert) {
-            setBarsErrorAlert(null);
             setBarsRetryNonce((n) => n + 1);
           } else if (histAvailAlert) {
-            setHistAvailAlert(null);
             setHistAvailRetryNonce((n) => n + 1);
           }
         };

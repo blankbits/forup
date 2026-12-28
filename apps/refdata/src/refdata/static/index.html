@@ -179,7 +179,7 @@
                     # <span class="sort-indicator"></span>
                   </th>
                   <th class="col-sym sortable" data-sort="symbol">
-                    SYMBOL <span class="sort-indicator"></span>
+                    TICKER <span class="sort-indicator"></span>
                   </th>
                   <th class="col-name sortable" data-sort="name">
                     NAME <span class="sort-indicator"></span>
@@ -259,10 +259,10 @@
                     ACTION <span class="sort-indicator"></span>
                   </th>
                   <th class="col-sym sortable" data-sort="symbol">
-                    SYMBOL <span class="sort-indicator"></span>
+                    TICKER <span class="sort-indicator"></span>
                   </th>
                   <th class="col-sym sortable" data-sort="prev_symbol">
-                    PREV SYMBOL <span class="sort-indicator"></span>
+                    PREV TICKER <span class="sort-indicator"></span>
                   </th>
                   <th class="col-name sortable" data-sort="name">
                     NAME <span class="sort-indicator"></span>
@@ -283,8 +283,13 @@
       </main>
     </div>
 
-    <div id="history-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card history-modal-card">
+    <div id="history-modal" class="modal-backdrop hidden">
+      <div
+        class="modal-card history-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="history-modal-title"
+      >
         <div class="modal-header">
           <div class="modal-title-group">
             <span id="history-modal-title" class="modal-title">Instrument History</span>
@@ -306,10 +311,15 @@
       </div>
     </div>
 
-    <div id="help-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card help-modal-card">
+    <div id="help-modal" class="modal-backdrop hidden">
+      <div
+        class="modal-card help-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="help-modal-title"
+      >
         <div class="modal-header">
-          <span class="modal-title">Refdata Reference</span>
+          <span id="help-modal-title" class="modal-title">Refdata Reference</span>
           <button
             type="button"
             id="btn-close-help"

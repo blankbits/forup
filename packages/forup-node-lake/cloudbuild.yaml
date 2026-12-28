@@ -13,5 +13,18 @@ steps:
     entrypoint: node
     args: ["--test", "test/*.test.js"]
 
+  - id: lint
+    name: oven/bun:1
+    entrypoint: bun
+    args:
+      [
+        "x",
+        "@biomejs/biome@2.6.12",
+        "lint",
+        "--config-path=.",
+        "--diagnostic-level=error",
+        "packages/forup-node-lake/src",
+      ]
+
 options:
   logging: CLOUD_LOGGING_ONLY

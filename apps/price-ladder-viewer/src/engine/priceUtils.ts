@@ -1,5 +1,6 @@
 import {
   DEFAULT_TIME_ZONE,
+  TIME_ZONE_OPTIONS,
   formatCompactNumber,
   isValidTimeZone,
 } from 'forup-node-lake/browser';
@@ -11,7 +12,7 @@ import type {
   PriceFormat,
 } from '../types/market';
 
-export { DEFAULT_TIME_ZONE, formatCompactNumber, isValidTimeZone };
+export { DEFAULT_TIME_ZONE, TIME_ZONE_OPTIONS, formatCompactNumber, isValidTimeZone };
 
 export const ASSET_CLASS_OPTIONS: ReadonlyArray<{
   value: KnownAssetClass;
@@ -239,29 +240,6 @@ export function getExchangeLabel(id: number | string, assetClass: AssetClass): s
   return `V${id}`;
 }
 
-/** Format a tick increment cleanly without scientific notation (e.g. 0.015625 -> 1/64). */
-export function formatTickSize(tickSize: number): string {
-  if (!Number.isFinite(tickSize) || tickSize <= 0) return String(tickSize);
-  if (Math.abs(tickSize - 0.015625) < 1e-9) return '1/64';
-  if (Math.abs(tickSize - 0.03125) < 1e-9) return '1/32';
-  if (Math.abs(tickSize - 0.0078125) < 1e-9) return '1/128';
-  const decimals = Math.max(0, Math.min(10, Math.ceil(-Math.log10(tickSize))));
-  const fixed = tickSize.toFixed(Math.max(decimals, tickSize < 1 ? 2 : 0));
-  return fixed.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
-}
-
-export const TIME_ZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: 'America/Los_Angeles', label: 'Los Angeles' },
-  { value: 'America/Chicago', label: 'Chicago' },
-  { value: 'America/New_York', label: 'New York' },
-  { value: 'UTC', label: 'UTC' },
-  { value: 'Europe/London', label: 'London' },
-  { value: 'Europe/Berlin', label: 'Frankfurt' },
-  { value: 'Asia/Hong_Kong', label: 'Hong Kong' },
-  { value: 'Asia/Tokyo', label: 'Tokyo' },
-  { value: 'Australia/Sydney', label: 'Sydney' },
-];
-
 const timestampFormatters = new Map<string, Intl.DateTimeFormat>();
 
 function getTimestampFormatter(timeZone: string): Intl.DateTimeFormat {
@@ -449,22 +427,6 @@ export function tickToPrice(tick: number, tickSize: number): number {
   // Use precision rounding for decimal ticks to eliminate 0.30000000000000004 artifacts
   const raw = tick * tickSize;
   return Math.round(raw * 1e10) / 1e10;
-}
-
-/** Snap a raw tick index to an aggregated group tick (floor for bids, ceil for asks, nearest for center). */
-export function groupTickFloor(tick: number, groupMult: number): number {
-  if (groupMult <= 1) return tick;
-  return Math.floor(tick / groupMult) * groupMult;
-}
-
-export function groupTickCeil(tick: number, groupMult: number): number {
-  if (groupMult <= 1) return tick;
-  return Math.ceil(tick / groupMult) * groupMult;
-}
-
-export function groupTickNearest(tick: number, groupMult: number): number {
-  if (groupMult <= 1) return tick;
-  return Math.round(tick / groupMult) * groupMult;
 }
 
 /**

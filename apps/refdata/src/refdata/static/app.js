@@ -1069,7 +1069,11 @@ async function copyTsvToClipboard() {
   }
 }
 
+let eventsBound = false;
+
 function bindEvents() {
+  if (eventsBound) return;
+  eventsBound = true;
   el.tabUniverses.addEventListener('click', () => setView('universes'));
   el.tabSplits.addEventListener('click', () => setView('splits'));
   el.tabChanges.addEventListener('click', () => setView('changes'));
@@ -1225,8 +1229,11 @@ function bindEvents() {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      closeHistoryModal();
-      el.helpModal.classList.add('hidden');
+      if (!el.helpModal.classList.contains('hidden')) {
+        el.helpModal.classList.add('hidden');
+      } else if (!el.historyModal.classList.contains('hidden')) {
+        closeHistoryModal();
+      }
     }
   });
 }

@@ -738,17 +738,21 @@ class BacktestRunner:
 
         reports: dict[str, BacktestReport] = {}
         ebta_full = compute_ebta_drift_per_s(list(benchmarks_by_day.values()))
+        prior_m_by_family = {
+            fid: self.ledger.count_trials(fid) for fid in {s.family_id for s in strat_list}
+        }
         for s_idx, strat in enumerate(strat_list):
             run_id = batch_run_id if s_idx == 0 else generate_run_id(now_utc)
             trades = oos_trades_by_strat[strat.strategy_id]
             audit = compute_tape_correction_audit(trades, eval_dates_oos)
             daily_rows = _daily_return_rows(trades, eval_dates_oos)
-            prior_m = self.ledger.count_trials(strat.family_id)
-            trial_count_m = max(1, prior_m + (1 if record_ledger else n_strats))
+            prior_m = prior_m_by_family[strat.family_id]
+            trial_count_m = max(1, prior_m + n_strats)
+            effective_m = max(1.0, float(prior_m) + float(m_eff))
             dsr_res = compute_deflated_sharpe_ratio(
                 daily_matrix_for_tests[:, s_idx],
                 trial_count_m=trial_count_m,
-                effective_trials_m_eff=max(m_eff, float(n_strats)),
+                effective_trials_m_eff=effective_m,
             )
             stats_summary = sanitize_json(
                 {

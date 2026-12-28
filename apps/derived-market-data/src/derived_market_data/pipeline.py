@@ -182,7 +182,7 @@ class DerivedMarketDataPipeline:
                 }
             )
         if stage == SESSION_LEVELS_STAGE:
-            ref = self.refdata(require_splits=False)
+            ref = self.refdata(require_splits=True)
             max_w = max(self.config.baselines.level_windows_td)
             prior_available = discover_prior_baseline_inputs(
                 day,
@@ -321,7 +321,7 @@ class DerivedMarketDataPipeline:
                             day,
                             config=self.config,
                             derived_storage=self.derived_storage,
-                            refdata=self.refdata(require_splits=False),
+                            refdata=self.refdata(require_splits=True),
                             known_file_sizes=bars_file_sizes,
                             rollup_cache_dir=active_cache_dir,
                             scratch_root=scratch_root,

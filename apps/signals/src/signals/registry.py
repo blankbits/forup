@@ -55,7 +55,11 @@ class DetectorContext:
         self.massive_storage = massive_storage
         self.refdata_storage = refdata_storage
         self.derived_storage = derived_storage
-        self.signals_storage = signals_storage if signals_storage is not None else derived_storage
+        if signals_storage is None:
+            raise ValueError(
+                "DetectorContext requires explicit signals_storage (no derived_storage fallback)"
+            )
+        self.signals_storage = signals_storage
         self._refdata_loader = refdata_loader
         self._refdata_cache: RefdataSnapshot | None = None
         self.known_derived_sizes = known_derived_sizes

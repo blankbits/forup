@@ -24,9 +24,8 @@ Strategy-agnostic **Backtesting & Statistical Validation Engine** for `forup`, p
 ## Quickstart
 
 ```bash
-cd apps/backtest-engine
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[gcs,dev]"
+uv sync --frozen --package forup-backtest-engine --extra gcs --extra dev
+source .venv/bin/activate
 
 # Plan optimal leak-free CPCV (N, k)
 backtest-engine plan-cv --total-td 1004 --max-lookback-td 60 --mode rules

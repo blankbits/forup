@@ -294,7 +294,6 @@ def _cmd_sync_splits(args: argparse.Namespace) -> int:
             storage_uri=_resolve_refdata_uri(args),
             massive_uri=_resolve_massive_uri(args),
             universe_id=args.universe,
-            use_cached_bronze=True,
             validate_bars=not args.skip_validate,
             start_date=args.start,
             end_date=args.end,
@@ -312,7 +311,7 @@ def _cmd_sync_splits(args: argparse.Namespace) -> int:
     )
     if res.validation is not None:
         _print_splits_validation(res.validation, as_json=False)
-        if res.validation.mismatch_count > 0:
+        if not res.validation.ok:
             return 1
     return 0
 
@@ -331,7 +330,7 @@ def _cmd_validate_splits(args: argparse.Namespace) -> int:
         return 1
 
     _print_splits_validation(report, as_json=(args.format == "json"))
-    return 0 if report.mismatch_count == 0 else 1
+    return 0 if report.ok else 1
 
 
 def _add_storage_args(parser: argparse.ArgumentParser) -> None:
@@ -470,11 +469,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--massive-uri",
         default=None,
         help="Local path or gs:// URI for Massive root (bronze/reference & silver/day_aggs_v1).",
-    )
-    p_sync_splits.add_argument(
-        "--from-bronze",
-        action="store_true",
-        help="Deprecated no-op: sync-splits always compiles offline from Bronze splits.json.",
     )
     p_sync_splits.add_argument(
         "--skip-validate", action="store_true", help="Skip daily-bar jump validation."

@@ -124,10 +124,6 @@ class FeedHub {
     this.post({ type: 'center-ladder', ladderId });
   }
 
-  resetSession(ladderId: string): void {
-    this.post({ type: 'reset-session', ladderId });
-  }
-
   applyBootstrap(ladderId: string, payload: BootstrapPayload): void {
     this.post({ type: 'apply-bootstrap', ladderId, payload });
   }

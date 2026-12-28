@@ -166,6 +166,7 @@ export const App: React.FC = () => {
   >({});
   const [bootstrapErrors, setBootstrapErrors] = useState<Record<string, string>>({});
   const [histAvailRetryNonce, setHistAvailRetryNonce] = useState(0);
+  const [liveBootstrapRetryNonce, setLiveBootstrapRetryNonce] = useState(0);
   const [disconnectAlertActive, setDisconnectAlertActive] = useState(false);
   const [dismissedAlertKey, setDismissedAlertKey] = useState<string | null>(null);
   const [alertRetrying, setAlertRetrying] = useState(false);
@@ -947,6 +948,8 @@ export const App: React.FC = () => {
             setHistoricalAvailError(null);
             setHistAvailRetryNonce((n) => n + 1);
           } else {
+            setBootstrapErrors({});
+            setLiveBootstrapRetryNonce((n) => n + 1);
             resumeFeed();
             feedHub.setConfig(config);
           }
@@ -999,7 +1002,7 @@ export const App: React.FC = () => {
                   key={sym}
                   type="button"
                   className="btn"
-                  onClick={() => addLadderForSymbol(sym, 'auto')}
+                  onClick={() => addLadderForSymbol(sym, undefined)}
                 >
                   + {sym}
                 </button>
@@ -1031,6 +1034,7 @@ export const App: React.FC = () => {
               onHistoricalStatusChange={handleLadderHistStatusChange}
               timeZone={timeZone}
               resumeEpoch={resumeEpoch}
+              liveBootstrapRetryNonce={liveBootstrapRetryNonce}
               connectionStatus={
                 statusMap[slot.spec.assetClass] ?? {
                   state: 'connecting',

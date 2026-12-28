@@ -12,8 +12,8 @@
       "**/*.tsx",
       "**/*.js",
       "**/*.mjs",
-      "!**/dist/**",
-      "!**/node_modules/**",
+      "!**/dist",
+      "!**/node_modules",
       "!**/*.min.js"
     ]
   },

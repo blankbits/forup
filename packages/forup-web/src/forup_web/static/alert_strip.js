@@ -2,13 +2,14 @@
 (function (global) {
   'use strict';
 
-  var DEFAULT_TIME_ZONE = 'America/New_York';
+  const DEFAULT_TIME_ZONE = 'America/New_York';
 
   function formatTime(epochMs, timeZone) {
-    var ts = typeof epochMs === 'number' && isFinite(epochMs) ? epochMs : Date.now();
-    var tz = typeof timeZone === 'string' && timeZone.trim() ? timeZone.trim() : DEFAULT_TIME_ZONE;
+    const ts = typeof epochMs === 'number' && Number.isFinite(epochMs) ? epochMs : Date.now();
+    const tz =
+      typeof timeZone === 'string' && timeZone.trim() ? timeZone.trim() : DEFAULT_TIME_ZONE;
     try {
-      var parts = new Intl.DateTimeFormat('en-US', {
+      const parts = new Intl.DateTimeFormat('en-US', {
         timeZone: tz,
         hourCycle: 'h23',
         hour: '2-digit',
@@ -16,33 +17,33 @@
         second: '2-digit',
         timeZoneName: 'short',
       }).formatToParts(new Date(ts));
-      var hour = '00';
-      var minute = '00';
-      var second = '00';
-      var abbr = '';
-      for (var i = 0; i < parts.length; i++) {
-        var part = parts[i];
+      let hour = '00';
+      let minute = '00';
+      let second = '00';
+      let abbr = '';
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
         if (part.type === 'hour') hour = part.value === '24' ? '00' : part.value;
         else if (part.type === 'minute') minute = part.value;
         else if (part.type === 'second') second = part.value;
         else if (part.type === 'timeZoneName') abbr = part.value;
       }
-      return abbr ? hour + ':' + minute + ':' + second + ' ' + abbr : hour + ':' + minute + ':' + second;
+      return abbr ? `${hour}:${minute}:${second} ${abbr}` : `${hour}:${minute}:${second}`;
     } catch (_) {
-      return new Date(ts).toISOString().slice(11, 19) + ' UTC';
+      return `${new Date(ts).toISOString().slice(11, 19)} UTC`;
     }
   }
 
   function cleanMessage(raw) {
-    var msg = String(raw || '').trim();
+    let msg = String(raw || '').trim();
     msg = msg.replace(/^(Error|TypeError|NetworkError)\s*:\s*/i, '');
     msg = msg.replace(/\s+/g, ' ').trim();
     return msg;
   }
 
   function classifyError(err, defaultSource, fallbackMessage) {
-    var raw = '';
-    var status = null;
+    let raw = '';
+    let status = null;
     if (err && typeof err === 'object') {
       if (typeof err.status === 'number') status = err.status;
       raw = err.message || err.error || '';
@@ -50,17 +51,17 @@
       raw = String(err);
     }
 
-    var text = cleanMessage(raw);
-    var lower = text.toLowerCase();
+    const text = cleanMessage(raw);
+    const lower = text.toLowerCase();
 
-    var isRateLimit =
+    const isRateLimit =
       status === 429 ||
       /\b429\b/.test(lower) ||
       lower.indexOf('rate limit') !== -1 ||
       lower.indexOf('too many requests') !== -1;
 
-    var source = String(defaultSource || 'GCP').toUpperCase() === 'MASSIVE' ? 'MASSIVE' : 'GCP';
-    if (lower.indexOf('massive') !== -1 || lower.indexOf('polygon') !== -1 || isRateLimit) {
+    let source = String(defaultSource || 'GCP').toUpperCase() === 'MASSIVE' ? 'MASSIVE' : 'GCP';
+    if (lower.indexOf('massive') !== -1 || lower.indexOf('polygon') !== -1) {
       source = 'MASSIVE';
     } else if (
       lower.indexOf('gcs') !== -1 ||
@@ -73,8 +74,8 @@
       source = 'GCP';
     }
 
-    var severity = isRateLimit ? 'warn' : 'error';
-    var message =
+    const severity = isRateLimit ? 'warn' : 'error';
+    const message =
       text ||
       fallbackMessage ||
       (isRateLimit
@@ -87,8 +88,8 @@
   }
 
   function mount(containerOrId, opts) {
-    var options = opts || {};
-    var el =
+    const options = opts || {};
+    const el =
       typeof containerOrId === 'string'
         ? document.getElementById(containerOrId)
         : containerOrId;
@@ -100,10 +101,11 @@
       };
     }
 
-    var activeOnRetry = null;
-    var isRetrying = false;
-    var retryBtn = null;
-    var retryLabel = null;
+    let activeOnRetry = null;
+    let isRetrying = false;
+    let retryBtn = null;
+    let retryLabel = null;
+    let renderSeq = 0;
 
     function updateRetryVisual(retrying) {
       isRetrying = Boolean(retrying);
@@ -114,6 +116,7 @@
     }
 
     function clear() {
+      renderSeq += 1;
       activeOnRetry = null;
       isRetrying = false;
       retryBtn = null;
@@ -124,31 +127,33 @@
     }
 
     function show(config) {
-      var cfg = config || {};
-      var source = String(cfg.source || 'GCP').toUpperCase() === 'MASSIVE' ? 'MASSIVE' : 'GCP';
-      var severity = cfg.severity === 'warn' ? 'warn' : 'error';
-      var message = String(cfg.message || 'Connection error');
-      var occurredAt = typeof cfg.occurredAt === 'number' ? cfg.occurredAt : Date.now();
-      var tz = cfg.timeZone || options.timeZone || DEFAULT_TIME_ZONE;
+      const cfg = config || {};
+      const source = String(cfg.source || 'GCP').toUpperCase() === 'MASSIVE' ? 'MASSIVE' : 'GCP';
+      const severity = cfg.severity === 'warn' ? 'warn' : 'error';
+      const message = String(cfg.message || 'Connection error');
+      const occurredAt = typeof cfg.occurredAt === 'number' ? cfg.occurredAt : Date.now();
+      const tz = cfg.timeZone || options.timeZone || DEFAULT_TIME_ZONE;
+      renderSeq += 1;
+      const mySeq = renderSeq;
       activeOnRetry = typeof cfg.onRetry === 'function' ? cfg.onRetry : null;
 
       el.classList.remove('hidden', 'forup-alert-strip--error', 'forup-alert-strip--warn');
-      el.classList.add('forup-alert-strip', 'forup-alert-strip--' + severity);
+      el.classList.add('forup-alert-strip', `forup-alert-strip--${severity}`);
       el.setAttribute('role', 'alert');
       el.textContent = '';
 
-      var left = document.createElement('div');
+      const left = document.createElement('div');
       left.className = 'forup-alert-strip__left';
 
-      var srcEl = document.createElement('span');
+      const srcEl = document.createElement('span');
       srcEl.className = 'forup-alert-strip__source';
       srcEl.textContent = source;
 
-      var divider = document.createElement('span');
+      const divider = document.createElement('span');
       divider.className = 'forup-alert-strip__divider';
       divider.setAttribute('aria-hidden', 'true');
 
-      var msgEl = document.createElement('span');
+      const msgEl = document.createElement('span');
       msgEl.className = 'forup-alert-strip__message';
       msgEl.textContent = message;
       msgEl.title = message;
@@ -157,10 +162,10 @@
       left.appendChild(divider);
       left.appendChild(msgEl);
 
-      var right = document.createElement('div');
+      const right = document.createElement('div');
       right.className = 'forup-alert-strip__right';
 
-      var timeEl = document.createElement('span');
+      const timeEl = document.createElement('span');
       timeEl.className = 'forup-alert-strip__time';
       timeEl.textContent = formatTime(occurredAt, tz);
       right.appendChild(timeEl);
@@ -170,7 +175,7 @@
         retryBtn.type = 'button';
         retryBtn.className = 'forup-alert-strip__retry';
 
-        var icon = document.createElement('span');
+        const icon = document.createElement('span');
         icon.className = 'forup-alert-strip__retry-icon';
         icon.setAttribute('aria-hidden', 'true');
         icon.textContent = '↻';
@@ -182,7 +187,7 @@
         retryBtn.appendChild(retryLabel);
         retryBtn.addEventListener('click', function () {
           if (isRetrying || !activeOnRetry) return;
-          var fn = activeOnRetry;
+          const fn = activeOnRetry;
           updateRetryVisual(true);
           Promise.resolve()
             .then(function () {
@@ -192,7 +197,7 @@
               // Caller updates the strip if retry fails
             })
             .finally(function () {
-              if (retryBtn) updateRetryVisual(false);
+              if (renderSeq === mySeq && retryBtn) updateRetryVisual(false);
             });
         });
         right.appendChild(retryBtn);
@@ -201,7 +206,7 @@
         retryLabel = null;
       }
 
-      var dismissBtn = document.createElement('button');
+      const dismissBtn = document.createElement('button');
       dismissBtn.type = 'button';
       dismissBtn.className = 'forup-alert-strip__dismiss';
       dismissBtn.setAttribute('aria-label', 'Dismiss alert');

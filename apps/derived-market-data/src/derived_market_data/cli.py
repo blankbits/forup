@@ -243,12 +243,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_global_flags(p_base, is_subparser=True)
     _add_date_and_exec_flags(p_base)
-    p_base.add_argument(
-        "--only",
-        choices=("session_levels",),
-        default="session_levels",
-        help="Baseline table to build (session_levels; TOD is scored on demand).",
-    )
 
     p_run = sub.add_parser("run", help="Run multiple stages in dependency order.")
     _add_global_flags(p_run, is_subparser=True)

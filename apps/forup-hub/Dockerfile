@@ -25,4 +25,4 @@ RUN uv sync --frozen --no-dev --package forup-hub
 WORKDIR /workspace/apps/forup-hub
 
 ENTRYPOINT ["forup-hub"]
-CMD ["--host", "0.0.0.0", "--port", "8080"]
+CMD ["--host", "0.0.0.0"]

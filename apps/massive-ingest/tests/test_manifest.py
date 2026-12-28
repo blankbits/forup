@@ -58,36 +58,49 @@ def test_per_day_receipt_roundtrip_and_invalidation(tmp_path: Path) -> None:
     manifest = DatasetManifest.load(dataset, storage)
     d1 = dt.date(2026, 12, 19)
 
-    assert manifest.needs_ingest(
+    rel = f"silver/{dataset}/year=2026/month=12/date=2026-12-19/data.parquet"
+    size = _write_fake_parquet(storage, rel)
+
+    assert manifest.check_existing(
         d1,
         source_etag="etag-v1",
         schema_version=1,
+        silver_rel_path=rel,
+        silver_sizes={rel: size},
     ) == (True, "new")
 
-    entry = _sample_entry(dataset)
+    entry = _sample_entry(dataset, silver_size_bytes=size)
     manifest.save_entry(entry)
     assert storage.exists(receipt_relative_path(dataset, d1))
 
     reloaded = DatasetManifest.load(dataset, storage)
-    assert reloaded.needs_ingest(
+    assert reloaded.check_existing(
         d1,
         source_etag="etag-v1",
         schema_version=1,
+        silver_rel_path=rel,
+        silver_sizes={rel: size},
     ) == (False, "up_to_date")
-    assert reloaded.needs_ingest(
+    assert reloaded.check_existing(
         d1,
         source_etag="etag-v2",
         schema_version=1,
+        silver_rel_path=rel,
+        silver_sizes={rel: size},
     ) == (True, "restated_etag")
-    assert reloaded.needs_ingest(
+    assert reloaded.check_existing(
         d1,
         source_etag="etag-v1",
         schema_version=2,
+        silver_rel_path=rel,
+        silver_sizes={rel: size},
     ) == (True, "schema_upgraded(1->2)")
-    assert reloaded.needs_ingest(
+    assert reloaded.check_existing(
         d1,
         source_etag="etag-v1",
         schema_version=1,
+        silver_rel_path=rel,
+        silver_sizes={rel: size},
         force=True,
     ) == (True, "forced")
 
@@ -208,12 +221,17 @@ def test_legacy_manifest_compatibility_and_fast_blob_metadata(tmp_path: Path) ->
     }
     storage.write_text(f"_meta/{dataset}/manifest.json", json.dumps(legacy_payload))
 
+    rel_legacy = f"silver/{dataset}/year=2026/month=12/date=2026-12-18/data.parquet"
+    legacy_size = _write_fake_parquet(storage, rel_legacy)
     m = DatasetManifest.load(dataset, storage)
     assert "2026-12-18" in m.fingerprints
-    assert m.needs_ingest(dt.date(2026, 12, 18), source_etag="legacy-v1", schema_version=1) == (
-        False,
-        "up_to_date",
-    )
+    assert m.check_existing(
+        dt.date(2026, 12, 18),
+        source_etag="legacy-v1",
+        schema_version=1,
+        silver_rel_path=rel_legacy,
+        silver_sizes={rel_legacy: legacy_size},
+    ) == (False, "up_to_date")
     m.save_entry(_sample_entry(dataset, "2026-12-19", etag="day-v1"))
 
     reloaded = DatasetManifest.load(dataset, storage)
@@ -238,14 +256,18 @@ class _MetadataOnlyStorage(LocalStorage):
 
 def test_load_uses_blob_metadata_fast_path(tmp_path: Path) -> None:
     dataset = "us_stocks_sip/trades_v1"
-    entry = _sample_entry(dataset, "2026-12-21", etag="fast-etag")
+    rel_silver = f"silver/{dataset}/year=2026/month=12/date=2026-12-21/data.parquet"
+    size = _write_fake_parquet(LocalStorage(tmp_path), rel_silver)
+    entry = _sample_entry(dataset, "2026-12-21", etag="fast-etag", silver_size_bytes=size)
     rel = receipt_relative_path(dataset, "2026-12-21")
     storage = _MetadataOnlyStorage(tmp_path, {rel: entry.to_blob_metadata()})
 
     loaded = DatasetManifest.load(dataset, storage)
-    assert loaded.needs_ingest(
+    assert loaded.check_existing(
         dt.date(2026, 12, 21),
         source_etag="fast-etag",
         schema_version=1,
+        silver_rel_path=rel_silver,
+        silver_sizes={rel_silver: size},
     ) == (False, "up_to_date")
     assert storage.read_calls == [f"_meta/{dataset}/manifest.json"]

@@ -23,7 +23,7 @@ IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/backtest-engine:${TAG}"
 JOB_MEMORY="${JOB_MEMORY:-8Gi}"
 JOB_CPU="${JOB_CPU:-4}"
 JOB_TIMEOUT="${JOB_TIMEOUT:-3600s}"
-DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-8GB}"
+DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-4GB}"
 DEPLOY_WEB="${DEPLOY_WEB:-true}"
 
 echo "==> 1. Build and push container image via Cloud Build: ${IMAGE}"

@@ -82,17 +82,13 @@ def _parse_bool(value: str) -> bool:
 
 
 def resolve_refdata_uri(storage_root_uri: str, configured_refdata_uri: str | None = None) -> str:
-    """Resolve refdata refdata root URI for query-time universe joins."""
-    if configured_refdata_uri and configured_refdata_uri.strip():
-        return configured_refdata_uri.strip().rstrip("/")
-    env_uri = os.getenv("FORUP_REFDATA_URI", "").strip()
-    if env_uri:
-        return env_uri.rstrip("/")
+    """Resolve refdata root URI for query-time universe joins."""
+    from forup_lake.paths import resolve_lake_uris
+
     trimmed = storage_root_uri.rstrip("/")
-    if trimmed.endswith("/massive"):
-        parent = trimmed[: -len("/massive")].rstrip("/")
-        return f"{parent}/refdata"
-    return f"{trimmed}/refdata"
+    lake_root = trimmed[: -len("/massive")].rstrip("/") if trimmed.endswith("/massive") else trimmed
+    explicit = configured_refdata_uri.strip() if configured_refdata_uri else None
+    return resolve_lake_uris(lake_root, refdata_uri=explicit).refdata_uri
 
 
 def load_config(config_path: str | Path | None = None) -> PipelineConfig:
@@ -274,15 +270,3 @@ def load_config(config_path: str | Path | None = None) -> PipelineConfig:
         parquet=parquet,
         run_control=run_control,
     )
-
-
-def get_massive_api_key(required: bool = True) -> str | None:
-    """Return MASSIVE_API_KEY from the environment without storing it on config dataclasses."""
-    value = os.getenv("MASSIVE_API_KEY", "").strip()
-    if value:
-        return value
-    if required:
-        raise ValueError(
-            "Missing Massive API key. Set MASSIVE_API_KEY in your environment or .env file."
-        )
-    return None

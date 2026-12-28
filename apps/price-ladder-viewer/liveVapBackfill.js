@@ -1,9 +1,11 @@
+import { nyWallClockToUtcMs } from 'forup-node-lake/browser';
+
 const NS_PER_MS = 1_000_000n;
 const NS_PER_SEC = 1_000_000_000n;
 const NS_PER_MIN = 60n * NS_PER_SEC;
 const NS_PER_HOUR = 60n * NS_PER_MIN;
 const IMMUTABLE_LAG_NS = 30n * NS_PER_SEC;
-const MASSIVE_API_ORIGIN = 'https://api.massive.com/';
+const DEFAULT_MASSIVE_API_ORIGIN = 'https://api.massive.com/';
 const SYMBOL_RE = /^[A-Z0-9.:/_-]{1,32}$/;
 
 const nyPartsFormatter = new Intl.DateTimeFormat('en-US', {
@@ -36,20 +38,10 @@ function getNyParts(epochMs) {
   return { year, month, day, hour, minute, second };
 }
 
-/**
- * Convert an America/New_York calendar date/time to exact UTC epoch ms (DST-safe via iterative offset).
- */
 function nyLocalToUtcMs(year, month, day, hour, minute, second = 0) {
-  const targetUtc = Date.UTC(year, month - 1, day, hour, minute, second, 0);
-  let guess = targetUtc;
-  for (let i = 0; i < 3; i++) {
-    const p = getNyParts(guess);
-    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second, 0);
-    const diff = targetUtc - asUtc;
-    if (diff === 0) break;
-    guess += diff;
-  }
-  return guess;
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return nyWallClockToUtcMs(`${year}-${mm}-${dd}`, hour, minute, second);
 }
 
 function addCalendarDays(year, month, day, deltaDays) {
@@ -303,13 +295,17 @@ export function createLiveVapBackfiller(options = {}) {
   const pageLimit = options.pageLimit ?? 50_000;
   const fetchFn = options.fetchFn ?? fetch;
   const nowMsFn = options.nowMsFn ?? (() => Date.now());
+  const rawBaseUrl = String(
+    options.baseUrl || process.env.MASSIVE_API_BASE_URL || DEFAULT_MASSIVE_API_ORIGIN
+  ).trim();
+  const apiOrigin = `${rawBaseUrl.replace(/\/+$/, '')}/`;
 
   const globalSemaphore = new Semaphore(maxGlobalConcurrency);
 
   /** @type {Map<string, { expiresAtMs: number; tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, { buyVol: number; sellVol: number }>; firstPrice: number; leadingVol: number; lastPrice: number; lastSide: number }>} */
   const sliceCache = new Map();
 
-  /** @type {Map<string, Promise<{ tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, { buyVol: number; sellVol: number }>; firstPrice: number; leadingVol: number; lastPrice: number; lastSide: number }>>} */
+  /** @type {Map<string, { controller: AbortController; waiters: number; promise: Promise<{ tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, { buyVol: number; sellVol: number }>; firstPrice: number; leadingVol: number; lastPrice: number; lastSide: number }> }>} */
   const inFlightSlices = new Map();
 
   function getCachedSlice(key) {
@@ -344,7 +340,7 @@ export function createLiveVapBackfiller(options = {}) {
       if (signal?.aborted) {
         throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       }
-      if (!url.startsWith(MASSIVE_API_ORIGIN)) {
+      if (!url.startsWith(apiOrigin)) {
         throw new Error(`Refusing to send Massive credentials to unexpected URL: ${url}`);
       }
 
@@ -406,7 +402,7 @@ export function createLiveVapBackfiller(options = {}) {
   async function fetchSliceData({ symbol, apiKey, slice, signal, budget }) {
     const encSym = encodeURIComponent(symbol);
     let url =
-      `${MASSIVE_API_ORIGIN}v3/trades/${encSym}` +
+      `${apiOrigin}v3/trades/${encSym}` +
       `?timestamp.gte=${slice.startNs.toString()}` +
       `&timestamp.lt=${slice.endNs.toString()}` +
       `&limit=${pageLimit}&sort=timestamp&order=asc`;
@@ -474,7 +470,7 @@ export function createLiveVapBackfiller(options = {}) {
 
       const rawNext = typeof body?.next_url === 'string' ? body.next_url.trim() : '';
       if (rawNext) {
-        if (!rawNext.startsWith(MASSIVE_API_ORIGIN)) {
+        if (!rawNext.startsWith(apiOrigin)) {
           truncated = true;
           break;
         }
@@ -577,12 +573,19 @@ export function createLiveVapBackfiller(options = {}) {
             continue;
           }
 
-          let pending = inFlightSlices.get(cacheKey);
-          if (!pending) {
-            pending = (async () => {
-              await globalSemaphore.acquire(signal);
+          let entry = inFlightSlices.get(cacheKey);
+          if (!entry) {
+            const controller = new AbortController();
+            const promise = (async () => {
+              await globalSemaphore.acquire(controller.signal);
               try {
-                const res = await fetchSliceData({ symbol: cleanSym, apiKey, slice, signal, budget });
+                const res = await fetchSliceData({
+                  symbol: cleanSym,
+                  apiKey,
+                  slice,
+                  signal: controller.signal,
+                  budget,
+                });
                 if (!res.truncated) {
                   setCachedSlice(cacheKey, res);
                 }
@@ -591,16 +594,30 @@ export function createLiveVapBackfiller(options = {}) {
                 globalSemaphore.release();
               }
             })();
-            inFlightSlices.set(cacheKey, pending);
-            pending.finally(() => {
-              if (inFlightSlices.get(cacheKey) === pending) {
+            entry = { controller, waiters: 0, promise };
+            inFlightSlices.set(cacheKey, entry);
+            const createdEntry = entry;
+            promise.finally(() => {
+              if (inFlightSlices.get(cacheKey) === createdEntry) {
                 inFlightSlices.delete(cacheKey);
               }
             });
           }
 
+          entry.waiters++;
+          let onWaiterAbort = null;
           try {
-            const sliceRes = await pending;
+            const sliceRes = await new Promise((resolve, reject) => {
+              if (signal?.aborted) {
+                reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+                return;
+              }
+              onWaiterAbort = () => {
+                reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+              };
+              if (signal) signal.addEventListener('abort', onWaiterAbort, { once: true });
+              entry.promise.then(resolve, reject);
+            });
             tradeCount += sliceRes.tradeCount;
             pagesFetched += sliceRes.pagesFetched;
             if (sliceRes.truncated) truncated = true;
@@ -609,6 +626,12 @@ export function createLiveVapBackfiller(options = {}) {
             if (isAbortError(err) && signal?.aborted) return;
             firstError = firstError ?? err;
             return;
+          } finally {
+            if (signal && onWaiterAbort) signal.removeEventListener('abort', onWaiterAbort);
+            entry.waiters = Math.max(0, entry.waiters - 1);
+            if (entry.waiters === 0 && inFlightSlices.get(cacheKey) === entry) {
+              entry.controller.abort();
+            }
           }
           continue;
         }

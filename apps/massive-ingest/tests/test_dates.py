@@ -7,7 +7,7 @@ import datetime as dt
 import pytest
 
 from massive_ingest.config import resolve_refdata_uri
-from massive_ingest.universe import parse_dates_spec
+from massive_ingest.dates import parse_dates_spec
 
 
 def test_resolve_refdata_uri(monkeypatch: pytest.MonkeyPatch) -> None:

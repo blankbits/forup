@@ -166,11 +166,16 @@
     </div>
 
     <!-- New Run Modal -->
-    <div id="new-run-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card new-run-modal-card">
+    <div id="new-run-modal" class="modal-backdrop hidden">
+      <div
+        class="modal-card new-run-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="new-run-modal-title"
+      >
         <div class="modal-header">
           <div class="modal-title-group">
-            <span class="modal-title">Launch Full-Market Ingestion Run</span>
+            <span id="new-run-modal-title" class="modal-title">Launch Full-Market Ingestion Run</span>
             <span class="coverage-pill" id="backend-pill">cloud_run</span>
           </div>
           <button
@@ -314,8 +319,13 @@
     </div>
 
     <!-- Run Detail Modal -->
-    <div id="detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card detail-modal-card">
+    <div id="detail-modal" class="modal-backdrop hidden">
+      <div
+        class="modal-card detail-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="detail-title"
+      >
         <div class="modal-header">
           <div class="modal-title-group">
             <span id="detail-title" class="modal-title">Run Details</span>
@@ -341,8 +351,13 @@
     </div>
 
     <!-- Ingested File Inspector Modal -->
-    <div id="file-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card detail-modal-card">
+    <div id="file-modal" class="modal-backdrop hidden">
+      <div
+        class="modal-card detail-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="file-modal-title"
+      >
         <div class="modal-header">
           <div class="modal-title-group">
             <span id="file-modal-title" class="modal-title">Ingested File</span>
@@ -365,10 +380,15 @@
     </div>
 
     <!-- Help Modal -->
-    <div id="help-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-      <div class="modal-card help-modal-card">
+    <div id="help-modal" class="modal-backdrop hidden">
+      <div
+        class="modal-card help-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="help-modal-title"
+      >
         <div class="modal-header">
-          <span class="modal-title">Massive Ingest Reference</span>
+          <span id="help-modal-title" class="modal-title">Massive Ingest Reference</span>
           <button
             type="button"
             class="btn btn-ghost btn-xs"

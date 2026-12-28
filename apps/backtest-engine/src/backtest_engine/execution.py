@@ -252,6 +252,13 @@ class NBBOQuoteExecutionModel:
 
             assert entry_q.bid_price is not None and entry_q.ask_price is not None
             entry_price = entry_q.ask_price if intent.side == 1 else entry_q.bid_price
+            hook_override = (
+                active_hooks.tick_replay_hook(intent, session)
+                if active_hooks.tick_replay_hook is not None
+                else None
+            )
+            if hook_override is not None:
+                entry_price = float(hook_override[0])
             weight = float(intent.weight)
             if active_hooks.depth_cap_hook is not None:
                 weight = float(active_hooks.depth_cap_hook(intent, entry_q))
@@ -266,7 +273,10 @@ class NBBOQuoteExecutionModel:
             exit_spread_bps: float | None = None
             exit_age_s: float | None = None
 
-            if exit_q is not None and exit_q.is_clean(
+            if hook_override is not None:
+                exit_price = float(hook_override[1])
+                exit_anomalies.append("tick_replay_hook")
+            elif exit_q is not None and exit_q.is_clean(
                 reject_locked_or_crossed=h.reject_locked_or_crossed
             ):
                 assert exit_q.bid_price is not None and exit_q.ask_price is not None

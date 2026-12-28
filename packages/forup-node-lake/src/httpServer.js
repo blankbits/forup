@@ -55,13 +55,26 @@ export function sendJson(res, status, payload, extraHeaders = {}) {
 
 export function serveStaticFile(req, res, distDir, options = {}) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    sendJson(res, 405, { ok: false, error: 'Method not allowed' }, { Allow: 'GET, HEAD' });
+    sendJson(
+      res,
+      405,
+      { ok: false, message: 'Method not allowed', error: 'Method not allowed' },
+      { Allow: 'GET, HEAD' }
+    );
     return;
   }
 
   const buildHint = options.buildHint || 'Run bun run build first.';
-  const reqUrl = new URL(req.url || '/', 'http://localhost');
-  const safePath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+  let reqUrl;
+  let safePath;
+  try {
+    reqUrl = new URL(req.url || '/', 'http://localhost');
+    safePath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+  } catch {
+    res.writeHead(400, { 'X-Content-Type-Options': 'nosniff' });
+    res.end('Bad Request');
+    return;
+  }
   const resolvedDist = path.resolve(distDir);
   let filePath = path.resolve(resolvedDist, safePath || 'index.html');
 
@@ -470,3 +483,98 @@ export function installGracefulShutdown({
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
+
+export function attachRelayWebSocketServer({
+  server,
+  wss,
+  WebSocket,
+  resolveUpstreamUrl,
+  getOrCreateHub,
+  serverApiKey = '',
+  authTimeoutMs = 15_000,
+  connectedMessage = 'Connected to relay',
+  missingKeyMessage = 'Missing market data API key',
+}) {
+  server.on('upgrade', (request, socket, head) => {
+    const upstreamUrl = resolveUpstreamUrl(request.url || '/');
+    if (!upstreamUrl) {
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (clientWs) => {
+      let attachedHub = null;
+      clientWs.isAlive = true;
+      clientWs.on('pong', () => {
+        clientWs.isAlive = true;
+      });
+
+      const authTimer = setTimeout(() => {
+        if (!attachedHub && clientWs.readyState === WebSocket.OPEN) {
+          clientWs.close(1008, 'Authentication timeout');
+        }
+      }, authTimeoutMs);
+
+      clientWs.send(
+        JSON.stringify([{ ev: 'status', status: 'connected', message: connectedMessage }])
+      );
+
+      clientWs.on('message', (data) => {
+        let msg;
+        try {
+          msg = JSON.parse(data.toString());
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== 'object') return;
+
+        if (msg.action === 'auth') {
+          const providedKey = typeof msg.params === 'string' ? msg.params.trim() : '';
+          const effectiveKey = providedKey || serverApiKey;
+          if (!effectiveKey) {
+            clientWs.send(
+              JSON.stringify([
+                {
+                  ev: 'status',
+                  status: 'auth_failed',
+                  message: missingKeyMessage,
+                },
+              ])
+            );
+            return;
+          }
+
+          clearTimeout(authTimer);
+          const nextHub = getOrCreateHub(upstreamUrl, effectiveKey);
+          if (attachedHub && attachedHub !== nextHub) {
+            attachedHub.removeClient(clientWs);
+            attachedHub = null;
+          }
+          if (!attachedHub) {
+            attachedHub = nextHub;
+            attachedHub.addClient(clientWs);
+          }
+          return;
+        }
+
+        if (!attachedHub) return;
+
+        if (msg.action === 'subscribe') {
+          attachedHub.subscribe(clientWs, msg.params);
+        } else if (msg.action === 'unsubscribe') {
+          attachedHub.unsubscribe(clientWs, msg.params);
+        }
+      });
+
+      clientWs.on('close', () => {
+        clearTimeout(authTimer);
+        if (attachedHub) {
+          const hub = attachedHub;
+          attachedHub = null;
+          hub.removeClient(clientWs);
+        }
+      });
+    });
+  });
+}
+

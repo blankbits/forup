@@ -22,7 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
-from forup_lake.catalog import validate_parquet_columns
+from forup_lake.catalog import validate_parquet_schema
+from forup_lake.duckdb_utils import parquet_copy_options, quote_sql_str
 from forup_lake.paths import refdata_memberships_rel_path, resolve_lake_uris
 from forup_lake.storage import create_storage_backend
 
@@ -264,18 +265,15 @@ def _write_memberships_parquet(intervals: list[MembershipInterval], dest_path: P
                 "INSERT INTO universe_memberships VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
-        dest_path_sql = str(dest_path).replace("'", "''")
+        dest_path_sql = quote_sql_str(str(dest_path))
+        copy_opts = parquet_copy_options()
         con.execute(
             f"""
             COPY (
                 SELECT *
                 FROM universe_memberships
                 ORDER BY universe_id, ticker, valid_from
-            ) TO '{dest_path_sql}' (
-                FORMAT PARQUET,
-                COMPRESSION ZSTD,
-                COMPRESSION_LEVEL 3
-            )
+            ) TO {dest_path_sql} ({copy_opts})
             """
         )
     finally:
@@ -363,12 +361,12 @@ def build_refdata(
     with tempfile.TemporaryDirectory(prefix="refdata_") as tmpdir:
         local_parquet = Path(tmpdir) / "universe_memberships.parquet"
         _write_memberships_parquet(all_intervals, local_parquet)
-        missing_cols = validate_parquet_columns(
+        schema_errors = validate_parquet_schema(
             local_parquet, "refdata.silver.universe_memberships"
         )
-        if missing_cols:
+        if schema_errors:
             raise RuntimeError(
-                f"universe_memberships schema drift — missing catalog columns: {missing_cols}"
+                f"universe_memberships schema drift: {schema_errors}"
             )
         parquet_uri = storage.upload_file(local_parquet, MEMBERSHIPS_REL_PATH)
 

@@ -15,6 +15,8 @@ from forup_web import (
     compose_app_css,
     compose_app_js,
     favicon_svg_bytes,
+    first_query_param,
+    method_not_allowed,
     parse_query_params,
     send_bytes,
     send_error_json,
@@ -22,6 +24,7 @@ from forup_web import (
     serve_http_with_graceful_shutdown,
 )
 
+from refdata._common import to_float as _to_float
 from refdata.build import MANIFEST_REL_PATH, build_refdata
 from refdata.client import (
     DEFAULT_CHANGES_EXPORT_COLUMNS,
@@ -125,14 +128,8 @@ def _compute_pit_summary(
         return None
     as_of_iso = as_of_date.isoformat()
     applied = [s for s in splits if str(s["execution_date"]) <= as_of_iso]
-    price_factors = [
-        float(pf) if isinstance((pf := s["price_factor"]), (int, float, str)) else float(str(pf))
-        for s in applied
-    ]
-    volume_factors = [
-        float(vf) if isinstance((vf := s["volume_factor"]), (int, float, str)) else float(str(vf))
-        for s in applied
-    ]
+    price_factors = [_to_float(s["price_factor"]) for s in applied]
+    volume_factors = [_to_float(s["volume_factor"]) for s in applied]
     return {
         "as_of_date": as_of_iso,
         "applied_count": len(applied),
@@ -242,8 +239,17 @@ class RefdataHandler(BaseHTTPRequestHandler):
         return raw_scope, universe_id, start_date, end_date, raw_status, raw_q
 
     def _handle_health(self) -> None:
-        manifest = self.meta.manifest()
-        universes = manifest.get("universes", {})
+        try:
+            manifest = self.meta.manifest()
+            universes = manifest.get("universes", {})
+            has_splits = self.meta.has_splits()
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                f"Manifest unavailable: {exc}",
+                extra={"ok": False, "status": "error", "service": "refdata"},
+            )
+            return
         self._send_json(
             HTTPStatus.OK,
             {
@@ -252,7 +258,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
                 "service": "refdata",
                 "built_at_utc": manifest.get("built_at_utc"),
                 "universe_count": len(universes),
-                "has_splits": self.meta.has_splits(),
+                "has_splits": has_splits,
                 "storage_backend": "gcs" if self.meta.storage_uri.startswith("gs://") else "local",
                 "manifest_path": MANIFEST_REL_PATH,
             },
@@ -520,8 +526,12 @@ class RefdataHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_splits_instrument(self, query: dict[str, list[str]]) -> None:
-        raw_figi = (query.get("composite_figi", [""])[0] or "").strip()
-        raw_ticker = (query.get("ticker", [""])[0] or "").strip().upper()
+        raw_figi = (first_query_param(query, "composite_figi") or "").strip()
+        raw_ticker = (
+            (first_query_param(query, "ticker") or first_query_param(query, "symbol") or "")
+            .strip()
+            .upper()
+        )
         if not raw_figi and not raw_ticker:
             self._send_error_json(
                 HTTPStatus.BAD_REQUEST,
@@ -699,7 +709,7 @@ class RefdataHandler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def _method_not_allowed(self) -> None:
-        self._send_error_json(HTTPStatus.METHOD_NOT_ALLOWED, "Method not allowed")
+        method_not_allowed(self, "GET, HEAD")
 
     do_POST = _method_not_allowed  # noqa: N815
     do_PUT = _method_not_allowed  # noqa: N815

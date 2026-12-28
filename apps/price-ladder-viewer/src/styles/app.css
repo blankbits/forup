@@ -575,16 +575,6 @@ select {
   background: #ef4444;
 }
 
-.ladder-alert-banner {
-  padding: 4px 8px;
-  border-radius: 4px;
-  background: rgba(239, 68, 68, 0.14);
-  border: 1px solid rgba(239, 68, 68, 0.4);
-  color: #fecaca;
-  font-size: 10.5px;
-  line-height: 1.35;
-}
-
 /* Top-Bar Historical Playback Controls (visible only in Historical mode) */
 .top-historical-controls {
   display: inline-flex;

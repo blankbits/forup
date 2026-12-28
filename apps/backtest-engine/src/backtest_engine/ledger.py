@@ -224,11 +224,16 @@ def _write_rows_parquet(
         ddl = ", ".join(f"{name} {dtype}" for name, dtype in columns)
         con.execute(f"CREATE TEMP TABLE out_tbl ({ddl})")
         if rows:
+            from forup_lake.duckdb_utils import bulk_insert_unnest
+
             col_names = [name for name, _ in columns]
             col_types = [dtype.replace(" NOT NULL", "") for _, dtype in columns]
-            cols_data = [[r.get(name) for r in rows] for name in col_names]
-            exprs = ", ".join(f"unnest(?::{dtype}[])" for dtype in col_types)
-            con.execute(f"INSERT INTO out_tbl SELECT {exprs}", cols_data)
+            bulk_insert_unnest(
+                con,
+                "out_tbl",
+                col_types,
+                [[r.get(name) for name in col_names] for r in rows],
+            )
         copy_opts = _parquet_copy_options(parquet_cfg)
         con.execute(f"COPY out_tbl TO {_quote_sql_str(str(out_path))} ({copy_opts})")
     finally:
@@ -297,10 +302,10 @@ class ExperimentLedger:
 
     def __init__(
         self,
-        derived_storage: StorageBackend,
+        experiments_storage: StorageBackend,
         parquet_config: ParquetConfig | None = None,
     ) -> None:
-        self.storage = derived_storage
+        self.storage = experiments_storage
         self.parquet_config = parquet_config or ParquetConfig()
 
     def record_lockbox_audit(self, entry: LockboxAuditEntry) -> str:
@@ -370,6 +375,10 @@ class ExperimentLedger:
         if limit is not None and limit >= 0:
             entries = entries[:limit]
         return entries
+
+    def count_run_files(self) -> int:
+        """Count recorded run JSON files via a single directory/prefix listing."""
+        return sum(1 for rel in self.storage.list_files("_ledger/runs/") if rel.endswith(".json"))
 
     def count_trials(self, family_id: str) -> int:
         """Count existing recorded runs in `family_id` (for DSR trial count `M`)."""

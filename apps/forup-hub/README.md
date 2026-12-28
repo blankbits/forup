@@ -23,9 +23,8 @@ Edit [`src/forup_hub/apps.json`](src/forup_hub/apps.json) to add, rename, or upd
 ## Quickstart
 
 ```bash
-cd apps/forup-hub
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
+uv sync --frozen --package forup-hub --extra dev
+source .venv/bin/activate
 
 # Run locally (http://127.0.0.1:8080)
 forup-hub

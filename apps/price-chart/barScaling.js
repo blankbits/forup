@@ -1,6 +1,6 @@
-import { getNyDateString } from 'forup-node-lake/browser';
+import { getNyDateString, nyWallClockToUtcMs } from 'forup-node-lake/browser';
 
-export { getNyDateString };
+export { getNyDateString, nyWallClockToUtcMs };
 
 export const DEFAULT_PRESET = '60td';
 
@@ -117,34 +117,6 @@ export function isValidDateString(value) {
   const parsed = Date.parse(`${value}T00:00:00.000Z`);
   if (!Number.isFinite(parsed)) return false;
   return new Date(parsed).toISOString().slice(0, 10) === value;
-}
-
-function getNyWallClockAsUtcMs(epochMs) {
-  const parts = nyDateTimeFormatter.formatToParts(new Date(epochMs));
-  let y = 1970;
-  let m = 1;
-  let d = 1;
-  let hour = 0;
-  let minute = 0;
-  for (const part of parts) {
-    if (part.type === 'year') y = Number(part.value);
-    else if (part.type === 'month') m = Number(part.value);
-    else if (part.type === 'day') d = Number(part.value);
-    else if (part.type === 'hour') hour = part.value === '24' ? 0 : Number(part.value);
-    else if (part.type === 'minute') minute = Number(part.value);
-  }
-  return Date.UTC(y, m - 1, d, hour, minute);
-}
-
-function nyWallClockToUtcMs(dateStr, hour, minute) {
-  const [y, m, d] = dateStr.split('-').map(Number);
-  const targetLocalMs = Date.UTC(y, m - 1, d, hour, minute);
-  let guessUtcMs = targetLocalMs;
-  for (let i = 0; i < 2; i++) {
-    const offsetMs = getNyWallClockAsUtcMs(guessUtcMs) - guessUtcMs;
-    guessUtcMs = targetLocalMs - offsetMs;
-  }
-  return guessUtcMs;
 }
 
 /**

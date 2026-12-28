@@ -1,5 +1,6 @@
 import {
   DEFAULT_TIME_ZONE,
+  TIME_ZONE_OPTIONS,
   getNyDateString,
   isValidTimeZone,
 } from 'forup-node-lake/browser';
@@ -13,7 +14,7 @@ import {
   type ViewRange,
 } from '../types/chart';
 
-export { DEFAULT_TIME_ZONE, getNyDateString, isValidTimeZone };
+export { DEFAULT_TIME_ZONE, TIME_ZONE_OPTIONS, getNyDateString, isValidTimeZone };
 
 export function isIntradayBarSize(barSize: BarSizeId): boolean {
   return barSize !== '1D' && barSize !== '1W';
@@ -97,18 +98,6 @@ export function isBarSizeAllowed(
   const max = mode === 'historical' ? opt.maxTradingDaysHistorical : opt.maxTradingDaysLive;
   return max === null || tradingDays <= max;
 }
-
-export const TIME_ZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-  { value: 'America/Los_Angeles', label: 'Los Angeles' },
-  { value: 'America/Chicago', label: 'Chicago' },
-  { value: 'America/New_York', label: 'New York' },
-  { value: 'UTC', label: 'UTC' },
-  { value: 'Europe/London', label: 'London' },
-  { value: 'Europe/Berlin', label: 'Frankfurt' },
-  { value: 'Asia/Hong_Kong', label: 'Hong Kong' },
-  { value: 'Asia/Tokyo', label: 'Tokyo' },
-  { value: 'Australia/Sydney', label: 'Sydney' },
-];
 
 const MONTH_ABBR = [
   'Jan',
@@ -443,7 +432,7 @@ export interface VisibleExtents {
 export function computeVisibleExtents(
   bars: ReadonlyArray<OhlcvBar>,
   range: ViewRange,
-  chartType: 'line' | 'candlestick'
+  _chartType: 'line' | 'candlestick'
 ): VisibleExtents | null {
   if (bars.length === 0) return null;
   const start = Math.max(0, Math.min(bars.length - 1, range.startIndex));
@@ -472,14 +461,9 @@ export function computeVisibleExtents(
     if (b.v > maxVolume) maxVolume = b.v;
     totalVolume += b.v;
 
-    if (chartType === 'candlestick') {
-      if (b.l < plotMin) plotMin = b.l;
-      if (b.h > plotMax) plotMax = b.h;
-    } else {
-      // Include high/low extrema when computing bounds so H/L lines are always visible
-      if (b.l < plotMin) plotMin = b.l;
-      if (b.h > plotMax) plotMax = b.h;
-    }
+    // Include high/low extrema for both chart types so H/L lines are always visible
+    if (b.l < plotMin) plotMin = b.l;
+    if (b.h > plotMax) plotMax = b.h;
   }
 
   if (!Number.isFinite(plotMin) || !Number.isFinite(plotMax)) return null;

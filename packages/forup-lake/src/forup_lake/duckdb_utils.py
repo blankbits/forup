@@ -67,3 +67,40 @@ def bulk_insert_unnest(
     cols_data = [list(col) for col in zip(*rows, strict=True)]
     exprs = ", ".join(f"UNNEST(?::{dtype}[])" for dtype in col_types)
     con.execute(f"INSERT INTO {table_name} SELECT {exprs}", cols_data)
+
+
+def configure_duckdb_from_config(
+    con: Any,
+    parquet_cfg: Any,
+    temp_dir: Path,
+    *,
+    preserve_insertion_order: bool | None = False,
+) -> None:
+    """Configure DuckDB directly from a `ParquetConfig`-compatible object."""
+    configure_duckdb(
+        con,
+        threads=parquet_cfg.duckdb_threads,
+        memory_limit=parquet_cfg.duckdb_memory_limit,
+        temp_dir=temp_dir,
+        preserve_insertion_order=preserve_insertion_order,
+    )
+
+
+def parquet_copy_options_from_config(
+    parquet_cfg: Any,
+    *,
+    compression_level_override: int | None = None,
+) -> str:
+    """Render Parquet V2 COPY options directly from a `ParquetConfig`-compatible object."""
+    level = (
+        int(compression_level_override)
+        if compression_level_override is not None
+        else int(parquet_cfg.compression_level)
+    )
+    return parquet_copy_options(
+        compression=parquet_cfg.compression,
+        compression_level=level,
+        parquet_version=parquet_cfg.parquet_version,
+        row_group_size=parquet_cfg.row_group_size,
+    )
+

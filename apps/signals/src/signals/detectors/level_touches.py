@@ -32,7 +32,7 @@ from typing import Any
 
 import duckdb
 from forup_lake.calendar import trading_days_between
-from forup_lake.catalog import validate_parquet_columns
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
@@ -636,7 +636,6 @@ def _compute_first_touch_events(
     trading_date: dt.date,
     *,
     levels_by_figi: dict[str, dict[str, Any]],
-    bar_cols: list[str],
     col_idx: dict[str, int],
     bar_rows: list[tuple[Any, ...]],
     eps: float,
@@ -645,7 +644,6 @@ def _compute_first_touch_events(
     cooldown_s: int,
 ) -> list[dict[str, Any]]:
     """Run causal touch state machine per instrument across `1td`/`5td`/`20td`/`60td` levels."""
-    bars_rel_q = None  # noqa: F841 - kept for minimal slice diff
     raw_candidates: list[dict[str, Any]] = []
     bars_by_figi: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
     for row in bar_rows:
@@ -845,7 +843,7 @@ def _compute_first_touch_events(
                     }
                 )
 
-    del bar_rows, bars_by_figi, bars_rel_q
+    del bar_rows, bars_by_figi
     return raw_candidates
 
 
@@ -1192,10 +1190,10 @@ def _write_and_verify_level_touches(
         ok, reason = verify_local_parquet(out_local)
         if not ok:
             raise OSError(f"level_touches verification failed ({reason}): {out_local}")
-        missing_cols = validate_parquet_columns(out_local, LEVEL_TOUCHES_DATASET_ID)
-        if missing_cols:
+        schema_errs = validate_parquet_schema(out_local, LEVEL_TOUCHES_DATASET_ID)
+        if schema_errs:
             raise RuntimeError(
-                f"level_touches schema drift — missing catalog columns: {missing_cols}"
+                f"level_touches schema drift: {'; '.join(schema_errs)}"
             )
 
         row = out_con.execute(
@@ -1266,7 +1264,12 @@ def detect_level_touches_for_date(
     scratch_root: Path | None = None,
 ) -> DetectorBuildResult:
     """Detect structural level-touch signals + attach causal on-demand TOD z-scores."""
-    out_storage = signals_storage if signals_storage is not None else derived_storage
+    if signals_storage is None:
+        raise ValueError(
+            "detect_level_touches_for_date requires explicit signals_storage "
+            "(no derived_storage fallback)"
+        )
+    out_storage = signals_storage
     version = int(config.level_touches.version)
     out_rel = level_touches_rel_path(trading_date, version=version)
     config_hash = level_touches_config_hash(config)
@@ -1318,7 +1321,6 @@ def detect_level_touches_for_date(
             raw_candidates = _compute_first_touch_events(
                 trading_date,
                 levels_by_figi=levels_by_figi,
-                bar_cols=bar_cols,
                 col_idx=col_idx,
                 bar_rows=bar_rows,
                 eps=eps,
@@ -1402,7 +1404,7 @@ class LevelTouchesDetector:
             trading_date,
             config=ctx.config,
             derived_storage=ctx.derived_storage,
-            refdata=ctx.refdata(require_splits=False),
+            refdata=ctx.refdata(require_splits=True),
             known_bars_sizes=ctx.known_derived_sizes,
         )
 
@@ -1412,7 +1414,7 @@ class LevelTouchesDetector:
             config=ctx.config,
             derived_storage=ctx.derived_storage,
             signals_storage=ctx.signals_storage,
-            refdata=ctx.refdata(require_splits=False),
+            refdata=ctx.refdata(require_splits=True),
             known_bars_sizes=ctx.known_derived_sizes,
             rollup_cache_dir=ctx.rollup_cache_dir,
             scratch_root=ctx.scratch_root,
@@ -1431,14 +1433,14 @@ class LevelTouchesDetector:
         day_iso = trading_date.isoformat()
         rel = self.output_rel_path(trading_date, config)
         local = stage_local_input(signals_storage, rel, tmp_dir)
-        missing_cols = validate_parquet_columns(local, self.dataset_id)
-        if missing_cols:
+        schema_errs = validate_parquet_schema(local, self.dataset_id)
+        if schema_errs:
             issues.append(
                 ValidationIssue(
                     self.name,
                     day_iso,
                     "catalog_schema",
-                    f"Missing catalog columns: {missing_cols}",
+                    f"Catalog schema drift: {'; '.join(schema_errs)}",
                 )
             )
         sql_path = _quote_sql_str(str(local))

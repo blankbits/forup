@@ -1,3 +1,4 @@
+import { computeReconnectDelayMs } from 'forup-node-lake/browser';
 import { OrderBookEngine } from '../engine/OrderBookEngine';
 import { parseConditionList } from '../engine/tradeConditions';
 import {
@@ -63,10 +64,6 @@ export type WorkerInboundMessage =
     }
   | {
       type: 'center-ladder';
-      ladderId: string;
-    }
-  | {
-      type: 'reset-session';
       ladderId: string;
     }
   | {
@@ -194,7 +191,7 @@ interface ClusterSocket {
   authenticated: boolean;
   subscribedSymbols: Set<string>;
   reconnectTimer: number | null;
-  backoffMs: number;
+  reconnectAttempt: number;
 }
 
 const ladders = new Map<string, LadderViewport>();
@@ -355,7 +352,7 @@ function openClusterSocket(assetClass: AssetClass): void {
     authenticated: false,
     subscribedSymbols: new Set(),
     reconnectTimer: null,
-    backoffMs: 1000,
+    reconnectAttempt: 0,
   };
   sockets.set(assetClass, sock);
 
@@ -395,7 +392,7 @@ function openClusterSocket(assetClass: AssetClass): void {
   sock.ws = ws;
 
   ws.onopen = () => {
-    sock.backoffMs = 1000;
+    sock.reconnectAttempt = 0;
     sock.state = 'authenticating';
     if (currentConfig.mode === 'custom-ws' && !currentConfig.apiKey.trim()) {
       sock.authenticated = true;
@@ -478,8 +475,7 @@ function openClusterSocket(assetClass: AssetClass): void {
       'disconnected',
       ev.reason || `Disconnected (code ${ev.code}) — reconnecting...`
     );
-    const delay = sock.backoffMs;
-    sock.backoffMs = Math.min(15_000, sock.backoffMs * 1.8);
+    const delay = computeReconnectDelayMs(sock.reconnectAttempt++);
     sock.reconnectTimer = self.setTimeout(() => {
       if (
         !isPaused &&
@@ -543,10 +539,21 @@ function restartFeeds(): void {
   }
 }
 
+function syncFlushTimer(): void {
+  const shouldRun = !isPaused && ladders.size > 0;
+  if (shouldRun && flushTimer === null) {
+    flushTimer = self.setInterval(flushDirtyFrames, 8);
+  } else if (!shouldRun && flushTimer !== null) {
+    self.clearInterval(flushTimer);
+    flushTimer = null;
+  }
+}
+
 function setPaused(paused: boolean, reason?: string): void {
   if (paused) {
     isPaused = true;
     pauseReason = reason || 'Paused (idle) — interact to resume';
+    syncFlushTimer();
     closeAllSockets();
     if (globalHistorical.playing) {
       globalHistorical.playing = false;
@@ -561,6 +568,7 @@ function setPaused(paused: boolean, reason?: string): void {
   if (!isPaused) return;
   isPaused = false;
   pauseReason = '';
+  syncFlushTimer();
 
   if (appMode === 'live') {
     for (const ac of getActiveAssetClasses()) {
@@ -733,8 +741,7 @@ function flushDirtyFrames(): void {
   }
 }
 
-// Coalesced 120Hz frame publisher & synchronized replay clock driver
-flushTimer = self.setInterval(flushDirtyFrames, 8);
+// Coalesced 120Hz frame publisher & synchronized replay clock driver (started lazily by syncFlushTimer)
 
 self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
   const msg = event.data;
@@ -757,6 +764,7 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         preBootstrapTrades: [],
       };
       ladders.set(msg.ladderId, vp);
+      syncFlushTimer();
 
       if (appMode === 'historical') {
         postStatus(
@@ -780,6 +788,7 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const existing = ladders.get(msg.ladderId);
       if (existing) {
         ladders.delete(msg.ladderId);
+        syncFlushTimer();
         if (appMode === 'live') {
           syncClusterSubscriptions(existing.spec.assetClass);
         } else {
@@ -818,17 +827,6 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const vp = ladders.get(msg.ladderId);
       if (!vp) return;
       vp.centerTick = vp.engine.getMidTick();
-      vp.dirty = true;
-      break;
-    }
-
-    case 'reset-session': {
-      const vp = ladders.get(msg.ladderId);
-      if (!vp) return;
-      vp.engine.resetSession();
-      vp.liveBootstrapDone = false;
-      vp.lastBootstrapTradeMs = 0;
-      vp.preBootstrapTrades = [];
       vp.dirty = true;
       break;
     }

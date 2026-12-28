@@ -12,7 +12,6 @@ import {
   formatPrice,
   formatShortTimeInZone,
   formatSize,
-  formatTickSize,
   formatTimestampMs,
   getExchangeLabel,
   getSupportedAssetClassOptions,
@@ -61,12 +60,6 @@ describe('priceUtils cross-asset tick math & formatting', () => {
     expect(formatPrice(110 + 31.5 / 32, 6, 'treasury32_half')).toBe("110'315");
   });
 
-  it('formats tick sizes cleanly without scientific notation', () => {
-    expect(formatTickSize(0.015625)).toBe('1/64');
-    expect(formatTickSize(0.03125)).toBe('1/32');
-    expect(formatTickSize(0.00001)).toBe('0.00001');
-  });
-
   it('formats millisecond print timestamps as HH:MM:SS.mmm in the chosen time zone', () => {
     const sample = Date.UTC(2026, 11, 23, 5, 0, 5, 42);
     expect(formatTimestampMs(sample, 'UTC')).toBe('05:00:05.042');
@@ -77,7 +70,7 @@ describe('priceUtils cross-asset tick math & formatting', () => {
   });
 
   it('infers asset classes across futures, equities, options, crypto, forex, indices, and bonds', () => {
-    expect(inferInstrumentSpec('ESH7').assetClass).toBe('futures');
+    expect(inferInstrumentSpec('ESH7')).toMatchObject({ assetClass: 'futures', tickSize: 0.25 });
     expect(inferInstrumentSpec('NQZ6').tickSize).toBe(0.25);
     expect(inferInstrumentSpec('AAPL').assetClass).toBe('stocks');
     expect(inferInstrumentSpec('O:SPY261218C00600000').assetClass).toBe('options');
@@ -593,22 +586,22 @@ describe('historical playback helpers & resetAll', () => {
       expect(getTimeZoneAbbrAt(summerMs, opt.value), `${opt.label} summer`).toBeTruthy();
     }
 
-    const frankfurt = TIME_ZONE_OPTIONS.find((opt) => opt.label === 'Frankfurt');
-    expect(frankfurt?.value).toBe('Europe/Berlin');
-    expect(getTimeZoneAbbrAt(winterMs, frankfurt!.value)).toBe('GMT+1');
-    expect(getTimeZoneAbbrAt(summerMs, frankfurt!.value)).toBe('GMT+2');
+    const frankfurt = TIME_ZONE_OPTIONS.find((opt) => opt.value === 'Europe/Berlin');
+    expect(frankfurt?.label).toContain('Frankfurt');
+    expect(getTimeZoneAbbrAt(winterMs, frankfurt?.value ?? '')).toBe('GMT+1');
+    expect(getTimeZoneAbbrAt(summerMs, frankfurt?.value ?? '')).toBe('GMT+2');
 
     expect(TIME_ZONE_OPTIONS.some((opt) => opt.value === 'Asia/Hong_Kong')).toBe(true);
     expect(TIME_ZONE_OPTIONS.some((opt) => opt.value === 'Asia/Singapore')).toBe(false);
     expect(TIME_ZONE_OPTIONS.map((opt) => opt.value)).toEqual([
-      'America/Los_Angeles',
-      'America/Chicago',
       'America/New_York',
+      'America/Chicago',
+      'America/Los_Angeles',
       'UTC',
       'Europe/London',
       'Europe/Berlin',
-      'Asia/Hong_Kong',
       'Asia/Tokyo',
+      'Asia/Hong_Kong',
       'Australia/Sydney',
     ]);
   });

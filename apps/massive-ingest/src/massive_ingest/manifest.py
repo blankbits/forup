@@ -245,19 +245,6 @@ class DatasetManifest:
 
         return manifest
 
-    def read_entry(self, trading_date: dt.date | str) -> ManifestEntry | None:
-        """Load the full `ManifestEntry` JSON for `trading_date`, caching it in memory."""
-        date_str = trading_date.isoformat() if isinstance(trading_date, dt.date) else trading_date
-        if date_str in self.entries:
-            return self.entries[date_str]
-        raw_text = self._storage.read_text(receipt_relative_path(self.dataset, date_str))
-        if not raw_text:
-            return None
-        entry = ManifestEntry.from_dict(json.loads(raw_text))
-        self.entries[date_str] = entry
-        self.fingerprints[date_str] = entry.to_fingerprint()
-        return entry
-
     def check_existing(
         self,
         trading_date: dt.date,
@@ -311,28 +298,6 @@ class DatasetManifest:
         if source_etag and existing.source_etag != source_etag:
             return True, "restated_etag"
 
-        return False, "up_to_date"
-
-    def needs_ingest(
-        self,
-        trading_date: dt.date,
-        source_etag: str,
-        schema_version: int,
-        *,
-        force: bool = False,
-    ) -> tuple[bool, str]:
-        """Return `(should_ingest, reason)` for a candidate remote flat file."""
-        if force:
-            return True, "forced"
-        existing = self.fingerprints.get(trading_date.isoformat())
-        if existing is None:
-            return True, "new"
-        if not existing.full_market:
-            return True, "legacy_filtered"
-        if existing.schema_version != schema_version:
-            return True, f"schema_upgraded({existing.schema_version}->{schema_version})"
-        if source_etag and existing.source_etag != source_etag:
-            return True, "restated_etag"
         return False, "up_to_date"
 
     def record(self, entry: ManifestEntry) -> None:

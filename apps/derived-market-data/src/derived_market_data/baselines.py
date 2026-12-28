@@ -28,8 +28,6 @@ import duckdb
 from forup_lake.calendar import prior_trading_days, session_info
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
-from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
-from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.duckdb_utils import sql_path_list as _sql_path_list
 from forup_lake.manifest import StageReceipt, hash_input_fingerprints
@@ -50,7 +48,6 @@ from derived_market_data.config import DerivedMarketDataConfig
 
 SESSION_LEVELS_STAGE = "session_levels"
 SESSION_LEVELS_SCHEMA_VERSION = 1
-_MAD_SCALE = 1.4826
 
 
 @dataclass(frozen=True)
@@ -68,29 +65,15 @@ class BaselineBuildResult:
 def _configure_duckdb(
     con: duckdb.DuckDBPyConnection, config: DerivedMarketDataConfig, temp_dir: Path
 ) -> None:
-    _forup_configure_duckdb(
-        con,
-        threads=config.parquet.duckdb_threads,
-        memory_limit=config.parquet.duckdb_memory_limit,
-        temp_dir=temp_dir,
-        preserve_insertion_order=False,
-    )
+    from forup_lake.duckdb_utils import configure_duckdb_from_config
+
+    configure_duckdb_from_config(con, config.parquet, temp_dir, preserve_insertion_order=False)
 
 
-def _parquet_copy_options(
-    config: DerivedMarketDataConfig, *, compression_level_override: int | None = None
-) -> str:
-    level = (
-        int(compression_level_override)
-        if compression_level_override is not None
-        else int(config.parquet.compression_level)
-    )
-    return _forup_parquet_copy_options(
-        compression=config.parquet.compression,
-        compression_level=level,
-        parquet_version=config.parquet.parquet_version,
-        row_group_size=config.parquet.row_group_size,
-    )
+def _parquet_copy_options(config: DerivedMarketDataConfig) -> str:
+    from forup_lake.duckdb_utils import parquet_copy_options_from_config
+
+    return parquet_copy_options_from_config(config.parquet)
 
 
 def _settled_bar_exprs(
@@ -114,47 +97,6 @@ def _settled_bar_exprs(
             "THEN COALESCE(b.settled_volume_override, 0) ELSE b.volume END",
         )
     return ("b.settled_high", "b.settled_low", "b.settled_close", "b.settled_volume")
-
-
-def _build_v10s_pool_pairs(num_bins: int, pool_radius: int) -> list[tuple[int, int]]:
-    """Build `(target_bin, src_bin)` pooling map clipped strictly at the opening auction bin."""
-    pool_pairs: list[tuple[int, int]] = [(0, 0)]
-    for b in range(1, num_bins):
-        if b <= 5:
-            r = min(1, pool_radius)
-            lo, hi = max(1, b - r), min(5, b + r)
-        else:
-            lo, hi = max(1, b - pool_radius), min(num_bins - 1, b + pool_radius)
-        for src_b in range(lo, hi + 1):
-            pool_pairs.append((b, src_b))
-    return pool_pairs
-
-
-def _tod_metric_stats_sql(col: str, log_col: str, prefix: str) -> str:
-    """Lossless `DOUBLE` aggregation expressions for 5td/20td/60td TOD baseline metrics."""
-    parts: list[str] = []
-    for w in (5, 20, 60):
-        parts.append(
-            f"""
-            CASE WHEN max_rank >= {w}
-                THEN avg({col}) FILTER (WHERE day_rank <= {w})
-                END AS {prefix}_mean_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN avg({log_col}) FILTER (WHERE day_rank <= {w})
-                END AS {prefix}_log_mean_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN stddev_samp({log_col}) FILTER (WHERE day_rank <= {w})
-                END AS {prefix}_log_std_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN CAST(median({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
-                END AS {prefix}_log_med_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN {_MAD_SCALE}
-                     * CAST(mad({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
-                END AS {prefix}_log_mad_{w}td
-            """
-        )
-    return ",\n".join(parts)
 
 
 def _lookup_size(

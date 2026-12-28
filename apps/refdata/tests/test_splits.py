@@ -184,7 +184,6 @@ def test_sync_splits_from_bronze_and_two_way_day_aggs_validation(tmp_path: Path)
         storage_uri=refdata_dir,
         massive_uri=massive_dir,
         universe_id="SP500",
-        use_cached_bronze=True,
         validate_bars=True,
     )
     assert (refdata_dir / SPLITS_SILVER_REL_PATH).is_file()
@@ -264,7 +263,6 @@ def test_validate_splits_catches_off_by_one_date_mismatch(tmp_path: Path) -> Non
     res = sync_splits(
         storage_uri=refdata_dir,
         massive_uri=massive_dir,
-        use_cached_bronze=True,
         validate_bars=True,
     )
     assert res.validation is not None
@@ -356,7 +354,6 @@ def test_validate_splits_ignores_preferred_case_and_stale_prev_close(tmp_path: P
     res = sync_splits(
         storage_uri=refdata_dir,
         massive_uri=massive_dir,
-        use_cached_bronze=True,
         validate_bars=True,
     )
     assert res.validation is not None

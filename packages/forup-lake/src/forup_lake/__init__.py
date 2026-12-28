@@ -9,6 +9,7 @@ from forup_lake.catalog import (
     render_dataset_path,
     render_markdown_catalog,
     validate_parquet_columns,
+    validate_parquet_schema,
 )
 from forup_lake.config import LakeStorageConfig, StorageConfig
 from forup_lake.paths import (
@@ -21,6 +22,8 @@ from forup_lake.paths import (
     level_touches_rel_path,
     massive_bronze_rel_path,
     massive_dataset_rel_path,
+    massive_reference_splits_rel_path,
+    massive_reference_tickers_rel_path,
     nbbo_features_rel_path,
     normalize_lake_root_uri,
     refdata_memberships_rel_path,
@@ -37,6 +40,7 @@ from forup_lake.storage import (
     LocalStorage,
     StorageBackend,
     create_storage_backend,
+    prune_staging_cache,
     stage_local_input,
     stage_local_inputs_parallel,
     verify_local_parquet,
@@ -63,8 +67,11 @@ __all__ = [
     "load_catalog",
     "massive_bronze_rel_path",
     "massive_dataset_rel_path",
+    "massive_reference_splits_rel_path",
+    "massive_reference_tickers_rel_path",
     "nbbo_features_rel_path",
     "normalize_lake_root_uri",
+    "prune_staging_cache",
     "refdata_memberships_rel_path",
     "refdata_splits_rel_path",
     "render_dataset_path",
@@ -78,5 +85,6 @@ __all__ = [
     "tod_10s_daily_rel_path",
     "trades_1s_rel_path",
     "validate_parquet_columns",
+    "validate_parquet_schema",
     "verify_local_parquet",
 ]

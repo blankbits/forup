@@ -70,9 +70,8 @@ forup/
 ### Backtest Engine (`apps/backtest-engine`)
 
 ```bash
-cd apps/backtest-engine
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[gcs,dev]"
+uv sync --frozen --package forup-backtest-engine --extra gcs --extra dev
+source .venv/bin/activate
 backtest-engine plan-cv --total-td 1004 --max-lookback-td 60 --mode rules
 backtest-engine serve
 ```
@@ -80,18 +79,16 @@ backtest-engine serve
 ### forup Hub (`apps/forup-hub`)
 
 ```bash
-cd apps/forup-hub
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
+uv sync --frozen --package forup-hub --extra dev
+source .venv/bin/activate
 forup-hub
 ```
 
 ### Derived Market Data (`apps/derived-market-data`)
 
 ```bash
-cd apps/derived-market-data
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ../../packages/forup-lake -e ".[gcs,dev]"
+uv sync --frozen --package forup-derived-market-data --extra gcs --extra dev
+source .venv/bin/activate
 derived-market-data run --start 2024-06-10 --end 2024-06-14 --stages bars,benchmark,baselines
 derived-market-data validate --start 2024-06-13 --end 2024-06-14
 ```
@@ -99,9 +96,8 @@ derived-market-data validate --start 2024-06-13 --end 2024-06-14
 ### Signals (`apps/signals`)
 
 ```bash
-cd apps/signals
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ../../packages/forup-lake -e ".[gcs,dev]"
+uv sync --frozen --package forup-signals --extra gcs --extra dev
+source .venv/bin/activate
 signals list-detectors
 signals run --start 2024-06-13 --end 2024-06-14 --dry-run
 signals validate --start 2024-06-13 --end 2024-06-14
@@ -110,9 +106,8 @@ signals validate --start 2024-06-13 --end 2024-06-14
 ### Refdata (`apps/refdata`)
 
 ```bash
-cd apps/refdata
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
+uv sync --frozen --package forup-refdata --extra dev
+source .venv/bin/activate
 refdata build
 refdata sync-splits
 refdata members SP500 --date 2026-12-22
@@ -123,7 +118,7 @@ refdata serve
 ### Massive Flat-File Ingestion (`apps/massive-ingest`)
 
 ```bash
-uv sync --frozen --package massive-ingest --extra gcs --extra dev
+uv sync --frozen --package forup-massive-ingest --extra gcs --extra dev
 source .venv/bin/activate
 cp apps/massive-ingest/.env.example apps/massive-ingest/.env
 massive-ingest sync --dry-run

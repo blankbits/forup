@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 from forup_lake.config import LakeStorageConfig as StorageConfig
+from forup_lake.config import ParquetConfig as _BaseParquetConfig
 from forup_lake.config import env_int, env_str
 
 from backtest_engine.lockbox import DEFAULT_RESEARCH_END_DATE
@@ -22,12 +23,12 @@ class UniverseConfig:
 
 
 @dataclass(frozen=True)
-class ParquetConfig:
+class ParquetConfig(_BaseParquetConfig):
     parquet_version: str = "V2"
     compression: str = "ZSTD"
     compression_level: int = 9
     row_group_size: int = 500_000
-    duckdb_memory_limit: str = "8GB"
+    duckdb_memory_limit: str = "4GB"
     duckdb_threads: int = 4
 
 

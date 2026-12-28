@@ -7,9 +7,11 @@ import datetime as dt
 import io
 import json
 import os
+import shutil
 import tempfile
 import threading
 import time
+import weakref
 from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,8 +19,10 @@ from typing import Literal
 
 import duckdb
 from forup_lake.paths import resolve_lake_uris
+from forup_lake.refdata import CoverageError
 from forup_lake.storage import create_storage_backend
 
+from refdata._common import to_float as _to_float
 from refdata.build import MANIFEST_REL_PATH, MEMBERSHIPS_REL_PATH
 from refdata.splits import SPLITS_SILVER_REL_PATH
 
@@ -71,10 +75,6 @@ DEFAULT_CHANGES_EXPORT_COLUMNS: tuple[str, ...] = (
 _VALID_CHANGE_ACTIONS: frozenset[str] = frozenset({"ADDED", "REMOVED", "RENAMED"})
 
 
-class CoverageError(ValueError):
-    """Raised when querying a date outside a universe's verified coverage bounds."""
-
-
 def _coerce_date(value: dt.date | str) -> dt.date:
     if isinstance(value, dt.datetime):
         return value.date()
@@ -89,12 +89,6 @@ def _format_cell(value: object) -> str:
     if isinstance(value, dt.date):
         return value.isoformat()
     return str(value)
-
-
-def _to_float(value: object) -> float:
-    if isinstance(value, (int, float, str)):
-        return float(value)
-    return float(str(value))
 
 
 def _row_to_split_dict(row: tuple[object, ...]) -> dict[str, object]:
@@ -160,7 +154,26 @@ class RefdataClient:
         self._manifest_cache: dict | None = None
         self._manifest_loaded_at = 0.0
         self._local_cache_dir: Path | None = None
+        self._cache_finalizer: weakref.finalize | None = None
         self._cached_tables: dict[str, tuple[str, Path]] = {}
+
+    def close(self) -> None:
+        """Remove any local GCS table cache directory and clear cached state."""
+        with self._lock:
+            self._manifest_cache = None
+            self._manifest_loaded_at = 0.0
+            self._cached_tables.clear()
+            fin = self._cache_finalizer
+            self._cache_finalizer = None
+            self._local_cache_dir = None
+        if fin is not None:
+            fin()
+
+    def __enter__(self) -> RefdataClient:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     @property
     def storage_uri(self) -> str:
@@ -224,7 +237,11 @@ class RefdataClient:
             if cached is not None and cached[0] == version_key and cached[1].is_file():
                 return str(cached[1])
             if self._local_cache_dir is None:
-                self._local_cache_dir = Path(tempfile.mkdtemp(prefix="refdata_cache_"))
+                cache_dir = Path(tempfile.mkdtemp(prefix="refdata_cache_"))
+                self._local_cache_dir = cache_dir
+                self._cache_finalizer = weakref.finalize(
+                    self, shutil.rmtree, cache_dir, ignore_errors=True
+                )
             dest = self._local_cache_dir / f"{table}.parquet"
             tmp = self._local_cache_dir / f".{table}.{os.getpid()}.{time.monotonic_ns()}.tmp"
             try:
@@ -701,9 +718,10 @@ class RefdataClient:
         selected = tuple(columns) if columns is not None else DEFAULT_EXPORT_COLUMNS
         if not selected:
             raise ValueError("columns must contain at least one column name")
-        unknown = [col for col in selected if col not in DEFAULT_EXPORT_COLUMNS]
+        valid_export_cols = (*DEFAULT_EXPORT_COLUMNS, "ticker")
+        unknown = [col for col in selected if col not in valid_export_cols]
         if unknown:
-            known = ", ".join(DEFAULT_EXPORT_COLUMNS)
+            known = ", ".join(valid_export_cols)
             raise ValueError(
                 f"Unknown export column(s): {', '.join(unknown)}; valid columns: {known}"
             )
@@ -711,7 +729,9 @@ class RefdataClient:
         uid = universe_id.upper()
         as_of_date = _coerce_date(as_of)
         db_cols = [col for col in selected if col != "as_of_date"]
-        proj_cols = ["ticker AS symbol" if col == "symbol" else col for col in db_cols]
+        proj_cols = [
+            "ticker AS symbol" if col == "symbol" else col for col in db_cols
+        ]
 
         con = self.connect()
         try:

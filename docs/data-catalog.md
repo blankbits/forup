@@ -16,10 +16,10 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `massive.bronze.reference.splits` | `raw` | `apps/massive-ingest` | `v=1` | `massive/bronze/reference/splits.json` | `vendor_envelope` | raw_vendor_snapshot |
 | `massive.bronze.reference.tickers` | `raw` | `apps/massive-ingest` | `v=1` | `massive/bronze/reference/tickers.json` | `vendor_envelope` | raw_vendor_snapshot |
-| `massive.silver.trades_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/trades_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, sip_timestamp, sequence_number, id)` | raw_sip_events |
+| `massive.silver.trades_v1` | `raw` | `apps/massive-ingest` | `v=2` | `massive/silver/us_stocks_sip/trades_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, sip_timestamp, sequence_number, id)` | raw_sip_events |
 | `massive.silver.quotes_v1` | `raw` | `apps/massive-ingest` | `v=3` | `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, bucket_end_ts)` | <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot) |
-| `massive.silver.minute_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
-| `massive.silver.day_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
+| `massive.silver.minute_aggs_v1` | `raw` | `apps/massive-ingest` | `v=2` | `massive/silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
+| `massive.silver.day_aggs_v1` | `raw` | `apps/massive-ingest` | `v=2` | `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `refdata.silver.universe_memberships` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, ticker, valid_from)` | point_in_time_half_open |
 | `refdata.silver.splits` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/splits.parquet` | `(composite_figi, execution_date)` | point_in_time_execution_date |
 | `derived.bars.trades_1s` | `derived_core` | `apps/derived-market-data` | `v=3` | `derived/bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(composite_figi, bucket_end_ts)` | <= bucket_end_ts (hybrid live replay + settled overrides) |
@@ -63,7 +63,7 @@ Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
 
 - **Path:** `massive/silver/us_stocks_sip/trades_v1/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/massive-ingest`
-- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=1`
+- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=2`
 - **Partitioning:** `year/month/date` | **Grain:** `(ticker, sip_timestamp, sequence_number, id)`
 - **Causality:** raw_sip_events
 - **Upstream:** none
@@ -71,11 +71,18 @@ Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
 | Column | Type | Description |
 | :--- | :--- | :--- |
 | `ticker` | `VARCHAR` | Exchange ticker symbol as reported on trade date |
-| `sip_timestamp` | `BIGINT` | Nanosecond UTC SIP timestamp |
-| `price` | `DOUBLE` | Trade execution price |
-| `size` | `BIGINT` | Trade share size |
 | `conditions` | `VARCHAR` | CTA/UTP condition codes |
-| `correction` | `INTEGER` | SIP correction indicator (0 |
+| `correction` | `SMALLINT` | SIP correction indicator (0 |
+| `exchange` | `SMALLINT` | Reporting exchange identifier |
+| `id` | `VARCHAR` | Trade identifier |
+| `participant_timestamp` | `BIGINT` | Nanosecond UTC participant timestamp |
+| `price` | `DOUBLE` | Trade execution price |
+| `sequence_number` | `BIGINT` | Exchange sequence number |
+| `sip_timestamp` | `BIGINT` | Nanosecond UTC SIP timestamp |
+| `size` | `UINTEGER` | Trade share size |
+| `tape` | `TINYINT` | SIP tape identifier (1=A |
+| `trf_id` | `SMALLINT` | Trade reporting facility identifier |
+| `trf_timestamp` | `BIGINT` | Nanosecond UTC TRF timestamp |
 
 ### `massive.silver.quotes_v1`
 
@@ -109,7 +116,7 @@ Sorted ZSTD Silver Parquet 1-minute aggregates from Massive S3 flat files.
 
 - **Path:** `massive/silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/massive-ingest`
-- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=1`
+- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=2`
 - **Partitioning:** `year/month/date` | **Grain:** `(ticker, window_start)`
 - **Causality:** raw_sip_aggs
 - **Upstream:** none
@@ -123,6 +130,7 @@ Sorted ZSTD Silver Parquet 1-minute aggregates from Massive S3 flat files.
 | `low` | `DOUBLE` | Bar low price |
 | `close` | `DOUBLE` | Bar close price |
 | `volume` | `BIGINT` | Bar share volume |
+| `transactions` | `UINTEGER` | Trade count inside bar |
 
 ### `massive.silver.day_aggs_v1`
 
@@ -130,7 +138,7 @@ Sorted ZSTD Silver Parquet daily aggregates used for split validation and charti
 
 - **Path:** `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/massive-ingest`
-- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=1`
+- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=2`
 - **Partitioning:** `year/month/date` | **Grain:** `(ticker, window_start)`
 - **Causality:** raw_sip_aggs
 - **Upstream:** none
@@ -144,6 +152,7 @@ Sorted ZSTD Silver Parquet daily aggregates used for split validation and charti
 | `low` | `DOUBLE` | Session low price |
 | `close` | `DOUBLE` | Session close price |
 | `volume` | `BIGINT` | Session share volume |
+| `transactions` | `UINTEGER` | Trade count inside session |
 
 ### `refdata.silver.universe_memberships`
 
@@ -161,6 +170,9 @@ Point-in-time universe constituent membership intervals keyed by composite_figi.
 | `universe_id` | `VARCHAR` | Universe identifier (e.g. SP500) |
 | `ticker` | `VARCHAR` | Active ticker symbol during interval |
 | `composite_figi` | `VARCHAR` | Canonical OpenFIGI composite identifier |
+| `share_class_figi` | `VARCHAR` | OpenFIGI share-class identifier |
+| `cik` | `VARCHAR` | SEC Central Index Key |
+| `name` | `VARCHAR` | Security/company display name |
 | `valid_from` | `DATE` | Inclusive interval start date |
 | `valid_to` | `DATE` | Exclusive interval end date (NULL if still active) |
 
@@ -177,11 +189,18 @@ Validated corporate stock splits with exact PIT price_factor and volume_factor a
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
+| `split_id` | `VARCHAR` | Deterministic split record identifier |
 | `composite_figi` | `VARCHAR` | Canonical OpenFIGI composite identifier |
 | `ticker` | `VARCHAR` | Ticker symbol at execution_date |
 | `execution_date` | `DATE` | Split effective date |
+| `split_from` | `DOUBLE` | Pre-split share ratio denominator |
+| `split_to` | `DOUBLE` | Post-split share ratio numerator |
+| `split_ratio` | `DOUBLE` | split_to / split_from ratio |
 | `price_factor` | `DOUBLE` | Multiplicative PIT price adjustment factor |
 | `volume_factor` | `DOUBLE` | Multiplicative PIT volume adjustment factor |
+| `adjustment_type` | `VARCHAR` | forward_split |
+| `validation_status` | `VARCHAR` | Offline bar validation status |
+| `source` | `VARCHAR` | Source identifier (e.g. massive) |
 
 ### `derived.bars.trades_1s`
 
@@ -311,12 +330,20 @@ Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range
 | `prev_close` | `DOUBLE` | Split-adjusted prior session close |
 | `high_1td` | `DOUBLE` | Split-adjusted prior 1td high |
 | `low_1td` | `DOUBLE` | Split-adjusted prior 1td low |
+| `high_1td_date` | `DATE` | Date setting high_1td |
+| `low_1td_date` | `DATE` | Date setting low_1td |
 | `high_5td` | `DOUBLE` | Split-adjusted prior 5td high |
 | `low_5td` | `DOUBLE` | Split-adjusted prior 5td low |
+| `high_5td_date` | `DATE` | Date setting high_5td |
+| `low_5td_date` | `DATE` | Date setting low_5td |
 | `high_20td` | `DOUBLE` | Split-adjusted prior 20td high |
 | `low_20td` | `DOUBLE` | Split-adjusted prior 20td low |
+| `high_20td_date` | `DATE` | Date setting high_20td |
+| `low_20td_date` | `DATE` | Date setting low_20td |
 | `high_60td` | `DOUBLE` | Split-adjusted prior 60td high |
 | `low_60td` | `DOUBLE` | Split-adjusted prior 60td low |
+| `high_60td_date` | `DATE` | Date setting high_60td |
+| `low_60td_date` | `DATE` | Date setting low_60td |
 | `avg_range_pct_20td` | `DOUBLE` | Mean (high-low)/close over prior 20td |
 | `split_adjusted_any` | `BOOLEAN` | True if any prior bar was split-adjusted |
 
@@ -370,12 +397,18 @@ Causal NBBO microstructure snapshot attached to each level_touches event.
 | `ticker` | `VARCHAR` | Active ticker symbol |
 | `signal_ts_ns` | `BIGINT` | Signal UTC timestamp (ns) |
 | `quote_bucket_end_ts` | `BIGINT` | Matched NBBO quote bucket end (UTC ns) |
-| `quote_age_ms` | `BIGINT` | Quote staleness relative to signal_ts_ns (ms) |
+| `quote_last_sip_ts` | `BIGINT` | Latest quote SIP timestamp inside bucket (UTC ns) |
+| `quote_age_ms` | `DOUBLE` | Quote staleness relative to signal_ts_ns (ms) |
 | `bid_price` | `DOUBLE` | Best bid price |
 | `ask_price` | `DOUBLE` | Best ask price |
 | `mid_price` | `DOUBLE` | Quote midpoint price |
+| `bid_size` | `UINTEGER` | Best bid size (round lots) |
+| `ask_size` | `UINTEGER` | Best ask size (round lots) |
 | `spread_bps` | `DOUBLE` | Relative spread in basis points |
 | `bid_ask_imbalance` | `DOUBLE` | (bid_size - ask_size) / (bid_size + ask_size) |
+| `trade_vs_mid_bps` | `DOUBLE` | Trigger close minus quote midpoint (bps) |
+| `level_vs_mid_bps` | `DOUBLE` | Primary level price minus quote midpoint (bps) |
+| `quote_updates` | `UINTEGER` | Eligible quote updates in matched bucket |
 | `is_locked` | `BOOLEAN` | True when quote is locked or crossed (ask <= bid) |
 
 ### `experiments.ledger_runs`

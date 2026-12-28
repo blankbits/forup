@@ -62,14 +62,18 @@ def build_mini_lake(root_dir: Path | str) -> Path:
         mem_path = ref_dir / refdata_memberships_rel_path()
         mem_path.parent.mkdir(parents=True, exist_ok=True)
         mem_rows = ", ".join(
-            f"('SP500', '{sym}', '{figi}', '0000000001', DATE '2020-01-01', NULL::DATE)"
+            f"('SP500', '{sym}', '{figi}', NULL::VARCHAR, '0000000001', '{sym} Corp', "
+            "DATE '2020-01-01', NULL::DATE)"
             for figi, sym in MINI_LAKE_SYMBOLS
         )
         con.execute(
             f"""
             COPY (
                 SELECT * FROM (VALUES {mem_rows})
-                AS t(universe_id, ticker, composite_figi, cik, valid_from, valid_to)
+                AS t(
+                    universe_id, ticker, composite_figi, share_class_figi,
+                    cik, name, valid_from, valid_to
+                )
             ) TO {quote_sql_str(str(mem_path))} ({copy_opts})
             """
         )
@@ -84,8 +88,14 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                     'BBG000000001'::VARCHAR AS composite_figi,
                     'AAA'::VARCHAR AS ticker,
                     DATE '2024-06-12' AS execution_date,
+                    1.0::DOUBLE AS split_from,
+                    1.0::DOUBLE AS split_to,
+                    1.0::DOUBLE AS split_ratio,
                     1.0::DOUBLE AS price_factor,
-                    1.0::DOUBLE AS volume_factor
+                    1.0::DOUBLE AS volume_factor,
+                    'forward_split'::VARCHAR AS adjustment_type,
+                    'verified'::VARCHAR AS validation_status,
+                    'massive'::VARCHAR AS source
                 WHERE FALSE
             ) TO {quote_sql_str(str(splits_path))} ({copy_opts})
             """
@@ -209,14 +219,19 @@ def build_mini_lake(root_dir: Path | str) -> Path:
             # session_levels
             lvl_path = der_dir / session_levels_rel_path(day)
             lvl_path.parent.mkdir(parents=True, exist_ok=True)
+            prev_day = (day - dt.timedelta(days=1)).isoformat()
             l_rows = [
                 f"(DATE '{day.isoformat()}', '{figi}', '{sym}', {open_ns}::BIGINT, "
                 f"{open_ns + 23400 * _NS_PER_SEC}::BIGINT, 23400::INTEGER, false, "
                 f"{day_idx}::SMALLINT, {base_px - 1.0}::DOUBLE, "
                 f"{base_px + 0.5}::DOUBLE, {base_px - 0.5}::DOUBLE, "
+                f"DATE '{prev_day}', DATE '{prev_day}', "
                 f"{base_px + 1.0}::DOUBLE, {base_px - 1.0}::DOUBLE, "
+                f"DATE '{prev_day}', DATE '{prev_day}', "
                 f"{base_px + 2.0}::DOUBLE, {base_px - 2.0}::DOUBLE, "
+                f"DATE '{prev_day}', DATE '{prev_day}', "
                 f"{base_px + 3.0}::DOUBLE, {base_px - 3.0}::DOUBLE, "
+                f"DATE '{prev_day}', DATE '{prev_day}', "
                 f"0.02::DOUBLE, false)"
                 for figi, sym in MINI_LAKE_SYMBOLS
             ]
@@ -227,8 +242,11 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                     AS t(
                         trading_date, composite_figi, ticker, rth_open_ts_ns, rth_close_ts_ns,
                         session_duration_s, is_early_close, history_td_count, prev_close,
-                        high_1td, low_1td, high_5td, low_5td, high_20td, low_20td,
-                        high_60td, low_60td, avg_range_pct_20td, split_adjusted_any
+                        high_1td, low_1td, high_1td_date, low_1td_date,
+                        high_5td, low_5td, high_5td_date, low_5td_date,
+                        high_20td, low_20td, high_20td_date, low_20td_date,
+                        high_60td, low_60td, high_60td_date, low_60td_date,
+                        avg_range_pct_20td, split_adjusted_any
                     )
                 ) TO {quote_sql_str(str(lvl_path))} ({copy_opts})
                 """
@@ -251,7 +269,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         60::INTEGER AS sec_since_open,
                         'high'::VARCHAR AS level_side,
                         'from_below'::VARCHAR AS approach_side,
-                        ['high_1td']::VARCHAR[] AS levels_touched,
+                        ['1td_high']::VARCHAR[] AS levels_touched,
                         1::SMALLINT AS max_window_td,
                         {base_px + 0.5}::DOUBLE AS primary_level_price,
                         {base_px + 0.5}::DOUBLE AS trigger_close,
@@ -277,12 +295,18 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         'AAA'::VARCHAR AS ticker,
                         {sig_ts}::BIGINT AS signal_ts_ns,
                         {sig_ts}::BIGINT AS quote_bucket_end_ts,
-                        0::BIGINT AS quote_age_ms,
+                        {sig_ts}::BIGINT AS quote_last_sip_ts,
+                        0.0::DOUBLE AS quote_age_ms,
                         {base_px + 0.49}::DOUBLE AS bid_price,
                         {base_px + 0.51}::DOUBLE AS ask_price,
                         {base_px + 0.50}::DOUBLE AS mid_price,
+                        10::UINTEGER AS bid_size,
+                        10::UINTEGER AS ask_size,
                         3.98::DOUBLE AS spread_bps,
                         0.0::DOUBLE AS bid_ask_imbalance,
+                        0.0::DOUBLE AS trade_vs_mid_bps,
+                        0.0::DOUBLE AS level_vs_mid_bps,
+                        5::UINTEGER AS quote_updates,
                         false AS is_locked
                 ) TO {quote_sql_str(str(nbbo_path))} ({copy_opts})
                 """

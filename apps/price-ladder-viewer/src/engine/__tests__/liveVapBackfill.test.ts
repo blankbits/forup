@@ -227,4 +227,90 @@ describe('liveVapBackfill', () => {
       [100.05, 550, 0], // 200 buy in slice 0 + 350 carried buy in slice 1
     ]);
   });
+
+  it('does not abort a shared immutable slice while another caller is still awaiting it', async () => {
+    const startNs = computeSessionStartNs(BigInt(Date.UTC(2026, 5, 1, 14, 0, 0)) * 1_000_000n);
+    // 7h overnight slice (21:00 -> 04:00 ET, full boundary => immutable) + 10s trailing mutable slice
+    const untilNs = startNs + (7n * 3600n + 10n) * 1_000_000_000n;
+    const nowMs = Date.UTC(2026, 5, 1, 20, 0, 0);
+
+    let overnightFetchCalls = 0;
+    let overnightAborted = false;
+    let releaseOvernight = (): void => {};
+    const overnightEndNs = (startNs + 7n * 3600n * 1_000_000_000n).toString();
+    const mockFetch = async (url: string, init?: RequestInit) => {
+      if (url.includes(`timestamp.lt=${overnightEndNs}`)) {
+        overnightFetchCalls++;
+        await new Promise<void>((resolve, reject) => {
+          if (init?.signal?.aborted) {
+            overnightAborted = true;
+            reject(init.signal.reason ?? new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          const onAbort = () => {
+            overnightAborted = true;
+            reject(init?.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+          };
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          releaseOvernight = () => {
+            init?.signal?.removeEventListener('abort', onAbort);
+            resolve();
+          };
+        });
+        return new Response(
+          JSON.stringify({
+            results: [
+              { price: 100.0, size: 10, correction: 0 },
+              { price: 100.01, size: 20, correction: 0 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ results: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const backfiller = createLiveVapBackfiller({
+      perJobConcurrency: 2,
+      maxGlobalConcurrency: 4,
+      fetchFn: mockFetch as unknown as typeof fetch,
+      nowMsFn: () => nowMs,
+    });
+
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+
+    const pA = backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs,
+      signal: ctrlA.signal,
+    });
+    const pB = backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs,
+      signal: ctrlB.signal,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(overnightFetchCalls).toBe(1);
+    ctrlA.abort(new DOMException('Caller A cancelled', 'AbortError'));
+    await expect(pA).rejects.toThrow();
+    expect(overnightAborted).toBe(false);
+
+    releaseOvernight?.();
+    const outB = await pB;
+    expect(outB.ok).toBe(true);
+    expect(outB.tradeCount).toBe(2);
+    expect(outB.entries).toEqual([
+      [100.0, 5, 5],
+      [100.01, 20, 0],
+    ]);
+  });
 });
