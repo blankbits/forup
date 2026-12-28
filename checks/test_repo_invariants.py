@@ -251,526 +251,308 @@ def test_no_stale_main_py_in_cloudbuild_or_agents() -> None:
     assert not violations, f"Stale main.py references found: {violations}"
 
 
-def test_pre_push_guard_script(tmp_path: Path) -> None:
+def test_ci_code_review_script(tmp_path: Path) -> None:
     import importlib.util
     import json
     import subprocess
-    import sys
+    from unittest.mock import patch
 
-    hooks_path = REPO_ROOT / ".agents" / "hooks.json"
-    assert hooks_path.is_file(), "Missing .agents/hooks.json"
-    hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
-    guard_cfg = hooks["pre-push-invariants"]["PreToolUse"][0]["hooks"][0]
-    cmd_parts = str(guard_cfg["command"]).split()
-    script_path = (hooks_path.parent / cmd_parts[-1]).resolve()
-    assert script_path.is_file(), f"Hook script missing: {script_path}"
-
-    post_groups = hooks["pre-push-invariants"]["PostToolUse"]
-    assert post_groups[0]["matcher"] == "invoke_subagent"
-    post_cmd = str(post_groups[0]["hooks"][0]["command"]).split()
-    assert (hooks_path.parent / post_cmd[-1]).resolve() == script_path
-
-    payload = json.dumps(
-        {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}
+    # Client-side Antigravity hooks must remain removed (enforcement is server-side).
+    assert not (REPO_ROOT / ".agents" / "hooks.json").exists(), (
+        "Legacy client-side .agents/hooks.json must be removed"
     )
-    proc = subprocess.run(
-        [sys.executable, str(script_path)],
-        input=payload,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
+    assert not (REPO_ROOT / "checks" / "pre_push_guard.py").exists(), (
+        "Legacy checks/pre_push_guard.py must be removed"
     )
-    assert json.loads(proc.stdout) == {"decision": "allow"}
 
-    # PostToolUse must output `{}` strictly (and ignore non-review subagents).
-    non_review_post = json.dumps(
-        {
-            "hookEventName": "PostToolUse",
-            "conversationId": "conv-a",
-            "toolCall": {
-                "name": "invoke_subagent",
-                "args": {
-                    "Subagents": [
-                        {"TypeName": "browser", "Role": "Web Helper", "Prompt": "Open page"}
-                    ]
-                },
-            },
-        }
-    )
-    proc_post = subprocess.run(
-        [sys.executable, str(script_path)],
-        input=non_review_post,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
-    assert json.loads(proc_post.stdout) == {}
+    cb_path = REPO_ROOT / "cloudbuild.code-review.yaml"
+    script_path = REPO_ROOT / "checks" / "ci_code_review.py"
+    assert cb_path.is_file(), "Missing cloudbuild.code-review.yaml"
+    assert script_path.is_file(), "Missing checks/ci_code_review.py"
+    cb_text = cb_path.read_text(encoding="utf-8")
+    assert "checks/ci_code_review.py" in cb_text
+    assert "forup-code-reviewer" in cb_text
 
-    spec = importlib.util.spec_from_file_location("pre_push_guard", script_path)
+    spec = importlib.util.spec_from_file_location("ci_code_review", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    # Verify shlex parser avoids commit-message false positives and catches /usr/bin/git push.
-    assert mod._is_git_push_command("git status") is False
-    assert mod._is_git_push_command('git commit -m "fix git push guard"') is False
-    assert mod._is_git_push_command("git push origin main") is True
-    assert mod._is_git_push_command("/usr/bin/git -C /repo push origin main") is True
-    assert mod._is_git_push_command("FOO=1 git status && /usr/bin/git push") is True
-    assert mod._find_git_push("git -C /wt --work-tree=/alt --git-dir=/gd push origin main") == (
-        True,
-        ["/wt"],
-        "/alt",
-        "/gd",
-    )
-
-    # Verify review subagent classifier (research only; tight prompt/role matching).
-    assert (
-        mod._is_review_subagent_call(
-            {
-                "name": "invoke_subagent",
-                "args": {
-                    "Subagents": [
-                        {
-                            "TypeName": "research",
-                            "Role": "Python Code Reviewer",
-                            "Prompt": "Inspect diff",
-                        }
-                    ]
-                },
-            }
-        )
-        is True
-    )
-    assert (
-        mod._is_review_subagent_call(
-            {
-                "name": "invoke_subagent",
-                "args": {
-                    "Subagents": [
-                        {
-                            "TypeName": "research",
-                            "Role": "Diff Helper",
-                            "Prompt": "Follow .agents/skills/code-review/SKILL.md on HEAD",
-                        }
-                    ]
-                },
-            }
-        )
-        is True
-    )
-    assert (
-        mod._is_review_subagent_call(
-            {
-                "name": "invoke_subagent",
-                "args": {
-                    "Subagents": [
-                        {
-                            "TypeName": "self",
-                            "Role": "Code Reviewer",
-                            "Prompt": "Follow .agents/skills/code-review/SKILL.md",
-                        }
-                    ]
-                },
-            }
-        )
-        is False
-    )
-    assert (
-        mod._is_review_subagent_call(
-            {
-                "name": "invoke_subagent",
-                "args": {
-                    "Subagents": [
-                        {
-                            "TypeName": "research",
-                            "Role": "Docs Finder",
-                            "Prompt": "Find references to audit trail and literature review docs",
-                        }
-                    ]
-                },
-            }
-        )
-        is False
-    )
-    assert (
-        mod._is_review_subagent_call(
-            {
-                "name": "invoke_subagent",
-                "args": {
-                    "Subagents": [
-                        {
-                            "TypeName": "browser",
-                            "Role": "UI Review",
-                            "Prompt": "Review visual layout",
-                        }
-                    ]
-                },
-            }
-        )
-        is False
-    )
-
-    # Verify protected path matching covers .agents/, packages/, checks/, and cloudbuild*.yaml.
-    assert mod._is_protected_path(".agents/hooks.json") is True
-    assert mod._is_protected_path("./.agents/skills/code-review/SKILL.md") is True
-    assert mod._is_protected_path("packages/forup-lake/pyproject.toml") is True
-    assert mod._is_protected_path("checks/pre_push_guard.py") is True
-    assert mod._is_protected_path("apps/demo/Dockerfile") is True
-    assert mod._is_protected_path("apps/demo/cloudbuild.deploy.yaml") is True
-    assert mod._is_protected_path("cloudbuild.cd-python.yaml") is True
-    assert mod._is_protected_path("apps/demo/app.py") is False
-
-    # Verify review gate behavior in an isolated temporary git repository.
+    # Build an isolated temporary git repository matching required layout.
     repo = tmp_path / "repo"
     repo.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET\n", encoding="utf-8")
 
-    def _git(*args: str, cwd: Path | None = None) -> None:
-        subprocess.run(["git", *args], cwd=str(cwd or repo), check=True, capture_output=True)
+    def _git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True)
 
     _git("init", "-b", "main")
     _git("config", "user.email", "test@example.com")
     _git("config", "user.name", "Test")
+    (repo / ".agents" / "skills" / "code-review").mkdir(parents=True)
+    (repo / ".agents" / "skills" / "code-review" / "SKILL.md").write_text(
+        "# Test Rubric\nCheck correctness.\n", encoding="utf-8"
+    )
+    (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
     (repo / "apps" / "demo").mkdir(parents=True)
     demo_file = repo / "apps" / "demo" / "app.py"
-    demo_file.write_text("x = 1\n", encoding="utf-8")
-    (repo / "packages").mkdir(parents=True)
-    pkg_file = repo / "packages" / "helper.py"
-    pkg_file.write_text("def f():\n    return 1\n", encoding="utf-8")
+    demo_file.write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "AGENTS.md").write_text("# Demo rules\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "escape.txt").symlink_to(outside)
+    lockbox_dir = repo / "data" / "year=2025" / "month=01"
+    lockbox_dir.mkdir(parents=True)
+    (lockbox_dir / "data.parquet").write_bytes(b"PAR1")
     _git("add", ".")
     _git("commit", "-m", "initial")
     _git("update-ref", "refs/remotes/origin/main", "HEAD")
 
-    # Trivial commit (<= 20 lines, <= 2 non-protected files) passes without stamp.
-    demo_file.write_text("x = 2\n", encoding="utf-8")
-    _git("add", ".")
-    _git("commit", "-m", "trivial edit")
-    assert mod._check_code_review_gate(repo, "conv-1") is None
+    # Tool confinement: read_file blocks traversal, symlinks, .git/, and 2025 lockbox data.
+    assert "error" in mod._tool_read_file(repo, {"path": "../secret.txt"})
+    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/escape.txt"})
+    assert "error" in mod._tool_read_file(repo, {"path": ".git/config"})
+    assert "error" in mod._tool_read_file(repo, {"path": "data/year=2025/month=01/data.parquet"})
 
-    # Protected path (.agents/hooks.json) requires review even for a 1-line edit.
-    (repo / ".agents").mkdir(parents=True)
-    (repo / ".agents" / "hooks.json").write_text("{}\n", encoding="utf-8")
-    _git("add", ".")
-    _git("commit", "-m", "add hooks config")
-    assert mod._check_code_review_gate(repo, "conv-1") is not None
+    read_ok = mod._tool_read_file(repo, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2})
+    assert "1: def add" in read_ok["content"]
+    assert read_ok["total_lines"] == 2
 
-    # Protected path (Dockerfile) requires review even for a 1-line edit.
-    _git("update-ref", "refs/remotes/origin/main", "HEAD")
-    dockerfile = repo / "apps" / "demo" / "Dockerfile"
-    dockerfile.write_text("FROM python:3.12-slim\n", encoding="utf-8")
-    _git("add", ".")
-    _git("commit", "-m", "add dockerfile")
-    assert mod._check_code_review_gate(repo, "conv-1") is not None
+    # search_repo & list_files work inside repo and reject escapes.
+    search_ok = mod._tool_search_repo(repo, {"pattern": "def add"})
+    assert search_ok["match_count"] == 1
+    assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": "../secret.txt"})
+    assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": ".git/config"})
+    list_ok = mod._tool_list_files(repo, {"directory": "apps/demo"})
+    assert "apps/demo/app.py" in list_ok["files"]
+    assert "error" in mod._tool_list_files(repo, {"directory": ".."})
 
-    # Protected path (cloudbuild.deploy.yaml) requires review even for a 1-line edit.
-    _git("update-ref", "refs/remotes/origin/main", "HEAD")
-    deploy_yaml = repo / "apps" / "demo" / "cloudbuild.deploy.yaml"
-    deploy_yaml.write_text("steps: []\n", encoding="utf-8")
-    _git("add", ".")
-    _git("commit", "-m", "add deploy yaml")
-    assert mod._check_code_review_gate(repo, "conv-1") is not None
+    # Make a change so merge-base diff is non-empty.
+    _git("checkout", "-b", "feat/change")
+    demo_file.write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+    _git("add", "apps/demo/app.py")
+    _git("commit", "-m", "noop change")
 
-    # Renaming out of a protected directory must NOT bypass review via rename detection.
-    _git("update-ref", "refs/remotes/origin/main", "HEAD")
-    _git("mv", "packages/helper.py", "apps/demo/helper.py")
-    _git("commit", "-m", "move helper out of packages")
-    assert mod._check_code_review_gate(repo, "conv-1") is not None
-
-    # Non-trivial diff (> 20 lines) requires review stamp.
-    _git("update-ref", "refs/remotes/origin/main", "HEAD")
-    demo_file.write_text("".join(f"line_{i} = {i}\n" for i in range(25)), encoding="utf-8")
-    assert mod._check_code_review_gate(repo, "conv-1") is None  # not committed yet
-    mod._write_review_stamp(repo, "conv-1")
-    _git("add", ".")
-    _git("commit", "-m", "large change")
-    # Stamp recorded before commit stays valid after committing the exact same contents.
-    assert mod._check_code_review_gate(repo, "conv-1") is None
-    # Stamp from a different conversation or missing conversationId is rejected.
-    conv_err = mod._check_code_review_gate(repo, "conv-2")
-    assert conv_err is not None and "conversation" in conv_err
-    empty_conv_err = mod._check_code_review_gate(repo, "")
-    assert empty_conv_err is not None and "conversation" in empty_conv_err
-    # Stamp with empty conversationId is rejected even if caller passes one.
-    stamp_file = mod._stamp_path(repo)
-    assert stamp_file is not None
-    stamp_data = json.loads(stamp_file.read_text(encoding="utf-8"))
-    stamp_data["conversationId"] = ""
-    stamp_file.write_text(json.dumps(stamp_data), encoding="utf-8")
-    assert mod._check_code_review_gate(repo, "conv-1") is not None
-    # Restore valid stamp for conv-1.
-    mod._write_review_stamp(repo, "conv-1")
-    assert mod._check_code_review_gate(repo, "conv-1") is None
-
-    # PostToolUse subprocess stamps on valid review call and ignores error payloads.
-    non_ascii_file = repo / "apps" / "demo" / "café.py"
-    non_ascii_file.write_text("v = 1\n", encoding="utf-8")
-    _git("add", ".")
-    _git("commit", "-m", "add non-ascii file")
-    stale_err = mod._check_code_review_gate(repo, "conv-1")
-    assert stale_err is not None and "stale" in stale_err
-
-    review_post = json.dumps(
+    # Multi-turn mocked Vertex AI loop: verifies thoughtSignature & call id preservation.
+    captured_payloads: list[dict[str, object]] = []
+    turn_responses = [
         {
-            "hookEventName": "PostToolUse",
-            "cwd": str(repo),
-            "conversationId": "conv-1",
-            "error": "subagent failed",
-            "toolCall": {
-                "name": "invoke_subagent",
-                "args": {
-                    "Subagents": [
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": "call_123",
+                                    "name": "read_file",
+                                    "args": {"path": "apps/demo/app.py"},
+                                },
+                                "thoughtSignature": "sig_abc_preserve_me",
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "id": "call_456",
+                                    "name": "submit_review",
+                                    "args": {
+                                        "verdict": "PASS",
+                                        "coverage_summary": "Inspected apps/demo/app.py.",
+                                        "findings": [
+                                            {
+                                                "severity": "Cleanup",
+                                                "lens": "Correctness",
+                                                "location": "apps/demo/app.py:2",
+                                                "issue": "Redundant + 0.",
+                                                "fix": "Simplify to return a + b.",
+                                            }
+                                        ],
+                                    },
+                                }
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+    ]
+
+    def _fake_call(**kwargs: object) -> object:
+        payload = kwargs["payload"]
+        assert isinstance(payload, dict)
+        captured_payloads.append(json.loads(json.dumps(payload)))
+        return turn_responses[len(captured_payloads) - 1]
+
+    with patch.object(mod, "_call_vertex_ai", side_effect=_fake_call):
+        rc = mod.run_review(
+            repo_root=repo,
+            base_ref="origin/main",
+            head_ref="HEAD",
+            project="blankbits",
+            location="global",
+            model="gemini-4-neon",
+            max_turns=5,
+            token="fake-token",
+        )
+    assert rc == 0
+    assert len(captured_payloads) == 2
+    turn2_contents = captured_payloads[1]["contents"]
+    assert isinstance(turn2_contents, list)
+    model_part = turn2_contents[1]["parts"][0]
+    assert model_part["thoughtSignature"] == "sig_abc_preserve_me"
+    fn_resp = turn2_contents[2]["parts"][0]["functionResponse"]
+    assert fn_resp["id"] == "call_123"
+    assert fn_resp["name"] == "read_file"
+
+    # Deterministic override: verdict='PASS' with a Warning MUST exit 1.
+    warn_response = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
                         {
-                            "TypeName": "research",
-                            "Role": "Code Reviewer",
-                            "Prompt": "Review current diff",
+                            "functionCall": {
+                                "name": "submit_review",
+                                "args": {
+                                    "verdict": "PASS",
+                                    "coverage_summary": "Checked demo.",
+                                    "findings": [
+                                        {
+                                            "severity": "Warning",
+                                            "lens": "DRY",
+                                            "location": "apps/demo/app.py:2",
+                                            "issue": "Warn issue.",
+                                            "fix": "Fix warning.",
+                                        }
+                                    ],
+                                },
+                            }
                         }
-                    ]
-                },
-            },
-        }
-    )
-    proc_err_post = subprocess.run(
-        [sys.executable, str(script_path)],
-        input=review_post,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
-    assert json.loads(proc_err_post.stdout) == {}
-    # Error payload must NOT update the stamp.
-    assert mod._check_code_review_gate(repo, "conv-1") is not None
-
-    ok_post_payload = json.loads(review_post)
-    ok_post_payload.pop("error")
-    proc_ok_post = subprocess.run(
-        [sys.executable, str(script_path)],
-        input=json.dumps(ok_post_payload),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
-    assert json.loads(proc_ok_post.stdout) == {}
-    assert mod._check_code_review_gate(repo, "conv-1") is None
-
-    # Editing a non-ASCII filename after stamping invalidates the fingerprint.
-    non_ascii_file.write_text("v = 2\n", encoding="utf-8")
-    _git("add", ".")
-    _git("commit", "-m", "update non-ascii file")
-    stale_non_ascii = mod._check_code_review_gate(repo, "conv-1")
-    assert stale_non_ascii is not None and "stale" in stale_non_ascii
-
-    # PreToolUse subprocess denies an unreviewed push targeting repo via `git -C`.
-    deny_payload = json.dumps(
-        {
-            "hookEventName": "PreToolUse",
-            "cwd": str(tmp_path),
-            "conversationId": "conv-1",
-            "toolCall": {
-                "name": "run_command",
-                "args": {
-                    "Cwd": str(tmp_path),
-                    "CommandLine": f"git -C {repo} push origin main",
-                },
-            },
-        }
-    )
-    proc_deny = subprocess.run(
-        [sys.executable, str(script_path)],
-        input=deny_payload,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=20,
-    )
-    deny_out = json.loads(proc_deny.stdout)
-    assert deny_out["decision"] == "deny"
-    assert "code-review stamp is stale" in deny_out["reason"].lower()
-
-    # Worktree resolution via `git -C <worktree>` and `--git-dir` points to the right repo.
-    wt = tmp_path / "wt"
-    _git("worktree", "add", "-b", "wt-branch", str(wt))
-    wt_root = mod._resolve_repo_root(
-        {"cwd": str(tmp_path)},
-        {"Cwd": str(tmp_path)},
-        git_c_dirs=[str(wt)],
-    )
-    assert wt_root == wt.resolve()
-
-    repo_gd_root = mod._resolve_repo_root(
-        {"cwd": str(tmp_path)},
-        {"Cwd": str(tmp_path)},
-        git_dir=str(repo / ".git"),
-    )
-    assert repo_gd_root == repo.resolve()
-
-    wt_git_dir = mod._resolve_git_dir(wt)
-    assert wt_git_dir is not None
-    wt_gd_root = mod._resolve_repo_root(
-        {"cwd": str(tmp_path)},
-        {"Cwd": str(tmp_path)},
-        git_dir=str(wt_git_dir),
-    )
-    assert wt_gd_root == wt.resolve()
-
-    # Relative `gitdir` entry (Git 2.48+ relative worktrees) resolves against `gd_path`.
-    rel_gd = tmp_path / "rel_meta"
-    rel_gd.mkdir()
-    rel_wt = tmp_path / "rel_wt"
-    rel_wt.mkdir()
-    (rel_gd / "gitdir").write_text("../rel_wt/.git\n", encoding="utf-8")
-    rel_gd_root = mod._resolve_repo_root(
-        {"cwd": str(tmp_path)},
-        {"Cwd": str(tmp_path)},
-        git_dir=str(rel_gd),
-    )
-    assert rel_gd_root == rel_wt.resolve()
-
-    # Combined --work-tree + --git-dir and custom-named --git-dir do not fall back to forup.
-    plain_wt = tmp_path / "plain_wt"
-    plain_wt.mkdir()
-    assert (
-        mod._resolve_repo_root(
-            {"cwd": str(tmp_path)},
-            {"Cwd": str(tmp_path)},
-            work_tree=str(plain_wt),
-            git_dir=str(tmp_path / "bare.git"),
+                    ],
+                }
+            }
+        ]
+    }
+    with patch.object(mod, "_call_vertex_ai", return_value=warn_response):
+        rc_warn = mod.run_review(
+            repo_root=repo,
+            base_ref="origin/main",
+            head_ref="HEAD",
+            project="blankbits",
+            location="global",
+            model="gemini-4-neon",
+            max_turns=5,
+            token="fake-token",
         )
-        == plain_wt.resolve()
-    )
-    custom_gd = tmp_path / "bare.git"
-    custom_gd.mkdir()
-    assert (
-        mod._resolve_repo_root(
-            {"cwd": str(tmp_path)},
-            {"Cwd": str(tmp_path)},
-            git_dir=str(custom_gd),
+    assert rc_warn == 1
+
+    # Explicit FAIL verdict with Blocker exits 1.
+    fail_response = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "functionCall": {
+                                "name": "submit_review",
+                                "args": {
+                                    "verdict": "FAIL",
+                                    "coverage_summary": "Checked demo.",
+                                    "findings": [
+                                        {
+                                            "severity": "Blocker",
+                                            "lens": "Security",
+                                            "location": "apps/demo/app.py:1",
+                                            "issue": "Blocker issue.",
+                                            "fix": "Fix blocker.",
+                                        }
+                                    ],
+                                },
+                            }
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    with patch.object(mod, "_call_vertex_ai", return_value=fail_response):
+        rc_fail = mod.run_review(
+            repo_root=repo,
+            base_ref="origin/main",
+            head_ref="HEAD",
+            project="blankbits",
+            location="global",
+            model="gemini-4-neon",
+            max_turns=5,
+            token="fake-token",
         )
-        != REPO_ROOT
+    assert rc_fail == 1
+
+    # Fail-closed: empty diff, API HTTP error, and missing submit_review all fail.
+    _git("checkout", "main")
+    assert (
+        mod.main(
+            [
+                "--base-ref",
+                "origin/main",
+                "--pr-sha",
+                "HEAD",
+                "--repo-root",
+                str(repo),
+            ]
+        )
+        == 1
     )
 
-    # PostToolUse with empty conversationId must NOT clobber an existing valid stamp.
-    mod._write_review_stamp(repo, "conv-1")
-    assert mod._check_code_review_gate(repo, "conv-1") is None
-    empty_conv_post = json.loads(review_post)
-    empty_conv_post.pop("error")
-    empty_conv_post["conversationId"] = ""
-    proc_empty_conv = subprocess.run(
-        [sys.executable, str(script_path)],
-        input=json.dumps(empty_conv_post),
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=10,
-    )
-    assert json.loads(proc_empty_conv.stdout) == {}
-    assert mod._check_code_review_gate(repo, "conv-1") is None
+    _git("checkout", "feat/change")
+    with patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
+        assert (
+            mod.main(
+                [
+                    "--base-ref",
+                    "origin/main",
+                    "--pr-sha",
+                    "HEAD",
+                    "--repo-root",
+                    str(repo),
+                ]
+            )
+            == 1
+        )
 
-    # Working-tree vs HEAD mismatch: modifying a tracked file without committing blocks push
-    # even if a review stamp matches the dirty working tree.
-    saved_demo = demo_file.read_text(encoding="utf-8")
-    demo_file.write_text(saved_demo + "uncommitted = 1\n", encoding="utf-8")
-    mod._write_review_stamp(repo, "conv-1")
-    dirty_err = mod._check_code_review_gate(repo, "conv-1")
-    assert dirty_err is not None and "uncommitted tracked changes" in dirty_err.lower()
-    demo_file.write_text(saved_demo, encoding="utf-8")
-    mod._write_review_stamp(repo, "conv-1")
-    assert mod._check_code_review_gate(repo, "conv-1") is None
-
-    # Corrupted non-UTF-8 stamp file fails closed without raising UnicodeDecodeError.
-    assert stamp_file is not None
-    saved_stamp = stamp_file.read_bytes()
-    stamp_file.write_bytes(b"\xff\xfe\x00not-utf8")
-    corrupt_err = mod._check_code_review_gate(repo, "conv-1")
-    assert corrupt_err is not None and "code review required" in corrupt_err.lower()
-    stamp_file.write_bytes(saved_stamp)
-
-    # Fail closed on git errors in rev-list / diff / ls-files / numstat / diff HEAD and OSError.
-    from unittest.mock import patch
-
-    import pytest
-
-    orig_git_output = mod._git_output
-    with patch.object(
-        mod,
-        "_git_output",
-        side_effect=lambda r, a, **kw: (
-            None if a[:2] == ["rev-list", "--count"] else orig_git_output(r, a, **kw)
-        ),
-    ):
-        rev_err = mod._check_code_review_gate(repo, "conv-1")
-        assert rev_err is not None and "rev-list" in rev_err
-
-    with patch.object(
-        mod,
-        "_git_output",
-        side_effect=lambda r, a, **kw: (
-            None if a[:2] == ["diff", "--name-only"] else orig_git_output(r, a, **kw)
-        ),
-    ):
-        assert mod._compute_diff_fingerprint(repo) is None
-
-    with patch.object(
-        mod,
-        "_git_output",
-        side_effect=lambda r, a, **kw: (
-            None if a[:1] == ["ls-files"] else orig_git_output(r, a, **kw)
-        ),
-    ):
-        assert mod._compute_diff_fingerprint(repo) is None
-        ls_err = mod._check_code_review_gate(repo, "conv-1")
-        assert ls_err is not None and "fingerprint" in ls_err.lower()
-
-    with patch.object(
-        mod,
-        "_git_output",
-        side_effect=lambda r, a, **kw: (
-            None if a[:2] == ["diff", "--numstat"] else orig_git_output(r, a, **kw)
-        ),
-    ):
-        assert mod._is_trivial_push(repo, mod._resolve_base_ref(repo)) is False
-
-    with patch.object(
-        mod,
-        "_git_output",
-        side_effect=lambda r, a, **kw: (
-            None if a == ["diff", "--name-only", "-z", "HEAD"] else orig_git_output(r, a, **kw)
-        ),
-    ):
-        head_err = mod._check_code_review_gate(repo, "conv-1")
-        assert head_err is not None and "head" in head_err.lower()
-
-    orig_open = Path.open
-
-    def _fail_on_demo(self: Path, *args: object, **kwargs: object) -> object:
-        if self.resolve() == demo_file.resolve() and args and args[0] == "rb":
-            raise OSError("boom")
-        return orig_open(self, *args, **kwargs)  # type: ignore[arg-type]
-
-    with patch.object(Path, "open", _fail_on_demo):
-        assert mod._compute_diff_fingerprint(repo) is None
-
-    # Atomic stamp write cleans up temp files if Path.replace raises.
+    no_tool_response = {
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "Looks good!"}]}}]
+    }
     with (
-        patch.object(Path, "replace", side_effect=OSError("replace failed")),
-        pytest.raises(OSError, match="replace failed"),
+        patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}),
+        patch.object(mod, "_call_vertex_ai", return_value=no_tool_response),
     ):
-        mod._write_review_stamp(repo, "conv-1")
-    assert list(stamp_file.parent.glob(".forup_stamp_*.tmp")) == []
-
-    # _git_output catches UnicodeDecodeError and returns None cleanly.
-    with patch.object(
-        subprocess,
-        "run",
-        side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte"),
-    ):
-        assert mod._git_output(repo, ["status"]) is None
-
-    # Verify hooks timeout was bumped so sequential checks do not time out prematurely.
-    assert guard_cfg["timeout"] >= 60
+        assert (
+            mod.main(
+                [
+                    "--base-ref",
+                    "origin/main",
+                    "--pr-sha",
+                    "HEAD",
+                    "--repo-root",
+                    str(repo),
+                    "--max-turns",
+                    "2",
+                ]
+            )
+            == 1
+        )
 
 
 def test_shared_connection_alert_strip_contract() -> None:

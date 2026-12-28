@@ -85,6 +85,6 @@ For Node/TS apps, mirror `apps/price-chart/cloudbuild.yaml` (`oven/bun:1`).
 
 1. Run local app lint + tests AND `.venv/bin/pytest -v checks/test_repo_invariants.py`.
 2. Update root [`README.md`](../../../README.md), [`docs/architecture.md`](../../../docs/architecture.md), and (if datasets changed) regenerate [`docs/data-catalog.md`](../../../docs/data-catalog.md).
-3. Commit and push to `main`.
+3. Open a pull request targeting `main` (`gh pr create`) and merge via `gh pr merge --squash --auto` after `forup-pr-invariants` and `forup-pr-code-review` pass.
 4. Deploy to `blankbits` / `us-east1` (never touch `vibe-card` in `us-west1`), grant `forup-ci-deployer@blankbits.iam.gserviceaccount.com` scoped `roles/run.developer` (and `roles/iam.serviceAccountUser` on any new runtime SA), and add matching `forup-pr-<app>` / `forup-cd-<app>` Cloud Build triggers using `cloudbuild.cd-python.yaml` or `cloudbuild.cd-node.yaml`.
 5. Verify live `Ready: True` and HTTP `200` on `/`, `/favicon.svg` (`image/svg+xml`), and `/api/health`.

@@ -20,7 +20,7 @@ Pass each reviewer subagent:
 4. **Consumer fan-out flag**: explicitly state if `packages/*`, `catalog/datasets.yaml`, **or any Parquet writer in `apps/*`** changed output columns, semantics, or config hashes so the reviewer audits `datasets.yaml`, `docs/data-catalog.md`, `forup_lake.testing`, and all consuming `apps/*` across Python and Node.
 5. This rubric verbatim (especially the scoping, evidence, and negative rules).
 
-> **Automatic push gate:** `PostToolUse` on `invoke_subagent` automatically stamps the current diff fingerprint for [`checks/pre_push_guard.py`](../../../checks/pre_push_guard.py). Any subsequent file edit, addition, or deletion invalidates the stamp until a fresh review subagent runs on the updated diff.
+> **Server-side enforcement:** This rubric is loaded verbatim by [`checks/ci_code_review.py`](../../../checks/ci_code_review.py) and enforced on **every** PR targeting `main` via Cloud Build trigger `forup-pr-code-review` (required by the GitHub Ruleset on `main` with zero bypasses). Running a fresh-context `research` subagent locally before opening a PR is optional but recommended to avoid CI round-trips.
 
 ### Diff-Size Triage
 - **Small / single-app (`<= ~400 LOC`)**: 1 fresh `research` subagent.

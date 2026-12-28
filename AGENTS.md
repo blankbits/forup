@@ -4,8 +4,8 @@
 
 Read deeper references on demand:
 - Adding/deploying apps: [`.agents/skills/new-forup-app/SKILL.md`](.agents/skills/new-forup-app/SKILL.md)
-- Pre-push fresh-context review: [`.agents/skills/code-review/SKILL.md`](.agents/skills/code-review/SKILL.md) (spawn a read-only `research` subagent on `git diff` before pushing non-trivial changes)
-- Automatic pre-push invariants & review gate hook: [`.agents/hooks.json`](.agents/hooks.json) → [`checks/pre_push_guard.py`](checks/pre_push_guard.py) (runs `uv lock --check`, `checks/test_repo_invariants.py`, and blocks non-trivial pushes lacking a fresh-context `code-review` subagent stamp)
+- Mandatory PR code review gate: [`.agents/skills/code-review/SKILL.md`](.agents/skills/code-review/SKILL.md) (enforced server-side on every PR targeting `main` by Cloud Build `forup-pr-code-review` → [`checks/ci_code_review.py`](checks/ci_code_review.py); run a read-only `research` subagent locally first to avoid CI round-trips)
+- Required PR workflow: `main` is protected by a GitHub Ruleset requiring `forup-pr-invariants` and `forup-pr-code-review` with zero bypasses. Never push directly to `main`; push a feature branch, open a PR (`gh pr create`), and merge via `gh pr merge --squash --auto`.
 - App inventory & architecture: [`docs/architecture.md`](docs/architecture.md)
 - Generated GCS data catalog (do not edit by hand): [`docs/data-catalog.md`](docs/data-catalog.md)
 - Backtesting & statistical rigor spec: [`docs/research-methodology.md`](docs/research-methodology.md)

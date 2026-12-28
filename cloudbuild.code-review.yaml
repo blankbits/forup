@@ -1,0 +1,25 @@
+# Server-side mandatory PR code review (enforced by GitHub Ruleset on main).
+# Runs as least-privilege SA forup-code-reviewer@blankbits.iam.gserviceaccount.com.
+steps:
+  - id: code-review
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    entrypoint: bash
+    env:
+      - "GCP_PROJECT=$PROJECT_ID"
+      - "FORUP_REVIEW_MODEL=gemini-4-neon"
+      - "FORUP_REVIEW_LOCATION=global"
+    args:
+      - -ceu
+      - |
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git >/dev/null
+        git fetch --no-tags --depth=100 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
+        if ! git merge-base origin/main HEAD >/dev/null 2>&1; then
+          git fetch --no-tags --unshallow origin 2>/dev/null || true
+          git fetch --no-tags https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
+        fi
+        python3 checks/ci_code_review.py --base-ref origin/main --pr-sha "${COMMIT_SHA:-HEAD}"
+
+timeout: 600s
+options:
+  logging: CLOUD_LOGGING_ONLY
