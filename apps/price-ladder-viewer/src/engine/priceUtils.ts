@@ -551,6 +551,20 @@ export function formatSize(size: number, assetClass: AssetClass): string {
   if (size >= 1_000_000) {
     return `${(size / 1_000_000).toFixed(1)}M`;
   }
+  return Math.round(size).toLocaleString('en-US');
+}
+
+export function formatCompactSize(size: number, assetClass: AssetClass): string {
+  if (size <= 0) return '';
+  if (size < 10 && (!Number.isInteger(size) || assetClass === 'crypto')) {
+    return size < 0.01 ? size.toFixed(4) : size.toFixed(2);
+  }
+  if (size >= 1_000_000_000) {
+    return `${(size / 1_000_000_000).toFixed(1)}B`;
+  }
+  if (size >= 1_000_000) {
+    return `${(size / 1_000_000).toFixed(1)}M`;
+  }
   if (size >= 100_000) {
     return `${(size / 1_000).toFixed(0)}K`;
   }

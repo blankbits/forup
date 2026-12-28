@@ -11,6 +11,7 @@ import {
   type PackedLadderFrame,
 } from '../types/market';
 import {
+  formatCompactSize,
   formatPrice,
   formatSize,
   PriceLabelCache,
@@ -568,7 +569,7 @@ export class LadderCanvasRenderer {
         ctx.textAlign = 'right';
         ctx.fillStyle = COLORS.vapText;
         ctx.fillText(
-          formatSize(totalVap, assetClass),
+          formatCompactSize(totalVap, assetClass),
           l.vapX + l.vapW - 4,
           textY,
           Math.max(12, l.vapW - 8)

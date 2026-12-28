@@ -4,6 +4,7 @@ import { LadderCanvasRenderer } from '../engine/LadderCanvasRenderer';
 import {
   ASSET_CLASS_OPTIONS,
   formatCompactNumber,
+  formatCompactSize,
   formatPrice,
   formatSize,
   formatTimestampMs,
@@ -1278,7 +1279,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                         className="tape-vap tape-col-right"
                         title="Running total traded at this price"
                       >
-                        {formatSize(p.cumAtPrice, spec.assetClass)}
+                        {formatCompactSize(p.cumAtPrice, spec.assetClass)}
                       </span>
                       <span className="tape-venue tape-col-right" title={venueLabel}>
                         {venueLabel}

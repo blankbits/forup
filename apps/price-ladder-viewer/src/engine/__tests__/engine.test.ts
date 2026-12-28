@@ -8,6 +8,7 @@ import {
 import {
   ASSET_CLASS_OPTIONS,
   epochMsToZonedDateTime,
+  formatCompactSize,
   formatPrice,
   formatShortTimeInZone,
   formatSize,
@@ -90,11 +91,21 @@ describe('priceUtils cross-asset tick math & formatting', () => {
     expect(inferInstrumentSpec('US10Y').assetClass).toBe('bonds');
   });
 
-  it('supports string venue labels and formats fractional sizes and billions', () => {
+  it('supports string venue labels and formats exact BID/ASK/QTY sizes vs compact VAP sizes', () => {
     expect(getExchangeLabel('binance', 'crypto')).toBe('BINANCE');
     expect(formatSize(0.25, 'stocks')).toBe('0.25');
     expect(formatSize(0.0042, 'crypto')).toBe('0.0042');
+    expect(formatSize(10_000, 'stocks')).toBe('10,000');
+    expect(formatSize(125_400, 'stocks')).toBe('125,400');
+    expect(formatSize(999_999, 'stocks')).toBe('999,999');
+    expect(formatSize(1_200_000, 'stocks')).toBe('1.2M');
     expect(formatSize(1_500_000_000, 'stocks')).toBe('1.5B');
+
+    expect(formatCompactSize(9_999, 'stocks')).toBe('9,999');
+    expect(formatCompactSize(10_000, 'stocks')).toBe('10.0K');
+    expect(formatCompactSize(256_000, 'stocks')).toBe('256K');
+    expect(formatCompactSize(1_200_000, 'stocks')).toBe('1.2M');
+    expect(formatCompactSize(1_500_000_000, 'stocks')).toBe('1.5B');
   });
 });
 
