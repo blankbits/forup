@@ -36,9 +36,23 @@ _API_TIMEOUT_SECONDS = 120
 _MAX_API_RETRIES = 3
 _RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 _VALID_SEVERITIES = frozenset({"Blocker", "Warning", "Cleanup"})
-_LOCKBOX_PATH_RE = re.compile(r"(?:^|/)(?:year=2025|date=2025-\d{2}-\d{2})(?:/|$)")
+_LOCKBOX_PATH_RE = re.compile(
+    r"(?:^|/)(?:year=2025|date=2025-\d{2}-\d{2}|lockbox_2025)(?:/|\.|$)"
+)
 _LOCKBOX_YEAR_FILE_RE = re.compile(r"(?:^|[/_-])2025(?:[-_/.]|$)")
-_DATA_EXTENSIONS = frozenset({".parquet", ".csv", ".tsv", ".jsonl", ".feather", ".arrow"})
+_DATA_EXTENSIONS = (
+    ".parquet",
+    ".csv",
+    ".csv.gz",
+    ".tsv",
+    ".tsv.gz",
+    ".jsonl",
+    ".jsonl.gz",
+    ".feather",
+    ".arrow",
+    ".duckdb",
+    ".duckdb.wal",
+)
 _METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 )
@@ -180,8 +194,7 @@ def _is_lockbox_data_path(rel_posix: str) -> bool:
     norm = rel_posix.replace("\\", "/")
     if _LOCKBOX_PATH_RE.search(norm):
         return True
-    suffix = Path(norm).suffix.lower()
-    return suffix in _DATA_EXTENSIONS and bool(_LOCKBOX_YEAR_FILE_RE.search(norm))
+    return norm.lower().endswith(_DATA_EXTENSIONS) and bool(_LOCKBOX_YEAR_FILE_RE.search(norm))
 
 
 def _is_secret_path(rel_posix: str) -> bool:
@@ -331,7 +344,7 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     except ValueError as exc:
         return {"error": str(exc)}
 
-    cmd = ["grep", "-E", "-n", "-I", "--max-count=50", "-e", pattern]
+    cmd = ["grep", "-E", "-n", "-I", "-z", "--max-count=50", "-e", pattern]
     if safe_glob:
         cmd.extend(["--", safe_glob])
     rc, stdout, stderr = _run_git(repo_root, cmd, timeout=20, strip=False)
@@ -342,10 +355,12 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
 
     filtered: list[str] = []
     for line in stdout.splitlines():
-        path_part = line.split(":", 1)[0]
+        if "\x00" not in line:
+            continue
+        path_part, rest = line.split("\x00", 1)
         if _is_lockbox_data_path(path_part) or _is_secret_path(path_part):
             continue
-        filtered.append(line)
+        filtered.append(f"{path_part}:{rest.replace('\x00', ':', 1)}")
 
     truncated = len(filtered) > _MAX_SEARCH_LINES
     shown = "\n".join(filtered[:_MAX_SEARCH_LINES])
@@ -371,16 +386,16 @@ def _tool_list_files(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     except ValueError as exc:
         return {"error": str(exc)}
     rel = resolved.relative_to(repo_root.resolve()).as_posix()
-    cmd = ["ls-files"]
+    cmd = ["ls-files", "-z"]
     if rel and rel != ".":
         cmd.extend(["--", rel])
     rc, stdout, stderr = _run_git(repo_root, cmd, timeout=20, strip=False)
     if rc != 0:
         return {"error": stderr or f"git ls-files failed with exit code {rc}"}
     files = [
-        line
-        for line in stdout.splitlines()
-        if line and not _is_lockbox_data_path(line) and not _is_secret_path(line)
+        entry
+        for entry in stdout.split("\x00")
+        if entry and not _is_lockbox_data_path(entry) and not _is_secret_path(entry)
     ]
     truncated = len(files) > _MAX_LIST_ENTRIES
     return {

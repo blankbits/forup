@@ -314,6 +314,10 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "error" in mod._tool_read_file(repo, {"path": "data/year=2025/month=01/data.parquet"})
     assert "error" in mod._tool_read_file(repo, {"path": "data/2025.parquet"})
     assert "error" in mod._tool_read_file(repo, {"path": "data/trades_2025.parquet"})
+    assert "error" in mod._tool_read_file(repo, {"path": "experiments/_ledger/lockbox_2025/run-1.json"})
+    assert "error" in mod._tool_read_file(repo, {"path": "data/2025-01-02.csv.gz"})
+    assert "error" in mod._tool_read_file(repo, {"path": "data/date=2025-01-02.csv.gz"})
+    assert "error" in mod._tool_read_file(repo, {"path": "data/2025.duckdb"})
 
     # Secret/env files matching .gitignore/.gcloudignore are blocked; .env.example is allowed.
     (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
@@ -627,6 +631,38 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "99999.01" not in mixed_prompt
     assert "DIFF REDACTED" in mixed_prompt
     assert "return a + b + 1" in mixed_prompt
+
+    # Non-ASCII and colon-containing tracked paths must stay unquoted and properly filtered.
+    cafe_dir = repo / "apps" / "café"
+    cafe_dir.mkdir(parents=True, exist_ok=True)
+    (cafe_dir / ".env").write_text("NON_ASCII_SECRET=1\n", encoding="utf-8")
+    (cafe_dir / "trades_2025.csv").write_text("NON_ASCII_LOCKBOX=1\n", encoding="utf-8")
+    (cafe_dir / "notes.py").write_text("NON_ASCII_OK = 1\n", encoding="utf-8")
+    colon_dir = repo / "apps" / "a:b"
+    colon_dir.mkdir(parents=True, exist_ok=True)
+    (colon_dir / ".env").write_text("COLON_SECRET=1\n", encoding="utf-8")
+    _git(
+        "add",
+        "-f",
+        "apps/café/.env",
+        "apps/café/trades_2025.csv",
+        "apps/café/notes.py",
+        "apps/a:b/.env",
+    )
+    _git("commit", "-m", "non-ascii and colon path tests")
+
+    listed = mod._tool_list_files(repo, {"directory": "apps"})["files"]
+    assert "apps/café/notes.py" in listed
+    assert "apps/café/.env" not in listed
+    assert "apps/café/trades_2025.csv" not in listed
+    assert "apps/a:b/.env" not in listed
+
+    ok_search = mod._tool_search_repo(repo, {"pattern": "NON_ASCII_OK"})
+    assert ok_search["match_count"] == 1
+    assert ok_search["output"].startswith("apps/café/notes.py:1:")
+    assert mod._tool_search_repo(repo, {"pattern": "NON_ASCII_SECRET"})["match_count"] == 0
+    assert mod._tool_search_repo(repo, {"pattern": "NON_ASCII_LOCKBOX"})["match_count"] == 0
+    assert mod._tool_search_repo(repo, {"pattern": "COLON_SECRET"})["match_count"] == 0
 
 
 def test_shared_connection_alert_strip_contract() -> None:
