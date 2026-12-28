@@ -155,7 +155,11 @@ export function createUpstreamHubFactory({
     addClient(ws) {
       this.clients.add(ws);
       this.clearIdleTimer();
-      this.ensureConnected();
+      if (this.authenticated) {
+        sendJsonToClient(ws, [{ ev: 'status', status: 'auth_success', message: 'authenticated' }]);
+      } else {
+        this.ensureConnected();
+      }
     }
 
     removeClient(ws) {

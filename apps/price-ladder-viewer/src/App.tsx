@@ -178,14 +178,6 @@ export const App: React.FC = () => {
     null
   );
 
-  const [telemetry, setTelemetry] = useState({
-    fps: 60,
-    paintMs: 0.4,
-    msgPerSec: 0,
-    workerProcessUs: 0,
-    wireLatencyMs: 0,
-  });
-
   const nextIdRef = useRef(
     (savedInitialRef.current?.length ?? DEFAULT_LADDERS.length) + 1
   );
@@ -458,19 +450,6 @@ export const App: React.FC = () => {
     [timeZone, historicalAvailability, histSpeed]
   );
 
-  // Debounced auto-apply when the user edits the top-bar historical date or time
-  useEffect(() => {
-    if (appMode !== 'historical' || !histInputDirtyRef.current) return;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(histDateInput) || !/^\d{2}:\d{2}(:\d{2})?$/.test(histTimeInput)) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      histInputDirtyRef.current = false;
-      applyHistoricalStartTime(histDateInput, histTimeInput, false);
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [appMode, histDateInput, histTimeInput, applyHistoricalStartTime]);
-
   const handleHistDateChange = (nextDate: string) => {
     histInputDirtyRef.current = true;
     setHistDateInput(nextDate);
@@ -629,19 +608,6 @@ export const App: React.FC = () => {
       return next;
     });
   };
-
-  const handleTelemetrySample = useCallback(
-    (sample: {
-      fps: number;
-      paintMs: number;
-      msgPerSec: number;
-      workerProcessUs: number;
-      wireLatencyMs: number;
-    }) => {
-      setTelemetry(sample);
-    },
-    []
-  );
 
   const histStatuses = ladders.map((l) => ladderHistStatus[l.id]);
   const histAnyLoading = histStatuses.some((s) => s === 'loading');
@@ -827,11 +793,38 @@ export const App: React.FC = () => {
               aria-label="New ladder asset class"
             >
               <option value="auto">Auto</option>
-              {ASSET_CLASS_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.shortLabel}
-                </option>
-              ))}
+              {ASSET_CLASS_OPTIONS.map((opt) => {
+                const isHistUnsupported = appMode === 'historical' && opt.value !== 'stocks';
+                const isFeedUnsupported = opt.value === 'bonds' || opt.value === 'indices';
+                const isWsOnly =
+                  appMode === 'live' &&
+                  (opt.value === 'options' || opt.value === 'crypto' || opt.value === 'forex');
+                const suffix = isFeedUnsupported
+                  ? ' (unsupported)'
+                  : isHistUnsupported
+                    ? ' (live only)'
+                    : isWsOnly
+                      ? ' (WS only)'
+                      : '';
+                return (
+                  <option
+                    key={opt.value}
+                    value={opt.value}
+                    title={
+                      isFeedUnsupported
+                        ? `${opt.label} not supported on Massive feed`
+                        : isHistUnsupported
+                          ? 'Historical replay supports US Equities (Eq) only'
+                          : isWsOnly
+                            ? `${opt.label}: live WebSocket ticks only (no REST snapshot bootstrap)`
+                            : opt.label
+                    }
+                  >
+                    {opt.shortLabel}
+                    {suffix}
+                  </option>
+                );
+              })}
             </select>
             <button
               type="submit"
@@ -842,42 +835,7 @@ export const App: React.FC = () => {
             </button>
           </form>
 
-          <div className="telemetry-strip" aria-label="Rendering telemetry">
-            <div className="telemetry-item">
-              <span className="telemetry-label">FPS</span>
-              <span
-                className={`telemetry-val telemetry-val-fps ${
-                  telemetry.fps >= 55 ? 'good' : 'warn'
-                }`}
-              >
-                {telemetry.fps}
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-label">PAINT</span>
-              <span
-                className={`telemetry-val telemetry-val-paint ${
-                  telemetry.paintMs < 2.5 ? 'good' : 'warn'
-                }`}
-              >
-                {telemetry.paintMs.toFixed(2)}ms
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-label">INGEST</span>
-              <span className="telemetry-val telemetry-val-ingest">
-                {telemetry.msgPerSec.toLocaleString()}/s
-              </span>
-            </div>
-            <div className="telemetry-item">
-              <span className="telemetry-label">PARSE</span>
-              <span className="telemetry-val telemetry-val-parse">
-                {Math.round(telemetry.workerProcessUs)}µs
-              </span>
-            </div>
-          </div>
-
-          {pauseReason !== null && (
+          {appMode === 'live' && pauseReason !== null && (
             <button
               type="button"
               className="btn btn-xs btn-paused-pill"
@@ -935,7 +893,10 @@ export const App: React.FC = () => {
             <h2>No Price Ladders Open</h2>
             <p>Enter any symbol in the top bar or launch one below to view side-by-side market activity.</p>
             <div className="empty-quick-grid">
-              {QUICK_LAUNCH_SYMBOLS.map((sym) => (
+              {(appMode === 'historical'
+                ? QUICK_LAUNCH_SYMBOLS.filter((sym) => sym !== 'ESH7' && sym !== 'NQH7')
+                : QUICK_LAUNCH_SYMBOLS
+              ).map((sym) => (
                 <button
                   key={sym}
                   type="button"
@@ -1015,7 +976,6 @@ export const App: React.FC = () => {
                 setDraggedId(null);
                 setDropTarget(null);
               }}
-              onTelemetrySample={handleTelemetrySample}
             />
             );
           })

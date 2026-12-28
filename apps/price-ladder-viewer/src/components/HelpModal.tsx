@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 
 interface HelpModalProps {
   onClose: () => void;
@@ -9,13 +9,13 @@ const COLUMN_DEFS = [
     badge: 'VAP',
     title: 'VAP — Session Volume-at-Price',
     description:
-      'Exact tick-level cumulative volume traded at each price level for the current session, drawn as horizontally stacked green (aggressive buy) and red (aggressive sell) ratio bars. Buy/sell classification uses Lee-Ready against live NBBO on streaming updates and causal 1s NBBO in Historical mode; Live session backfill uses the sequential tick rule.',
+      'Exact tick-level cumulative volume traded at each price level for the current session, drawn as horizontally stacked green (aggressive buy) and red (aggressive sell) ratio bars. Buy/sell classification uses Lee-Ready quote + midpoint against live NBBO on streaming updates and causal 1-second NBBO snapshots in Historical mode (nanosecond trades paired against 1s-bucketed quotes can lag inside a fast second); Live session backfill uses the sequential tick rule.',
   },
   {
     badge: 'Tape',
     title: 'Time & Sales',
     description:
-      'Collapsible bottom panel retaining the 100 most recent prints with TIME, PRICE, QTY, VAP (running total volume traded at that price), aggressor color (green buy / red sell / neutral white), VENUE code (e.g. XNAS, ARCA, NYSE, TRF), and COND execution flag. Drag the top handle to resize (double-click to reset). Shown by default; click Reset to restore defaults.',
+      'Collapsible bottom panel retaining the 100 most recent prints with TIME, PRICE, QTY, VAP (running total volume traded at that price), aggressor color (green buy / red sell / neutral white), VENUE code (e.g. XNAS, ARCA, NYSE, TRF), and COND execution flag. Drag the top handle to resize (double-click to reset). Shown by default; click Reset to restore layout defaults.',
   },
   {
     badge: 'COND',
@@ -33,11 +33,22 @@ const COLUMN_DEFS = [
     badge: 'Mode',
     title: 'Live vs. Historical Playback',
     description:
-      'Switch between Live market feeds and Historical replay using the top-bar mode picker. In Historical mode, start date/time, Play/Pause, and .1X to 10X speed controls appear in the top bar and drive all side-by-side ladders in sync. Ladders without data for the selected time are grayed out.',
+      'Switch between Live market feeds and Historical replay using the top-bar mode picker. In Historical mode (US Equities only), start date/time, Play/Pause, and .1X to 10X speed controls appear in the top bar and drive all side-by-side ladders in sync. Ladders without data for the selected time are grayed out with the reason shown.',
   },
 ];
 
 export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div

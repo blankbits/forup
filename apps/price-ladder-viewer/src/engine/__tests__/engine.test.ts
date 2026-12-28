@@ -857,3 +857,134 @@ describe('tradeConditions parser & cross-asset COND resolver', () => {
     expect(frame.recentPrints[0].conditions).toEqual([14, 37]);
   });
 });
+
+describe('Wave 3 trading-domain fixes', () => {
+  it('scales US equities WS quote sizes by 100 and keeps FX sizes at 0', () => {
+    const stockEvents = parseMassivePayload(
+      JSON.stringify([{ ev: 'Q', sym: 'SPY', bp: 600.0, bs: 3, ap: 600.01, as: 5, t: 1734103628360 }]),
+      1734103628370,
+      'stocks'
+    );
+    expect(stockEvents[0]).toMatchObject({
+      kind: 'quote',
+      bidSize: 300,
+      askSize: 500,
+    });
+
+    const fxEvents = parseMassivePayload(
+      JSON.stringify([{ ev: 'C', p: 'EUR/USD', b: 1.05, a: 1.0501, t: 1734103628360 }]),
+      1734103628370,
+      'forex'
+    );
+    expect(fxEvents[0]).toMatchObject({
+      kind: 'quote',
+      bidSize: 0,
+      askSize: 0,
+    });
+  });
+
+  it('classifies inside-spread trades using the Lee-Ready midpoint rule', () => {
+    const spec = inferInstrumentSpec('SPY', 'stocks');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+    engine.applyQuote({
+      kind: 'quote',
+      symbol: 'SPY',
+      bidPrice: 100.0,
+      bidSize: 100,
+      askPrice: 100.1,
+      askSize: 100,
+      bidExchange: 12,
+      askExchange: 12,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+
+    // Above midpoint (100.05) -> buy (+1)
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 100.07,
+      size: 10,
+      exchange: 12,
+      sideHint: 0,
+      timestampMs: now + 1,
+      exchangeTimestampMs: now + 1,
+      receivedAtMs: now + 1,
+    });
+    expect(engine.lastSide).toBe(1);
+
+    // Below midpoint (100.05) -> sell (-1)
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 100.03,
+      size: 10,
+      exchange: 12,
+      sideHint: 0,
+      timestampMs: now + 2,
+      exchangeTimestampMs: now + 2,
+      receivedAtMs: now + 2,
+    });
+    expect(engine.lastSide).toBe(-1);
+
+    // Exactly at midpoint (100.05) -> tick rule vs prev 100.03 -> uptick (+1)
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 100.05,
+      size: 10,
+      exchange: 12,
+      sideHint: 0,
+      timestampMs: now + 3,
+      exchangeTimestampMs: now + 3,
+      receivedAtMs: now + 3,
+    });
+    expect(engine.lastSide).toBe(1);
+  });
+
+  it('stores directional tradeFlash separately from quoteFlash', () => {
+    const spec = inferInstrumentSpec('SPY', 'stocks');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+    engine.applyQuote({
+      kind: 'quote',
+      symbol: 'SPY',
+      bidPrice: 100.0,
+      bidSize: 100,
+      askPrice: 100.01,
+      askSize: 100,
+      bidExchange: 12,
+      askExchange: 12,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 100.01,
+      size: 50,
+      exchange: 12,
+      sideHint: 0,
+      timestampMs: now + 5,
+      exchangeTimestampMs: now + 5,
+      receivedAtMs: now + 5,
+    });
+    const frame = engine.packFrame('spy', priceToTick(100.01, 0.01), 5, now + 10, 1, 1);
+    const askTick = priceToTick(100.01, 0.01);
+    let tradeFlash = 0;
+    let quoteFlash = 0;
+    for (let i = 0; i < frame.header.rowCount; i++) {
+      const base = i * ROW_STRIDE;
+      if (frame.rows[base] === askTick) {
+        tradeFlash = frame.rows[base + 9];
+        quoteFlash = frame.rows[base + 11];
+      }
+    }
+    expect(tradeFlash).toBeGreaterThan(0.5);
+    expect(quoteFlash).toBeLessThan(-0.1);
+  });
+});
+

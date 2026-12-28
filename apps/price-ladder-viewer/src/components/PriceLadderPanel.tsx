@@ -55,7 +55,7 @@ interface PriceLadderPanelProps {
   onDragLeave: () => void;
   onDrop: (e: React.DragEvent<HTMLElement>) => void;
   onDragEnd: () => void;
-  onTelemetrySample: (sample: {
+  onTelemetrySample?: (sample: {
     fps: number;
     paintMs: number;
     msgPerSec: number;
@@ -129,7 +129,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   const [histStatus, setHistStatus] = useState<'loading' | 'valid' | 'no-data'>('loading');
   const [histNoDataDetail, setHistNoDataDetail] = useState<string | null>(null);
   const [localReloadToken, setLocalReloadToken] = useState(0);
-  const [liveBootstrapSeq, setLiveBootstrapSeq] = useState(0);
+  const [liveBootstrapSeq] = useState(0);
 
   const histTradingDateRef = useRef<string>('');
   const histAbortRef = useRef<AbortController | null>(null);
@@ -273,6 +273,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       .then((res) => res.json())
       .then((data) => {
         if (ctrl.signal.aborted) return;
+        if (data?.supported === false) {
+          releaseLiveBuffer();
+          setBootstrapError(null);
+          return;
+        }
         if (!data || !data.ok) {
           releaseLiveBuffer();
           setBootstrapError(data?.message || 'Unable to load initial snapshot');
@@ -615,7 +620,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         }
         const tel = rendererRef.current?.getTelemetry();
         if (tel) {
-          onTelemetrySample({
+          onTelemetrySample?.({
             fps: tel.fps,
             paintMs: tel.paintMs,
             msgPerSec: h.msgPerSec,
@@ -972,16 +977,18 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       <div className="ladder-header">
         <div className="ladder-header-top">
           <div className="symbol-picker-wrap">
-            <span
-              className="drag-handle"
-              draggable
-              onDragStart={onDragStart}
-              onDragEnd={onDragEnd}
-              title="Drag to rearrange ladder"
-              aria-label={`Drag to reorder ${spec.symbol}`}
-            >
-              ⋮⋮
-            </span>
+            {totalCount > 1 && (
+              <span
+                className="drag-handle"
+                draggable
+                onDragStart={onDragStart}
+                onDragEnd={onDragEnd}
+                title="Drag to rearrange ladder"
+                aria-label={`Drag to reorder ${spec.symbol}`}
+              >
+                ⋮⋮
+              </span>
+            )}
 
             <form
               className="add-symbol-form ladder-symbol-form"
@@ -1013,11 +1020,39 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                 }}
                 aria-label="Asset type"
               >
-                {ASSET_CLASS_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.shortLabel}
-                  </option>
-                ))}
+                {ASSET_CLASS_OPTIONS.map((opt) => {
+                  const isHistUnsupported = appMode === 'historical' && opt.value !== 'stocks';
+                  const isFeedUnsupported =
+                    opt.value === 'bonds' || opt.value === 'indices';
+                  const isWsOnly =
+                    appMode === 'live' &&
+                    (opt.value === 'options' || opt.value === 'crypto' || opt.value === 'forex');
+                  const suffix = isFeedUnsupported
+                    ? ' (unsupported)'
+                    : isHistUnsupported
+                      ? ' (live only)'
+                      : isWsOnly
+                        ? ' (WS only)'
+                        : '';
+                  return (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      title={
+                        isFeedUnsupported
+                          ? `${opt.label} not supported on Massive feed`
+                          : isHistUnsupported
+                            ? `Historical replay supports US Equities (Eq) only`
+                            : isWsOnly
+                              ? `${opt.label}: live WebSocket ticks only (no REST snapshot bootstrap)`
+                              : opt.label
+                      }
+                    >
+                      {opt.shortLabel}
+                      {suffix}
+                    </option>
+                  );
+                })}
               </select>
               <button type="submit" className="btn btn-xs btn-primary">
                 Go
@@ -1051,26 +1086,30 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               />
               {appMode === 'historical' ? 'L1' : hud?.isL1Only ? 'L1' : 'L2'}
             </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-xs"
-              onClick={onMoveLeft}
-              disabled={index === 0}
-              title="Move ladder left"
-              aria-label={`Move ${spec.symbol} ladder left`}
-            >
-              ←
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-xs"
-              onClick={onMoveRight}
-              disabled={index >= totalCount - 1}
-              title="Move ladder right"
-              aria-label={`Move ${spec.symbol} ladder right`}
-            >
-              →
-            </button>
+            {totalCount > 1 && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={onMoveLeft}
+                  disabled={index === 0}
+                  title="Move ladder left"
+                  aria-label={`Move ${spec.symbol} ladder left`}
+                >
+                  ←
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={onMoveRight}
+                  disabled={index >= totalCount - 1}
+                  title="Move ladder right"
+                  aria-label={`Move ${spec.symbol} ladder right`}
+                >
+                  →
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="btn btn-ghost btn-xs"
@@ -1162,16 +1201,8 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             setDisplay({ ...DEFAULT_DISPLAY });
             setShowTape(DEFAULT_SHOW_TAPE);
             setTapeHeightPx(null);
-            if (appMode === 'live') {
-              feedHub.resetSession(ladderId);
-              setLiveBootstrapSeq((n) => n + 1);
-            }
           }}
-          title={
-            appMode === 'historical'
-              ? 'Reset columns to defaults'
-              : 'Reset columns to defaults & clear session stats'
-          }
+          title="Reset columns and layout to defaults"
         >
           Reset
         </button>
@@ -1290,17 +1321,13 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             className="ladder-no-data-overlay"
             role="status"
             aria-label={`No data for ${spec.symbol}`}
-            title={histNoDataDetail || undefined}
           >
             <span className="ladder-no-data-badge">No data</span>
+            {histNoDataDetail && (
+              <span className="ladder-no-data-detail">{histNoDataDetail}</span>
+            )}
           </div>
         )}
-      </div>
-
-      {/* Footer Hints */}
-      <div className="ladder-footer">
-        <span>Double-click/tap or Space: center</span>
-        <span>Drag/Wheel: scroll</span>
       </div>
     </section>
   );

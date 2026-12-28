@@ -255,6 +255,8 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
       [585.1, 200, 0], // 585.10 > prev 584.90 (tick rule fallback before first quote) -> buy
     ]);
     expect(session.bootstrap.quote.bidPrice).toBeCloseTo(585.01, 2);
+    expect(session.bootstrap.quote.bidSize).toBe(25_000);
+    expect(session.bootstrap.quote.askSize).toBe(18_000);
     expect(session.bootstrap.trades).toHaveLength(3);
     expect(session.bootstrap.trades.map((t: { conditions?: string }) => t.conditions ?? null)).toEqual([
       null,
@@ -263,6 +265,7 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
     ]);
 
     // First 60s window events: tie at t0 has quote before trade
+    expect(session.chunk.events[0]).toMatchObject({ k: 'q', bs: 25_000, as: 18_000 });
     expect(session.chunk.events.map((e: { k: string; t: number }) => `${e.k}@${e.t - START_MS}`)).toEqual([
       'q@0',
       't@0',

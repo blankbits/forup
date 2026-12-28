@@ -92,7 +92,8 @@ function normalizeLevels(raw: unknown): NormalizedDepthLevel[] {
  */
 export function parseMassivePayload(
   rawText: string,
-  receivedAtMs: number
+  receivedAtMs: number,
+  assetClass?: AssetClass
 ): NormalizedMarketEvent[] {
   let parsed: unknown;
   try {
@@ -103,6 +104,8 @@ export function parseMassivePayload(
 
   const items = Array.isArray(parsed) ? parsed : [parsed];
   const out: NormalizedMarketEvent[] = [];
+  // US equities SIP quotes report sizes in round lots (100 shares); trades are exact shares.
+  const quoteLotMultiplier = assetClass === 'stocks' ? 100 : 1;
 
   for (let i = 0; i < items.length; i++) {
     const msg = items[i] as Record<string, unknown> | null;
@@ -125,8 +128,8 @@ export function parseMassivePayload(
       if (!sym) continue;
       const bp = toFiniteNumber(msg.bp);
       const ap = toFiniteNumber(msg.ap);
-      const bs = toFiniteNumber(msg.bs) ?? 0;
-      const as = toFiniteNumber(msg.as) ?? 0;
+      const bs = (toFiniteNumber(msg.bs) ?? 0) * quoteLotMultiplier;
+      const as = (toFiniteNumber(msg.as) ?? 0) * quoteLotMultiplier;
       const t = toFiniteNumber(msg.t) ?? receivedAtMs;
       const pt = toFiniteNumber(msg.pt) ?? toFiniteNumber(msg.bt) ?? toFiniteNumber(msg.at) ?? t;
       out.push({
@@ -168,7 +171,7 @@ export function parseMassivePayload(
       continue;
     }
 
-    // Forex Quote
+    // Forex Quote (Massive C events omit quote size; do not fabricate depth)
     if (ev === 'C') {
       const rawPair = String(msg.p ?? msg.pair ?? '').toUpperCase();
       if (!rawPair) continue;
@@ -180,9 +183,9 @@ export function parseMassivePayload(
         kind: 'quote',
         symbol: sym,
         bidPrice: bp !== null && bp > 0 ? bp : null,
-        bidSize: bp !== null && bp > 0 ? 100 : 0,
+        bidSize: 0,
         askPrice: ap !== null && ap > 0 ? ap : null,
-        askSize: ap !== null && ap > 0 ? 100 : 0,
+        askSize: 0,
         bidExchange: toFiniteNumber(msg.x) ?? 0,
         askExchange: toFiniteNumber(msg.x) ?? 0,
         timestampMs: t,

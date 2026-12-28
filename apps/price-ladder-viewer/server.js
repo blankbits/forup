@@ -1,9 +1,17 @@
-import crypto from 'node:crypto';
 import http from 'node:http';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
+import {
+  AUTH_TIMEOUT_MS,
+  IDLE_CLOSE_MS,
+  WS_HEARTBEAT_MS,
+  createUpstreamHubFactory,
+  installGracefulShutdown,
+  sendJson,
+  serveStaticFile,
+  startWsHeartbeat,
+} from 'forup-node-lake/server';
 import { createHistoricalStore } from './historicalStore.js';
 import { computeSessionStartNs, createLiveVapBackfiller } from './liveVapBackfill.js';
 
@@ -14,28 +22,19 @@ const DIST_DIR = path.join(__dirname, 'dist');
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 const SERVER_MASSIVE_API_KEY = (process.env.MASSIVE_API_KEY || '').trim();
+const MASSIVE_API_BASE_URL = (process.env.MASSIVE_API_BASE_URL || 'https://api.massive.com').replace(
+  /\/+$/,
+  ''
+);
+const MASSIVE_WS_BASE_URL = (process.env.MASSIVE_WS_BASE_URL || '').replace(/\/+$/, '');
+const US_EQUITY_ROUND_LOT_SIZE = 100;
 const historicalStore = createHistoricalStore();
 const liveVapBackfiller = createLiveVapBackfiller();
 
 const ALLOWED_CLASSES = new Set(['stocks', 'futures', 'options', 'crypto', 'forex']);
+const UNSUPPORTED_FEED_CLASSES = new Set(['bonds', 'indices']);
 const ALLOWED_EXCHANGES = new Set(['', 'cme', 'cbot', 'comex', 'nymex']);
 const SYMBOL_RE = /^[A-Z0-9.:/_-]{1,32}$/;
-
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-};
-
-const IDLE_CLOSE_MS = 15_000;
-const WS_HEARTBEAT_MS = 30_000;
-const AUTH_TIMEOUT_MS = 15_000;
 
 function resolveUpstreamUrl(reqUrl) {
   const parsed = new URL(reqUrl, 'http://localhost');
@@ -47,31 +46,12 @@ function resolveUpstreamUrl(reqUrl) {
   if (!ALLOWED_EXCHANGES.has(exchange)) return null;
 
   const host =
-    feed === 'delayed' ? 'wss://delayed.massive.com' : 'wss://socket.massive.com';
+    MASSIVE_WS_BASE_URL ||
+    (feed === 'delayed' ? 'wss://delayed.massive.com' : 'wss://socket.massive.com');
   if (assetClass === 'futures' && exchange) {
     return `${host}/${exchange}/${assetClass}`;
   }
   return `${host}/${assetClass}`;
-}
-
-function hashKey(key) {
-  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
-}
-
-function parseTopicList(params) {
-  if (typeof params !== 'string') return [];
-  return params
-    .split(',')
-    .map((t) => t.trim())
-    .filter(Boolean);
-}
-
-function normalizeTopicKey(topic) {
-  const dotIdx = topic.indexOf('.');
-  if (dotIdx === -1) return topic.toUpperCase();
-  const channel = topic.slice(0, dotIdx).toUpperCase();
-  const sym = topic.slice(dotIdx + 1).toUpperCase();
-  return `${channel}.${sym}`;
 }
 
 /**
@@ -91,288 +71,12 @@ function getEventTopicKeys(msg) {
   return keys;
 }
 
-/**
- * Multiplexed upstream Massive WebSocket connection shared across browser tabs/clients
- * for the same (upstreamUrl, API key) pair — honoring Massive's 1-connection-per-cluster
- * default limit and preventing reconnect churn during refreshes.
- */
-class UpstreamHub {
-  constructor(hubKey, upstreamUrl, apiKey) {
-    this.hubKey = hubKey;
-    this.upstreamUrl = upstreamUrl;
-    this.apiKey = apiKey;
-    this.ws = null;
-    this.authenticated = false;
-    this.authenticating = false;
-    this.clients = new Set();
-    /** @type {Map<string, Set<WebSocket>>} */
-    this.topicClients = new Map();
-    this.idleTimer = null;
-    this.reconnectTimer = null;
-    this.backoffMs = 1000;
-    this.closed = false;
-    this.connect();
-  }
-
-  connect() {
-    if (this.closed) return;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-
-    const ws = new WebSocket(this.upstreamUrl);
-    this.ws = ws;
-    this.authenticated = false;
-    this.authenticating = false;
-
-    ws.on('open', () => {
-      this.backoffMs = 1000;
-      if (!this.authenticating && !this.authenticated) {
-        this.authenticating = true;
-        ws.send(JSON.stringify({ action: 'auth', params: this.apiKey }));
-      }
-    });
-
-    ws.on('message', (data, isBinary) => {
-      if (isBinary) {
-        for (const c of this.clients) {
-          if (c.readyState === WebSocket.OPEN) c.send(data);
-        }
-        return;
-      }
-
-      const raw = data.toString();
-      let parsed;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        return;
-      }
-      const items = Array.isArray(parsed) ? parsed : [parsed];
-
-      /** @type {Map<WebSocket, Array<object>>} */
-      const buckets = new Map();
-      const pushTo = (client, item) => {
-        if (client.readyState !== WebSocket.OPEN) return;
-        let list = buckets.get(client);
-        if (!list) {
-          list = [];
-          buckets.set(client, list);
-        }
-        list.push(item);
-      };
-
-      for (let i = 0; i < items.length; i++) {
-        const msg = items[i];
-        if (!msg || typeof msg !== 'object') continue;
-        const ev = msg.ev;
-
-        if (ev === 'status') {
-          if (msg.status === 'connected') {
-            if (!this.authenticating && !this.authenticated && ws.readyState === WebSocket.OPEN) {
-              this.authenticating = true;
-              ws.send(JSON.stringify({ action: 'auth', params: this.apiKey }));
-            }
-            continue;
-          }
-          if (msg.status === 'auth_success') {
-            this.authenticated = true;
-            this.authenticating = false;
-            // Replay active union of topics after connect/reconnect
-            this.resubscribeAll();
-          } else if (msg.status === 'auth_failed') {
-            this.authenticated = false;
-            this.authenticating = false;
-          }
-          for (const c of this.clients) {
-            pushTo(c, msg);
-          }
-          continue;
-        }
-
-        const topicKeys = getEventTopicKeys(msg);
-        if (topicKeys.length === 0) continue;
-
-        /** @type {Set<WebSocket> | null} */
-        let delivered = null;
-        for (let k = 0; k < topicKeys.length; k++) {
-          const subs = this.topicClients.get(topicKeys[k]);
-          if (!subs) continue;
-          for (const client of subs) {
-            if (!delivered) delivered = new Set();
-            if (!delivered.has(client)) {
-              delivered.add(client);
-              pushTo(client, msg);
-            }
-          }
-        }
-      }
-
-      for (const [client, list] of buckets.entries()) {
-        if (client.readyState === WebSocket.OPEN && list.length > 0) {
-          client.send(JSON.stringify(list));
-        }
-      }
-    });
-
-    ws.on('error', (err) => {
-      const payload = JSON.stringify([
-        {
-          ev: 'status',
-          status: 'error',
-          message: `Upstream Massive relay error: ${err.message}`,
-        },
-      ]);
-      for (const c of this.clients) {
-        if (c.readyState === WebSocket.OPEN) c.send(payload);
-      }
-    });
-
-    ws.on('close', (code, reason) => {
-      this.ws = null;
-      this.authenticated = false;
-      this.authenticating = false;
-      if (this.closed || this.clients.size === 0) return;
-
-      const payload = JSON.stringify([
-        {
-          ev: 'status',
-          status: 'disconnected',
-          message: reason?.toString() || `Upstream closed (code ${code}) — reconnecting...`,
-        },
-      ]);
-      for (const c of this.clients) {
-        if (c.readyState === WebSocket.OPEN) c.send(payload);
-      }
-
-      const delay = this.backoffMs;
-      this.backoffMs = Math.min(15_000, Math.round(this.backoffMs * 1.8));
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null;
-        if (!this.closed && this.clients.size > 0) {
-          this.connect();
-        }
-      }, delay);
-    });
-  }
-
-  addClient(clientWs) {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-    this.clients.add(clientWs);
-    if (this.authenticated && clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(
-        JSON.stringify([{ ev: 'status', status: 'auth_success', message: 'authenticated' }])
-      );
-    } else if (!this.ws && !this.reconnectTimer) {
-      this.connect();
-    }
-  }
-
-  removeClient(clientWs, onEmpty) {
-    this.clients.delete(clientWs);
-
-    const toUnsub = [];
-    for (const [topic, set] of this.topicClients.entries()) {
-      if (set.delete(clientWs) && set.size === 0) {
-        this.topicClients.delete(topic);
-        toUnsub.push(topic);
-      }
-    }
-
-    if (toUnsub.length > 0 && this.ws && this.ws.readyState === WebSocket.OPEN && this.authenticated) {
-      this.ws.send(JSON.stringify({ action: 'unsubscribe', params: toUnsub.join(',') }));
-    }
-
-    if (this.clients.size === 0 && !this.idleTimer) {
-      this.idleTimer = setTimeout(() => {
-        this.idleTimer = null;
-        if (this.clients.size === 0) {
-          this.destroy();
-          onEmpty();
-        }
-      }, IDLE_CLOSE_MS);
-    }
-  }
-
-  subscribe(clientWs, params) {
-    const rawTopics = parseTopicList(params);
-    const toUpstream = [];
-    for (const raw of rawTopics) {
-      const key = normalizeTopicKey(raw);
-      let set = this.topicClients.get(key);
-      if (!set) {
-        set = new Set();
-        this.topicClients.set(key, set);
-        toUpstream.push(raw);
-      }
-      set.add(clientWs);
-    }
-    if (
-      toUpstream.length > 0 &&
-      this.ws &&
-      this.ws.readyState === WebSocket.OPEN &&
-      this.authenticated
-    ) {
-      this.ws.send(JSON.stringify({ action: 'subscribe', params: toUpstream.join(',') }));
-    }
-  }
-
-  unsubscribe(clientWs, params) {
-    const rawTopics = parseTopicList(params);
-    const toUpstream = [];
-    for (const raw of rawTopics) {
-      const key = normalizeTopicKey(raw);
-      const set = this.topicClients.get(key);
-      if (set && set.delete(clientWs) && set.size === 0) {
-        this.topicClients.delete(key);
-        toUpstream.push(raw);
-      }
-    }
-    if (
-      toUpstream.length > 0 &&
-      this.ws &&
-      this.ws.readyState === WebSocket.OPEN &&
-      this.authenticated
-    ) {
-      this.ws.send(JSON.stringify({ action: 'unsubscribe', params: toUpstream.join(',') }));
-    }
-  }
-
-  resubscribeAll() {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.authenticated) return;
-    const topics = Array.from(this.topicClients.keys());
-    if (topics.length > 0) {
-      this.ws.send(JSON.stringify({ action: 'subscribe', params: topics.join(',') }));
-    }
-  }
-
-  destroy() {
-    this.closed = true;
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.ws) {
-      this.ws.removeAllListeners();
-      try {
-        this.ws.close();
-      } catch {
-        // ignore close errors
-      }
-      this.ws = null;
-    }
-  }
-}
-
-/** @type {Map<string, UpstreamHub>} */
-const upstreamHubs = new Map();
+const { getOrCreateHub, destroyAllHubs } = createUpstreamHubFactory({
+  WebSocket,
+  idleCloseMs: IDLE_CLOSE_MS,
+  authTimeoutMs: AUTH_TIMEOUT_MS,
+  getEventTopicKeys,
+});
 
 function toEpochNs(ts) {
   if (ts === null || ts === undefined) return null;
@@ -412,13 +116,49 @@ async function fetchMassiveJson(url, apiKey) {
   return { ok: res.ok, status: res.status, body };
 }
 
+function normalizeConditions(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const clean = [];
+  for (let j = 0; j < raw.length; j++) {
+    const item = raw[j];
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      clean.push(item);
+    } else if (typeof item === 'string' && item.trim()) {
+      const s = item.trim();
+      if (/^-?\d+$/.test(s)) clean.push(Number(s));
+      else clean.push(s.toUpperCase());
+    }
+  }
+  return clean.length > 0 ? clean : undefined;
+}
+
 async function handleBootstrap(req, res, url) {
   const rawSymbol = (url.searchParams.get('symbol') || '').trim().toUpperCase();
   const assetClass = (url.searchParams.get('assetClass') || 'stocks').trim().toLowerCase();
 
+  if (UNSUPPORTED_FEED_CLASSES.has(assetClass)) {
+    sendJson(res, 400, {
+      ok: false,
+      status: 400,
+      message: 'Bonds and Indices are not supported on the Massive live feed.',
+    });
+    return;
+  }
+
   if (!SYMBOL_RE.test(rawSymbol) || !ALLOWED_CLASSES.has(assetClass)) {
-    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: false, status: 400, message: 'Invalid symbol or assetClass' }));
+    sendJson(res, 400, { ok: false, status: 400, message: 'Invalid symbol or assetClass' });
+    return;
+  }
+
+  if (assetClass === 'options' || assetClass === 'crypto' || assetClass === 'forex') {
+    sendJson(res, 200, {
+      ok: true,
+      supported: false,
+      symbol: rawSymbol,
+      assetClass,
+      message:
+        'Live REST bootstrap is not available for this asset class; streaming live WebSocket ticks.',
+    });
     return;
   }
 
@@ -426,14 +166,11 @@ async function handleBootstrap(req, res, url) {
   const headerKey = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
   const apiKey = headerKey || SERVER_MASSIVE_API_KEY;
   if (!apiKey) {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(
-      JSON.stringify({
-        ok: false,
-        status: 401,
-        message: 'No market data API key configured on server or provided by client.',
-      })
-    );
+    sendJson(res, 401, {
+      ok: false,
+      status: 401,
+      message: 'No market data API key configured on server or provided by client.',
+    });
     return;
   }
 
@@ -443,29 +180,25 @@ async function handleBootstrap(req, res, url) {
     if (assetClass === 'stocks') {
       const [snapRes, quoteRes, tradeRes] = await Promise.all([
         fetchMassiveJson(
-          `https://api.massive.com/v2/snapshot/locale/us/markets/stocks/tickers/${encSym}`,
+          `${MASSIVE_API_BASE_URL}/v2/snapshot/locale/us/markets/stocks/tickers/${encSym}`,
           apiKey
         ),
         fetchMassiveJson(
-          `https://api.massive.com/v3/quotes/${encSym}?limit=1&order=desc`,
+          `${MASSIVE_API_BASE_URL}/v3/quotes/${encSym}?limit=1&order=desc`,
           apiKey
         ),
         fetchMassiveJson(
-          `https://api.massive.com/v3/trades/${encSym}?limit=100&order=desc`,
+          `${MASSIVE_API_BASE_URL}/v3/trades/${encSym}?limit=100&order=desc`,
           apiKey
         ),
       ]);
 
-      // Surface auth/entitlement errors clearly
       if (snapRes.status === 401 || quoteRes.status === 401 || tradeRes.status === 401) {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(
-          JSON.stringify({
-            ok: false,
-            status: 401,
-            message: 'Massive API key unauthorized (401). Check your key.',
-          })
-        );
+        sendJson(res, 401, {
+          ok: false,
+          status: 401,
+          message: 'Massive API key unauthorized (401). Check your key.',
+        });
         return;
       }
 
@@ -491,45 +224,30 @@ async function handleBootstrap(req, res, url) {
       const sessionComplete = hasSessionValues;
 
       let quote = null;
-      const qRow = quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results[0] : null;
+      const qRow =
+        quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results[0] : null;
       if (qRow && (qRow.bid_price > 0 || qRow.ask_price > 0)) {
+        // US equities SIP quotes report sizes in round lots (100 shares); trades are exact shares.
         quote = {
           bidPrice: Number(qRow.bid_price) > 0 ? Number(qRow.bid_price) : null,
-          bidSize: Number(qRow.bid_size) || 0,
+          bidSize: (Number(qRow.bid_size) || 0) * US_EQUITY_ROUND_LOT_SIZE,
           askPrice: Number(qRow.ask_price) > 0 ? Number(qRow.ask_price) : null,
-          askSize: Number(qRow.ask_size) || 0,
+          askSize: (Number(qRow.ask_size) || 0) * US_EQUITY_ROUND_LOT_SIZE,
           bidExchange: Number(qRow.bid_exchange) || 0,
           askExchange: Number(qRow.ask_exchange) || 0,
           timestampMs: toEpochMs(qRow.sip_timestamp || qRow.participant_timestamp),
         };
       } else if (ticker?.lastQuote && (ticker.lastQuote.p > 0 || ticker.lastQuote.P > 0)) {
-        // Snapshot lastQuote sizes are reported in round lots (100 shares)
         quote = {
           bidPrice: Number(ticker.lastQuote.p) > 0 ? Number(ticker.lastQuote.p) : null,
-          bidSize: (Number(ticker.lastQuote.s) || 0) * 100,
+          bidSize: (Number(ticker.lastQuote.s) || 0) * US_EQUITY_ROUND_LOT_SIZE,
           askPrice: Number(ticker.lastQuote.P) > 0 ? Number(ticker.lastQuote.P) : null,
-          askSize: (Number(ticker.lastQuote.S) || 0) * 100,
+          askSize: (Number(ticker.lastQuote.S) || 0) * US_EQUITY_ROUND_LOT_SIZE,
           bidExchange: 0,
           askExchange: 0,
           timestampMs: toEpochMs(ticker.lastQuote.t),
         };
       }
-
-      const normalizeConditions = (raw) => {
-        if (!Array.isArray(raw) || raw.length === 0) return undefined;
-        const clean = [];
-        for (let j = 0; j < raw.length; j++) {
-          const item = raw[j];
-          if (typeof item === 'number' && Number.isFinite(item)) {
-            clean.push(item);
-          } else if (typeof item === 'string' && item.trim()) {
-            const s = item.trim();
-            if (/^-?\d+$/.test(s)) clean.push(Number(s));
-            else clean.push(s.toUpperCase());
-          }
-        }
-        return clean.length > 0 ? clean : undefined;
-      };
 
       const toBootstrapTrade = ({ price, size, exchange, timestampMs, conditions }) =>
         conditions
@@ -538,7 +256,6 @@ async function handleBootstrap(req, res, url) {
 
       const rawResults =
         tradeRes.ok && Array.isArray(tradeRes.body?.results) ? tradeRes.body.results : [];
-      /** @type {Array<{ price: number; size: number; exchange: number; timestampMs: number; tsNs: bigint; conditions?: Array<number | string> }>} */
       const parsedTrades = [];
       let latestRawTsNs = null;
       for (let i = 0; i < rawResults.length; i++) {
@@ -566,7 +283,6 @@ async function handleBootstrap(req, res, url) {
       const anchorNs = latestRawTsNs ?? BigInt(Date.now()) * 1_000_000n;
       const sessionStartNs = computeSessionStartNs(anchorNs);
 
-      // Keep only trades belonging to the active trading session so prior-day prints never leak into VAP
       const allRawWereInSession =
         rawResults.length > 0 &&
         rawResults.every((t) => {
@@ -576,7 +292,7 @@ async function handleBootstrap(req, res, url) {
 
       const sessionTrades = parsedTrades
         .filter((t) => t.tsNs >= sessionStartNs)
-        .reverse(); // Oldest first so VAP / lastPrice / Time & Sales replay accurately
+        .reverse();
 
       let trades = [];
       let vapBackfillNeeded = false;
@@ -591,7 +307,6 @@ async function handleBootstrap(req, res, url) {
         if (hasEarlierTrades) {
           vapBackfillNeeded = true;
           if (firstTradeNs < lastTradeNs) {
-            // Backfill covers [sessionStartNs, firstTradeNs] inclusive; bootstrap.trades covers (firstTradeNs, lastTradeNs] strictly
             vapUntilNs = (firstTradeNs + 1n).toString();
             let trimIdx = 0;
             while (trimIdx < sessionTrades.length && sessionTrades[trimIdx].tsNs === firstTradeNs) {
@@ -599,7 +314,6 @@ async function handleBootstrap(req, res, url) {
             }
             trades = sessionTrades.slice(trimIdx).map(toBootstrapTrade);
           } else {
-            // All 100 trades share the exact same nanosecond; backfill strictly before it
             vapUntilNs = firstTradeNs.toString();
             trades = sessionTrades.map(toBootstrapTrade);
           }
@@ -623,64 +337,59 @@ async function handleBootstrap(req, res, url) {
       }
 
       if (!session && !quote && trades.length === 0) {
+        const upstreamStatus = snapRes.status >= 400 ? snapRes.status : 404;
         const msg =
           snapRes.body?.message ||
           quoteRes.body?.message ||
           tradeRes.body?.message ||
           `No data returned for ${rawSymbol} (HTTP ${snapRes.status})`;
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, status: snapRes.status, message: msg }));
+        sendJson(res, upstreamStatus, { ok: false, status: snapRes.status, message: msg });
         return;
       }
 
       const lastTradeMs = trades.length > 0 ? trades[trades.length - 1].timestampMs : 0;
 
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          symbol: rawSymbol,
-          assetClass,
-          quote,
-          trades,
-          session,
-          sessionComplete,
-          vapBackfillNeeded,
-          vapComplete: !vapBackfillNeeded,
-          vapSessionStartNs: vapBackfillNeeded ? sessionStartNs.toString() : null,
-          vapUntilNs: vapBackfillNeeded ? vapUntilNs : null,
-          lastTradeMs,
-        })
-      );
+      sendJson(res, 200, {
+        ok: true,
+        symbol: rawSymbol,
+        assetClass,
+        quote,
+        trades,
+        session,
+        sessionComplete,
+        vapBackfillNeeded,
+        vapComplete: !vapBackfillNeeded,
+        vapSessionStartNs: vapBackfillNeeded ? sessionStartNs.toString() : null,
+        vapUntilNs: vapBackfillNeeded ? vapUntilNs : null,
+        lastTradeMs,
+      });
       return;
     }
 
     if (assetClass === 'futures') {
       const [quoteRes, tradeRes] = await Promise.all([
         fetchMassiveJson(
-          `https://api.massive.com/futures/v1/quotes/${encSym}?limit=1&order=desc`,
+          `${MASSIVE_API_BASE_URL}/futures/v1/quotes/${encSym}?limit=1&order=desc`,
           apiKey
         ),
         fetchMassiveJson(
-          `https://api.massive.com/futures/v1/trades/${encSym}?limit=100&order=desc`,
+          `${MASSIVE_API_BASE_URL}/futures/v1/trades/${encSym}?limit=100&order=desc`,
           apiKey
         ),
       ]);
 
       if (quoteRes.status === 403 || tradeRes.status === 403) {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(
-          JSON.stringify({
-            ok: false,
-            status: 403,
-            message:
-              'Massive plan does not include Futures data (403). Use US equities or upgrade plan.',
-          })
-        );
+        sendJson(res, 403, {
+          ok: false,
+          status: 403,
+          message:
+            'Massive plan does not include Futures data (403). Use US equities or upgrade plan.',
+        });
         return;
       }
 
-      const qRow = quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results[0] : null;
+      const qRow =
+        quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results[0] : null;
       const quote =
         qRow && (qRow.bid_price > 0 || qRow.ask_price > 0)
           ? {
@@ -718,88 +427,39 @@ async function handleBootstrap(req, res, url) {
           : [];
 
       if (!quote && trades.length === 0) {
+        const upstreamStatus = quoteRes.status >= 400 ? quoteRes.status : 404;
         const msg =
           quoteRes.body?.message ||
           tradeRes.body?.message ||
           `No Futures bootstrap data for ${rawSymbol} (HTTP ${quoteRes.status})`;
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, status: quoteRes.status, message: msg }));
+        sendJson(res, upstreamStatus, { ok: false, status: quoteRes.status, message: msg });
         return;
       }
 
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          symbol: rawSymbol,
-          assetClass,
-          quote,
-          trades,
-          session: null,
-          sessionComplete: false,
-        })
-      );
+      sendJson(res, 200, {
+        ok: true,
+        symbol: rawSymbol,
+        assetClass,
+        quote,
+        trades,
+        session: null,
+        sessionComplete: false,
+      });
       return;
     }
 
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(
-      JSON.stringify({
-        ok: false,
-        status: 400,
-        message: `REST bootstrap not implemented for ${assetClass}; waiting for live stream.`,
-      })
-    );
+    sendJson(res, 400, {
+      ok: false,
+      status: 400,
+      message: `REST bootstrap not implemented for ${assetClass}.`,
+    });
   } catch (err) {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(
-      JSON.stringify({
-        ok: false,
-        status: 502,
-        message: `Bootstrap request failed: ${err?.message || String(err)}`,
-      })
-    );
+    sendJson(res, 502, {
+      ok: false,
+      status: 502,
+      message: `Bootstrap request failed: ${err?.message || String(err)}`,
+    });
   }
-}
-
-function serveStaticFile(reqPath, res) {
-  const cleanPath = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '');
-  let filePath = path.join(DIST_DIR, cleanPath === '/' ? 'index.html' : cleanPath);
-
-  if (!filePath.startsWith(DIST_DIR)) {
-    res.writeHead(403);
-    res.end('Forbidden');
-    return;
-  }
-
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    filePath = path.join(DIST_DIR, 'index.html');
-  }
-
-  if (!fs.existsSync(filePath)) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Build assets not found. Run npm run build first.');
-    return;
-  }
-
-  const ext = path.extname(filePath).toLowerCase();
-  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-  const cacheControl =
-    ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable';
-
-  res.writeHead(200, {
-    'Content-Type': contentType,
-    'Cache-Control': cacheControl,
-  });
-  fs.createReadStream(filePath).pipe(res);
-}
-
-function sendJson(res, statusCode, payload) {
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-  });
-  res.end(JSON.stringify(payload));
 }
 
 async function handleHistoricalRequest(url, res) {
@@ -882,7 +542,11 @@ async function handleVapBackfill(req, res, url) {
     return;
   }
   if (endNs <= startNs) {
-    sendJson(res, 400, { ok: false, status: 400, message: 'untilNs must be greater than sessionStartNs.' });
+    sendJson(res, 400, {
+      ok: false,
+      status: 400,
+      message: 'untilNs must be greater than sessionStartNs.',
+    });
     return;
   }
 
@@ -890,7 +554,7 @@ async function handleVapBackfill(req, res, url) {
   const headerKey = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
   const apiKey = headerKey || SERVER_MASSIVE_API_KEY;
   if (!apiKey) {
-    sendJson(res, 200, {
+    sendJson(res, 401, {
       ok: false,
       status: 401,
       message: 'No market data API key configured on server or provided by client.',
@@ -914,7 +578,11 @@ async function handleVapBackfill(req, res, url) {
       signal: abortCtrl.signal,
     });
     if (abortCtrl.signal.aborted || res.writableEnded) return;
-    sendJson(res, result.ok ? 200 : result.status === 401 || result.status === 403 ? 200 : 502, result);
+    sendJson(
+      res,
+      result.ok ? 200 : result.status === 401 || result.status === 403 ? result.status : 502,
+      result
+    );
   } catch (err) {
     if (abortCtrl.signal.aborted || res.writableEnded) return;
     console.error('[vap-backfill]', rawSymbol, err?.message || err);
@@ -932,6 +600,8 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/api/health') {
     sendJson(res, 200, {
       ok: true,
+      status: 'ok',
+      service: 'price-ladder-viewer',
       providers: {
         massive: Boolean(SERVER_MASSIVE_API_KEY),
       },
@@ -958,26 +628,11 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  serveStaticFile(url.pathname, res);
+  serveStaticFile(req, res, DIST_DIR);
 });
 
 const wss = new WebSocketServer({ noServer: true });
-
-const heartbeatInterval = setInterval(() => {
-  for (const ws of wss.clients) {
-    if (ws.isAlive === false) {
-      ws.terminate();
-      continue;
-    }
-    ws.isAlive = false;
-    try {
-      ws.ping();
-    } catch {
-      ws.terminate();
-    }
-  }
-}, WS_HEARTBEAT_MS);
-heartbeatInterval.unref();
+const heartbeatInterval = startWsHeartbeat(wss, WS_HEARTBEAT_MS);
 
 server.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url || '/', 'http://localhost');
@@ -999,7 +654,6 @@ server.on('upgrade', (request, socket, head) => {
   }
 
   wss.handleUpgrade(request, socket, head, (clientWs) => {
-    /** @type {UpstreamHub | null} */
     let attachedHub = null;
     clientWs.isAlive = true;
     clientWs.on('pong', () => {
@@ -1012,7 +666,6 @@ server.on('upgrade', (request, socket, head) => {
       }
     }, AUTH_TIMEOUT_MS);
 
-    // Immediately inform browser that the relay socket is open
     clientWs.send(
       JSON.stringify([{ ev: 'status', status: 'connected', message: 'Connected to relay' }])
     );
@@ -1043,21 +696,14 @@ server.on('upgrade', (request, socket, head) => {
         }
 
         clearTimeout(authTimer);
-        const hubKey = `${upstreamUrl}::${hashKey(effectiveKey)}`;
-        if (attachedHub && attachedHub.hubKey !== hubKey) {
-          const oldHub = attachedHub;
-          oldHub.removeClient(clientWs, () => upstreamHubs.delete(oldHub.hubKey));
+        const nextHub = getOrCreateHub(upstreamUrl, effectiveKey);
+        if (attachedHub && attachedHub !== nextHub) {
+          attachedHub.removeClient(clientWs);
           attachedHub = null;
         }
-
         if (!attachedHub) {
-          let hub = upstreamHubs.get(hubKey);
-          if (!hub) {
-            hub = new UpstreamHub(hubKey, upstreamUrl, effectiveKey);
-            upstreamHubs.set(hubKey, hub);
-          }
-          attachedHub = hub;
-          hub.addClient(clientWs);
+          attachedHub = nextHub;
+          attachedHub.addClient(clientWs);
         }
         return;
       }
@@ -1076,42 +722,19 @@ server.on('upgrade', (request, socket, head) => {
       if (attachedHub) {
         const hub = attachedHub;
         attachedHub = null;
-        hub.removeClient(clientWs, () => upstreamHubs.delete(hub.hubKey));
+        hub.removeClient(clientWs);
       }
     });
   });
 });
 
-let shuttingDown = false;
-function gracefulShutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`Received ${signal}; shutting down gracefully`);
-  clearInterval(heartbeatInterval);
-
-  for (const hub of upstreamHubs.values()) {
-    hub.destroy();
-  }
-  upstreamHubs.clear();
-
-  for (const ws of wss.clients) {
-    try {
-      ws.close(1001, 'Server shutting down');
-    } catch {
-      ws.terminate();
-    }
-  }
-
-  server.close(() => {
-    process.exit(0);
-  });
-  setTimeout(() => {
-    process.exit(0);
-  }, 5000).unref();
-}
-
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+installGracefulShutdown({
+  server,
+  wss,
+  heartbeatInterval,
+  onCleanup: destroyAllHubs,
+  label: 'price-ladder-viewer',
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`Price Ladder Viewer listening at http://localhost:${PORT}`);

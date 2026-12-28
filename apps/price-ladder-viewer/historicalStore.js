@@ -9,6 +9,7 @@ import {
   nsToMs,
   parseGsUri,
   parseYearMonthDay,
+  resolveEnvDuckDbOptions,
   resolveLakeDomainUri,
   scanLocalParquetDates,
   sqlString,
@@ -26,6 +27,8 @@ const MAX_CHUNK_EVENTS = 12_000;
 const BOOTSTRAP_TRADES_LIMIT = 100;
 const AVAILABILITY_CACHE_MS = 5 * 60 * 1000;
 const MAX_BOUNDS_CACHE_SIZE = 256;
+// US equities SIP quotes report sizes in round lots (100 shares); trade prints are in exact shares.
+const US_EQUITY_ROUND_LOT_SIZE = 100;
 
 /**
  * Provider-backed historical market data store reading `massive-ingest` Silver Parquet V2
@@ -46,7 +49,7 @@ export function createHistoricalStore(options = {}) {
     options.storageUri ??
       resolveLakeDomainUri(
         'massive',
-        process.env.FORUP_HISTORICAL_STORAGE_URI,
+        process.env.FORUP_MASSIVE_URI || process.env.FORUP_HISTORICAL_STORAGE_URI,
         DEFAULT_HISTORICAL_STORAGE_URI
       )
   ).trim();
@@ -55,8 +58,10 @@ export function createHistoricalStore(options = {}) {
   const isGcs = Boolean(gsInfo);
   const isRemoteHttp = Boolean(options.httpBaseUrl) || isGcs;
   const localRoot = isGcs ? '' : path.resolve(rawUri);
-  const memoryLimit = options.memoryLimit || '256MB';
-  const threads = Number.isInteger(options.threads) && options.threads > 0 ? options.threads : 2;
+  const envDuckDb = resolveEnvDuckDbOptions('256MB', 2);
+  const memoryLimit = options.memoryLimit || envDuckDb.memoryLimit;
+  const threads =
+    Number.isInteger(options.threads) && options.threads > 0 ? options.threads : envDuckDb.threads;
   const availabilityCacheMs =
     typeof options.availabilityCacheMs === 'number'
       ? options.availabilityCacheMs
@@ -224,7 +229,7 @@ export function createHistoricalStore(options = {}) {
     return bounds;
   }
 
-  async function fetchMergedChunkInternal(conn, quotesUri, tradesUri, fromNs, windowSec, maxNs) {
+  async function fetchMergedChunkInternal(conn, symbol, quotesUri, tradesUri, fromNs, windowSec, maxNs) {
     const safeWindowSec = Math.max(5, Math.min(300, Math.round(windowSec || 60)));
     const windowEndNs = fromNs + BigInt(safeWindowSec) * 1_000_000_000n;
     const limitPlusOne = MAX_CHUNK_EVENTS + 1;
@@ -240,7 +245,7 @@ export function createHistoricalStore(options = {}) {
         COALESCE(bid_exchange, 0) AS bid_exchange,
         COALESCE(ask_exchange, 0) AS ask_exchange
       FROM read_parquet(${sqlString(quotesUri)})
-      WHERE ticker = ${sqlString(thisSymbolHolder.symbol)}
+      WHERE ticker = ${sqlString(symbol)}
         AND bucket_end_ts >= ${fromNs.toString()}::BIGINT
         AND bucket_end_ts < ${windowEndNs.toString()}::BIGINT
         AND bid_price > 0
@@ -262,7 +267,7 @@ export function createHistoricalStore(options = {}) {
         COALESCE(exchange, 0) AS exchange,
         COALESCE(CAST(conditions AS VARCHAR), '') AS conditions
       FROM read_parquet(${sqlString(tradesUri)})
-      WHERE ticker = ${sqlString(thisSymbolHolder.symbol)}
+      WHERE ticker = ${sqlString(symbol)}
         AND sip_timestamp >= ${fromNs.toString()}::BIGINT
         AND sip_timestamp < ${windowEndNs.toString()}::BIGINT
         AND price > 0
@@ -304,9 +309,9 @@ export function createHistoricalStore(options = {}) {
             k: 'q',
             t: nsToMs(ns),
             bp: toNum(r.bid_price),
-            bs: toNum(r.bid_size),
+            bs: toNum(r.bid_size) * US_EQUITY_ROUND_LOT_SIZE,
             ap: toNum(r.ask_price),
-            as: toNum(r.ask_size),
+            as: toNum(r.ask_size) * US_EQUITY_ROUND_LOT_SIZE,
             bx: toNum(r.bid_exchange),
             ax: toNum(r.ask_exchange),
           },
@@ -378,14 +383,6 @@ export function createHistoricalStore(options = {}) {
       hasMore: nextFromNs !== null,
       events,
     };
-  }
-
-  // Internal symbol slot set right before calling fetchMergedChunkInternal inside serialized withDuckDb
-  const thisSymbolHolder = { symbol: '' };
-
-  async function queryChunkWithSymbol(conn, symbol, quotesUri, tradesUri, fromNs, windowSec, maxNs) {
-    thisSymbolHolder.symbol = symbol;
-    return fetchMergedChunkInternal(conn, quotesUri, tradesUri, fromNs, windowSec, maxNs);
   }
 
   function computeMinMaxMs(bounds) {
@@ -698,9 +695,9 @@ export function createHistoricalStore(options = {}) {
       const quote = qRow
         ? {
             bidPrice: toNum(qRow.bid_price),
-            bidSize: toNum(qRow.bid_size),
+            bidSize: toNum(qRow.bid_size) * US_EQUITY_ROUND_LOT_SIZE,
             askPrice: toNum(qRow.ask_price),
-            askSize: toNum(qRow.ask_size),
+            askSize: toNum(qRow.ask_size) * US_EQUITY_ROUND_LOT_SIZE,
             bidExchange: toNum(qRow.bid_exchange),
             askExchange: toNum(qRow.ask_exchange),
             timestampMs: nsToMs(toBigIntOrNull(qRow.ts_ns) ?? startTsNs),
@@ -741,7 +738,7 @@ export function createHistoricalStore(options = {}) {
           return tr;
         });
 
-      const firstChunk = await queryChunkWithSymbol(
+      const firstChunk = await fetchMergedChunkInternal(
         conn,
         cleanSym,
         quotesUri,
@@ -801,7 +798,7 @@ export function createHistoricalStore(options = {}) {
     }
 
     const chunk = await withDuckDb((conn) =>
-      queryChunkWithSymbol(conn, cleanSym, quotesUri, tradesUri, parsedFromNs, windowSec, range.maxNs)
+      fetchMergedChunkInternal(conn, cleanSym, quotesUri, tradesUri, parsedFromNs, windowSec, range.maxNs)
     );
 
     return { ok: true, ...chunk };

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { FeedConnectionConfig, FeedSourceMode } from '../types/market';
 
 interface ConnectionModalProps {
@@ -15,6 +15,17 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
   onClose,
 }) => {
   const [draft, setDraft] = useState<FeedConnectionConfig>(config);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const isMassive =
     draft.mode === 'massive-realtime' || draft.mode === 'massive-delayed';
@@ -61,11 +72,36 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             </select>
           </div>
 
+          {isMassive && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="futures-exchange-select">
+                Futures Exchange
+              </label>
+              <select
+                id="futures-exchange-select"
+                className="field-select"
+                value={draft.futuresExchange}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    futuresExchange: e.target.value as FeedConnectionConfig['futuresExchange'],
+                  })
+                }
+              >
+                <option value="">Default / All</option>
+                <option value="cme">CME</option>
+                <option value="cbot">CBOT</option>
+                <option value="comex">COMEX</option>
+                <option value="nymex">NYMEX</option>
+              </select>
+            </div>
+          )}
+
           {isMassive &&
             (serverHasKey ? (
               <div className="info-callout">
                 Uses the server-configured Massive key via the local relay. Streams Level 1 NBBO
-                quotes and trades.
+                quotes (scaled to shares for US equities) and trades.
               </div>
             ) : (
               <div className="info-callout info-callout-warn">

@@ -1,4 +1,11 @@
+import {
+  DEFAULT_TIME_ZONE,
+  formatCompactNumber,
+  isValidTimeZone,
+} from 'forup-node-lake/browser';
 import type { AssetClass, InstrumentSpec, KnownAssetClass, PriceFormat } from '../types/market';
+
+export { DEFAULT_TIME_ZONE, formatCompactNumber, isValidTimeZone };
 
 export const ASSET_CLASS_OPTIONS: ReadonlyArray<{
   value: KnownAssetClass;
@@ -227,8 +234,6 @@ export function formatTickSize(tickSize: number): string {
   return fixed.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
 }
 
-export const DEFAULT_TIME_ZONE = 'America/New_York';
-
 export const TIME_ZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'America/Los_Angeles', label: 'Los Angeles' },
   { value: 'America/Chicago', label: 'Chicago' },
@@ -240,16 +245,6 @@ export const TIME_ZONE_OPTIONS: ReadonlyArray<{ value: string; label: string }> 
   { value: 'Asia/Tokyo', label: 'Tokyo' },
   { value: 'Australia/Sydney', label: 'Sydney' },
 ];
-
-export function isValidTimeZone(tz: string): boolean {
-  if (!tz || typeof tz !== 'string') return false;
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 const timestampFormatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -547,14 +542,6 @@ export function formatSize(size: number, assetClass: AssetClass): string {
     return `${(size / 1_000).toFixed(1)}K`;
   }
   return Math.round(size).toLocaleString('en-US');
-}
-
-export function formatCompactNumber(val: number): string {
-  if (!Number.isFinite(val) || val === 0) return '0';
-  if (val >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(2)}B`;
-  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
-  if (val >= 10_000) return `${(val / 1_000).toFixed(1)}K`;
-  return Math.round(val).toLocaleString('en-US');
 }
 
 export function inferInstrumentSpec(rawSymbol: string, explicitClass?: AssetClass): InstrumentSpec {

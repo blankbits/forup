@@ -12,7 +12,11 @@ import {
   type LadderDisplayConfig,
   type PackedLadderFrame,
 } from '../types/market';
-import { formatPrice, formatSize, PriceLabelCache } from './priceUtils';
+import {
+  formatPrice,
+  formatSize,
+  PriceLabelCache,
+} from './priceUtils';
 
 export interface ColumnLayout {
   markerX: number;
@@ -376,8 +380,9 @@ export class LadderCanvasRenderer {
       const vapSell = rows[base + 7];
       const vapBase = rows[base + 8];
       const totalVap = vapBuy + vapSell + vapBase;
+      const tradeFlash = rows[base + 9];
       const flags = rows[base + 10];
-      const flash = rows[base + 11];
+      const quoteFlash = rows[base + 11];
 
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;
@@ -403,15 +408,27 @@ export class LadderCanvasRenderer {
         ctx.fillRect(l.askSizeX, y, l.askSizeW, rowH);
       }
 
-      // Flash glow overlay on active trade or quote change
-      if (Math.abs(flash) > 0.06) {
-        const alpha = Math.min(0.32, Math.abs(flash) * 0.28);
+      // Quote update flash glow on the updated quote's own side
+      if (Math.abs(quoteFlash) > 0.06) {
+        const alpha = Math.min(0.22, Math.abs(quoteFlash) * 0.2);
         ctx.fillStyle =
-          flash > 0 ? `rgba(56, 189, 248, ${alpha})` : `rgba(248, 113, 113, ${alpha})`;
-        if (flash > 0) {
+          quoteFlash > 0 ? `rgba(56, 189, 248, ${alpha})` : `rgba(248, 113, 113, ${alpha})`;
+        if (quoteFlash > 0) {
           ctx.fillRect(l.bidSizeX, y, l.bidSizeW, rowH);
         } else {
           ctx.fillRect(l.askSizeX, y, l.askSizeW, rowH);
+        }
+      }
+
+      // Directional trade flash: buy aggressor lifting ask flashes ASK (green); sell hitting bid flashes BID (red)
+      if (Math.abs(tradeFlash) > 0.06) {
+        const alpha = Math.min(0.36, Math.abs(tradeFlash) * 0.32);
+        if (tradeFlash > 0) {
+          ctx.fillStyle = `rgba(34, 197, 94, ${alpha})`;
+          ctx.fillRect(l.askSizeX, y, l.askSizeW, rowH);
+        } else {
+          ctx.fillStyle = `rgba(239, 68, 68, ${alpha})`;
+          ctx.fillRect(l.bidSizeX, y, l.bidSizeW, rowH);
         }
       }
 
@@ -450,25 +467,32 @@ export class LadderCanvasRenderer {
         ctx.fillRect(l.priceX + 2, y + 1, l.priceW - 4, rowH - 2);
       }
 
-      // Marker column badges (H / L / POC / VW / O)
-      ctx.textAlign = 'center';
-      ctx.font = `700 9px "JetBrains Mono", monospace`;
-      if (isHigh) {
-        ctx.fillStyle = COLORS.markerHigh;
-        ctx.fillText('H', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
-      } else if (isLow) {
-        ctx.fillStyle = COLORS.markerLow;
-        ctx.fillText('L', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
-      } else if (isPoc) {
-        ctx.font = `700 8.5px "JetBrains Mono", monospace`;
-        ctx.fillStyle = COLORS.markerPoc;
-        ctx.fillText('POC', l.markerX + l.markerW / 2, textY, Math.max(16, l.markerW - 2));
-      } else if (isVwap) {
-        ctx.fillStyle = COLORS.markerVwap;
-        ctx.fillText('VW', l.markerX + l.markerW / 2, textY, Math.max(10, l.markerW - 2));
-      } else if (isOpen) {
-        ctx.fillStyle = COLORS.markerOpen;
-        ctx.fillText('O', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
+      // Marker column badges (H / L / POC / VW / O); suppressed on hovered row when +Nt/-Nt renders
+      const refTick =
+        bestBidTick >= 0 && bestAskTick >= 0
+          ? Math.round((bestBidTick + bestAskTick) / 2)
+          : header.centerTick;
+      const hoverDiffTicks = i === this.hoverRowIndex ? tick - refTick : 0;
+      if (hoverDiffTicks === 0) {
+        ctx.textAlign = 'center';
+        ctx.font = `700 9px "JetBrains Mono", monospace`;
+        if (isHigh) {
+          ctx.fillStyle = COLORS.markerHigh;
+          ctx.fillText('H', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
+        } else if (isLow) {
+          ctx.fillStyle = COLORS.markerLow;
+          ctx.fillText('L', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
+        } else if (isPoc) {
+          ctx.font = `700 8.5px "JetBrains Mono", monospace`;
+          ctx.fillStyle = COLORS.markerPoc;
+          ctx.fillText('POC', l.markerX + l.markerW / 2, textY, Math.max(16, l.markerW - 2));
+        } else if (isVwap) {
+          ctx.fillStyle = COLORS.markerVwap;
+          ctx.fillText('VW', l.markerX + l.markerW / 2, textY, Math.max(10, l.markerW - 2));
+        } else if (isOpen) {
+          ctx.fillStyle = COLORS.markerOpen;
+          ctx.fillText('O', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
+        }
       }
 
       // Bid Size

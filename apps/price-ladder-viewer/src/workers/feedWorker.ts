@@ -415,7 +415,7 @@ function openClusterSocket(assetClass: AssetClass): void {
     const raw = typeof event.data === 'string' ? event.data : '';
     if (!raw) return;
 
-    const events = parseMassivePayload(raw, receivedAtMs);
+    const events = parseMassivePayload(raw, receivedAtMs, assetClass);
     msgCountWindow += events.length;
 
     for (let i = 0; i < events.length; i++) {
@@ -803,9 +803,13 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     case 'update-viewport': {
       const vp = ladders.get(msg.ladderId);
       if (!vp) return;
+      const wasAutoCenter = vp.autoCenter;
       vp.centerTick = msg.centerTick;
       vp.rowCount = msg.rowCount;
       vp.autoCenter = msg.autoCenter;
+      if (!wasAutoCenter && msg.autoCenter) {
+        vp.centerTick = vp.engine.getMidTick();
+      }
       vp.dirty = true;
       break;
     }

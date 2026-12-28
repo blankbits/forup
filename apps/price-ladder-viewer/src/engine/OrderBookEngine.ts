@@ -51,6 +51,7 @@ export class OrderBookEngine {
   private asks = new Map<number, DepthEntry>();
   private vap = new Map<number, VapEntry>();
   private flashes = new Map<number, FlashEntry>();
+  private tradeFlashes = new Map<number, FlashEntry>();
 
   bestBidTick = -1;
   bestAskTick = -1;
@@ -89,6 +90,7 @@ export class OrderBookEngine {
     this.bids.clear();
     this.asks.clear();
     this.flashes.clear();
+    this.tradeFlashes.clear();
     this.bestBidTick = -1;
     this.bestAskTick = -1;
   }
@@ -492,13 +494,24 @@ export class OrderBookEngine {
 
     const tick = priceToTick(tr.price, this.spec.tickSize);
 
-    // Infer aggressor side via Lee-Ready quote rule when exchange doesn't supply side
+    // Infer aggressor side via Lee-Ready quote + midpoint rule when exchange doesn't supply side
     let side: -1 | 0 | 1 = tr.sideHint;
     if (side === 0) {
       if (this.bestAskTick >= 0 && tick >= this.bestAskTick) {
         side = 1; // Lifted the ask
       } else if (this.bestBidTick >= 0 && tick <= this.bestBidTick) {
         side = -1; // Hit the bid
+      } else if (this.bestBidTick >= 0 && this.bestAskTick >= 0) {
+        const midTick = (this.bestBidTick + this.bestAskTick) / 2;
+        if (tick > midTick) {
+          side = 1;
+        } else if (tick < midTick) {
+          side = -1;
+        } else if (this.lastPrice > 0) {
+          if (tr.price > this.lastPrice) side = 1;
+          else if (tr.price < this.lastPrice) side = -1;
+          else side = this.lastSide;
+        }
       } else if (this.lastPrice > 0) {
         if (tr.price > this.lastPrice) side = 1;
         else if (tr.price < this.lastPrice) side = -1;
@@ -540,8 +553,10 @@ export class OrderBookEngine {
       this.pocTick = tick;
     }
 
-    // Strong flash on trade print
-    this.flashes.set(tick, { value: side >= 0 ? 1.0 : -1.0, updatedMs: now });
+    // Directional flash on classified trade prints (stored separately from quote flashes)
+    if (side !== 0) {
+      this.tradeFlashes.set(tick, { value: side > 0 ? 1.0 : -1.0, updatedMs: now });
+    }
 
     // Append to recent Time & Sales ring
     this.prints.unshift({
@@ -602,6 +617,11 @@ export class OrderBookEngine {
     for (const [tick, fl] of this.flashes) {
       if (now - fl.updatedMs > 1200) {
         this.flashes.delete(tick);
+      }
+    }
+    for (const [tick, fl] of this.tradeFlashes) {
+      if (now - fl.updatedMs > 1200) {
+        this.tradeFlashes.delete(tick);
       }
     }
   }
@@ -666,6 +686,15 @@ export class OrderBookEngine {
         }
       }
 
+      let tradeFlashVal = 0;
+      const tfl = this.tradeFlashes.get(rowTick);
+      if (tfl) {
+        const dt = nowMs - tfl.updatedMs;
+        if (dt < 1000) {
+          tradeFlashVal = tfl.value * Math.exp(-dt / FLASH_HALF_LIFE_MS);
+        }
+      }
+
       let flags = 0;
       if (rowTick === bestBidTick) flags |= ROW_FLAG_BEST_BID;
       if (rowTick === bestAskTick) flags |= ROW_FLAG_BEST_ASK;
@@ -690,7 +719,7 @@ export class OrderBookEngine {
       rows[base + 6] = vapBuy;
       rows[base + 7] = vapSell;
       rows[base + 8] = vapBase;
-      rows[base + 9] = 0;
+      rows[base + 9] = tradeFlashVal;
       rows[base + 10] = flags;
       rows[base + 11] = flashVal;
     }
