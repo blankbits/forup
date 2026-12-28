@@ -279,7 +279,6 @@ def test_parquet_config_v2_and_copy_options() -> None:
 
 
 def test_bars_scope_members_excludes_warmup_rename_for_active_figi() -> None:
-    from forup_lake.calendar import trading_days_in_range
     from forup_lake.refdata import MembershipInterval
 
     day = dt.date(2024, 2, 20)
@@ -298,9 +297,7 @@ def test_bars_scope_members_excludes_warmup_rename_for_active_figi() -> None:
     scoped = ref.bars_scope_members(
         day,
         warmup_td=60,
-        future_days_fn=lambda d, n: trading_days_in_range(
-            d + dt.timedelta(days=1), d + dt.timedelta(days=n * 2)
-        )[:n],
+        future_days_fn=lambda d, n: [d + dt.timedelta(days=i) for i in range(1, n + 1)],
     )
     # Renamed ticker DOC shares active FIGI BBG000BKYDP9 -> excluded on 2024-02-20;
     # genuinely new constituent BBG_NEW_CO -> included for warm-up.
@@ -350,9 +347,8 @@ def test_refdata_snapshot_excludes_out_of_scope_splits(tmp_path: Path) -> None:
     assert [sp.split_id for sp in snap.splits] == ["s_in"]
 
 
-def test_stage_local_input_reuse_cached_and_require_full_days(tmp_path: Path) -> None:
-    from forup_lake.calendar import prior_trading_days, session_info
-    from forup_lake.storage import discover_prior_date_inputs, stage_local_input
+def test_stage_local_input_reuse_cached(tmp_path: Path) -> None:
+    from forup_lake.storage import stage_local_input
 
     class _CountingGCS:
         root_uri = "gs://test-bucket/derived"
@@ -380,6 +376,11 @@ def test_stage_local_input_reuse_cached_and_require_full_days(tmp_path: Path) ->
     p2 = stage_local_input(gcs, rel, tmp_path / "cache", reuse_cached=True)  # type: ignore[arg-type]
     assert p1 == p2
     assert gcs.calls == 1
+
+
+def test_discover_prior_date_inputs_require_full_days(tmp_path: Path) -> None:
+    from forup_lake.calendar import prior_trading_days, session_info
+    from forup_lake.storage import discover_prior_date_inputs
 
     # 2024-07-05 has 2024-07-03 (early close) inside its prior 60td span.
     target = dt.date(2024, 7, 5)
