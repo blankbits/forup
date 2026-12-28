@@ -1,0 +1,151 @@
+/**
+ * Browser-safe shared utilities for `forup` Node/Vite SPAs (`price-chart`, `price-ladder-viewer`).
+ * Strictly zero Node built-ins and zero external dependencies.
+ */
+
+export const HIDDEN_TAB_GRACE_MS = 30_000;
+export const IDLE_SLEEP_AFTER_MS = 10 * 60_000;
+export const IDLE_CHECK_INTERVAL_MS = 15_000;
+
+export const DEFAULT_TIME_ZONE = 'America/New_York';
+
+export const TIME_ZONE_OPTIONS = [
+  { id: 'America/New_York', label: 'Eastern (ET)', short: 'ET' },
+  { id: 'America/Chicago', label: 'Central (CT)', short: 'CT' },
+  { id: 'America/Denver', label: 'Mountain (MT)', short: 'MT' },
+  { id: 'America/Los_Angeles', label: 'Pacific (PT)', short: 'PT' },
+  { id: 'UTC', label: 'UTC', short: 'UTC' },
+  { id: 'Europe/London', label: 'London (GMT/BST)', short: 'LON' },
+  { id: 'Europe/Berlin', label: 'Frankfurt (CET/CEST)', short: 'CET' },
+  { id: 'Asia/Tokyo', label: 'Tokyo (JST)', short: 'JST' },
+  { id: 'Asia/Hong_Kong', label: 'Hong Kong (HKT)', short: 'HKT' },
+  { id: 'Asia/Singapore', label: 'Singapore (SGT)', short: 'SGT' },
+];
+
+export function isValidTimeZone(tz) {
+  if (typeof tz !== 'string' || !tz.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const nyDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+export function getNyDateString(epochMs) {
+  return nyDateFormatter.format(new Date(epochMs));
+}
+
+export function formatCompactNumber(value) {
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+  if (abs >= 10_000) return `${(value / 1_000).toFixed(1)}K`;
+  if (abs >= 1_000) return `${(value / 1_000).toFixed(2)}K`;
+  return String(Math.round(value));
+}
+
+export function shouldPauseForIdle({
+  isHidden,
+  hiddenSinceMs,
+  lastActivityMs,
+  nowMs,
+  hiddenGraceMs = HIDDEN_TAB_GRACE_MS,
+  idleSleepMs = IDLE_SLEEP_AFTER_MS,
+}) {
+  if (isHidden && hiddenSinceMs !== null && nowMs - hiddenSinceMs >= hiddenGraceMs) {
+    return 'hidden';
+  }
+  if (nowMs - lastActivityMs >= idleSleepMs) {
+    return 'inactive';
+  }
+  return null;
+}
+
+export function createIdleController({
+  onPause,
+  onResume,
+  hiddenGraceMs = HIDDEN_TAB_GRACE_MS,
+  idleSleepMs = IDLE_SLEEP_AFTER_MS,
+  checkIntervalMs = IDLE_CHECK_INTERVAL_MS,
+}) {
+  let pausedReason = null;
+  let hiddenSinceMs =
+    typeof document !== 'undefined' && document.hidden ? Date.now() : null;
+  let lastActivityMs = Date.now();
+  let timer = null;
+
+  const evaluate = () => {
+    const nowMs = Date.now();
+    const isHidden = typeof document !== 'undefined' ? Boolean(document.hidden) : false;
+    const reason = shouldPauseForIdle({
+      isHidden,
+      hiddenSinceMs,
+      lastActivityMs,
+      nowMs,
+      hiddenGraceMs,
+      idleSleepMs,
+    });
+    if (reason && pausedReason === null) {
+      pausedReason = reason;
+      onPause(reason);
+    }
+  };
+
+  const resumeIfNeeded = () => {
+    lastActivityMs = Date.now();
+    if (pausedReason !== null) {
+      pausedReason = null;
+      onResume();
+    }
+  };
+
+  const onVisibility = () => {
+    if (document.hidden) {
+      hiddenSinceMs = Date.now();
+    } else {
+      hiddenSinceMs = null;
+      resumeIfNeeded();
+    }
+  };
+
+  const onActivity = () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    resumeIfNeeded();
+  };
+
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pointerdown', onActivity, { passive: true });
+    window.addEventListener('keydown', onActivity, { passive: true });
+    window.addEventListener('wheel', onActivity, { passive: true });
+    timer = window.setInterval(evaluate, checkIntervalMs);
+  }
+
+  return {
+    getPausedReason: () => pausedReason,
+    manualResume: () => {
+      hiddenSinceMs = null;
+      resumeIfNeeded();
+    },
+    destroy: () => {
+      if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+        window.removeEventListener('pointerdown', onActivity);
+        window.removeEventListener('keydown', onActivity);
+        window.removeEventListener('wheel', onActivity);
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+      }
+    },
+  };
+}

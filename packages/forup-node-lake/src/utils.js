@@ -130,3 +130,26 @@ export function scanLocalParquetDates(datasetDir) {
   walk(datasetDir);
   return map;
 }
+
+export function resolveEnvDuckDbOptions(defaultMemoryLimit, defaultThreads) {
+  const envMem = String(process.env.FORUP_DUCKDB_MEMORY_LIMIT ?? '').trim();
+  const envThreadsRaw = String(process.env.FORUP_DUCKDB_THREADS ?? '').trim();
+  const envThreads = envThreadsRaw ? Number(envThreadsRaw) : Number.NaN;
+  return {
+    memoryLimit: envMem || defaultMemoryLimit,
+    threads:
+      Number.isInteger(envThreads) && envThreads > 0 ? envThreads : defaultThreads,
+  };
+}
+
+export function formatLakeObjectUri(gsInfo, rawPath, localBase, httpBaseUrl) {
+  if (httpBaseUrl) {
+    const base = String(httpBaseUrl).replace(/\/+$/, '');
+    const rel = localBase && path.isAbsolute(rawPath) ? path.relative(localBase, rawPath) : rawPath;
+    return `${base}/${encodeObjectPath(rel.replace(/^\/+/, '').split(path.sep).join('/'))}`;
+  }
+  if (gsInfo) {
+    return `https://storage.googleapis.com/${gsInfo.bucket}/${encodeObjectPath(rawPath)}`;
+  }
+  return rawPath;
+}

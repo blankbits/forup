@@ -1,0 +1,468 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const IDLE_CLOSE_MS = 15_000;
+export const WS_HEARTBEAT_MS = 30_000;
+export const AUTH_TIMEOUT_MS = 15_000;
+
+export const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+export function hashKey(key) {
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+export function parseTopicList(params) {
+  if (typeof params !== 'string') return [];
+  return params
+    .split(',')
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+export function normalizeTopicKey(topic) {
+  const dotIdx = topic.indexOf('.');
+  if (dotIdx === -1) return topic.toUpperCase();
+  const channel = topic.slice(0, dotIdx).toUpperCase();
+  const sym = topic.slice(dotIdx + 1).toUpperCase();
+  return `${channel}.${sym}`;
+}
+
+export function sendJson(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
+  if (res.req?.method === 'HEAD') {
+    res.end();
+  } else {
+    res.end(body);
+  }
+}
+
+export function serveStaticFile(req, res, distDir, options = {}) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    sendJson(res, 405, { ok: false, error: 'Method not allowed' }, { Allow: 'GET, HEAD' });
+    return;
+  }
+
+  const buildHint = options.buildHint || 'Run bun run build first.';
+  const reqUrl = new URL(req.url || '/', 'http://localhost');
+  const safePath = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+  const resolvedDist = path.resolve(distDir);
+  let filePath = path.resolve(resolvedDist, safePath || 'index.html');
+
+  if (filePath !== resolvedDist && !filePath.startsWith(resolvedDist + path.sep)) {
+    res.writeHead(403, { 'X-Content-Type-Options': 'nosniff' });
+    res.end('Forbidden');
+    return;
+  }
+
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    if (path.extname(safePath)) {
+      res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' });
+      res.end('Not found');
+      return;
+    }
+    filePath = path.join(resolvedDist, 'index.html');
+  }
+
+  if (!fs.existsSync(filePath)) {
+    res.writeHead(503, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(`Frontend bundle not found. ${buildHint}`);
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const cacheControl =
+    safePath.startsWith('assets/') && ext !== '.html'
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache';
+
+  const content = fs.readFileSync(filePath);
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': String(content.length),
+    'Cache-Control': cacheControl,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+  } else {
+    res.end(content);
+  }
+}
+
+/**
+ * Create a factory for multiplexed upstream WebSocket hubs with auth timeout,
+ * reference-counted topic subscriptions, idle close, and exponential reconnect.
+ *
+ * `WebSocket` and `OPEN` are injected so `forup-node-lake` stays zero-dependency.
+ */
+export function createUpstreamHubFactory({
+  WebSocket,
+  idleCloseMs = IDLE_CLOSE_MS,
+  authTimeoutMs = AUTH_TIMEOUT_MS,
+  getEventTopicKeys,
+  normalizeIncoming = (msg) => msg,
+  allowTopic = () => true,
+  sendJsonToClient = (ws, payload) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  },
+}) {
+  const hubs = new Map();
+
+  class UpstreamHub {
+    constructor(hubKey, upstreamUrl, apiKey) {
+      this.hubKey = hubKey;
+      this.upstreamUrl = upstreamUrl;
+      this.apiKey = apiKey;
+      this.upstream = null;
+      this.authenticated = false;
+      this.connecting = false;
+      this.destroyed = false;
+      this.reconnectAttempts = 0;
+      this.reconnectTimer = null;
+      this.idleTimer = null;
+      this.authTimer = null;
+      /** @type {Set<any>} */
+      this.clients = new Set();
+      /** @type {Map<string, Set<any>>} */
+      this.topicClients = new Map();
+      /** @type {Map<string, string>} */
+      this.topicWire = new Map();
+    }
+
+    addClient(ws) {
+      this.clients.add(ws);
+      this.clearIdleTimer();
+      this.ensureConnected();
+    }
+
+    removeClient(ws) {
+      this.clients.delete(ws);
+      const removedTopics = [];
+      for (const [key, set] of this.topicClients.entries()) {
+        if (set.delete(ws) && set.size === 0) {
+          this.topicClients.delete(key);
+          const wire = this.topicWire.get(key) || key;
+          this.topicWire.delete(key);
+          removedTopics.push(wire);
+        }
+      }
+      if (removedTopics.length > 0 && this.authenticated) {
+        this.sendUpstream({ action: 'unsubscribe', params: removedTopics.join(',') });
+      }
+      if (this.clients.size === 0) {
+        this.scheduleIdleClose();
+      }
+    }
+
+    subscribe(ws, rawParams) {
+      const toSend = [];
+      for (const raw of parseTopicList(rawParams)) {
+        const key = normalizeTopicKey(raw);
+        if (!allowTopic(key, raw)) continue;
+        let set = this.topicClients.get(key);
+        if (!set) {
+          set = new Set();
+          this.topicClients.set(key, set);
+          this.topicWire.set(key, raw);
+          toSend.push(raw);
+        }
+        set.add(ws);
+      }
+      if (toSend.length > 0 && this.authenticated) {
+        this.sendUpstream({ action: 'subscribe', params: toSend.join(',') });
+      }
+    }
+
+    unsubscribe(ws, rawParams) {
+      const toSend = [];
+      for (const raw of parseTopicList(rawParams)) {
+        const key = normalizeTopicKey(raw);
+        const set = this.topicClients.get(key);
+        if (!set) continue;
+        if (set.delete(ws) && set.size === 0) {
+          this.topicClients.delete(key);
+          const wire = this.topicWire.get(key) || raw;
+          this.topicWire.delete(key);
+          toSend.push(wire);
+        }
+      }
+      if (toSend.length > 0 && this.authenticated) {
+        this.sendUpstream({ action: 'unsubscribe', params: toSend.join(',') });
+      }
+    }
+
+    broadcastAll(payload) {
+      const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+      for (const client of this.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(raw);
+        }
+      }
+    }
+
+    sendUpstream(payload) {
+      if (this.upstream && this.upstream.readyState === WebSocket.OPEN) {
+        this.upstream.send(JSON.stringify(payload));
+      }
+    }
+
+    clearIdleTimer() {
+      if (this.idleTimer) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = null;
+      }
+    }
+
+    clearAuthTimer() {
+      if (this.authTimer) {
+        clearTimeout(this.authTimer);
+        this.authTimer = null;
+      }
+    }
+
+    scheduleIdleClose() {
+      this.clearIdleTimer();
+      this.idleTimer = setTimeout(() => {
+        this.destroy();
+      }, idleCloseMs);
+    }
+
+    ensureConnected() {
+      if (this.destroyed || this.connecting || this.upstream) return;
+      this.connecting = true;
+      this.authenticated = false;
+
+      const ws = new WebSocket(this.upstreamUrl);
+      this.upstream = ws;
+
+      this.authTimer = setTimeout(() => {
+        if (!this.authenticated && this.upstream === ws) {
+          this.broadcastAll([{ ev: 'status', status: 'auth_failed', message: 'Upstream auth timed out' }]);
+          ws.close();
+        }
+      }, authTimeoutMs);
+
+      ws.on('open', () => {
+        if (this.upstream !== ws || this.destroyed) {
+          ws.close();
+          return;
+        }
+        this.connecting = false;
+        this.reconnectAttempts = 0;
+        this.sendUpstream({ action: 'auth', params: this.apiKey });
+      });
+
+      ws.on('message', (data) => {
+        if (this.upstream !== ws || this.destroyed) return;
+        let parsed;
+        try {
+          parsed = JSON.parse(data.toString());
+        } catch {
+          return;
+        }
+        const items = Array.isArray(parsed) ? parsed : [parsed];
+        const statusItems = [];
+        /** @type {Map<any, any[]>} */
+        const perClient = new Map();
+
+        for (const rawMsg of items) {
+          const msg = normalizeIncoming(rawMsg);
+          if (!msg || typeof msg !== 'object') continue;
+          if (msg.ev === 'status') {
+            statusItems.push(msg);
+            if (msg.status === 'auth_success') {
+              this.authenticated = true;
+              this.clearAuthTimer();
+              const allTopics = Array.from(this.topicWire.values());
+              if (allTopics.length > 0) {
+                this.sendUpstream({ action: 'subscribe', params: allTopics.join(',') });
+              }
+            } else if (msg.status === 'auth_failed') {
+              this.clearAuthTimer();
+            }
+            continue;
+          }
+
+          const keys = typeof getEventTopicKeys === 'function' ? getEventTopicKeys(msg) : [];
+          if (keys.length === 0) {
+            for (const client of this.clients) {
+              let arr = perClient.get(client);
+              if (!arr) {
+                arr = [];
+                perClient.set(client, arr);
+              }
+              arr.push(msg);
+            }
+            continue;
+          }
+          const delivered = new Set();
+          for (const k of keys) {
+            const set = this.topicClients.get(k);
+            if (!set) continue;
+            for (const client of set) {
+              if (delivered.has(client)) continue;
+              delivered.add(client);
+              let arr = perClient.get(client);
+              if (!arr) {
+                arr = [];
+                perClient.set(client, arr);
+              }
+              arr.push(msg);
+            }
+          }
+        }
+
+        if (statusItems.length > 0) {
+          this.broadcastAll(statusItems);
+        }
+        for (const [client, batch] of perClient.entries()) {
+          sendJsonToClient(client, batch);
+        }
+      });
+
+      ws.on('error', (err) => {
+        if (this.upstream !== ws || this.destroyed) return;
+        this.broadcastAll([
+          { ev: 'status', status: 'error', message: String(err?.message || 'Upstream error') },
+        ]);
+      });
+
+      ws.on('close', () => {
+        if (this.upstream !== ws) return;
+        this.clearAuthTimer();
+        this.upstream = null;
+        this.connecting = false;
+        this.authenticated = false;
+        if (this.destroyed || this.clients.size === 0) return;
+
+        const delay = Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempts, 4));
+        this.reconnectAttempts += 1;
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (!this.destroyed && this.clients.size > 0) {
+            this.ensureConnected();
+          }
+        }, delay);
+      });
+    }
+
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.clearIdleTimer();
+      this.clearAuthTimer();
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.upstream) {
+        const ws = this.upstream;
+        this.upstream = null;
+        try {
+          ws.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      hubs.delete(this.hubKey);
+    }
+  }
+
+  function getOrCreateHub(upstreamUrl, apiKey) {
+    const hubKey = `${upstreamUrl}|${hashKey(apiKey)}`;
+    let hub = hubs.get(hubKey);
+    if (!hub) {
+      hub = new UpstreamHub(hubKey, upstreamUrl, apiKey);
+      hubs.set(hubKey, hub);
+    }
+    return hub;
+  }
+
+  function destroyAllHubs() {
+    for (const hub of Array.from(hubs.values())) {
+      hub.destroy();
+    }
+  }
+
+  return { hubs, getOrCreateHub, destroyAllHubs };
+}
+
+export function startWsHeartbeat(wss, intervalMs = WS_HEARTBEAT_MS) {
+  const timer = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws.isAlive === false) {
+        ws.terminate();
+        continue;
+      }
+      ws.isAlive = false;
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
+    }
+  }, intervalMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return timer;
+}
+
+export function installGracefulShutdown({
+  server,
+  wss,
+  heartbeatInterval,
+  onCleanup,
+  label = 'server',
+}) {
+  let shuttingDown = false;
+  const shutdown = (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[${label}] Received ${sig}, shutting down...`);
+    if (heartbeatInterval) clearInterval(heartbeatInterval);
+    if (typeof onCleanup === 'function') {
+      try {
+        onCleanup();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    if (wss) {
+      for (const client of wss.clients) {
+        try {
+          client.close(1001, 'Server shutting down');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const forceTimer = setTimeout(() => process.exit(0), 5_000);
+    if (typeof forceTimer.unref === 'function') forceTimer.unref();
+    server.close(() => process.exit(0));
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}

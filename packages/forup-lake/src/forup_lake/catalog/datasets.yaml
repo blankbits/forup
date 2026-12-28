@@ -135,13 +135,13 @@ datasets:
     schema_version: 1
     format: parquet
     partitioning: single_file
-    grain: (universe_id, symbol, valid_from)
+    grain: (universe_id, ticker, valid_from)
     causality: point_in_time_half_open
     upstream: []
     description: Point-in-time universe constituent membership intervals keyed by composite_figi.
     columns:
       - {name: universe_id, type: VARCHAR, description: Universe identifier (e.g. SP500)}
-      - {name: symbol, type: VARCHAR, description: Active ticker symbol during interval}
+      - {name: ticker, type: VARCHAR, description: Active ticker symbol during interval}
       - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
       - {name: valid_from, type: DATE, description: Inclusive interval start date}
       - {name: valid_to, type: DATE, description: Exclusive interval end date (NULL if still active)}

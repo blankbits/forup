@@ -84,3 +84,23 @@ def test_serve_static_file_blocks_path_traversal(tmp_path: Path) -> None:
     h_missing = _DummyHandler()
     assert serve_static_file(h_missing, static, "nope.js") is False
     assert h_missing.status is None
+
+
+def test_head_omits_body_and_method_not_allowed() -> None:
+    from forup_web.server import method_not_allowed, send_json
+
+    h_head = _DummyHandler()
+    h_head.command = "HEAD"
+    send_json(h_head, HTTPStatus.OK, {"ok": True})
+    assert h_head.status == 200
+    assert int(h_head.headers["Content-Length"]) > 0
+    assert h_head.wfile.getvalue() == b""
+
+    h_405 = _DummyHandler()
+    h_405.command = "PUT"
+    method_not_allowed(h_405, "GET, HEAD, POST")
+    assert h_405.status == 405
+    assert h_405.headers["Allow"] == "GET, HEAD, POST"
+    assert h_405.headers["X-Content-Type-Options"] == "nosniff"
+    assert json.loads(h_405.wfile.getvalue().decode("utf-8")) == {"error": "Method not allowed"}
+

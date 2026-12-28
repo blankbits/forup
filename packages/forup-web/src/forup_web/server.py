@@ -71,7 +71,25 @@ def send_bytes(
     handler.send_header("Cache-Control", cache_control)
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.end_headers()
-    handler.wfile.write(body)
+    if getattr(handler, "command", "GET") != "HEAD":
+        handler.wfile.write(body)
+
+
+def method_not_allowed(
+    handler: BaseHTTPRequestHandler,
+    allowed: str = "GET, HEAD",
+) -> None:
+    """Write a JSON 405 Method Not Allowed response with an Allow header."""
+    raw = json.dumps({"error": "Method not allowed"}).encode("utf-8")
+    handler.send_response(int(HTTPStatus.METHOD_NOT_ALLOWED))
+    handler.send_header("Allow", allowed)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if getattr(handler, "command", "GET") != "HEAD":
+        handler.wfile.write(raw)
 
 
 def send_json(

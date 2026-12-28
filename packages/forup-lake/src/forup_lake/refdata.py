@@ -25,7 +25,7 @@ class CoverageError(ValueError):
 @dataclass(frozen=True)
 class MembershipInterval:
     universe_id: str
-    symbol: str
+    ticker: str
     valid_from: dt.date
     valid_to: dt.date | None
     composite_figi: str
@@ -103,26 +103,26 @@ class RefdataSnapshot:
             try:
                 mem_rows = con.execute(
                     """
-                    SELECT universe_id, symbol, valid_from, valid_to, composite_figi, cik
+                    SELECT universe_id, ticker, valid_from, valid_to, composite_figi, cik
                     FROM read_parquet(?)
                     WHERE upper(universe_id) = ?
-                    ORDER BY symbol, valid_from
+                    ORDER BY ticker, valid_from
                     """,
                     [str(mem_path), uid],
                 ).fetchall()
 
                 memberships: list[MembershipInterval] = []
                 for r in mem_rows:
-                    sym = str(r[1]).strip().upper()
+                    tkr = str(r[1]).strip().upper()
                     vf = coerce_date(r[2])
                     vt = None if r[3] is None else coerce_date(r[3])
                     iid = str(r[4]).strip() if r[4] else ""
                     cik = str(r[5]).strip() if r[5] else ""
-                    key = iid or (f"CIK:{cik}" if cik else f"TICKER:{sym}")
+                    key = iid or (f"CIK:{cik}" if cik else f"TICKER:{tkr}")
                     memberships.append(
                         MembershipInterval(
                             universe_id=uid,
-                            symbol=sym,
+                            ticker=tkr,
                             valid_from=vf,
                             valid_to=vt,
                             composite_figi=key,
@@ -179,7 +179,7 @@ class RefdataSnapshot:
             if iv.valid_from <= trading_date and (
                 iv.valid_to is None or trading_date < iv.valid_to
             ):
-                pairs[iv.composite_figi] = iv.symbol
+                pairs[iv.composite_figi] = iv.ticker
         return sorted(pairs.items(), key=lambda x: (x[1], x[0]))
 
     def bars_scope_members(
@@ -198,10 +198,10 @@ class RefdataSnapshot:
             future = future_days_fn(trading_date, warmup_td)
             horizon = future[-1] if future else trading_date
             for iv in self.memberships:
-                if trading_date < iv.valid_from <= horizon and iv.symbol not in by_ticker:
-                    by_ticker[iv.symbol] = iv.composite_figi
+                if trading_date < iv.valid_from <= horizon and iv.ticker not in by_ticker:
+                    by_ticker[iv.ticker] = iv.composite_figi
 
-        return sorted(((figi, sym) for sym, figi in by_ticker.items()), key=lambda x: (x[1], x[0]))
+        return sorted(((figi, tkr) for tkr, figi in by_ticker.items()), key=lambda x: (x[1], x[0]))
 
     def split_factors(
         self,

@@ -20,7 +20,7 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `massive.silver.quotes_v1` | `raw` | `apps/massive-ingest` | `v=3` | `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, bucket_end_ts)` | <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot) |
 | `massive.silver.minute_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `massive.silver.day_aggs_v1` | `raw` | `apps/massive-ingest` | `v=1` | `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
-| `refdata.silver.universe_memberships` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, symbol, valid_from)` | point_in_time_half_open |
+| `refdata.silver.universe_memberships` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, ticker, valid_from)` | point_in_time_half_open |
 | `refdata.silver.splits` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/splits.parquet` | `(composite_figi, execution_date)` | point_in_time_execution_date |
 | `derived.bars.trades_1s` | `derived_core` | `apps/derived-market-data` | `v=3` | `derived/bars/trades_1s/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(composite_figi, bucket_end_ts)` | <= bucket_end_ts (hybrid live replay + settled overrides) |
 | `derived.rollups.rth_daily_summary` | `derived_core` | `apps/derived-market-data` | `v=1` | `derived/rollups/rth_daily_summary/v={version}/year={year}/month={month}/date={date}/data.parquet` | `(trading_date, composite_figi)` | end_of_day_settled |
@@ -152,14 +152,14 @@ Point-in-time universe constituent membership intervals keyed by composite_figi.
 - **Path:** `refdata/silver/universe_memberships.parquet`
 - **Owner:** `apps/refdata`
 - **Tier:** `refdata` | **Format:** `parquet` | **Version:** `v=1`
-- **Partitioning:** `single_file` | **Grain:** `(universe_id, symbol, valid_from)`
+- **Partitioning:** `single_file` | **Grain:** `(universe_id, ticker, valid_from)`
 - **Causality:** point_in_time_half_open
 - **Upstream:** none
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
 | `universe_id` | `VARCHAR` | Universe identifier (e.g. SP500) |
-| `symbol` | `VARCHAR` | Active ticker symbol during interval |
+| `ticker` | `VARCHAR` | Active ticker symbol during interval |
 | `composite_figi` | `VARCHAR` | Canonical OpenFIGI composite identifier |
 | `valid_from` | `DATE` | Inclusive interval start date |
 | `valid_to` | `DATE` | Exclusive interval end date (NULL if still active) |

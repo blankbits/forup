@@ -69,7 +69,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
             f"""
             COPY (
                 SELECT * FROM (VALUES {mem_rows})
-                AS t(universe_id, symbol, composite_figi, cik, valid_from, valid_to)
+                AS t(universe_id, ticker, composite_figi, cik, valid_from, valid_to)
             ) TO {quote_sql_str(str(mem_path))} ({copy_opts})
             """
         )

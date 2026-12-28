@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  MIME_TYPES,
+  hashKey,
+  normalizeTopicKey,
+  parseTopicList,
+  sendJson,
+  serveStaticFile,
+} from '../src/httpServer.js';
+import {
+  DEFAULT_TIME_ZONE,
+  TIME_ZONE_OPTIONS,
+  formatCompactNumber,
+  getNyDateString,
+  isValidTimeZone,
+  shouldPauseForIdle,
+} from '../src/browser.js';
+import { formatLakeObjectUri, resolveEnvDuckDbOptions } from '../src/index.js';
+
+function makeMockRes(method = 'GET') {
+  let status = null;
+  let headers = {};
+  let body = '';
+  return {
+    req: { method },
+    writeHead(s, h = {}) {
+      status = s;
+      headers = h;
+    },
+    end(chunk) {
+      if (chunk !== undefined) body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    },
+    getStatus: () => status,
+    getHeaders: () => headers,
+    getBody: () => body,
+  };
+}
+
+describe('forup-node-lake/server', () => {
+  it('provides MIME types and topic helpers', () => {
+    assert.equal(MIME_TYPES['.svg'], 'image/svg+xml');
+    assert.equal(hashKey('abc').length, 16);
+    assert.deepEqual(parseTopicList('T.SPY, AM.QQQ , '), ['T.SPY', 'AM.QQQ']);
+    assert.equal(normalizeTopicKey('am.spy'), 'AM.SPY');
+  });
+
+  it('sendJson sets nosniff and no-store and omits body on HEAD', () => {
+    const res = makeMockRes('GET');
+    sendJson(res, 201, { ok: true });
+    assert.equal(res.getStatus(), 201);
+    assert.equal(res.getHeaders()['X-Content-Type-Options'], 'nosniff');
+    assert.equal(res.getHeaders()['Cache-Control'], 'no-store');
+    assert.deepEqual(JSON.parse(res.getBody()), { ok: true });
+
+    const headRes = makeMockRes('HEAD');
+    sendJson(headRes, 200, { ok: true });
+    assert.equal(headRes.getStatus(), 200);
+    assert.equal(headRes.getBody(), '');
+  });
+
+  it('serveStaticFile enforces 405, blocks sibling prefix traversal, and handles HEAD', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'forup-static-'));
+    const dist = path.join(tmp, 'dist');
+    const sibling = path.join(tmp, 'dist-secret');
+    fs.mkdirSync(dist);
+    fs.mkdirSync(sibling);
+    fs.writeFileSync(path.join(dist, 'index.html'), '<h1>ok</h1>');
+    fs.writeFileSync(path.join(sibling, 'secret.txt'), 'nope');
+    try {
+      const postRes = makeMockRes('POST');
+      serveStaticFile({ method: 'POST', url: '/' }, postRes, dist);
+      assert.equal(postRes.getStatus(), 405);
+      assert.equal(postRes.getHeaders().Allow, 'GET, HEAD');
+
+      const travRes = makeMockRes('GET');
+      serveStaticFile({ method: 'GET', url: '/%2e%2e%2fdist-secret%2fsecret.txt' }, travRes, dist);
+      assert.equal(travRes.getStatus(), 403);
+
+      const getRes = makeMockRes('GET');
+      serveStaticFile({ method: 'GET', url: '/' }, getRes, dist);
+      assert.equal(getRes.getStatus(), 200);
+      assert.equal(getRes.getHeaders()['X-Content-Type-Options'], 'nosniff');
+      assert.equal(getRes.getBody(), '<h1>ok</h1>');
+
+      const headRes = makeMockRes('HEAD');
+      serveStaticFile({ method: 'HEAD', url: '/' }, headRes, dist);
+      assert.equal(headRes.getStatus(), 200);
+      assert.equal(headRes.getBody(), '');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('forup-node-lake/browser', () => {
+  it('provides timezone, formatting, and idle helpers', () => {
+    assert.equal(DEFAULT_TIME_ZONE, 'America/New_York');
+    assert.ok(TIME_ZONE_OPTIONS.length >= 4);
+    assert.equal(isValidTimeZone('America/New_York'), true);
+    assert.equal(isValidTimeZone('Mars/Olympus'), false);
+    assert.equal(getNyDateString(Date.UTC(2024, 5, 14, 15, 0)), '2024-06-14');
+    assert.equal(formatCompactNumber(1500), '1.50K');
+    assert.equal(formatCompactNumber(2_500_000), '2.50M');
+    assert.equal(
+      shouldPauseForIdle({ isHidden: true, hiddenSinceMs: 0, lastActivityMs: 0, nowMs: 31_000 }),
+      'hidden'
+    );
+    assert.equal(
+      shouldPauseForIdle({ isHidden: false, hiddenSinceMs: null, lastActivityMs: 0, nowMs: 11 * 60_000 }),
+      'inactive'
+    );
+    assert.equal(
+      shouldPauseForIdle({ isHidden: false, hiddenSinceMs: null, lastActivityMs: 0, nowMs: 1000 }),
+      null
+    );
+  });
+});
+
+describe('forup-node-lake extra helpers', () => {
+  it('resolveEnvDuckDbOptions and formatLakeObjectUri', () => {
+    const prevMem = process.env.FORUP_DUCKDB_MEMORY_LIMIT;
+    const prevThr = process.env.FORUP_DUCKDB_THREADS;
+    process.env.FORUP_DUCKDB_MEMORY_LIMIT = '512MB';
+    process.env.FORUP_DUCKDB_THREADS = '4';
+    try {
+      assert.deepEqual(resolveEnvDuckDbOptions('256MB', 2), { memoryLimit: '512MB', threads: 4 });
+    } finally {
+      if (prevMem === undefined) delete process.env.FORUP_DUCKDB_MEMORY_LIMIT;
+      else process.env.FORUP_DUCKDB_MEMORY_LIMIT = prevMem;
+      if (prevThr === undefined) delete process.env.FORUP_DUCKDB_THREADS;
+      else process.env.FORUP_DUCKDB_THREADS = prevThr;
+    }
+
+    assert.equal(
+      formatLakeObjectUri({ bucket: 'bkt', prefix: 'massive' }, 'massive/silver/a=1/f.parquet', '', null),
+      'https://storage.googleapis.com/bkt/massive/silver/a%3D1/f.parquet'
+    );
+    assert.equal(
+      formatLakeObjectUri(null, '/root/silver/a=1/f.parquet', '/root', 'http://127.0.0.1:9999/'),
+      'http://127.0.0.1:9999/silver/a%3D1/f.parquet'
+    );
+  });
+});
