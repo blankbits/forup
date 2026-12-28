@@ -1253,22 +1253,22 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               aria-label="Time and Sales"
               style={tapeHeightPx !== null ? { height: `${tapeHeightPx}px` } : undefined}
             >
-              <div className="tape-header">
-                <span title={`Execution time (${timeZone})`}>TIME</span>
-                <span>PRICE</span>
-                <span className="tape-col-right">QTY</span>
-                <span className="tape-col-right" title="Running total volume traded at this price">
-                  VAP
-                </span>
-                <span className="tape-col-right">VENUE</span>
-                <span
-                  className="tape-col-right"
-                  title="Trade execution condition (blank = regular lit trade; hover any tag for details)"
-                >
-                  COND
-                </span>
-              </div>
               <div className="tape-list">
+                <div className="tape-header">
+                  <span title={`Execution time (${timeZone})`}>TIME</span>
+                  <span className="tape-col-right">PRICE</span>
+                  <span className="tape-col-right">QTY</span>
+                  <span className="tape-col-right" title="Running total volume traded at this price">
+                    VAP
+                  </span>
+                  <span className="tape-col-right">VENUE</span>
+                  <span
+                    className="tape-col-right"
+                    title="Trade execution condition (blank = regular lit trade; hover any tag for details)"
+                  >
+                    COND
+                  </span>
+                </div>
                 {prints.map((p) => {
                   const timeLabel = formatTimestampMs(p.timestampMs, timeZone);
                   const priceLabel = formatPrice(p.price, spec.decimals, spec.priceFormat);
@@ -1298,7 +1298,9 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                       <span className="tape-time" title={timeLabel}>
                         {timeLabel}
                       </span>
-                      <span title={priceLabel}>{priceLabel}</span>
+                      <span className="tape-col-right" title={priceLabel}>
+                        {priceLabel}
+                      </span>
                       <span className="tape-col-right">{formatSize(p.size, spec.assetClass)}</span>
                       <span
                         className="tape-vap tape-col-right"

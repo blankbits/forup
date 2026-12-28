@@ -971,6 +971,7 @@ select {
 
 /* Time & Sales Drawer (bottom-docked on desktop & mobile: 24px header + 8 * 18px rows = 168px) */
 .tape-panel {
+  --tape-cols: minmax(66px, 2.35fr) minmax(44px, 1.55fr) minmax(32px, 1.25fr) minmax(38px, 1.45fr) minmax(30px, 1.15fr) minmax(28px, 1fr);
   width: 100%;
   height: 168px;
   max-height: calc(100% - 120px);
@@ -983,15 +984,47 @@ select {
   min-height: 0;
 }
 
+.tape-list {
+  flex: 1;
+  overflow-y: auto;
+  position: relative;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: #243042 #080c12;
+}
+
+.tape-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tape-list::-webkit-scrollbar-track {
+  background: #080c12;
+}
+
+.tape-list::-webkit-scrollbar-thumb {
+  background: #243042;
+  border-radius: 999px;
+}
+
+.tape-list::-webkit-scrollbar-thumb:hover {
+  background: #33455f;
+}
+
 .tape-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   height: 24px;
   display: grid;
-  grid-template-columns: minmax(64px, auto) minmax(42px, 1fr) minmax(30px, auto) minmax(36px, auto) minmax(28px, auto) minmax(26px, auto);
+  grid-template-columns: var(--tape-cols);
   align-items: center;
-  gap: 4px;
-  padding: 0 6px;
+  gap: 6px;
+  padding: 0 8px;
   background: #101620;
   border-bottom: 1px solid #243042;
+  font-family: var(--font-ui);
   font-size: 9.5px;
   font-weight: 600;
   color: #8ea1bc;
@@ -999,22 +1032,14 @@ select {
   flex-shrink: 0;
 }
 
-.tape-list {
-  flex: 1;
-  overflow-y: auto;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10px;
-}
-
 .tape-row {
   height: 18px;
   line-height: 18px;
   display: grid;
-  grid-template-columns: minmax(64px, auto) minmax(42px, 1fr) minmax(30px, auto) minmax(36px, auto) minmax(28px, auto) minmax(26px, auto);
+  grid-template-columns: var(--tape-cols);
   align-items: center;
-  gap: 4px;
-  padding: 0 6px;
+  gap: 6px;
+  padding: 0 8px;
   border-bottom: 1px solid #121822;
 }
 
