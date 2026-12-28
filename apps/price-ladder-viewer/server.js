@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createHistoricalStore } from './historicalStore.js';
+import { computeSessionStartNs, createLiveVapBackfiller } from './liveVapBackfill.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,6 +15,7 @@ const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 const SERVER_MASSIVE_API_KEY = (process.env.MASSIVE_API_KEY || '').trim();
 const historicalStore = createHistoricalStore();
+const liveVapBackfiller = createLiveVapBackfiller();
 
 const ALLOWED_CLASSES = new Set(['stocks', 'futures', 'options', 'crypto', 'forex']);
 const ALLOWED_EXCHANGES = new Set(['', 'cme', 'cbot', 'comex', 'nymex']);
@@ -372,6 +374,18 @@ class UpstreamHub {
 /** @type {Map<string, UpstreamHub>} */
 const upstreamHubs = new Map();
 
+function toEpochNs(ts) {
+  if (ts === null || ts === undefined) return null;
+  if (typeof ts === 'bigint') return ts > 0n ? ts : null;
+  const s = typeof ts === 'string' ? ts.trim() : String(Math.trunc(Number(ts)));
+  if (!/^\d+$/.test(s)) return null;
+  const n = BigInt(s);
+  if (n <= 0n) return null;
+  if (n > 100_000_000_000_000n) return n; // already nanoseconds
+  if (n > 100_000_000_000n) return n * 1_000_000n; // milliseconds -> ns
+  return n * 1_000_000_000n; // seconds -> ns
+}
+
 function toEpochMs(ts) {
   const n = Number(ts);
   if (!Number.isFinite(n) || n <= 0) return Date.now();
@@ -501,26 +515,103 @@ async function handleBootstrap(req, res, url) {
         };
       }
 
+      const rawResults =
+        tradeRes.ok && Array.isArray(tradeRes.body?.results) ? tradeRes.body.results : [];
+      /** @type {Array<{ price: number; size: number; exchange: number; timestampMs: number; tsNs: bigint }>} */
+      const parsedTrades = [];
+      let latestRawTsNs = null;
+      for (let i = 0; i < rawResults.length; i++) {
+        const t = rawResults[i];
+        if (!t) continue;
+        const tsNs = toEpochNs(t.sip_timestamp ?? t.participant_timestamp);
+        if (tsNs !== null && (latestRawTsNs === null || tsNs > latestRawTsNs)) {
+          latestRawTsNs = tsNs;
+        }
+        if (t.correction !== null && t.correction !== undefined && t.correction !== 0) continue;
+        const price = Number(t.price) || 0;
+        const size = Number(t.size) || 0;
+        if (price <= 0 || size <= 0 || tsNs === null) continue;
+        parsedTrades.push({
+          price,
+          size,
+          exchange: Number(t.exchange) || 0,
+          timestampMs: Number(tsNs / 1_000_000n),
+          tsNs,
+        });
+      }
+
+      const anchorNs = latestRawTsNs ?? BigInt(Date.now()) * 1_000_000n;
+      const sessionStartNs = computeSessionStartNs(anchorNs);
+
+      // Keep only trades belonging to the active trading session so prior-day prints never leak into VAP
+      const allRawWereInSession =
+        rawResults.length > 0 &&
+        rawResults.every((t) => {
+          const tsNs = toEpochNs(t?.sip_timestamp ?? t?.participant_timestamp);
+          return tsNs === null || tsNs >= sessionStartNs;
+        });
+
+      const sessionTrades = parsedTrades
+        .filter((t) => t.tsNs >= sessionStartNs)
+        .reverse(); // Oldest first so VAP / lastPrice / Time & Sales replay accurately
+
       let trades = [];
-      if (tradeRes.ok && Array.isArray(tradeRes.body?.results) && tradeRes.body.results.length > 0) {
-        trades = tradeRes.body.results
-          .map((t) => ({
-            price: Number(t.price) || 0,
-            size: Number(t.size) || 0,
-            exchange: Number(t.exchange) || 0,
-            timestampMs: toEpochMs(t.sip_timestamp || t.participant_timestamp),
-          }))
-          .filter((t) => t.price > 0 && t.size > 0)
-          .reverse(); // Oldest first so VAP / lastPrice / Time & Sales replay accurately
+      let vapBackfillNeeded = false;
+      let vapUntilNs = null;
+
+      if (sessionTrades.length > 0) {
+        const firstTradeNs = sessionTrades[0].tsNs;
+        const lastTradeNs = sessionTrades[sessionTrades.length - 1].tsNs;
+        const hasEarlierTrades =
+          rawResults.length >= 100 && allRawWereInSession && firstTradeNs > sessionStartNs;
+
+        if (hasEarlierTrades) {
+          vapBackfillNeeded = true;
+          if (firstTradeNs < lastTradeNs) {
+            // Backfill covers [sessionStartNs, firstTradeNs] inclusive; bootstrap.trades covers (firstTradeNs, lastTradeNs] strictly
+            vapUntilNs = (firstTradeNs + 1n).toString();
+            let trimIdx = 0;
+            while (trimIdx < sessionTrades.length && sessionTrades[trimIdx].tsNs === firstTradeNs) {
+              trimIdx++;
+            }
+            trades = sessionTrades
+              .slice(trimIdx)
+              .map(({ price, size, exchange, timestampMs }) => ({
+                price,
+                size,
+                exchange,
+                timestampMs,
+              }));
+          } else {
+            // All 100 trades share the exact same nanosecond; backfill strictly before it
+            vapUntilNs = firstTradeNs.toString();
+            trades = sessionTrades.map(({ price, size, exchange, timestampMs }) => ({
+              price,
+              size,
+              exchange,
+              timestampMs,
+            }));
+          }
+        } else {
+          trades = sessionTrades.map(({ price, size, exchange, timestampMs }) => ({
+            price,
+            size,
+            exchange,
+            timestampMs,
+          }));
+        }
       } else if (ticker?.lastTrade && ticker.lastTrade.p > 0 && ticker.lastTrade.s > 0) {
-        trades = [
-          {
-            price: Number(ticker.lastTrade.p),
-            size: Number(ticker.lastTrade.s),
-            exchange: Number(ticker.lastTrade.x) || 0,
-            timestampMs: toEpochMs(ticker.lastTrade.t),
-          },
-        ];
+        const ltNs = toEpochNs(ticker.lastTrade.t);
+        if (ltNs === null || ltNs >= sessionStartNs) {
+          trades = [
+            {
+              price: Number(ticker.lastTrade.p),
+              size: Number(ticker.lastTrade.s),
+              exchange: Number(ticker.lastTrade.x) || 0,
+              timestampMs: toEpochMs(ticker.lastTrade.t),
+            },
+          ];
+        }
       }
 
       if (!session && !quote && trades.length === 0) {
@@ -534,6 +625,8 @@ async function handleBootstrap(req, res, url) {
         return;
       }
 
+      const lastTradeMs = trades.length > 0 ? trades[trades.length - 1].timestampMs : 0;
+
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
@@ -544,6 +637,11 @@ async function handleBootstrap(req, res, url) {
           trades,
           session,
           sessionComplete,
+          vapBackfillNeeded,
+          vapComplete: !vapBackfillNeeded,
+          vapSessionStartNs: vapBackfillNeeded ? sessionStartNs.toString() : null,
+          vapUntilNs: vapBackfillNeeded ? vapUntilNs : null,
+          lastTradeMs,
         })
       );
       return;
@@ -741,6 +839,75 @@ async function handleHistoricalRequest(url, res) {
   }
 }
 
+async function handleVapBackfill(req, res, url) {
+  const rawSymbol = (url.searchParams.get('symbol') || '').trim().toUpperCase();
+  const assetClass = (url.searchParams.get('assetClass') || 'stocks').trim().toLowerCase();
+  const sessionStartNs = url.searchParams.get('sessionStartNs') || '';
+  const untilNs = url.searchParams.get('untilNs') || '';
+
+  if (!SYMBOL_RE.test(rawSymbol) || assetClass !== 'stocks') {
+    sendJson(res, 400, {
+      ok: false,
+      status: 400,
+      message: 'Live VAP backfill supports valid US equity symbols only.',
+    });
+    return;
+  }
+
+  let startNs;
+  let endNs;
+  try {
+    startNs = BigInt(sessionStartNs);
+    endNs = BigInt(untilNs);
+  } catch {
+    sendJson(res, 400, { ok: false, status: 400, message: 'Invalid sessionStartNs or untilNs.' });
+    return;
+  }
+  if (endNs <= startNs) {
+    sendJson(res, 400, { ok: false, status: 400, message: 'untilNs must be greater than sessionStartNs.' });
+    return;
+  }
+
+  const rawHeaderKey = req.headers['x-feed-api-key'];
+  const headerKey = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
+  const apiKey = headerKey || SERVER_MASSIVE_API_KEY;
+  if (!apiKey) {
+    sendJson(res, 200, {
+      ok: false,
+      status: 401,
+      message: 'No market data API key configured on server or provided by client.',
+    });
+    return;
+  }
+
+  const abortCtrl = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortCtrl.abort();
+    }
+  });
+
+  try {
+    const result = await liveVapBackfiller.backfill({
+      symbol: rawSymbol,
+      apiKey,
+      sessionStartNs: startNs,
+      untilNs: endNs,
+      signal: abortCtrl.signal,
+    });
+    if (abortCtrl.signal.aborted || res.writableEnded) return;
+    sendJson(res, result.ok ? 200 : result.status === 401 || result.status === 403 ? 200 : 502, result);
+  } catch (err) {
+    if (abortCtrl.signal.aborted || res.writableEnded) return;
+    console.error('[vap-backfill]', rawSymbol, err?.message || err);
+    sendJson(res, 502, {
+      ok: false,
+      status: 502,
+      message: `Live VAP backfill failed: ${err?.message || String(err)}`,
+    });
+  }
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
 
@@ -760,6 +927,11 @@ const server = http.createServer((req, res) => {
 
   if (url.pathname === '/api/bootstrap' && req.method === 'GET') {
     void handleBootstrap(req, res, url);
+    return;
+  }
+
+  if (url.pathname === '/api/vap-backfill' && req.method === 'GET') {
+    void handleVapBackfill(req, res, url);
     return;
   }
 

@@ -18,6 +18,10 @@ import type {
 
 export interface BootstrapPayload {
   sessionComplete?: boolean;
+  vapComplete?: boolean;
+  vapBackfilling?: boolean;
+  sessionVap?: Array<[number, number]>;
+  lastTradeMs?: number;
   session?: {
     open?: number;
     high?: number;
@@ -71,6 +75,17 @@ export type WorkerInboundMessage =
       type: 'apply-bootstrap';
       ladderId: string;
       payload: BootstrapPayload;
+    }
+  | {
+      type: 'merge-session-vap';
+      ladderId: string;
+      entries: Array<[number, number]>;
+      complete: boolean;
+    }
+  | {
+      type: 'set-vap-backfilling';
+      ladderId: string;
+      loading: boolean;
     }
   | {
       type: 'set-config';
@@ -171,6 +186,9 @@ interface LadderViewport {
   dirty: boolean;
   initializedCenter: boolean;
   historical: LadderHistoricalQueue | null;
+  liveBootstrapDone: boolean;
+  lastBootstrapTradeMs: number;
+  preBootstrapTrades: NormalizedTrade[];
 }
 
 interface ClusterSocket {
@@ -428,6 +446,13 @@ function openClusterSocket(assetClass: AssetClass): void {
         if (ev.kind === 'quote') {
           vp.engine.applyQuote(ev);
         } else if (ev.kind === 'trade') {
+          if (!vp.liveBootstrapDone) {
+            vp.preBootstrapTrades.push(ev);
+            if (vp.preBootstrapTrades.length > 500) {
+              vp.preBootstrapTrades.shift();
+            }
+            continue;
+          }
           vp.engine.applyTrade(ev);
         } else if (ev.kind === 'depth') {
           vp.engine.applyDepth(ev);
@@ -483,6 +508,9 @@ function restartFeeds(): void {
     for (const vp of ladders.values()) {
       vp.engine.resetAll();
       vp.historical = null;
+      vp.liveBootstrapDone = false;
+      vp.lastBootstrapTradeMs = 0;
+      vp.preBootstrapTrades = [];
       vp.initializedCenter = false;
       vp.dirty = true;
     }
@@ -501,6 +529,9 @@ function restartFeeds(): void {
   resetGlobalHistoricalClock();
   for (const vp of ladders.values()) {
     vp.historical = null;
+    vp.liveBootstrapDone = false;
+    vp.lastBootstrapTradeMs = 0;
+    vp.preBootstrapTrades = [];
     vp.engine.resetAll();
     vp.initializedCenter = false;
     vp.dirty = true;
@@ -727,6 +758,9 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         dirty: true,
         initializedCenter: false,
         historical: null,
+        liveBootstrapDone: false,
+        lastBootstrapTradeMs: 0,
+        preBootstrapTrades: [],
       };
       ladders.set(msg.ladderId, vp);
 
@@ -796,6 +830,9 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const vp = ladders.get(msg.ladderId);
       if (!vp) return;
       vp.engine.resetSession();
+      vp.liveBootstrapDone = false;
+      vp.lastBootstrapTradeMs = 0;
+      vp.preBootstrapTrades = [];
       vp.dirty = true;
       break;
     }
@@ -803,9 +840,38 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
     case 'apply-bootstrap': {
       const vp = ladders.get(msg.ladderId);
       if (!vp) return;
+      vp.engine.resetSession();
       vp.engine.applyBootstrap(msg.payload);
+      vp.liveBootstrapDone = true;
+      vp.lastBootstrapTradeMs = msg.payload.lastTradeMs ?? 0;
+      if (vp.preBootstrapTrades.length > 0) {
+        const cutoff = vp.lastBootstrapTradeMs;
+        for (let i = 0; i < vp.preBootstrapTrades.length; i++) {
+          const tr = vp.preBootstrapTrades[i];
+          if (cutoff <= 0 || tr.timestampMs > cutoff) {
+            vp.engine.applyTrade(tr);
+          }
+        }
+        vp.preBootstrapTrades = [];
+      }
       vp.centerTick = vp.engine.getMidTick();
-      vp.initializedCenter = true;
+      vp.initializedCenter = vp.engine.bestBidTick >= 0 || vp.engine.lastTick >= 0;
+      vp.dirty = true;
+      break;
+    }
+
+    case 'merge-session-vap': {
+      const vp = ladders.get(msg.ladderId);
+      if (!vp) return;
+      vp.engine.mergeSessionVap(msg.entries, msg.complete);
+      vp.dirty = true;
+      break;
+    }
+
+    case 'set-vap-backfilling': {
+      const vp = ladders.get(msg.ladderId);
+      if (!vp) return;
+      vp.engine.setVapBackfilling(msg.loading);
       vp.dirty = true;
       break;
     }
@@ -836,6 +902,9 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       // Normalize receivedAtMs to current wall clock so flashes & ghost trails match live mode
       const normalizedBootstrap: BootstrapPayload = {
         sessionComplete: msg.bootstrap.sessionComplete,
+        vapComplete: msg.bootstrap.vapComplete !== false,
+        vapBackfilling: false,
+        sessionVap: msg.bootstrap.sessionVap,
         session: msg.bootstrap.session ?? null,
         quote: msg.bootstrap.quote
           ? { ...msg.bootstrap.quote, receivedAtMs: nowMs }

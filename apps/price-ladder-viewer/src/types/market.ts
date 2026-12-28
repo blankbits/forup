@@ -126,8 +126,8 @@ export interface TimeSalesPrint {
  *  5: askOrders (order count / venue count)
  *  6: vapBuy (session buy-aggressor volume at price)
  *  7: vapSell (session sell-aggressor volume at price)
- *  8: recentBidTrade (recent prints hitting bid at this level)
- *  9: recentAskTrade (recent prints lifting ask at this level)
+ *  8: vapBase (backfilled / causal session baseline volume at price)
+ *  9: reserved (0)
  * 10: flags bitmask (1=bestBid, 2=bestAsk, 4=lastTrade, 8=poc, 16=high, 32=low, 64=vwap, 128=open, 256=ghostBid, 512=ghostAsk)
  * 11: flashIntensity (-1..+1: >0 bid/buy flash, <0 ask/sell flash, magnitude decays)
  */
@@ -168,6 +168,8 @@ export interface LadderFrameHeader {
   lowPrice: number;
   vwap: number;
   hasFullSessionStats: boolean;
+  hasFullSessionVap: boolean;
+  vapBackfilling: boolean;
   pocTick: number;
   pocVolume: number;
   totalVolume: number;
@@ -189,7 +191,7 @@ export interface PackedLadderFrame {
 }
 
 export interface LadderDisplayConfig {
-  showTradeCols: boolean;
+  showVapCol: boolean;
   showDepthBars: boolean;
   showGhostTrail: boolean;
   autoCenter: boolean;

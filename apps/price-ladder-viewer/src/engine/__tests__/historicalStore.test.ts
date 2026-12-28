@@ -241,12 +241,18 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
     expect(session.ok).toBe(true);
     expect(session.valid).toBe(true);
     expect(session.bootstrap.sessionComplete).toBe(true);
+    expect(session.bootstrap.vapComplete).toBe(true);
 
     // Causal session aggregates strictly BEFORE START_MS (excludes corrected trade at 580.00)
     expect(session.bootstrap.session.open).toBeCloseTo(584.9, 2);
     expect(session.bootstrap.session.high).toBeCloseTo(585.1, 2);
     expect(session.bootstrap.session.low).toBeCloseTo(584.9, 2);
     expect(session.bootstrap.session.volume).toBe(400);
+    expect(session.bootstrap.sessionVap).toEqual([
+      [584.9, 100],
+      [585, 100],
+      [585.1, 200],
+    ]);
     expect(session.bootstrap.quote.bidPrice).toBeCloseTo(585.01, 2);
     expect(session.bootstrap.trades).toHaveLength(3);
 

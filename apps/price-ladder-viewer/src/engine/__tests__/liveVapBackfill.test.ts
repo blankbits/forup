@@ -1,0 +1,171 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildTimeSlices,
+  computeSessionStartNs,
+  createLiveVapBackfiller,
+// @ts-expect-error ESM JS module tested directly from Vitest
+} from '../../../liveVapBackfill.js';
+
+const NS_PER_MS = 1_000_000n;
+const NS_PER_MIN = 60n * 1_000_000_000n;
+
+function nsFromIso(iso: string): bigint {
+  return BigInt(Date.parse(iso)) * NS_PER_MS;
+}
+
+describe('liveVapBackfill', () => {
+  it('computes 21:00 ET session start across EST, EDT, pre-market, overnight, and weekend', () => {
+    // EST RTH: 2026-01-15 10:30 ET (15:30Z) -> session start 2026-01-14 21:00 ET (2026-01-15 02:00Z)
+    expect(computeSessionStartNs(nsFromIso('2026-01-15T15:30:00.000Z'))).toBe(
+      nsFromIso('2026-01-15T02:00:00.000Z')
+    );
+
+    // EST pre-market: 2026-01-15 04:15 ET (09:15Z) -> same 2026-01-14 21:00 ET
+    expect(computeSessionStartNs(nsFromIso('2026-01-15T09:15:00.000Z'))).toBe(
+      nsFromIso('2026-01-15T02:00:00.000Z')
+    );
+
+    // EST overnight >= 21:00 ET: 2026-01-15 21:10 ET (2026-01-16 02:10Z) -> 2026-01-15 21:00 ET (2026-01-16 02:00Z)
+    expect(computeSessionStartNs(nsFromIso('2026-01-16T02:10:00.000Z'))).toBe(
+      nsFromIso('2026-01-16T02:00:00.000Z')
+    );
+
+    // EST overnight < 04:00 ET: 2026-01-15 01:00 ET (06:00Z) -> 2026-01-14 21:00 ET (2026-01-15 02:00Z)
+    expect(computeSessionStartNs(nsFromIso('2026-01-15T06:00:00.000Z'))).toBe(
+      nsFromIso('2026-01-15T02:00:00.000Z')
+    );
+
+    // EDT RTH: 2026-07-15 10:30 EDT (14:30Z) -> 2026-07-14 21:00 EDT (2026-07-15 01:00Z)
+    expect(computeSessionStartNs(nsFromIso('2026-07-15T14:30:00.000Z'))).toBe(
+      nsFromIso('2026-07-15T01:00:00.000Z')
+    );
+
+    // Anchored to Friday after-hours trade when queried on a weekend: 2026-01-16 19:55 ET -> 2026-01-15 21:00 ET
+    expect(computeSessionStartNs(nsFromIso('2026-01-17T00:55:00.000Z'))).toBe(
+      nsFromIso('2026-01-16T02:00:00.000Z')
+    );
+  });
+
+  it('builds contiguous non-overlapping ET-regime slices clipped to [sessionStartNs, untilNs)', () => {
+    const startNs = nsFromIso('2026-01-15T02:00:00.000Z'); // 2026-01-14 21:00 EST
+    const untilNs = nsFromIso('2026-01-15T15:20:00.000Z'); // 2026-01-15 10:20 EST
+    const nowMs = Date.parse('2026-01-15T15:21:00.000Z');
+
+    const slices = buildTimeSlices(startNs, untilNs, nowMs);
+    expect(slices.length).toBe(11); // 1 overnight + 6 pre-market + 3 full 15m RTH + 1 partial 5m RTH
+    expect(slices[0].startNs).toBe(startNs);
+    expect(slices[slices.length - 1].endNs).toBe(untilNs);
+
+    for (let i = 1; i < slices.length; i++) {
+      expect(slices[i].startNs).toBe(slices[i - 1].endNs);
+    }
+
+    // 09:30–09:45 EST slice is 15 min and immutable; final 10:15–10:20 slice is partial and mutable
+    expect(slices[7].endNs - slices[7].startNs).toBe(15n * NS_PER_MIN);
+    expect(slices[7].immutable).toBe(true);
+    expect(slices[10].endNs - slices[10].startNs).toBe(5n * NS_PER_MIN);
+    expect(slices[10].immutable).toBe(false);
+  });
+
+  it('backfills in parallel with bounded concurrency, follows next_url, retries 429, filters corrections, and caches immutable slices', async () => {
+    const startNs = nsFromIso('2026-01-15T02:00:00.000Z');
+    const untilNs = nsFromIso('2026-01-15T15:20:00.000Z'); // 11 slices (10 immutable + 1 mutable)
+    const nowMs = Date.parse('2026-01-15T15:30:00.000Z');
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let totalCalls = 0;
+    let triggered429 = false;
+
+    const mockFetch = async (url: string) => {
+      totalCalls++;
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+
+      await new Promise((r) => setTimeout(r, 10));
+
+      try {
+        // Trigger one 429 retry
+        if (!triggered429) {
+          triggered429 = true;
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: (k: string) => (k.toLowerCase() === 'retry-after' ? '0' : null) },
+            json: async () => ({ error: 'rate limit' }),
+          };
+        }
+
+        if (url.includes('cursor=page2')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({
+              results: [
+                { price: 600.01, size: 75, correction: 0 },
+                { price: 999.99, size: 5000, correction: 8 }, // excluded
+              ],
+            }),
+          };
+        }
+
+        const parsed = new URL(url);
+        const gte = BigInt(parsed.searchParams.get('timestamp.gte') || '0');
+        const isFirstRth = gte === nsFromIso('2026-01-15T14:30:00.000Z');
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          json: async () => ({
+            results: [
+              { price: 600.0, size: 100, correction: 0 },
+              { price: 600.01, size: isFirstRth ? 25 : 0, correction: 0 },
+            ],
+            next_url: isFirstRth ? 'https://api.massive.com/v3/trades/SPY?cursor=page2' : undefined,
+          }),
+        };
+      } finally {
+        inFlight--;
+      }
+    };
+
+    const backfiller = createLiveVapBackfiller({
+      perJobConcurrency: 3,
+      maxGlobalConcurrency: 4,
+      fetchFn: mockFetch as unknown as typeof fetch,
+      nowMsFn: () => nowMs,
+    });
+
+    const first = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs,
+    });
+
+    expect(first.ok).toBe(true);
+    expect(first.complete).toBe(true);
+    expect(maxInFlight).toBeLessThanOrEqual(3);
+    expect(first.entries).toEqual([
+      [600.0, 1100], // 11 slices * 100
+      [600.01, 100], // 25 + 75 from page2; corrected 999.99 excluded
+    ]);
+    expect(first.tradeCount).toBe(13);
+    expect(first.cacheHits).toBe(0);
+
+    // Repeat call: all 10 immutable slices should be served from cache, only 1 mutable slice refetched
+    const callsBeforeSecond = totalCalls;
+    const second = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs,
+    });
+
+    expect(second.ok).toBe(true);
+    expect(second.cacheHits).toBe(10);
+    expect(totalCalls - callsBeforeSecond).toBe(1);
+    expect(second.entries).toEqual(first.entries);
+  });
+});

@@ -36,6 +36,7 @@ interface DepthEntry {
 interface VapEntry {
   buyVol: number;
   sellVol: number;
+  baseVol: number;
 }
 
 interface FlashEntry {
@@ -58,8 +59,6 @@ export class OrderBookEngine {
   private bids = new Map<number, DepthEntry>();
   private asks = new Map<number, DepthEntry>();
   private vap = new Map<number, VapEntry>();
-  private recentBidTrades = new Map<number, number>();
-  private recentAskTrades = new Map<number, number>();
   private flashes = new Map<number, FlashEntry>();
 
   bestBidTick = -1;
@@ -78,6 +77,8 @@ export class OrderBookEngine {
   totalVolume = 0;
   notionalSum = 0;
   hasFullSessionStats = false;
+  hasFullSessionVap = false;
+  vapBackfilling = false;
   pocTick = -1;
   pocVolume = 0;
 
@@ -96,8 +97,6 @@ export class OrderBookEngine {
   resetBook(): void {
     this.bids.clear();
     this.asks.clear();
-    this.recentBidTrades.clear();
-    this.recentAskTrades.clear();
     this.flashes.clear();
     this.bestBidTick = -1;
     this.bestAskTick = -1;
@@ -105,14 +104,14 @@ export class OrderBookEngine {
 
   resetSession(): void {
     this.vap.clear();
-    this.recentBidTrades.clear();
-    this.recentAskTrades.clear();
     this.openPrice = this.lastPrice;
     this.highPrice = this.lastPrice;
     this.lowPrice = this.lastPrice;
     this.totalVolume = 0;
     this.notionalSum = 0;
     this.hasFullSessionStats = false;
+    this.hasFullSessionVap = false;
+    this.vapBackfilling = false;
     this.pocTick = -1;
     this.pocVolume = 0;
     this.prints = [];
@@ -141,6 +140,9 @@ export class OrderBookEngine {
    */
   applyBootstrap(data: {
     sessionComplete?: boolean;
+    vapComplete?: boolean;
+    vapBackfilling?: boolean;
+    sessionVap?: Array<[number, number]>;
     session?: {
       open?: number;
       high?: number;
@@ -170,6 +172,39 @@ export class OrderBookEngine {
       if (s.low && s.low > 0) this.lowPrice = s.low;
     }
 
+    // Seed exact causal session VAP baseline BEFORE replaying bootstrap trades so
+    // replayed Time & Sales prints carry exact cumulative VAP with zero double-counting.
+    if (Array.isArray(data.sessionVap) && data.sessionVap.length > 0) {
+      const bootstrapTradeVolByTick = new Map<number, number>();
+      if (Array.isArray(data.trades)) {
+        for (let i = 0; i < data.trades.length; i++) {
+          const t = data.trades[i];
+          if (t && t.price > 0 && t.size > 0) {
+            const tk = priceToTick(t.price, this.spec.tickSize);
+            bootstrapTradeVolByTick.set(tk, (bootstrapTradeVolByTick.get(tk) ?? 0) + t.size);
+          }
+        }
+      }
+
+      for (let i = 0; i < data.sessionVap.length; i++) {
+        const entry = data.sessionVap[i];
+        if (!entry) continue;
+        const price = Number(entry[0]);
+        const vol = Number(entry[1]);
+        if (!(price > 0) || !(vol > 0)) continue;
+        const tk = priceToTick(price, this.spec.tickSize);
+        const alreadyInReplay = bootstrapTradeVolByTick.get(tk) ?? 0;
+        const baseDelta = Math.max(0, vol - alreadyInReplay);
+        if (baseDelta <= 0) continue;
+        let v = this.vap.get(tk);
+        if (!v) {
+          v = { buyVol: 0, sellVol: 0, baseVol: 0 };
+          this.vap.set(tk, v);
+        }
+        v.baseVol += baseDelta;
+      }
+    }
+
     // Apply initial quote first so Lee-Ready trade side inference uses the real BBO
     if (data.quote) {
       this.applyQuote(data.quote);
@@ -180,6 +215,12 @@ export class OrderBookEngine {
         this.applyTrade(data.trades[i]);
       }
     }
+
+    this.recomputePoc();
+    this.vapBackfilling = Boolean(data.vapBackfilling);
+    this.hasFullSessionVap =
+      Boolean(data.vapComplete) ||
+      (Array.isArray(data.sessionVap) && data.sessionVap.length > 0 && !this.vapBackfilling);
 
     // Preserve official full-session volume & VWAP when larger than the replayed recent prints
     if (complete && s && s.volume && s.volume > this.totalVolume) {
@@ -197,6 +238,50 @@ export class OrderBookEngine {
         this.openPrice = s.open;
       }
     }
+  }
+
+  /**
+   * Merge exact session VAP backfill entries into the live engine, updating POC and
+   * adjusting existing Time & Sales cumAtPrice values with zero double-counting.
+   */
+  mergeSessionVap(entries: Array<[number, number]>, complete = true): void {
+    const deltaByTick = new Map<number, number>();
+    if (Array.isArray(entries)) {
+      for (let i = 0; i < entries.length; i++) {
+        const pair = entries[i];
+        if (!pair) continue;
+        const price = Number(pair[0]);
+        const vol = Number(pair[1]);
+        if (!(price > 0) || !(vol > 0)) continue;
+        const tk = priceToTick(price, this.spec.tickSize);
+        deltaByTick.set(tk, (deltaByTick.get(tk) ?? 0) + vol);
+      }
+    }
+
+    for (const [tk, vol] of deltaByTick.entries()) {
+      let v = this.vap.get(tk);
+      if (!v) {
+        v = { buyVol: 0, sellVol: 0, baseVol: 0 };
+        this.vap.set(tk, v);
+      }
+      v.baseVol += vol;
+    }
+
+    for (let i = 0; i < this.prints.length; i++) {
+      const p = this.prints[i];
+      const delta = deltaByTick.get(priceToTick(p.price, this.spec.tickSize));
+      if (delta) {
+        p.cumAtPrice += delta;
+      }
+    }
+
+    this.recomputePoc();
+    this.vapBackfilling = false;
+    this.hasFullSessionVap = complete;
+  }
+
+  setVapBackfilling(loading: boolean): void {
+    this.vapBackfilling = loading;
   }
 
   /** Apply an L1 NBBO / BBO quote. */
@@ -273,14 +358,6 @@ export class OrderBookEngine {
       if (aTick !== prevBestAsk || diff !== 0) {
         this.flashes.set(aTick, { value: diff >= 0 ? -0.65 : -0.35, updatedMs: now });
       }
-    }
-
-    // When the inside market shifts, clear stale inside trade counts beyond touch
-    if (this.bestBidTick !== prevBestBid) {
-      this.recentAskTrades.delete(prevBestBid);
-    }
-    if (this.bestAskTick !== prevBestAsk) {
-      this.recentBidTrades.delete(prevBestAsk);
     }
 
     // Prune expired ghosts periodically
@@ -382,7 +459,7 @@ export class OrderBookEngine {
     this.recomputeTopOfBook();
   }
 
-  /** Apply an executed trade tick, updating VAP, VWAP, POC, session H/L, and inside prints. */
+  /** Apply an executed trade tick, updating VAP, VWAP, POC, session H/L, and Time & Sales. */
   applyTrade(tr: NormalizedTrade): void {
     this.seq++;
     const now = tr.receivedAtMs;
@@ -419,21 +496,16 @@ export class OrderBookEngine {
     // Update VAP
     let v = this.vap.get(tick);
     if (!v) {
-      v = { buyVol: 0, sellVol: 0 };
+      v = { buyVol: 0, sellVol: 0, baseVol: 0 };
       this.vap.set(tick, v);
     }
     if (side >= 0) {
       v.buyVol += tr.size;
-      this.recentAskTrades.set(tick, (this.recentAskTrades.get(tick) ?? 0) + tr.size);
-      // Clear opposing recent bid prints far from market
-      if (this.recentAskTrades.size > 32) this.pruneRecentPrints(this.recentAskTrades, tick);
     } else {
       v.sellVol += tr.size;
-      this.recentBidTrades.set(tick, (this.recentBidTrades.get(tick) ?? 0) + tr.size);
-      if (this.recentBidTrades.size > 32) this.pruneRecentPrints(this.recentBidTrades, tick);
     }
 
-    const totalAtTick = v.buyVol + v.sellVol;
+    const totalAtTick = v.baseVol + v.buyVol + v.sellVol;
     if (totalAtTick > this.pocVolume) {
       this.pocVolume = totalAtTick;
       this.pocTick = tick;
@@ -463,6 +535,20 @@ export class OrderBookEngine {
     }
     if (this.lastTick >= 0) return this.lastTick;
     return priceToTick(this.spec.referencePrice, this.spec.tickSize);
+  }
+
+  private recomputePoc(): void {
+    let bestTick = -1;
+    let bestVol = 0;
+    for (const [tk, v] of this.vap.entries()) {
+      const total = v.baseVol + v.buyVol + v.sellVol;
+      if (total > bestVol) {
+        bestVol = total;
+        bestTick = tk;
+      }
+    }
+    this.pocTick = bestTick;
+    this.pocVolume = bestVol;
   }
 
   private recomputeTopOfBook(): void {
@@ -496,14 +582,6 @@ export class OrderBookEngine {
     for (const [tick, fl] of this.flashes) {
       if (now - fl.updatedMs > 1200) {
         this.flashes.delete(tick);
-      }
-    }
-  }
-
-  private pruneRecentPrints(map: Map<number, number>, centerTick: number): void {
-    for (const tick of map.keys()) {
-      if (Math.abs(tick - centerTick) > 25) {
-        map.delete(tick);
       }
     }
   }
@@ -563,8 +641,7 @@ export class OrderBookEngine {
       let askOrders = 0;
       let vapBuy = 0;
       let vapSell = 0;
-      let rBidTrd = 0;
-      let rAskTrd = 0;
+      let vapBase = 0;
       let hasLiveBid = false;
       let hasLiveAsk = false;
       let hasGhostBid = false;
@@ -602,12 +679,8 @@ export class OrderBookEngine {
         if (v) {
           vapBuy += v.buyVol;
           vapSell += v.sellVol;
+          vapBase += v.baseVol;
         }
-
-        const rb = this.recentBidTrades.get(t);
-        if (rb) rBidTrd += rb;
-        const ra = this.recentAskTrades.get(t);
-        if (ra) rAskTrd += ra;
 
         const fl = this.flashes.get(t);
         if (fl) {
@@ -635,7 +708,7 @@ export class OrderBookEngine {
 
       if (bidSize > maxRowDepth) maxRowDepth = bidSize;
       if (askSize > maxRowDepth) maxRowDepth = askSize;
-      const rowVap = vapBuy + vapSell;
+      const rowVap = vapBuy + vapSell + vapBase;
       if (rowVap > maxRowVap) maxRowVap = rowVap;
 
       rows[base] = rowTick;
@@ -646,8 +719,8 @@ export class OrderBookEngine {
       rows[base + 5] = askOrders;
       rows[base + 6] = vapBuy;
       rows[base + 7] = vapSell;
-      rows[base + 8] = rBidTrd;
-      rows[base + 9] = rAskTrd;
+      rows[base + 8] = vapBase;
+      rows[base + 9] = 0;
       rows[base + 10] = flags;
       rows[base + 11] = flashVal;
     }
@@ -679,6 +752,8 @@ export class OrderBookEngine {
       lowPrice: hasFull ? this.lowPrice : 0,
       vwap: vwapPrice,
       hasFullSessionStats: hasFull,
+      hasFullSessionVap: this.hasFullSessionVap,
+      vapBackfilling: this.vapBackfilling,
       pocTick: this.pocTick,
       pocVolume: this.pocVolume,
       totalVolume: hasFull ? this.totalVolume : 0,

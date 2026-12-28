@@ -139,6 +139,14 @@ class FeedHub {
     this.post({ type: 'apply-bootstrap', ladderId, payload });
   }
 
+  mergeSessionVap(ladderId: string, entries: Array<[number, number]>, complete = true): void {
+    this.post({ type: 'merge-session-vap', ladderId, entries, complete });
+  }
+
+  setVapBackfilling(ladderId: string, loading: boolean): void {
+    this.post({ type: 'set-vap-backfilling', ladderId, loading });
+  }
+
   setConfig(config: FeedConnectionConfig): void {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
     this.post({ type: 'set-config', config, origin });

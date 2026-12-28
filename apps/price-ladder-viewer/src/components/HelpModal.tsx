@@ -6,10 +6,10 @@ interface HelpModalProps {
 
 const COLUMN_DEFS = [
   {
-    badge: 'Trd',
-    title: 'TRD B / TRD A — Inside Trade Prints',
+    badge: 'VAP',
+    title: 'VAP — Session Volume-at-Price',
     description:
-      'Recent executed trade volume at each price level split by aggressor side: TRD B shows prints hitting the bid, and TRD A shows prints lifting the ask.',
+      'Exact tick-level cumulative volume traded at each price level for the current session, with the session Point of Control (POC) highlighted. Live mode backfills the session in parallel slices; Historical mode aggregates all prior session prints causally.',
   },
   {
     badge: 'Trail',

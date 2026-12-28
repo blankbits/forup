@@ -584,6 +584,27 @@ export function createHistoricalStore(options = {}) {
             }
           : null;
 
+      // Exact causal session Volume-at-Price strictly before startTsNs
+      const vReader = await conn.runAndReadAll(
+        `
+        SELECT
+          price,
+          SUM(size)::BIGINT AS vol
+        FROM read_parquet(${sqlString(tradesUri)})
+        WHERE ticker = ${sqlString(cleanSym)}
+          AND sip_timestamp < ${startTsNs.toString()}::BIGINT
+          AND price > 0
+          AND size > 0
+          AND (correction IS NULL OR correction = 0)
+        GROUP BY price
+        ORDER BY price ASC
+        `
+      );
+      const sessionVap = vReader
+        .getRowObjects()
+        .map((r) => [toNum(r.price), toNum(r.vol)])
+        .filter(([p, v]) => p > 0 && v > 0);
+
       // Latest 1s NBBO snapshot at or before startTsNs
       const qReader = await conn.runAndReadAll(
         `
@@ -658,7 +679,7 @@ export function createHistoricalStore(options = {}) {
       );
 
       return {
-        bootstrap: { sessionComplete: true, session, quote, trades },
+        bootstrap: { sessionComplete: true, vapComplete: true, session, sessionVap, quote, trades },
         chunk: firstChunk,
       };
     });

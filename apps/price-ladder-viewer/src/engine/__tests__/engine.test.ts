@@ -624,4 +624,55 @@ describe('historical playback helpers & resetAll', () => {
       'Australia/Sydney',
     ]);
   });
+
+  it('seeds causal sessionVap with zero double-counting and merges live backfill into VAP/POC/prints', () => {
+    const spec = inferInstrumentSpec('SPY');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+
+    // Historical bootstrap: sessionVap already includes the 100 shares at 585.00 replayed in trades
+    engine.applyBootstrap({
+      sessionComplete: true,
+      vapComplete: true,
+      sessionVap: [
+        [584.99, 500],
+        [585.0, 250],
+      ],
+      trades: [
+        {
+          kind: 'trade',
+          symbol: 'SPY',
+          price: 585.0,
+          size: 100,
+          exchange: 12,
+          sideHint: 1,
+          timestampMs: now,
+          exchangeTimestampMs: now,
+          receivedAtMs: now,
+        },
+      ],
+    });
+
+    const frame1 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 10, 10, 5);
+    expect(frame1.header.hasFullSessionVap).toBe(true);
+    expect(frame1.header.vapBackfilling).toBe(false);
+    expect(frame1.header.pocTick).toBe(priceToTick(584.99, 0.01));
+    expect(frame1.header.pocVolume).toBe(500);
+    // 585.00 total = 150 base + 100 buy = 250 (no double-count)
+    const row585 = 2 * ROW_STRIDE;
+    expect(frame1.rows[row585 + 6] + frame1.rows[row585 + 7] + frame1.rows[row585 + 8]).toBe(250);
+    expect(frame1.recentPrints[0].cumAtPrice).toBe(250);
+
+    // Live backfill merge: adds 900 at 585.00 and flips POC to 585.00 (1150 total)
+    engine.setVapBackfilling(true);
+    expect(engine.vapBackfilling).toBe(true);
+    engine.mergeSessionVap([[585.0, 900]], true);
+    const frame2 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 20, 10, 5);
+    expect(frame2.header.vapBackfilling).toBe(false);
+    expect(frame2.header.hasFullSessionVap).toBe(true);
+    expect(frame2.header.pocTick).toBe(priceToTick(585.0, 0.01));
+    expect(frame2.header.pocVolume).toBe(1150);
+    expect(frame2.rows[row585 + 8]).toBe(1050);
+    expect(frame2.recentPrints[0].cumAtPrice).toBe(1150);
+  });
 });

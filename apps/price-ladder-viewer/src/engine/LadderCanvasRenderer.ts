@@ -7,6 +7,7 @@ import {
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
+  ROW_FLAG_POC,
   ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
@@ -20,14 +21,12 @@ export interface ColumnLayout {
   markerW: number;
   bidSizeX: number;
   bidSizeW: number;
-  bidTradeX: number;
-  bidTradeW: number;
   priceX: number;
   priceW: number;
-  askTradeX: number;
-  askTradeW: number;
   askSizeX: number;
   askSizeW: number;
+  vapX: number;
+  vapW: number;
   headerHeight: number;
 }
 
@@ -66,8 +65,11 @@ const COLORS = {
   askBestText: '#ffffff',
   askGhostText: '#8f525a',
 
-  tradeBidText: '#fca5a5',
-  tradeAskText: '#6ee7b7',
+  vapBar: 'rgba(56, 189, 248, 0.24)',
+  vapPocBar: 'rgba(56, 189, 248, 0.44)',
+  vapText: '#c7d4e6',
+  vapPocText: '#ffffff',
+  vapLoadingHeader: '#7dd3fc',
 
   lastBuyBg: '#059669',
   lastSellBg: '#dc2626',
@@ -223,11 +225,11 @@ export class LadderCanvasRenderer {
       66,
       Math.min(Math.round(totalW * 0.34), Math.ceil(this.measuredPriceW) + 14)
     );
-    const tradeW = this.display.showTradeCols
-      ? Math.max(40, Math.min(62, Math.round(totalW * 0.145)))
+    const vapW = this.display.showVapCol
+      ? Math.max(68, Math.min(104, Math.round(totalW * 0.25)))
       : 0;
 
-    const remaining = Math.max(84, totalW - markerW - tradeW * 2 - priceW);
+    const remaining = Math.max(84, totalW - markerW - priceW - vapW);
     const bidSizeW = Math.floor(remaining / 2);
     const askSizeW = remaining - bidSizeW;
 
@@ -236,27 +238,23 @@ export class LadderCanvasRenderer {
     x += markerW;
     const bidSizeX = x;
     x += bidSizeW;
-    const bidTradeX = x;
-    x += tradeW;
     const priceX = x;
     x += priceW;
-    const askTradeX = x;
-    x += tradeW;
     const askSizeX = x;
+    x += askSizeW;
+    const vapX = x;
 
     return {
       markerX,
       markerW,
       bidSizeX,
       bidSizeW,
-      bidTradeX,
-      bidTradeW: tradeW,
       priceX,
       priceW,
-      askTradeX,
-      askTradeW: tradeW,
       askSizeX,
       askSizeW,
+      vapX,
+      vapW,
       headerHeight,
     };
   }
@@ -321,14 +319,19 @@ export class LadderCanvasRenderer {
     ctx.textAlign = 'center';
     ctx.fillText('M', l.markerX + l.markerW / 2, hdrY, Math.max(8, l.markerW - 2));
     ctx.fillText('BID', l.bidSizeX + l.bidSizeW / 2, hdrY, Math.max(12, l.bidSizeW - 4));
-    if (l.bidTradeW > 0) {
-      ctx.fillText('TRD B', l.bidTradeX + l.bidTradeW / 2, hdrY, Math.max(12, l.bidTradeW - 4));
-    }
     ctx.fillText('PRICE', l.priceX + l.priceW / 2, hdrY, Math.max(16, l.priceW - 4));
-    if (l.askTradeW > 0) {
-      ctx.fillText('TRD A', l.askTradeX + l.askTradeW / 2, hdrY, Math.max(12, l.askTradeW - 4));
-    }
     ctx.fillText('ASK', l.askSizeX + l.askSizeW / 2, hdrY, Math.max(12, l.askSizeW - 4));
+    if (l.vapW > 0) {
+      const vapLoading = Boolean(frame?.header.vapBackfilling);
+      ctx.fillStyle = vapLoading ? COLORS.vapLoadingHeader : COLORS.headerText;
+      ctx.fillText(
+        vapLoading ? 'VAP …' : 'VAP',
+        l.vapX + l.vapW / 2,
+        hdrY,
+        Math.max(16, l.vapW - 4)
+      );
+      ctx.fillStyle = COLORS.headerText;
+    }
 
     // Header bottom rule
     ctx.strokeStyle = COLORS.headerBorder;
@@ -350,6 +353,7 @@ export class LadderCanvasRenderer {
     const { header, rows } = frame;
     const rowCount = header.rowCount;
     const maxDepth = Math.max(1, header.maxRowDepth);
+    const maxVap = Math.max(1, header.maxRowVap);
     const assetClass = header.assetClass;
     const monoFont = `500 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
     const monoBold = `700 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
@@ -373,14 +377,14 @@ export class LadderCanvasRenderer {
       const tick = rows[base];
       const bidSize = rows[base + 2];
       const askSize = rows[base + 3];
-      const rBidTrd = rows[base + 8];
-      const rAskTrd = rows[base + 9];
+      const totalVap = rows[base + 6] + rows[base + 7] + rows[base + 8];
       const flags = rows[base + 10];
       const flash = rows[base + 11];
 
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;
       const isLast = (flags & ROW_FLAG_LAST_TRADE) !== 0;
+      const isPoc = (flags & ROW_FLAG_POC) !== 0;
       const isHigh = (flags & ROW_FLAG_HIGH) !== 0;
       const isLow = (flags & ROW_FLAG_LOW) !== 0;
       const isVwap = (flags & ROW_FLAG_VWAP) !== 0;
@@ -409,9 +413,9 @@ export class LadderCanvasRenderer {
         ctx.fillStyle =
           flash > 0 ? `rgba(56, 189, 248, ${alpha})` : `rgba(248, 113, 113, ${alpha})`;
         if (flash > 0) {
-          ctx.fillRect(l.bidSizeX, y, l.bidSizeW + l.bidTradeW, rowH);
+          ctx.fillRect(l.bidSizeX, y, l.bidSizeW, rowH);
         } else {
-          ctx.fillRect(l.askTradeX, y, l.askTradeW + l.askSizeW, rowH);
+          ctx.fillRect(l.askSizeX, y, l.askSizeW, rowH);
         }
       }
 
@@ -484,19 +488,6 @@ export class LadderCanvasRenderer {
         );
       }
 
-      // Recent Bid Trades (hitting the bid)
-      if (l.bidTradeW > 0 && rBidTrd > 0) {
-        ctx.font = smallMono;
-        ctx.textAlign = 'right';
-        ctx.fillStyle = COLORS.tradeBidText;
-        ctx.fillText(
-          formatSize(rBidTrd, assetClass),
-          l.bidTradeX + l.bidTradeW - 4,
-          textY,
-          Math.max(12, l.bidTradeW - 6)
-        );
-      }
-
       // Price Label (cached zero-allocation lookup)
       ctx.font = isLast || isBestBid || isBestAsk ? monoBold : monoFont;
       ctx.textAlign = 'center';
@@ -507,19 +498,6 @@ export class LadderCanvasRenderer {
         textY,
         Math.max(16, l.priceW - 8)
       );
-
-      // Recent Ask Trades (lifting the ask)
-      if (l.askTradeW > 0 && rAskTrd > 0) {
-        ctx.font = smallMono;
-        ctx.textAlign = 'left';
-        ctx.fillStyle = COLORS.tradeAskText;
-        ctx.fillText(
-          formatSize(rAskTrd, assetClass),
-          l.askTradeX + 4,
-          textY,
-          Math.max(12, l.askTradeW - 6)
-        );
-      }
 
       // Ask Size
       if (askSize > 0) {
@@ -535,6 +513,23 @@ export class LadderCanvasRenderer {
           l.askSizeX + 5,
           textY,
           Math.max(12, l.askSizeW - 8)
+        );
+      }
+
+      // Exact Session Volume-at-Price (VAP) profile column
+      if (l.vapW > 0 && header.hasFullSessionVap && totalVap > 0) {
+        const barW = Math.max(2, Math.round((totalVap / maxVap) * (l.vapW - 4)));
+        ctx.fillStyle = isPoc ? COLORS.vapPocBar : COLORS.vapBar;
+        ctx.fillRect(l.vapX + 2, y + 2, barW, rowH - 4);
+
+        ctx.font = isPoc ? monoBold : smallMono;
+        ctx.textAlign = 'right';
+        ctx.fillStyle = isPoc ? COLORS.vapPocText : COLORS.vapText;
+        ctx.fillText(
+          formatSize(totalVap, assetClass),
+          l.vapX + l.vapW - 4,
+          textY,
+          Math.max(12, l.vapW - 8)
         );
       }
 
@@ -580,10 +575,9 @@ export class LadderCanvasRenderer {
     ctx.lineWidth = 1;
     const dividers = [
       l.bidSizeX,
-      l.bidTradeX,
       l.priceX,
-      l.askTradeX,
       l.askSizeX,
+      l.vapX,
     ];
     ctx.beginPath();
     for (let d = 0; d < dividers.length; d++) {

@@ -69,7 +69,7 @@ const MIN_TAPE_HEIGHT_PX = 60; // 24px header + 2 * 18px rows
 const MIN_CANVAS_HEIGHT_PX = 120;
 
 const DEFAULT_DISPLAY: LadderDisplayConfig = {
-  showTradeCols: true,
+  showVapCol: true,
   showDepthBars: true,
   showGhostTrail: true,
   autoCenter: true,
@@ -257,25 +257,43 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       return;
     }
 
-    let cancelled = false;
+    const ctrl = new AbortController();
     const qs = new URLSearchParams({
       provider: 'massive',
       symbol: spec.symbol,
       assetClass: spec.assetClass,
     });
 
-    fetch(`/api/bootstrap?${qs.toString()}`)
+    const releaseLiveBuffer = () => {
+      feedHub.applyBootstrap(ladderId, {
+        sessionComplete: false,
+        vapComplete: false,
+        vapBackfilling: false,
+        lastTradeMs: 0,
+        quote: null,
+        trades: [],
+      });
+    };
+
+    fetch(`/api/bootstrap?${qs.toString()}`, { signal: ctrl.signal })
       .then((res) => res.json())
       .then((data) => {
-        if (cancelled) return;
+        if (ctrl.signal.aborted) return;
         if (!data || !data.ok) {
+          releaseLiveBuffer();
           setBootstrapError(data?.message || 'Unable to load initial snapshot');
           return;
         }
         setBootstrapError(null);
         const now = Date.now();
+        const needsBackfill = Boolean(
+          data.vapBackfillNeeded && data.vapSessionStartNs && data.vapUntilNs
+        );
         feedHub.applyBootstrap(ladderId, {
           sessionComplete: Boolean(data.sessionComplete),
+          vapComplete: Boolean(data.vapComplete),
+          vapBackfilling: needsBackfill,
+          lastTradeMs: Number(data.lastTradeMs) || 0,
           session: data.session ?? null,
           quote: data.quote
             ? {
@@ -313,15 +331,40 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
               )
             : [],
         });
+
+        if (needsBackfill) {
+          const vapQs = new URLSearchParams({
+            symbol: spec.symbol,
+            assetClass: spec.assetClass,
+            sessionStartNs: String(data.vapSessionStartNs),
+            untilNs: String(data.vapUntilNs),
+          });
+          fetch(`/api/vap-backfill?${vapQs.toString()}`, { signal: ctrl.signal })
+            .then((res) => res.json())
+            .then((vapData) => {
+              if (ctrl.signal.aborted) return;
+              if (vapData?.ok && Array.isArray(vapData.entries)) {
+                feedHub.mergeSessionVap(ladderId, vapData.entries, Boolean(vapData.complete));
+              } else {
+                feedHub.setVapBackfilling(ladderId, false);
+              }
+            })
+            .catch(() => {
+              if (!ctrl.signal.aborted) {
+                feedHub.setVapBackfilling(ladderId, false);
+              }
+            });
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!ctrl.signal.aborted) {
+          releaseLiveBuffer();
           setBootstrapError(`Snapshot unavailable: ${String(err)}`);
         }
       });
 
     return () => {
-      cancelled = true;
+      ctrl.abort();
     };
   }, [ladderId, spec.symbol, spec.assetClass, appMode, feedMode, resumeEpoch, liveBootstrapSeq]);
 
@@ -471,6 +514,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           data.maxTimestampMs,
           {
             sessionComplete: data.bootstrap?.sessionComplete !== false,
+            vapComplete: data.bootstrap?.vapComplete !== false,
+            vapBackfilling: false,
+            sessionVap: Array.isArray(data.bootstrap?.sessionVap)
+              ? data.bootstrap.sessionVap
+              : undefined,
             session: data.bootstrap?.session ?? null,
             quote: data.bootstrap?.quote
               ? {
@@ -1113,11 +1161,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         <div className="control-group">
           <button
             type="button"
-            className={`btn btn-xs ${display.showTradeCols ? 'btn-toggle-on' : ''}`}
-            onClick={() => setDisplay((d) => ({ ...d, showTradeCols: !d.showTradeCols }))}
-            title="Toggle Inside Trade Print columns"
+            className={`btn btn-xs ${display.showVapCol ? 'btn-toggle-on' : ''}`}
+            onClick={() => setDisplay((d) => ({ ...d, showVapCol: !d.showVapCol }))}
+            title="Toggle session Volume-at-Price column"
           >
-            Trd
+            VAP
           </button>
           <button
             type="button"
