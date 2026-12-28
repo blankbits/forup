@@ -24,6 +24,7 @@ calendar = [
 ]
 dev = [
     "duckdb>=1.1.0",
+    "pyright[nodejs]>=1.1.390",
     "pytest>=8.3.0",
     "ruff>=0.7.0",
 ]

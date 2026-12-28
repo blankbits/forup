@@ -39,6 +39,7 @@ from forup_lake.calendar import (
     future_trading_days,
     session_info,
 )
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
@@ -523,9 +524,11 @@ def _build_trades_1s_sql_and_write(
         raise OSError(f"Generated trades_1s failed verification ({reason}): {out_local}")
 
     out_sql = _quote_sql_str(str(out_local))
-    row_count, distinct_inst = con.execute(
+    row = con.execute(
         f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) FROM read_parquet({out_sql})"
     ).fetchone()
+    assert row is not None
+    row_count, distinct_inst = row
     return int(row_count), int(distinct_inst)
 
 
@@ -619,6 +622,14 @@ def _verify_and_upload_bar_artifacts(
     tod_10s_local: Path,
 ) -> tuple[str, int, int, int]:
     """Upload companion rollups before `trades_1s` so receipts only commit when all 3 exist."""
+    for local_path, dataset_id in (
+        (rth_summary_local, "derived.rollups.rth_daily_summary"),
+        (tod_10s_local, "derived.rollups.tod_10s_daily"),
+        (out_local, "derived.bars.trades_1s"),
+    ):
+        schema_errors = validate_parquet_schema(local_path, dataset_id)
+        if schema_errors:
+            raise ValueError(f"{dataset_id} schema mismatch: {'; '.join(schema_errors)}")
     out_size = os.path.getsize(out_local)
     rth_summary_size = os.path.getsize(rth_summary_local)
     tod_10s_size = os.path.getsize(tod_10s_local)

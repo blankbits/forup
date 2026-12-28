@@ -12,6 +12,12 @@ steps:
     entrypoint: bun
     args: ["install", "--frozen-lockfile"]
 
+  - id: lint
+    name: oven/bun:1
+    dir: apps/${_APP}
+    entrypoint: bun
+    args: ["run", "lint"]
+
   - id: test
     name: oven/bun:1
     dir: apps/${_APP}

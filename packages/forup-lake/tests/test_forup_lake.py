@@ -14,6 +14,7 @@ from forup_lake.catalog import (
     load_catalog,
     render_markdown_catalog,
     validate_parquet_columns,
+    validate_parquet_schema,
 )
 from forup_lake.duckdb_utils import (
     bulk_insert_unnest,
@@ -181,6 +182,23 @@ def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
         assert ok, f"{ds_id}: {reason}"
         missing = validate_parquet_columns(path, ds_id)
         assert missing == [], f"{ds_id} missing columns: {missing}"
+        schema_errs = validate_parquet_schema(path, ds_id)
+        assert schema_errs == [], f"{ds_id} schema mismatches: {schema_errs}"
+
+    # Verify validate_parquet_schema catches both missing columns and type mismatches.
+    bad_pq = tmp_path / "bad_splits.parquet"
+    con_bad = duckdb.connect(database=":memory:")
+    try:
+        con_bad.execute(
+            "CREATE TABLE t (composite_figi VARCHAR, ticker VARCHAR, "
+            "execution_date DATE, price_factor VARCHAR)"
+        )
+        con_bad.execute(f"COPY t TO {quote_sql_str(str(bad_pq))} (FORMAT PARQUET)")
+    finally:
+        con_bad.close()
+    bad_errs = validate_parquet_schema(bad_pq, "refdata.silver.splits")
+    assert any("price_factor" in e and "DOUBLE" in e and "VARCHAR" in e for e in bad_errs)
+    assert any("missing column 'volume_factor'" in e for e in bad_errs)
 
     ref = RefdataSnapshot.load(LocalStorage(ref_dir))
     assert len(ref.active_members(day)) == 3

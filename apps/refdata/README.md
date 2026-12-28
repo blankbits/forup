@@ -6,7 +6,7 @@ Provides canonical **S&P 500 historical universe constituents (`2015-12-29` .. `
 
 ## Storage Layout
 
-Built artifacts default to `./data/refdata` (overridable via `FORUP_REFDATA_URI` or `<FORUP_STORAGE_URI>/refdata`), matching `apps/massive-ingest`'s `silver / _meta` layout:
+Built artifacts default to `./data/refdata` (overridable via `--storage-uri` / `FORUP_STORAGE_URI` pointing at the **lake root** so `<root>/refdata` is resolved, or `--refdata-uri` / `FORUP_REFDATA_URI` to override the `refdata/` domain URI directly), matching `apps/massive-ingest`'s `silver / _meta` layout:
 
 ```text
 <storage_uri>/

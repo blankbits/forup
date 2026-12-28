@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from forup_lake.storage import StorageBackend
@@ -32,7 +33,9 @@ def receipt_relative_path(dataset: str, trading_date: dt.date | str) -> str:
 def _parse_int_or_none(value: object) -> int | None:
     if value is None or value == "":
         return None
-    return int(value)
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    return int(str(value))
 
 
 def _parse_bool_flag(value: object) -> bool:
@@ -41,7 +44,7 @@ def _parse_bool_flag(value: object) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def _parse_legacy_full_market(data: dict[str, object]) -> bool:
+def _parse_legacy_full_market(data: Mapping[str, object]) -> bool:
     """Detect whether a receipt represents a full-market file or a legacy filtered file."""
     if "full_market" in data and data["full_market"] is not None:
         return _parse_bool_flag(data["full_market"])

@@ -124,8 +124,14 @@ def _compute_pit_summary(
         return None
     as_of_iso = as_of_date.isoformat()
     applied = [s for s in splits if str(s["execution_date"]) <= as_of_iso]
-    price_factors = [float(s["price_factor"]) for s in applied]
-    volume_factors = [float(s["volume_factor"]) for s in applied]
+    price_factors = [
+        float(pf) if isinstance((pf := s["price_factor"]), (int, float, str)) else float(str(pf))
+        for s in applied
+    ]
+    volume_factors = [
+        float(vf) if isinstance((vf := s["volume_factor"]), (int, float, str)) else float(str(vf))
+        for s in applied
+    ]
     return {
         "as_of_date": as_of_iso,
         "applied_count": len(applied),

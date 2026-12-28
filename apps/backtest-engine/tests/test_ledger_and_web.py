@@ -155,3 +155,20 @@ def test_read_only_ledger_web_server(synthetic_lake: tuple[Path, EngineConfig]) 
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_cli_does_not_swallow_keyboard_interrupt(monkeypatch) -> None:
+    from backtest_engine import cli as bt_cli
+
+    def _boom(_args) -> int:
+        raise KeyboardInterrupt
+
+    def _fake_parse(self, argv=None):
+        import argparse
+
+        return argparse.Namespace(command="plan-cv", log_level="INFO", func=_boom)
+
+    monkeypatch.setattr("argparse.ArgumentParser.parse_args", _fake_parse)
+    with pytest.raises(KeyboardInterrupt):
+        bt_cli.main(["plan-cv"])
+

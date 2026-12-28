@@ -44,7 +44,7 @@ SessionInfo = SessionBounds
 
 @lru_cache(maxsize=1)
 def _xnys():
-    import exchange_calendars as xcals
+    import exchange_calendars as xcals  # pyright: ignore[reportMissingImports]
 
     return xcals.get_calendar("XNYS")
 

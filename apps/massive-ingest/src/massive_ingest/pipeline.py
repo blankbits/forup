@@ -78,23 +78,25 @@ def _make_cancel_checker(
 ) -> Callable[[], bool]:
     """Build a thread-safe cancellation check that throttles remote control-flag reads."""
     lock = threading.Lock()
-    state: dict[str, object] = {"cancelled": False, "last_poll": 0.0}
+    cancelled = False
+    last_poll = 0.0
 
     def _should_cancel() -> bool:
+        nonlocal cancelled, last_poll
         if cancel_event is not None and cancel_event.is_set():
             return True
         if run_tracker is None:
             return False
         with lock:
-            if state["cancelled"]:
+            if cancelled:
                 return True
             now = time.monotonic()
-            if (now - float(state["last_poll"])) < poll_interval_s:
+            if (now - last_poll) < poll_interval_s:
                 return False
-            state["last_poll"] = now
+            last_poll = now
         if run_tracker.check_control() == "cancel":
             with lock:
-                state["cancelled"] = True
+                cancelled = True
             return True
         return False
 
@@ -1020,14 +1022,17 @@ class IngestionPipeline:
             if should_cancel is not None and should_cancel():
                 raise RunCancelledError("Download cancelled")
             try:
-                if isinstance(self._source, MassiveS3Client) and should_cancel is not None:
-                    self._source.download_file(
+                source = self._source
+                if source is None:
+                    raise RuntimeError("S3 source client is not configured")
+                if isinstance(source, MassiveS3Client) and should_cancel is not None:
+                    source.download_file(
                         remote.key,
                         part_path,
                         callback=_check_cancel_cb,
                     )
                 else:
-                    self._source.download_file(remote.key, part_path)
+                    source.download_file(remote.key, part_path)
 
                 if not part_path.is_file():
                     raise OSError(f"Download produced no file for {remote.key}")

@@ -67,8 +67,8 @@ class CloudRunJobBackend:
 
     def _get_session(self) -> Any:
         if self._session is None:
-            import google.auth  # type: ignore[import-untyped]
-            from google.auth.transport.requests import (  # type: ignore[import-untyped]
+            import google.auth  # pyright: ignore[reportMissingImports]
+            from google.auth.transport.requests import (  # pyright: ignore[reportMissingImports]
                 AuthorizedSession,
             )
 

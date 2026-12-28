@@ -26,6 +26,7 @@ from pathlib import Path
 
 import duckdb
 from forup_lake.calendar import prior_trading_days, session_info
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
@@ -587,11 +588,18 @@ def build_session_levels_for_date(
             ok, reason = verify_local_parquet(out_local)
             if not ok:
                 raise OSError(f"session_levels verification failed ({reason}): {out_local}")
+            schema_errors = validate_parquet_schema(out_local, "derived.baselines.session_levels")
+            if schema_errors:
+                raise ValueError(
+                    f"session_levels schema mismatch: {'; '.join(schema_errors)}"
+                )
 
-            row_count, distinct_inst = con.execute(
+            row = con.execute(
                 f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) "
                 f"FROM read_parquet({_quote_sql_str(str(out_local))})"
             ).fetchone()
+            assert row is not None
+            row_count, distinct_inst = row
         finally:
             con.close()
 

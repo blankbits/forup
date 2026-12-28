@@ -370,3 +370,26 @@ def test_changes_endpoints_and_export(web_server: tuple[str, Path]) -> None:
     status, _headers, _body = _http_get(f"{base_url}/api/universes/UNKNOWN/changes")
     assert status == 404
 
+
+def test_cli_storage_uri_lake_root_semantics(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from refdata.cli import main
+
+    lake_root = tmp_path / "lake"
+    refdata_dir = lake_root / "refdata"
+    rc = main(["build", "--storage-uri", str(lake_root), "--seeds-dir", str(SEEDS_ROOT)])
+    assert rc == 0
+    assert (refdata_dir / "silver" / "universe_memberships.parquet").is_file()
+    out = capsys.readouterr().out
+    assert str(refdata_dir) in out
+
+    # Rejects passing the domain subfolder directly as --storage-uri.
+    rc = main(["status", "--storage-uri", str(refdata_dir)])
+    assert rc == 1
+    assert "lake root" in capsys.readouterr().err
+
+    # Explicit --refdata-uri overrides directly even when pointing at the refdata subfolder.
+    rc = main(["status", "--refdata-uri", str(refdata_dir)])
+    assert rc == 0
+    assert "SP500" in capsys.readouterr().out

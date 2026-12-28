@@ -19,7 +19,7 @@ import sys
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from forup_lake.cli_utils import configure_logging, parse_iso_date, run_with_signal_cancel
+from forup_lake.cli_utils import configure_logging, parse_iso_date
 from forup_lake.storage import create_storage_backend
 
 from backtest_engine.config import EngineConfig, load_config
@@ -240,10 +240,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
     configure_logging(level=args.log_level)
-    if args.command == "serve":
-        rc = int(args.func(args))
-    else:
-        rc = int(run_with_signal_cancel(lambda _ev: args.func(args)))
+    rc = int(args.func(args))
     if rc != 0:
         raise SystemExit(rc)
 

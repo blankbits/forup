@@ -17,6 +17,7 @@ from pathlib import Path
 
 import duckdb
 from forup_lake.calendar import NS_PER_SECOND, session_info
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import configure_duckdb as _forup_configure_duckdb
 from forup_lake.duckdb_utils import parquet_copy_options as _forup_parquet_copy_options
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
@@ -248,12 +249,17 @@ def build_ew_benchmark_1s_for_date(
             ok, reason = verify_local_parquet(out_local)
             if not ok:
                 raise OSError(f"Generated ew_sp500_1s failed verification ({reason}): {out_local}")
+            schema_errors = validate_parquet_schema(out_local, "derived.benchmarks.ew_sp500_1s")
+            if schema_errors:
+                raise ValueError(f"ew_sp500_1s schema mismatch: {'; '.join(schema_errors)}")
 
             out_sql = _quote_sql_str(str(out_local))
-            row_count, max_active = con.execute(
+            row = con.execute(
                 f"SELECT COUNT(*), COALESCE(MAX(active_constituents), 0) "
                 f"FROM read_parquet({out_sql})"
             ).fetchone()
+            assert row is not None
+            row_count, max_active = row
         finally:
             con.close()
 

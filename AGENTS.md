@@ -4,6 +4,8 @@
 
 Read deeper references on demand:
 - Adding/deploying apps: [`.agents/skills/new-forup-app/SKILL.md`](.agents/skills/new-forup-app/SKILL.md)
+- Pre-push fresh-context review: [`.agents/skills/code-review/SKILL.md`](.agents/skills/code-review/SKILL.md) (spawn a read-only `research` subagent on `git diff` before pushing non-trivial changes)
+- Automatic pre-push invariants hook: [`.agents/hooks.json`](.agents/hooks.json) → [`checks/pre_push_guard.py`](checks/pre_push_guard.py)
 - App inventory & architecture: [`docs/architecture.md`](docs/architecture.md)
 - Generated GCS data catalog (do not edit by hand): [`docs/data-catalog.md`](docs/data-catalog.md)
 - Backtesting & statistical rigor spec: [`docs/research-methodology.md`](docs/research-methodology.md)

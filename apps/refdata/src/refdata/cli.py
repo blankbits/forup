@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 from forup_lake.cli_utils import configure_logging, parse_iso_date
+from forup_lake.paths import resolve_lake_uris
 
 from refdata.build import build_refdata, default_seeds_root
 from refdata.client import DEFAULT_EXPORT_COLUMNS, CoverageError, RefdataClient
@@ -29,6 +30,20 @@ from refdata.figi import resolve_universe_figis
 from refdata.splits import SplitsValidationReport, sync_splits, validate_splits
 from refdata.validate import validate_universe
 from refdata.web import serve
+
+
+def _resolve_refdata_uri(args: argparse.Namespace) -> str:
+    return resolve_lake_uris(
+        storage_uri=getattr(args, "storage_uri", None),
+        refdata_uri=getattr(args, "refdata_uri", None),
+    ).refdata_uri
+
+
+def _resolve_massive_uri(args: argparse.Namespace) -> str:
+    return resolve_lake_uris(
+        storage_uri=getattr(args, "storage_uri", None),
+        massive_uri=getattr(args, "massive_uri", None),
+    ).massive_uri
 
 
 def _parse_date(value: str) -> dt.date:
@@ -48,8 +63,13 @@ def _parse_columns(value: str | None) -> list[str] | None:
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
+    try:
+        refdata_uri = _resolve_refdata_uri(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     seeds_dir = Path(args.seeds_dir) if args.seeds_dir else None
-    result = build_refdata(seeds_root=seeds_dir, storage_uri=args.storage_uri)
+    result = build_refdata(seeds_root=seeds_dir, storage_uri=refdata_uri)
     print(f"Built Silver Parquet: {result.parquet_uri}")
     print(f"Wrote manifest:       {result.manifest_uri}")
     for uid, st in sorted(result.universes.items()):
@@ -68,8 +88,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
 
 def _cmd_members(args: argparse.Namespace) -> int:
-    meta = RefdataClient(args.storage_uri)
     try:
+        meta = RefdataClient(_resolve_refdata_uri(args))
         if args.format == "tsv":
             tsv = meta.export_universe_tsv(
                 args.universe,
@@ -103,8 +123,8 @@ def _cmd_members(args: argparse.Namespace) -> int:
 
 
 def _cmd_export(args: argparse.Namespace) -> int:
-    meta = RefdataClient(args.storage_uri)
     try:
+        meta = RefdataClient(_resolve_refdata_uri(args))
         result = meta.export_universe_tsv(
             args.universe,
             as_of=args.date,
@@ -124,10 +144,10 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    meta = RefdataClient(args.storage_uri)
     try:
+        meta = RefdataClient(_resolve_refdata_uri(args))
         manifest = meta.manifest()
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -159,7 +179,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     try:
         serve(
-            storage_uri=args.storage_uri,
+            storage_uri=_resolve_refdata_uri(args),
             host=args.host,
             port=args.port,
         )
@@ -197,8 +217,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     try:
         report = validate_universe(
             args.universe,
-            storage_uri=args.storage_uri,
-            massive_uri=args.massive_uri,
+            storage_uri=_resolve_refdata_uri(args),
+            massive_uri=_resolve_massive_uri(args),
             start_date=args.start,
             end_date=args.end,
             check_intraday=not args.no_intraday,
@@ -271,8 +291,8 @@ def _print_splits_validation(report: SplitsValidationReport, *, as_json: bool) -
 def _cmd_sync_splits(args: argparse.Namespace) -> int:
     try:
         res = sync_splits(
-            storage_uri=args.storage_uri,
-            massive_uri=args.massive_uri,
+            storage_uri=_resolve_refdata_uri(args),
+            massive_uri=_resolve_massive_uri(args),
             universe_id=args.universe,
             use_cached_bronze=True,
             validate_bars=not args.skip_validate,
@@ -301,8 +321,8 @@ def _cmd_validate_splits(args: argparse.Namespace) -> int:
     try:
         report = validate_splits(
             args.universe,
-            storage_uri=args.storage_uri,
-            massive_uri=args.massive_uri,
+            storage_uri=_resolve_refdata_uri(args),
+            massive_uri=_resolve_massive_uri(args),
             start_date=args.start,
             end_date=args.end,
         )
@@ -314,6 +334,19 @@ def _cmd_validate_splits(args: argparse.Namespace) -> int:
     return 0 if report.mismatch_count == 0 else 1
 
 
+def _add_storage_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--storage-uri",
+        default=None,
+        help="Lake root URI (local path or gs://<bucket>; resolves <root>/refdata).",
+    )
+    parser.add_argument(
+        "--refdata-uri",
+        default=None,
+        help="Explicit refdata/ domain URI override (FORUP_REFDATA_URI).",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="refdata",
@@ -323,9 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_build = sub.add_parser("build", help="Compile canonical seed CSVs into Silver Parquet.")
     p_build.add_argument("--seeds-dir", default=None, help="Root seeds directory.")
-    p_build.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_build)
     p_build.set_defaults(func=_cmd_build)
 
     p_members = sub.add_parser("members", help="List universe constituents as of a date.")
@@ -345,9 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_members.add_argument(
         "--format", choices=["text", "json", "csv", "tsv"], default="text", help="Output format."
     )
-    p_members.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_members)
     p_members.set_defaults(func=_cmd_members)
 
     p_export = sub.add_parser(
@@ -365,15 +394,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument(
         "--allow-out-of-coverage", action="store_true", help="Bypass coverage bounds check."
     )
-    p_export.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_export)
     p_export.set_defaults(func=_cmd_export)
 
     p_status = sub.add_parser("status", help="Show compiled metadata manifest status.")
-    p_status.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_status)
     p_status.set_defaults(func=_cmd_status)
 
     p_serve = sub.add_parser("serve", help="Run the HTTP web viewer for browsing universes.")
@@ -384,9 +409,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=int(os.environ.get("PORT", "8080") or "8080"),
         help="Bind port (default $PORT or 8080).",
     )
-    p_serve.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_serve)
     p_serve.set_defaults(func=_cmd_serve)
 
     p_figi = sub.add_parser("resolve-figi", help="Resolve missing FIGIs into memberships.csv.")
@@ -410,9 +433,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate universe intervals offline against Silver day_aggs_v1 Parquet.",
     )
     p_val.add_argument("universe", help="Universe ID (e.g. SP500).")
-    p_val.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_val)
     p_val.add_argument(
         "--massive-uri",
         default=None,
@@ -444,9 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync_splits.add_argument(
         "--universe", default="SP500", help="Target universe (default SP500)."
     )
-    p_sync_splits.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_sync_splits)
     p_sync_splits.add_argument(
         "--massive-uri",
         default=None,
@@ -475,9 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val_splits.add_argument(
         "universe", nargs="?", default="SP500", help="Target universe (default SP500)."
     )
-    p_val_splits.add_argument(
-        "--storage-uri", default=None, help="Local path or gs:// URI for refdata."
-    )
+    _add_storage_args(p_val_splits)
     p_val_splits.add_argument(
         "--massive-uri",
         default=None,

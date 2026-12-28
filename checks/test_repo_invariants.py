@@ -67,6 +67,8 @@ def test_no_hardcoded_lake_paths_in_python_app_src() -> None:
         "gs://blankbits-forup-market-data/signals/",
         "gs://blankbits-forup-market-data/experiments/",
         "gs://blankbits-forup-market-data/massive/silver/",
+        "gs://blankbits-forup-market-data/massive/bronze/",
+        "gs://blankbits-forup-market-data/refdata/",
     )
     violations: list[str] = []
     for py_file in APPS_DIR.glob("*/src/**/*.py"):
@@ -99,10 +101,15 @@ def test_backtest_engine_2025_lockbox_literal_guard() -> None:
             stripped = line.strip()
             if stripped.startswith("#"):
                 continue
-            if '"2025-' in line or "'2025-" in line:
+            if (
+                '"2025-' in line
+                or "'2025-" in line
+                or "date(2025," in line
+                or "datetime(2025," in line
+            ):
                 violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
     assert not violations, (
-        f"Unguarded '2025-' literal outside lockbox/config in backtest-engine: {violations}"
+        f"Unguarded 2025 literal outside lockbox/config in backtest-engine: {violations}"
     )
 
 
@@ -159,3 +166,108 @@ def test_uv_workspace_and_lockfile_present() -> None:
 
     missing = sorted(expected_members - resolved_members)
     assert not missing, f"Python workspace members missing from root pyproject.toml: {missing}"
+
+
+def test_bun_lock_workspace_name_matches_package_json() -> None:
+    import json
+
+    for app_dir in _app_dirs():
+        pkg_path = app_dir / "package.json"
+        lock_path = app_dir / "bun.lock"
+        if not pkg_path.is_file() or not lock_path.is_file():
+            continue
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+        pkg_name = str(pkg["name"])
+        lock_text = lock_path.read_text(encoding="utf-8")
+        cleaned = re.sub(r",\s*([}\]])", r"\1", lock_text)
+        lock_data = json.loads(cleaned)
+        ws_name = str(lock_data.get("workspaces", {}).get("", {}).get("name", ""))
+        assert ws_name == pkg_name, (
+            f"{lock_path.relative_to(REPO_ROOT)} workspace name {ws_name!r} "
+            f"does not match package.json name {pkg_name!r}"
+        )
+
+
+def test_node_apps_import_canonical_theme_css() -> None:
+    theme_rel = "packages/forup-web/src/forup_web/static/theme.css"
+    for app_dir in _app_dirs():
+        if not (app_dir / "package.json").is_file():
+            continue
+        css_path = app_dir / "src" / "styles" / "app.css"
+        assert css_path.is_file(), f"Missing {css_path.relative_to(REPO_ROOT)}"
+        css_text = css_path.read_text(encoding="utf-8")
+        assert theme_rel in css_text, (
+            f"{css_path.relative_to(REPO_ROOT)} must import {theme_rel}"
+        )
+        dockerfile = app_dir / "Dockerfile"
+        assert dockerfile.is_file(), f"Missing {dockerfile.relative_to(REPO_ROOT)}"
+        assert theme_rel in dockerfile.read_text(encoding="utf-8"), (
+            f"{dockerfile.relative_to(REPO_ROOT)} must COPY {theme_rel}"
+        )
+
+
+def test_forup_hub_apps_json_valid() -> None:
+    import json
+
+    apps_json = APPS_DIR / "forup-hub" / "src" / "forup_hub" / "apps.json"
+    assert apps_json.is_file(), f"Missing {apps_json.relative_to(REPO_ROOT)}"
+    entries = json.loads(apps_json.read_text(encoding="utf-8"))
+    assert isinstance(entries, list) and len(entries) > 0
+    seen_names: set[str] = set()
+    seen_urls: set[str] = set()
+    for item in entries:
+        assert isinstance(item, dict)
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("url") or "").strip()
+        desc = str(item.get("description") or "").strip()
+        assert name and desc and url.startswith("https://"), f"Invalid apps.json entry: {item}"
+        assert name not in seen_names, f"Duplicate app name in apps.json: {name}"
+        assert url not in seen_urls, f"Duplicate app URL in apps.json: {url}"
+        seen_names.add(name)
+        seen_urls.add(url)
+
+
+def test_no_stale_main_py_in_cloudbuild_or_agents() -> None:
+    targets: list[Path] = []
+    targets.extend(sorted(REPO_ROOT.glob("cloudbuild*.yaml")))
+    targets.extend(sorted(APPS_DIR.glob("*/cloudbuild*.yaml")))
+    targets.extend(sorted((REPO_ROOT / "packages").glob("*/cloudbuild*.yaml")))
+    agents_md = REPO_ROOT / "AGENTS.md"
+    if agents_md.is_file():
+        targets.append(agents_md)
+    targets.extend(sorted((REPO_ROOT / ".agents").rglob("*.md")))
+
+    violations: list[str] = []
+    for path in targets:
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if "main.py" in line:
+                violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
+    assert not violations, f"Stale main.py references found: {violations}"
+
+
+def test_pre_push_guard_script() -> None:
+    import json
+    import subprocess
+    import sys
+
+    hooks_path = REPO_ROOT / ".agents" / "hooks.json"
+    assert hooks_path.is_file(), "Missing .agents/hooks.json"
+    hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+    guard_cfg = hooks["pre-push-invariants"]["PreToolUse"][0]["hooks"][0]
+    cmd_parts = str(guard_cfg["command"]).split()
+    script_path = (hooks_path.parent / cmd_parts[-1]).resolve()
+    assert script_path.is_file(), f"Hook script missing: {script_path}"
+
+    payload = json.dumps(
+        {"toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}}
+    )
+    proc = subprocess.run(
+        [sys.executable, str(script_path)],
+        input=payload,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert json.loads(proc.stdout) == {"decision": "allow"}
+

@@ -29,6 +29,12 @@ steps:
       - -ceu
       - /workspace/.venv/bin/ruff check ${_RUFF_PATHS}
 
+  - id: typecheck
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/${_APP}
+    entrypoint: /workspace/.venv/bin/pyright
+    args: ["--project", "/workspace/pyproject.toml", "--pythonpath", "/workspace/.venv/bin/python", "src"]
+
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/${_APP}

@@ -137,24 +137,83 @@ def render_dataset_path(
     return spec.render_rel_path(**kwargs)
 
 
-def validate_parquet_columns(parquet_path: Path | str, dataset_id: str) -> list[str]:
-    """Verify a Parquet file contains all catalog-declared columns for `dataset_id`.
+_DUCKDB_TYPE_ALIASES: dict[str, str] = {
+    "BOOL": "BOOLEAN",
+    "CHAR": "VARCHAR",
+    "FLOAT4": "FLOAT",
+    "FLOAT8": "DOUBLE",
+    "INT": "INTEGER",
+    "INT1": "TINYINT",
+    "INT2": "SMALLINT",
+    "INT4": "INTEGER",
+    "INT8": "BIGINT",
+    "LONG": "BIGINT",
+    "REAL": "FLOAT",
+    "SHORT": "SMALLINT",
+    "SIGNED": "INTEGER",
+    "STRING": "VARCHAR",
+    "TEXT": "VARCHAR",
+    "UINT1": "UTINYINT",
+    "UINT2": "USMALLINT",
+    "UINT4": "UINTEGER",
+    "UINT8": "UBIGINT",
+}
 
-    Returns a list of missing column names (empty list means valid).
-    """
+
+def _normalize_duckdb_type(raw_type: str) -> str:
+    t = " ".join(raw_type.strip().upper().split())
+    if t.endswith("[]"):
+        return f"{_normalize_duckdb_type(t[:-2])}[]"
+    if t.startswith("LIST(") and t.endswith(")"):
+        return f"{_normalize_duckdb_type(t[5:-1])}[]"
+    return _DUCKDB_TYPE_ALIASES.get(t, t)
+
+
+def _describe_parquet_columns(parquet_path: Path | str) -> dict[str, str]:
     import duckdb
 
-    spec = get_dataset(dataset_id)
-    if not spec.columns:
-        return []
     safe_path = str(parquet_path).replace("'", "''")
     con = duckdb.connect(database=":memory:")
     try:
         rows = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{safe_path}')").fetchall()
     finally:
         con.close()
-    present = {str(r[0]) for r in rows}
+    return {str(r[0]): str(r[1]) for r in rows}
+
+
+def validate_parquet_columns(parquet_path: Path | str, dataset_id: str) -> list[str]:
+    """Verify a Parquet file contains all catalog-declared columns for `dataset_id`.
+
+    Returns a list of missing column names (empty list means valid).
+    """
+    spec = get_dataset(dataset_id)
+    if not spec.columns:
+        return []
+    present = _describe_parquet_columns(parquet_path)
     return [c.name for c in spec.columns if c.name not in present]
+
+
+def validate_parquet_schema(parquet_path: Path | str, dataset_id: str) -> list[str]:
+    """Verify a Parquet file matches catalog-declared column names and DuckDB types.
+
+    Returns a list of mismatch descriptions (empty list means valid).
+    """
+    spec = get_dataset(dataset_id)
+    if not spec.columns:
+        return []
+    present = _describe_parquet_columns(parquet_path)
+    errors: list[str] = []
+    for col in spec.columns:
+        if col.name not in present:
+            errors.append(f"missing column {col.name!r} (expected {col.type})")
+            continue
+        actual_norm = _normalize_duckdb_type(present[col.name])
+        expected_norm = _normalize_duckdb_type(col.type)
+        if actual_norm != expected_norm:
+            errors.append(
+                f"column {col.name!r} type mismatch: expected {expected_norm}, got {actual_norm}"
+            )
+    return errors
 
 
 def render_markdown_catalog(catalog_path: Path | None = None) -> str:

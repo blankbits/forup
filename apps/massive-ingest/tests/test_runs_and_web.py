@@ -972,3 +972,53 @@ def test_run_batch_pre_registers_queued_runs_handles_user_delete_and_cleans_up_o
     assert len(remaining) == 1
     assert remaining[0]["name"] == "Slice 1"
     assert remaining[0]["status"] == "paused"
+
+
+def test_web_start_run_rejects_option_injection(web_env, monkeypatch) -> None:
+    base_url = web_env
+    captured: list[list[str]] = []
+
+    def _fake_invoke(args, *, config_path, backend_override=None):
+        captured.append(list(args))
+        return 200, {"run_id": "test-run"}
+
+    monkeypatch.setattr("massive_ingest.web._invoke_cli_runs", _fake_invoke)
+
+    for bad_payload in (
+        {"dates": ["--dry-run"]},
+        {"dates": "2024-01-02,--force"},
+        {"start_date": "--force"},
+        {"end_date": "not-a-date"},
+        {"datasets": ["--backend=local"]},
+        {"datasets": ["unknown/dataset_v1"]},
+    ):
+        status, _hdrs, _body = _http_req(
+            f"{base_url}/api/runs", method="POST", payload=bad_payload
+        )
+        assert status == 400, f"Expected 400 for {bad_payload}, got {status}"
+
+    assert captured == []
+
+    status, _hdrs, _body = _http_req(
+        f"{base_url}/api/runs",
+        method="POST",
+        payload={
+            "name": "--force",
+            "dates": ["2024-01-02"],
+            "datasets": ["us_stocks_sip/day_aggs_v1"],
+            "tasks": 2,
+        },
+    )
+    assert status == 201
+    assert captured == [
+        [
+            "start",
+            "--name=--force",
+            "--dates",
+            "2024-01-02",
+            "--datasets",
+            "us_stocks_sip/day_aggs_v1",
+            "--tasks=2",
+        ]
+    ]
+

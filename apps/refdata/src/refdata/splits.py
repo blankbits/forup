@@ -202,7 +202,7 @@ def _sha256_text(text: str) -> str:
 def _parse_optional_float(value: object) -> float | None:
     if value is None or value == "":
         return None
-    val = float(value)
+    val = float(value) if isinstance(value, (int, float, str)) else float(str(value))
     if not math.isfinite(val):
         return None
     return val

@@ -17,3 +17,7 @@ members = [
 [tool.uv.sources]
 forup-lake = { workspace = true }
 forup-web = { workspace = true }
+
+[tool.pyright]
+typeCheckingMode = "basic"
+pythonVersion = "3.12"

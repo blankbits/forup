@@ -127,7 +127,10 @@ def estimate_effective_trials(return_matrix: np.ndarray) -> float:
     if valid.shape[1] <= 1:
         return 1.0
     corr = np.corrcoef(valid, rowvar=False)
-    corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
+    corr = np.asarray(
+        np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0),
+        dtype=np.float64,
+    )
     np.fill_diagonal(corr, 1.0)
     eigvals = np.linalg.eigvalsh(corr)
     eigvals = np.maximum(eigvals, 0.0)

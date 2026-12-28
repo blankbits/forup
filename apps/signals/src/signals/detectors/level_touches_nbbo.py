@@ -248,10 +248,12 @@ def enrich_level_touches_nbbo_for_date(
                     f"level_touches_nbbo schema drift — missing catalog columns: {missing_cols}"
                 )
 
-            row_count, distinct_inst = con.execute(
+            row = con.execute(
                 f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) "
                 f"FROM read_parquet({_quote_sql_str(str(out_local))})"
             ).fetchone()
+            assert row is not None
+            row_count, distinct_inst = row
         finally:
             con.close()
 
@@ -345,9 +347,11 @@ class LevelTouchesNbboDetector:
             )
         sql_path = _quote_sql_str(str(local))
 
-        (dup_ev,) = con.execute(
+        dup_row = con.execute(
             f"SELECT COUNT(*) - COUNT(DISTINCT event_id) FROM read_parquet({sql_path})"
         ).fetchone()
+        assert dup_row is not None
+        (dup_ev,) = dup_row
         if dup_ev > 0:
             issues.append(
                 ValidationIssue(
@@ -367,7 +371,7 @@ class LevelTouchesNbboDetector:
             if "quote_last_sip_ts" in nbbo_cols
             else ""
         )
-        (bad_nbbo,) = con.execute(
+        bad_row = con.execute(
             f"""
             SELECT COUNT(*)
             FROM read_parquet({sql_path})
@@ -376,6 +380,8 @@ class LevelTouchesNbboDetector:
                OR (bid_price IS NOT NULL AND ask_price IS NOT NULL AND bid_price > ask_price)
             """
         ).fetchone()
+        assert bad_row is not None
+        (bad_nbbo,) = bad_row
         if bad_nbbo > 0:
             issues.append(
                 ValidationIssue(

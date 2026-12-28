@@ -11,6 +11,12 @@ steps:
     entrypoint: /workspace/.venv/bin/ruff
     args: ["check", "src", "tests"]
 
+  - id: typecheck
+    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    dir: apps/refdata
+    entrypoint: /workspace/.venv/bin/pyright
+    args: ["--project", "/workspace/pyproject.toml", "--pythonpath", "/workspace/.venv/bin/python", "src"]
+
   - id: test
     name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
     dir: apps/refdata

@@ -64,6 +64,13 @@ class ValidationReport:
         }
 
 
+def _fetchone(con: duckdb.DuckDBPyConnection, sql: str) -> tuple:
+    row = con.execute(sql).fetchone()
+    if row is None:
+        raise RuntimeError(f"Expected row from query: {sql.strip()[:120]}")
+    return row
+
+
 def _stage_unique(derived_storage: StorageBackend, rel_path: str, tmp: Path) -> Path:
     return stage_local_input(
         derived_storage,
@@ -108,12 +115,13 @@ def validate_derived_dates(
                             )
                         )
                     else:
-                        (dup_bars,) = con.execute(
+                        (dup_bars,) = _fetchone(
+                            con,
                             f"""
                             SELECT COUNT(*) - COUNT(DISTINCT (composite_figi, bucket_end_ts))
                             FROM read_parquet({bars_sql})
-                            """
-                        ).fetchone()
+                            """,
+                        )
                         if dup_bars > 0:
                             issues.append(
                                 ValidationIssue(
@@ -124,7 +132,8 @@ def validate_derived_dates(
                                     "rows.",
                                 )
                             )
-                        (bad_bars,) = con.execute(
+                        (bad_bars,) = _fetchone(
+                            con,
                             f"""
                             SELECT COUNT(*)
                             FROM read_parquet({bars_sql})
@@ -132,8 +141,8 @@ def validate_derived_dates(
                                OR volume < 0
                                OR stale_volume < 0
                                OR dollar_volume < 0
-                            """
-                        ).fetchone()
+                            """,
+                        )
                         if bad_bars > 0:
                             issues.append(
                                 ValidationIssue(
@@ -163,10 +172,11 @@ def validate_derived_dates(
                             )
                         )
                     else:
-                        (dup_sum,) = con.execute(
+                        (dup_sum,) = _fetchone(
+                            con,
                             f"SELECT COUNT(*) - COUNT(DISTINCT composite_figi) "
-                            f"FROM read_parquet({sum_sql})"
-                        ).fetchone()
+                            f"FROM read_parquet({sum_sql})",
+                        )
                         if dup_sum > 0:
                             issues.append(
                                 ValidationIssue(
@@ -176,15 +186,16 @@ def validate_derived_dates(
                                     f"Found {dup_sum} duplicate composite_figi rows.",
                                 )
                             )
-                        (bad_sum,) = con.execute(
+                        (bad_sum,) = _fetchone(
+                            con,
                             f"""
                             SELECT COUNT(*)
                             FROM read_parquet({sum_sql})
                             WHERE settled_low > settled_high + 1e-9
                                OR settled_rth_volume < 0
                                OR settled_rth_dollar_volume < 0
-                            """
-                        ).fetchone()
+                            """,
+                        )
                         if bad_sum > 0:
                             issues.append(
                                 ValidationIssue(
@@ -212,12 +223,13 @@ def validate_derived_dates(
                             )
                         )
                     else:
-                        (dup_tod,) = con.execute(
+                        (dup_tod,) = _fetchone(
+                            con,
                             f"""
                             SELECT COUNT(*) - COUNT(DISTINCT (composite_figi, bin_idx))
                             FROM read_parquet({tod_sql})
-                            """
-                        ).fetchone()
+                            """,
+                        )
                         if dup_tod > 0:
                             issues.append(
                                 ValidationIssue(
@@ -227,15 +239,16 @@ def validate_derived_dates(
                                     f"Found {dup_tod} duplicate (composite_figi, bin_idx) rows.",
                                 )
                             )
-                        (bad_tod,) = con.execute(
+                        (bad_tod,) = _fetchone(
+                            con,
                             f"""
                             SELECT COUNT(*)
                             FROM read_parquet({tod_sql})
                             WHERE bin_idx < 0
                                OR bin_idx >= {_MAX_TOD_10S_BINS}
                                OR settled_volume < 0
-                            """
-                        ).fetchone()
+                            """,
+                        )
                         if bad_tod > 0:
                             issues.append(
                                 ValidationIssue(
@@ -266,7 +279,8 @@ def validate_derived_dates(
                         )
                     else:
                         expected_rows = session_info(day).session_duration_s
-                        row_cnt, bad_ts, bad_active, bad_idx = con.execute(
+                        row_cnt, bad_ts, bad_active, bad_idx = _fetchone(
+                            con,
                             f"""
                             WITH ordered AS (
                                 SELECT
@@ -293,8 +307,8 @@ def validate_derived_dates(
                                        OR ew_index <= 0
                                 )
                             FROM ordered
-                            """
-                        ).fetchone()
+                            """,
+                        )
                         if row_cnt != expected_rows:
                             issues.append(
                                 ValidationIssue(
@@ -351,10 +365,11 @@ def validate_derived_dates(
                             )
                         )
                     else:
-                        (dup_count,) = con.execute(
+                        (dup_count,) = _fetchone(
+                            con,
                             f"SELECT COUNT(*) - COUNT(DISTINCT composite_figi) "
-                            f"FROM read_parquet({lv_sql})"
-                        ).fetchone()
+                            f"FROM read_parquet({lv_sql})",
+                        )
                         if dup_count > 0:
                             issues.append(
                                 ValidationIssue(
@@ -377,9 +392,10 @@ def validate_derived_dates(
                                 f"({col} IS NOT NULL AND {col} >= trading_date)"
                                 for col in present_date_cols
                             )
-                            (future_lv,) = con.execute(
-                                f"SELECT COUNT(*) FROM read_parquet({lv_sql}) WHERE {pred}"
-                            ).fetchone()
+                            (future_lv,) = _fetchone(
+                                con,
+                                f"SELECT COUNT(*) FROM read_parquet({lv_sql}) WHERE {pred}",
+                            )
                             if future_lv > 0:
                                 issues.append(
                                     ValidationIssue(
@@ -390,7 +406,8 @@ def validate_derived_dates(
                                     )
                                 )
 
-                        (mono_bad,) = con.execute(
+                        (mono_bad,) = _fetchone(
+                            con,
                             f"""
                             SELECT COUNT(*)
                             FROM read_parquet({lv_sql})
@@ -406,8 +423,8 @@ def validate_derived_dates(
                                    AND low_5td + 1e-9 < low_20td)
                                OR (low_20td IS NOT NULL AND low_60td IS NOT NULL
                                    AND low_20td + 1e-9 < low_60td)
-                            """
-                        ).fetchone()
+                            """,
+                        )
                         if mono_bad > 0:
                             issues.append(
                                 ValidationIssue(

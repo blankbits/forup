@@ -301,13 +301,17 @@ def _run_duckdb_conversion(
             raise OSError(f"Converted Parquet failed integrity check ({reason}): {tmp_parquet}")
 
         parquet_ref = f"read_parquet({_quote_sql_str(str(tmp_parquet))})"
-        (row_count,) = con.execute(f"SELECT COUNT(*) FROM {parquet_ref}").fetchone()
+        rc_row = con.execute(f"SELECT COUNT(*) FROM {parquet_ref}").fetchone()
+        assert rc_row is not None
+        (row_count,) = rc_row
 
         distinct_tickers: int | None = None
         if ticker_col and ticker_col in header_set:
-            (distinct_tickers_val,) = con.execute(
+            dt_row = con.execute(
                 f"SELECT COUNT(DISTINCT {_quote_ident(ticker_col)}) FROM {parquet_ref}"
             ).fetchone()
+            assert dt_row is not None
+            (distinct_tickers_val,) = dt_row
             distinct_tickers = int(distinct_tickers_val)
 
         parquet_size = tmp_parquet.stat().st_size

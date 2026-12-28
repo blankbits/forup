@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 from dataclasses import dataclass
+from typing import Any
 
 from forup_lake.catalog import get_dataset, render_dataset_path
 
@@ -103,7 +104,7 @@ def dataset_rel_path(
     **kwargs: object,
 ) -> str:
     """Render any catalog dataset path without adding bespoke per-detector helpers."""
-    params: dict[str, object] = dict(kwargs)
+    params: dict[str, Any] = dict(kwargs)
     if trading_date is not None:
         params.update(_date_kwargs(trading_date))
     if version is not None:

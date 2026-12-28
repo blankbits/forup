@@ -196,7 +196,7 @@ def _cmd_sync(args: argparse.Namespace, config: PipelineConfig) -> int:
 
 def _cmd_ingest(args: argparse.Namespace, config: PipelineConfig) -> int:
     target_datasets = args.datasets or config.sync.datasets
-    date_tokens = list(getattr(args, "dates", None) or ())
+    date_tokens: list[str] = list(getattr(args, "dates", None) or ())
     date_tokens.extend(_read_tokens_file(getattr(args, "dates_file", None)))
     all_reference = all(is_reference_dataset(d) for d in target_datasets)
     if all_reference and not date_tokens and args.start is None and args.end is None:
@@ -370,7 +370,7 @@ def _cmd_runs(
         return 0
 
     if action == "start":
-        date_tokens = list(args.dates or ())
+        date_tokens: list[str] = list(args.dates or ())
         date_tokens.extend(_read_tokens_file(args.dates_file))
         spec = RunSpec(
             datasets=tuple(args.datasets or config.sync.datasets),

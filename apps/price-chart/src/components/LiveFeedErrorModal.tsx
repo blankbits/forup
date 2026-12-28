@@ -74,6 +74,7 @@ export const LiveFeedErrorModal: React.FC<LiveFeedErrorModalProps> = ({
           <div className="feed-error-header-left">
             <span className="feed-error-icon" aria-hidden="true">
               <svg
+                aria-hidden="true"
                 width="13"
                 height="13"
                 viewBox="0 0 24 24"

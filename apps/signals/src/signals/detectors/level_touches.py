@@ -703,9 +703,10 @@ def _compute_first_touch_events(
                         continue
                     dist_away = abs(b_close - l_px) / l_px
                     if dist_away >= excursion_frac:
-                        if away_since[key] is None:
+                        started = away_since[key]
+                        if started is None:
                             away_since[key] = sec
-                        elif (sec - away_since[key]) >= cooldown_s:
+                        elif (sec - started) >= cooldown_s:
                             armed[key] = True
                             away_since[key] = None
                     else:
@@ -1197,10 +1198,12 @@ def _write_and_verify_level_touches(
                 f"level_touches schema drift — missing catalog columns: {missing_cols}"
             )
 
-        row_count, distinct_inst = out_con.execute(
+        row = out_con.execute(
             f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) "
             f"FROM read_parquet({_quote_sql_str(str(out_local))})"
         ).fetchone()
+        assert row is not None
+        row_count, distinct_inst = row
     finally:
         out_con.close()
     out_size = os.path.getsize(out_local)
@@ -1440,9 +1443,11 @@ class LevelTouchesDetector:
             )
         sql_path = _quote_sql_str(str(local))
 
-        (dup_ev,) = con.execute(
+        dup_row = con.execute(
             f"SELECT COUNT(*) - COUNT(DISTINCT event_id) FROM read_parquet({sql_path})"
         ).fetchone()
+        assert dup_row is not None
+        (dup_ev,) = dup_row
         if dup_ev > 0:
             issues.append(
                 ValidationIssue(
@@ -1453,7 +1458,7 @@ class LevelTouchesDetector:
                 )
             )
 
-        (bad_cand,) = con.execute(
+        bad_row = con.execute(
             f"""
             SELECT COUNT(*)
             FROM read_parquet({sql_path})
@@ -1466,6 +1471,8 @@ class LevelTouchesDetector:
                OR level_side NOT IN ('high', 'low')
             """
         ).fetchone()
+        assert bad_row is not None
+        (bad_cand,) = bad_row
         if bad_cand > 0:
             issues.append(
                 ValidationIssue(

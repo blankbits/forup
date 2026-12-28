@@ -91,6 +91,12 @@ def _format_cell(value: object) -> str:
     return str(value)
 
 
+def _to_float(value: object) -> float:
+    if isinstance(value, (int, float, str)):
+        return float(value)
+    return float(str(value))
+
+
 def _row_to_split_dict(row: tuple[object, ...]) -> dict[str, object]:
     exec_date = row[0]
     return {
@@ -99,14 +105,14 @@ def _row_to_split_dict(row: tuple[object, ...]) -> dict[str, object]:
         ),
         "ticker": str(row[1]),
         "composite_figi": str(row[2]) if row[2] is not None else None,
-        "split_from": float(row[3]),
-        "split_to": float(row[4]),
-        "split_ratio": float(row[5]),
-        "price_factor": float(row[6]),
-        "volume_factor": float(row[7]),
+        "split_from": _to_float(row[3]),
+        "split_to": _to_float(row[4]),
+        "split_ratio": _to_float(row[5]),
+        "price_factor": _to_float(row[6]),
+        "volume_factor": _to_float(row[7]),
         "adjustment_type": str(row[8]),
         "validation_status": str(row[9]),
-        "observed_price_jump_ratio": float(row[10]) if row[10] is not None else None,
+        "observed_price_jump_ratio": _to_float(row[10]) if row[10] is not None else None,
         "split_id": str(row[11]),
     }
 
@@ -188,8 +194,10 @@ class RefdataClient:
                         f"Manifest not found at {self._storage.uri_for(MANIFEST_REL_PATH)}. "
                         "Run `refdata build` first."
                     )
-                self._manifest_cache = json.loads(raw)
+                loaded = json.loads(raw)
+                self._manifest_cache = loaded
                 self._manifest_loaded_at = time.monotonic()
+            assert self._manifest_cache is not None
             return self._manifest_cache
 
     def _table_version_key(self, table: str) -> str:

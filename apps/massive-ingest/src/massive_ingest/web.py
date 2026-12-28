@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -38,10 +39,11 @@ from forup_web import (
 )
 
 from massive_ingest.config import DEFAULT_DATASETS, PipelineConfig
-from massive_ingest.datasets import get_dataset_spec
+from massive_ingest.datasets import DATASET_REGISTRY, get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
 from massive_ingest.nyse_calendar import estimate_trading_dates as _estimate_trading_dates
 from massive_ingest.reference import (
+    REFERENCE_DATASETS,
     SPLITS_DATASET,
     TICKERS_DATASET,
     is_reference_dataset,
@@ -740,45 +742,71 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
             return
 
         cli_args: list[str] = ["start"]
+        iso_date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+        date_token_re = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\.\.\d{4}-\d{2}-\d{2})?$")
+        allowed_datasets = set(DATASET_REGISTRY) | set(REFERENCE_DATASETS)
 
         name = str(body.get("name") or "").strip()
         if name:
-            cli_args.extend(["--name", name])
+            cli_args.append(f"--name={name}")
 
         dates = body.get("dates")
         start_date = str(body.get("start_date") or "").strip()
         end_date = str(body.get("end_date") or "").strip()
         if isinstance(dates, str) and dates.strip():
-            cli_args.extend(["--dates", dates.strip()])
+            tokens = [part.strip() for part in dates.split(",") if part.strip()]
+            for tok in tokens:
+                if tok.startswith("-") or not date_token_re.match(tok):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid date token: {tok}")
+                    return
+            if tokens:
+                cli_args.extend(["--dates", *tokens])
         elif isinstance(dates, list) and dates:
             cleaned_d = [str(d).strip() for d in dates if str(d).strip()]
+            for tok in cleaned_d:
+                parts = [p.strip() for p in tok.split(",") if p.strip()]
+                if not parts or any(p.startswith("-") or not date_token_re.match(p) for p in parts):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid date token: {tok}")
+                    return
             if cleaned_d:
                 cli_args.extend(["--dates", *cleaned_d])
         elif start_date or end_date:
             if start_date:
-                cli_args.extend(["--start", start_date])
+                if not iso_date_re.match(start_date):
+                    self._send_error_json(
+                        HTTPStatus.BAD_REQUEST, f"Invalid start_date: {start_date}"
+                    )
+                    return
+                cli_args.append(f"--start={start_date}")
             if end_date:
-                cli_args.extend(["--end", end_date])
+                if not iso_date_re.match(end_date):
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid end_date: {end_date}")
+                    return
+                cli_args.append(f"--end={end_date}")
 
         datasets = body.get("datasets")
         if isinstance(datasets, list) and datasets:
             cleaned_ds = [str(d).strip() for d in datasets if str(d).strip()]
+            for ds in cleaned_ds:
+                if ds.startswith("-") or ds not in allowed_datasets:
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid dataset: {ds}")
+                    return
             if cleaned_ds:
                 cli_args.extend(["--datasets", *cleaned_ds])
 
         tasks = body.get("tasks")
         if tasks is not None:
             try:
-                cli_args.extend(["--tasks", str(max(1, int(tasks)))])
-            except ValueError:
+                cli_args.append(f"--tasks={max(1, int(tasks))}")
+            except (TypeError, ValueError):
                 self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid tasks value")
                 return
 
         workers = body.get("workers")
         if workers is not None:
             try:
-                cli_args.extend(["--workers", str(max(1, int(workers)))])
-            except ValueError:
+                cli_args.append(f"--workers={max(1, int(workers))}")
+            except (TypeError, ValueError):
                 self._send_error_json(HTTPStatus.BAD_REQUEST, "Invalid workers value")
                 return
 

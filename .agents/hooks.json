@@ -1,0 +1,16 @@
+{
+  "pre-push-invariants": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../checks/pre_push_guard.py",
+            "timeout": 45
+          }
+        ]
+      }
+    ]
+  }
+}
