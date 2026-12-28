@@ -311,7 +311,7 @@ class GCSStorage:
         return int(blob.size)
 
     def download_file(self, relative_path: str, local_path: Path) -> Path:
-        from google.api_core.exceptions import NotFound
+        from google.api_core.exceptions import NotFound  # pyright: ignore[reportMissingImports]
 
         blob = self._bucket.blob(self._blob_name(relative_path))
         local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -402,7 +402,7 @@ class GCSStorage:
         return out
 
     def delete_file(self, relative_path: str) -> bool:
-        from google.api_core.exceptions import NotFound
+        from google.api_core.exceptions import NotFound  # pyright: ignore[reportMissingImports]
 
         blob = self._bucket.blob(self._blob_name(relative_path))
         try:
@@ -419,7 +419,7 @@ class GCSStorage:
         return len(blobs)
 
     def copy_file(self, src_relative_path: str, dst_relative_path: str) -> str:
-        from google.api_core.exceptions import NotFound
+        from google.api_core.exceptions import NotFound  # pyright: ignore[reportMissingImports]
 
         src_blob = self._bucket.blob(self._blob_name(src_relative_path))
         try:
