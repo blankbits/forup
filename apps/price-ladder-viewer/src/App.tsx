@@ -170,7 +170,7 @@ export const App: React.FC = () => {
 
   // Top-bar quick add symbol form
   const [newSymbol, setNewSymbol] = useState('');
-  const [newAssetClass, setNewAssetClass] = useState<AssetClass | 'auto'>('auto');
+  const [newAssetClass, setNewAssetClass] = useState<AssetClass>('stocks');
 
   // Drag-and-drop reorder state
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -530,13 +530,10 @@ export const App: React.FC = () => {
   );
 
   const addLadderForSymbol = useCallback(
-    (rawSymbol: string, explicitClass?: AssetClass | 'auto') => {
+    (rawSymbol: string, explicitClass?: AssetClass) => {
       const cleaned = rawSymbol.trim().toUpperCase();
       if (!cleaned) return;
-      const spec = inferInstrumentSpec(
-        cleaned,
-        explicitClass && explicitClass !== 'auto' ? explicitClass : undefined
-      );
+      const spec = inferInstrumentSpec(cleaned, explicitClass);
       const id = `ladder-${nextIdRef.current++}`;
       setLadders((prev) => [...prev, { id, spec }]);
       setFocusedId(id);
@@ -612,11 +609,8 @@ export const App: React.FC = () => {
   const supportedAssetOptions = getSupportedAssetClassOptions(appMode, config.mode);
 
   useEffect(() => {
-    if (
-      newAssetClass !== 'auto' &&
-      !supportedAssetOptions.some((o) => o.value === newAssetClass)
-    ) {
-      setNewAssetClass('auto');
+    if (!supportedAssetOptions.some((o) => o.value === newAssetClass)) {
+      setNewAssetClass(supportedAssetOptions[0]?.value ?? 'stocks');
     }
   }, [newAssetClass, supportedAssetOptions]);
 
@@ -800,10 +794,9 @@ export const App: React.FC = () => {
             <select
               className="add-symbol-select"
               value={newAssetClass}
-              onChange={(e) => setNewAssetClass(e.target.value as AssetClass | 'auto')}
+              onChange={(e) => setNewAssetClass(e.target.value as AssetClass)}
               aria-label="New ladder asset class"
             >
-              <option value="auto">Auto</option>
               {supportedAssetOptions.map((opt) => (
                 <option key={opt.value} value={opt.value} title={opt.label}>
                   {opt.shortLabel}
