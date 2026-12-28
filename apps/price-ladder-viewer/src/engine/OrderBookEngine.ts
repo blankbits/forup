@@ -7,7 +7,6 @@ import {
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
-  ROW_FLAG_POC,
   ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
@@ -674,7 +673,6 @@ export class OrderBookEngine {
     const bestBidGrouped = this.bestBidTick >= 0 ? groupTickFloor(this.bestBidTick, mult) : -1;
     const bestAskGrouped = this.bestAskTick >= 0 ? groupTickCeil(this.bestAskTick, mult) : -1;
     const lastGrouped = this.lastTick >= 0 ? groupTickNearest(this.lastTick, mult) : -1;
-    const pocGrouped = this.pocTick >= 0 ? groupTickNearest(this.pocTick, mult) : -1;
     const hasFull = this.hasFullSessionStats;
     const highGrouped =
       hasFull && this.highPrice > 0
@@ -762,7 +760,6 @@ export class OrderBookEngine {
       if (rowTick === bestBidGrouped) flags |= ROW_FLAG_BEST_BID;
       if (rowTick === bestAskGrouped) flags |= ROW_FLAG_BEST_ASK;
       if (rowTick === lastGrouped) flags |= ROW_FLAG_LAST_TRADE;
-      if (rowTick === pocGrouped) flags |= ROW_FLAG_POC;
       if (rowTick === highGrouped) flags |= ROW_FLAG_HIGH;
       if (rowTick === lowGrouped) flags |= ROW_FLAG_LOW;
       if (rowTick === vwapGrouped) flags |= ROW_FLAG_VWAP;

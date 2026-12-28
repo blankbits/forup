@@ -36,6 +36,7 @@ import {
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
+  ROW_FLAG_POC,
   ROW_FLAG_VWAP,
   ROW_STRIDE,
 } from '../../types/market';
@@ -681,6 +682,9 @@ describe('historical playback helpers & resetAll', () => {
     expect(frame2.rows[row585 + 7]).toBe(430);
     expect(frame2.rows[row585 + 8]).toBe(0);
     expect(frame2.recentPrints[0].cumAtPrice).toBe(1150);
+    for (let i = 0; i < frame2.header.rowCount; i++) {
+      expect(frame2.rows[i * ROW_STRIDE + 10] & ROW_FLAG_POC).toBe(0);
+    }
 
     // Backward-compatible legacy 2-tuple merge deposits into vapBase without disturbing buy/sell split
     engine.mergeSessionVap([[585.0, 50]], true);

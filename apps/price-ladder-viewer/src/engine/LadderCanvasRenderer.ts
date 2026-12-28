@@ -7,7 +7,6 @@ import {
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
-  ROW_FLAG_POC,
   ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
@@ -67,13 +66,8 @@ const COLORS = {
 
   vapBuyBar: 'rgba(16, 185, 129, 0.44)',
   vapSellBar: 'rgba(239, 68, 68, 0.44)',
-  vapBuyPocBar: 'rgba(16, 185, 129, 0.68)',
-  vapSellPocBar: 'rgba(239, 68, 68, 0.68)',
   vapBaseBar: 'rgba(100, 116, 139, 0.30)',
-  vapPocBar: 'rgba(148, 163, 184, 0.46)',
-  vapPocAccent: 'rgba(248, 250, 252, 0.80)',
   vapText: '#e2e8f0',
-  vapPocText: '#ffffff',
   vapLoadingHeader: '#7dd3fc',
 
   lastBuyBg: '#059669',
@@ -392,7 +386,6 @@ export class LadderCanvasRenderer {
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;
       const isLast = (flags & ROW_FLAG_LAST_TRADE) !== 0;
-      const isPoc = (flags & ROW_FLAG_POC) !== 0;
       const isHigh = (flags & ROW_FLAG_HIGH) !== 0;
       const isLow = (flags & ROW_FLAG_LOW) !== 0;
       const isVwap = (flags & ROW_FLAG_VWAP) !== 0;
@@ -555,28 +548,23 @@ export class LadderCanvasRenderer {
 
         let segX = barX;
         if (buyW > 0) {
-          ctx.fillStyle = isPoc ? COLORS.vapBuyPocBar : COLORS.vapBuyBar;
+          ctx.fillStyle = COLORS.vapBuyBar;
           ctx.fillRect(segX, barY, buyW, barH);
           segX += buyW;
         }
         if (sellW > 0) {
-          ctx.fillStyle = isPoc ? COLORS.vapSellPocBar : COLORS.vapSellBar;
+          ctx.fillStyle = COLORS.vapSellBar;
           ctx.fillRect(segX, barY, sellW, barH);
           segX += sellW;
         }
         if (baseW > 0) {
-          ctx.fillStyle = isPoc ? COLORS.vapPocBar : COLORS.vapBaseBar;
+          ctx.fillStyle = COLORS.vapBaseBar;
           ctx.fillRect(segX, barY, baseW, barH);
         }
 
-        if (isPoc) {
-          ctx.fillStyle = COLORS.vapPocAccent;
-          ctx.fillRect(l.vapX + 1, barY, 2, barH);
-        }
-
-        ctx.font = isPoc ? monoBold : smallMono;
+        ctx.font = smallMono;
         ctx.textAlign = 'right';
-        ctx.fillStyle = isPoc ? COLORS.vapPocText : COLORS.vapText;
+        ctx.fillStyle = COLORS.vapText;
         ctx.fillText(
           formatSize(totalVap, assetClass),
           l.vapX + l.vapW - 4,
