@@ -61,14 +61,8 @@ const COLORS = {
 
   vapBuyBar: 'rgba(16, 185, 129, 0.44)',
   vapSellBar: 'rgba(239, 68, 68, 0.44)',
-  vapBuyPocBar: 'rgba(16, 185, 129, 0.66)',
-  vapSellPocBar: 'rgba(239, 68, 68, 0.66)',
   vapBaseBar: 'rgba(100, 116, 139, 0.30)',
-  vapBasePocBar: 'rgba(148, 163, 184, 0.46)',
-  vapPocAccent: '#e879f9',
-  vapPocBorder: 'rgba(232, 121, 249, 0.55)',
   vapText: '#e2e8f0',
-  vapPocText: '#ffffff',
   vapLoadingHeader: '#7dd3fc',
 
   lastBuyBg: '#059669',
@@ -545,31 +539,23 @@ export class LadderCanvasRenderer {
 
         let segX = barX;
         if (buyW > 0) {
-          ctx.fillStyle = isPoc ? COLORS.vapBuyPocBar : COLORS.vapBuyBar;
+          ctx.fillStyle = COLORS.vapBuyBar;
           ctx.fillRect(segX, barY, buyW, barH);
           segX += buyW;
         }
         if (sellW > 0) {
-          ctx.fillStyle = isPoc ? COLORS.vapSellPocBar : COLORS.vapSellBar;
+          ctx.fillStyle = COLORS.vapSellBar;
           ctx.fillRect(segX, barY, sellW, barH);
           segX += sellW;
         }
         if (baseW > 0) {
-          ctx.fillStyle = isPoc ? COLORS.vapBasePocBar : COLORS.vapBaseBar;
+          ctx.fillStyle = COLORS.vapBaseBar;
           ctx.fillRect(segX, barY, baseW, barH);
         }
 
-        if (isPoc) {
-          ctx.fillStyle = COLORS.vapPocAccent;
-          ctx.fillRect(l.vapX + 1, y + 1, 2, rowH - 2);
-          ctx.fillStyle = COLORS.vapPocBorder;
-          ctx.fillRect(l.vapX + 1, y, l.vapW - 1, 1);
-          ctx.fillRect(l.vapX + 1, y + rowH - 1, l.vapW - 1, 1);
-        }
-
-        ctx.font = isPoc ? monoBold : smallMono;
+        ctx.font = smallMono;
         ctx.textAlign = 'right';
-        ctx.fillStyle = isPoc ? COLORS.vapPocText : COLORS.vapText;
+        ctx.fillStyle = COLORS.vapText;
         ctx.fillText(
           formatSize(totalVap, assetClass),
           l.vapX + l.vapW - 4,
