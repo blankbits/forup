@@ -24,17 +24,23 @@ export interface MassiveLiveEvent {
 const isNyRth = isNyRthBar;
 const getMondayWeekStart = getIsoMondayDate;
 // SIP conditions that must not set live OHLC: average-price (2), derivatively-priced (10),
-// prior-reference-price (22), out-of-seq/late (30, 32, 33), odd-lot (37).
-const NON_PRICE_SETTING_CONDITIONS = new Set([2, 10, 22, 30, 32, 33, 37]);
+// prior-reference-price (22), out-of-seq/late (30, 32, 33).
+const NON_PRICE_OR_VOL_CONDITIONS = new Set([2, 10, 22, 30, 32, 33]);
+const ODD_LOT_CONDITION = 37;
 
-function isPriceEligibleTrade(event: MassiveLiveEvent): boolean {
-  if (!Array.isArray(event.c)) return true;
+function classifyTradeCondition(event: MassiveLiveEvent): 'eligible' | 'odd_lot' | 'skip' {
+  if (!Array.isArray(event.c)) return 'eligible';
+  let hasOddLot = false;
   for (let i = 0; i < event.c.length; i++) {
-    if (NON_PRICE_SETTING_CONDITIONS.has(Number(event.c[i]))) {
-      return false;
+    const code = Number(event.c[i]);
+    if (NON_PRICE_OR_VOL_CONDITIONS.has(code)) {
+      return 'skip';
+    }
+    if (code === ODD_LOT_CONDITION) {
+      hasOddLot = true;
     }
   }
-  return true;
+  return hasOddLot ? 'odd_lot' : 'eligible';
 }
 
 /**
@@ -68,9 +74,12 @@ export function applyLiveEventToBars(
     if (!options.extendedHours && !isNyRth(ts, 60)) {
       return bars as OhlcvBar[];
     }
-    if (!isPriceEligibleTrade(event)) {
+    const tradeKind = classifyTradeCondition(event);
+    if (tradeKind === 'skip') {
       return bars as OhlcvBar[];
     }
+    const oddLotOnly = tradeKind === 'odd_lot';
+    const addVol = Number.isFinite(size) ? size : 0;
 
     const tradingDate = getNyDateString(ts);
     const next = bars.slice();
@@ -79,16 +88,19 @@ export function applyLiveEventToBars(
       const last = next[next.length - 1];
       if (options.timespan === 'day') {
         if (last && last.tradingDate === tradingDate) {
-          next[next.length - 1] = {
-            ...last,
-            h: Math.max(last.h, price),
-            l: Math.min(last.l, price),
-            c: price,
-            v: last.v + (Number.isFinite(size) ? size : 0),
-            n: last.n + 1,
-          };
+          next[next.length - 1] = oddLotOnly
+            ? { ...last, v: last.v + addVol, n: last.n + 1 }
+            : {
+                ...last,
+                h: Math.max(last.h, price),
+                l: Math.min(last.l, price),
+                c: price,
+                v: last.v + addVol,
+                n: last.n + 1,
+              };
           return next;
         }
+        if (oddLotOnly) return bars as OhlcvBar[];
         if (!last || tradingDate > last.tradingDate) {
           const [y, m, d] = tradingDate.split('-').map(Number);
           next.push({
@@ -98,7 +110,7 @@ export function applyLiveEventToBars(
             h: price,
             l: price,
             c: price,
-            v: Number.isFinite(size) ? size : 0,
+            v: addVol,
             n: 1,
           });
           return next;
@@ -110,16 +122,19 @@ export function applyLiveEventToBars(
       const tradeWeekStart = getMondayWeekStart(tradingDate);
       const lastWeekStart = last ? getMondayWeekStart(last.tradingDate) : '';
       if (last && tradeWeekStart === lastWeekStart && tradingDate >= last.tradingDate) {
-        next[next.length - 1] = {
-          ...last,
-          h: Math.max(last.h, price),
-          l: Math.min(last.l, price),
-          c: price,
-          v: last.v + (Number.isFinite(size) ? size : 0),
-          n: last.n + 1,
-        };
+        next[next.length - 1] = oddLotOnly
+          ? { ...last, v: last.v + addVol, n: last.n + 1 }
+          : {
+              ...last,
+              h: Math.max(last.h, price),
+              l: Math.min(last.l, price),
+              c: price,
+              v: last.v + addVol,
+              n: last.n + 1,
+            };
         return next;
       }
+      if (oddLotOnly) return bars as OhlcvBar[];
       if (!last || tradeWeekStart > lastWeekStart) {
         const [y, m, d] = tradingDate.split('-').map(Number);
         next.push({
@@ -129,7 +144,7 @@ export function applyLiveEventToBars(
           h: price,
           l: price,
           c: price,
-          v: Number.isFinite(size) ? size : 0,
+          v: addVol,
           n: 1,
         });
         return next;
@@ -141,16 +156,19 @@ export function applyLiveEventToBars(
     const bucketStart = Math.floor(ts / bucketMs) * bucketMs;
     const last = next[next.length - 1];
     if (last && last.t === bucketStart) {
-      next[next.length - 1] = {
-        ...last,
-        h: Math.max(last.h, price),
-        l: Math.min(last.l, price),
-        c: price,
-        v: last.v + (Number.isFinite(size) ? size : 0),
-        n: last.n + 1,
-      };
+      next[next.length - 1] = oddLotOnly
+        ? { ...last, v: last.v + addVol, n: last.n + 1 }
+        : {
+            ...last,
+            h: Math.max(last.h, price),
+            l: Math.min(last.l, price),
+            c: price,
+            v: last.v + addVol,
+            n: last.n + 1,
+          };
       return next;
     }
+    if (oddLotOnly) return bars as OhlcvBar[];
     if (!last || bucketStart > last.t) {
       next.push({
         t: bucketStart,
@@ -159,7 +177,7 @@ export function applyLiveEventToBars(
         h: price,
         l: price,
         c: price,
-        v: Number.isFinite(size) ? size : 0,
+        v: addVol,
         n: 1,
       });
       return next;
@@ -210,7 +228,8 @@ export function applyLiveEventToBars(
         return next;
       }
       if (next[i].t < bucketStart) {
-        break;
+        next.splice(i + 1, 0, newBar);
+        return next;
       }
     }
     const last = next[next.length - 1];
@@ -218,6 +237,24 @@ export function applyLiveEventToBars(
       next.push(newBar);
       return next;
     }
+    // Older than the last 10 bars (or older than bars[0] when length <= 10).
+    let insertIdx = 0;
+    for (let i = scanStart - 1; i >= 0; i--) {
+      if (next[i].t === bucketStart) {
+        next[i] = {
+          ...newBar,
+          n: next[i].n > 0 ? next[i].n : newBar.n,
+        };
+        return next;
+      }
+      if (next[i].t < bucketStart) {
+        insertIdx = i + 1;
+        break;
+      }
+      insertIdx = i;
+    }
+    next.splice(insertIdx, 0, newBar);
+    return next;
   }
 
   return bars as OhlcvBar[];

@@ -517,17 +517,30 @@ export function computeVolumeProfile(
   for (let i = start; i <= end; i++) {
     const b = bars[i];
     if (!(b.v > 0)) continue;
-    if (b.h <= b.l) {
+    const barLow = b.l;
+    const barHigh = b.h;
+    const barSpan = barHigh - barLow;
+    if (!(barSpan > 0)) {
       const idx = Math.max(0, Math.min(effectiveBins - 1, Math.floor((b.c - minLow) / step)));
       bins[idx].volume += b.v;
       continue;
     }
-    const lowIdx = Math.max(0, Math.min(effectiveBins - 1, Math.floor((b.l - minLow) / step)));
-    const highIdx = Math.max(lowIdx, Math.min(effectiveBins - 1, Math.floor((b.h - minLow) / step)));
-    const spanBins = highIdx - lowIdx + 1;
-    const share = b.v / spanBins;
+    const lowIdx = Math.max(0, Math.min(effectiveBins - 1, Math.floor((barLow - minLow) / step)));
+    const rawHighIdx = Math.floor((barHigh - minLow) / step);
+    const highIdx = Math.max(
+      lowIdx,
+      Math.min(
+        effectiveBins - 1,
+        barHigh > minLow && Math.abs(barHigh - (minLow + rawHighIdx * step)) <= 1e-12 * Math.max(1, step)
+          ? rawHighIdx - 1
+          : rawHighIdx
+      )
+    );
     for (let k = lowIdx; k <= highIdx; k++) {
-      bins[k].volume += share;
+      const overlap = Math.min(barHigh, bins[k].priceHigh) - Math.max(barLow, bins[k].priceLow);
+      if (overlap > 0) {
+        bins[k].volume += b.v * (overlap / barSpan);
+      }
     }
   }
 

@@ -1057,5 +1057,76 @@ describe('getSupportedAssetClassOptions', () => {
     expect(frame.header.bestBidSize).toBe(0);
     expect(frame.header.bestAskSize).toBe(0);
   });
+
+  it('classifies sub-penny midpoint trades on raw price, accepts forex zero-size BBO, and resets notionalSum when vwap missing', () => {
+    const now = Date.now();
+    const eqEngine = new OrderBookEngine(inferInstrumentSpec('SPY', 'stocks'));
+    eqEngine.applyQuote({
+      kind: 'quote',
+      symbol: 'SPY',
+      bidPrice: 100.0,
+      bidSize: 100,
+      askPrice: 100.01,
+      askSize: 100,
+      bidExchange: 1,
+      askExchange: 1,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    eqEngine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 100.004,
+      size: 50,
+      sideHint: 0,
+      exchange: 1,
+      timestampMs: now + 1,
+      exchangeTimestampMs: now + 1,
+      receivedAtMs: now + 1,
+    });
+    // Raw price 100.004 < midpoint 100.005 -> sell (-1), not rounded down/up by tick.
+    expect(eqEngine.lastSide).toBe(-1);
+
+    // Bootstrap with larger volume and missing vwap clears stale notionalSum and disables VWAP.
+    eqEngine.applyBootstrap({
+      sessionComplete: true,
+      session: { volume: 10_000 },
+      trades: [],
+    });
+    expect(eqEngine.totalVolume).toBe(10_000);
+    expect(eqEngine.notionalSum).toBe(0);
+    expect(eqEngine.hasValidVwap).toBe(false);
+    eqEngine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 100.0,
+      size: 50,
+      sideHint: 1,
+      exchange: 1,
+      timestampMs: now + 2,
+      exchangeTimestampMs: now + 2,
+      receivedAtMs: now + 2,
+    });
+    expect(eqEngine.packFrame('vwap-test', priceToTick(100.0, 0.01), 5, now + 3, 1, 1).header.vwap).toBe(0);
+
+    // Forex accepts price-only zero-size BBO.
+    const fxEngine = new OrderBookEngine(inferInstrumentSpec('EUR/USD', 'forex'));
+    fxEngine.applyQuote({
+      kind: 'quote',
+      symbol: 'EUR/USD',
+      bidPrice: 1.085,
+      bidSize: 0,
+      askPrice: 1.0852,
+      askSize: 0,
+      bidExchange: 1,
+      askExchange: 1,
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    expect(fxEngine.bestBidPrice).toBeCloseTo(1.085, 6);
+    expect(fxEngine.bestAskPrice).toBeCloseTo(1.0852, 6);
+  });
 });
 

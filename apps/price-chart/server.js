@@ -73,8 +73,10 @@ const server = http.createServer(async (req, res) => {
       },
       historical: {
         configured: Boolean(historicalStore.storageUri),
-        storageUri: historicalStore.storageUri,
-        refdataUri: historicalStore.refdataUri,
+        storageBackend: String(historicalStore.storageUri || '').startsWith('gs://')
+          ? 'gcs'
+          : 'local',
+        refdataConfigured: Boolean(historicalStore.refdataUri),
       },
     });
     return;

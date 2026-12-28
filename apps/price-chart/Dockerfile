@@ -22,7 +22,7 @@ COPY apps/price-chart/package.json apps/price-chart/bun.lock apps/price-chart/
 RUN cd apps/price-chart && bun install --frozen-lockfile --production
 
 FROM node:22-slim
-ENV NODE_ENV=production PORT=8080
+ENV NODE_ENV=production PORT=8080 DUCKDB_EXTENSION_DIR=/opt/duckdb_ext
 WORKDIR /workspace
 
 COPY packages/forup-node-lake/package.json packages/forup-node-lake/
@@ -37,12 +37,15 @@ COPY --from=builder \
   /workspace/apps/price-chart/massiveClient.js \
   apps/price-chart/
 
-# Verify @duckdb/node-api native addon and forup-node-lake ESM resolution in the runtime image.
-RUN cd apps/price-chart \
-  && node -e "import('@duckdb/node-api').then(async ({DuckDBInstance}) => { const db = await DuckDBInstance.create(':memory:'); const c = await db.connect(); c.closeSync(); })" \
+# Verify @duckdb/node-api native addon, pre-install httpfs into read-only dir, and check ESM resolution.
+RUN mkdir -p /opt/duckdb_ext \
+  && cd apps/price-chart \
+  && node -e "import('@duckdb/node-api').then(async ({DuckDBInstance}) => { const db = await DuckDBInstance.create(':memory:'); const c = await db.connect(); await c.run(\"SET extension_directory = '/opt/duckdb_ext'; INSTALL httpfs; LOAD httpfs;\"); c.closeSync(); })" \
+  && chmod -R a+rX /opt/duckdb_ext \
   && node -e "import('./historicalStore.js').then(m => { if (typeof m.createHistoricalStore !== 'function') process.exit(1); })"
 
 WORKDIR /workspace/apps/price-chart
 USER node
+RUN node -e "import('@duckdb/node-api').then(async ({DuckDBInstance}) => { const db = await DuckDBInstance.create(':memory:'); const c = await db.connect(); await c.run(\"SET extension_directory = '/opt/duckdb_ext'; LOAD httpfs;\"); c.closeSync(); })"
 EXPOSE 8080
 CMD ["node", "server.js"]

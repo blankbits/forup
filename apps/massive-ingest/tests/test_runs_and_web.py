@@ -1036,3 +1036,32 @@ def test_cloud_run_job_backend_rejects_invalid_execution_name(monkeypatch) -> No
         assert backend.get_status(execution_name=bad_name, pid=None).state == "unknown"
         backend.cancel(execution_name=bad_name, pid=None)
 
+
+def test_estimate_endpoint_validates_datasets_and_handles_storage_errors(
+    web_env, monkeypatch
+) -> None:
+    import json
+
+    from massive_ingest.web import _MassiveIngestAppState
+
+    base_url = web_env
+    status_bad, _hdrs, raw_bad = _http_req(
+        f"{base_url}/api/runs/estimate",
+        method="POST",
+        payload={"datasets": ["../../invalid_dataset"], "dates": ["2024-01-02"]},
+    )
+    assert status_bad == 400
+    assert "Unknown dataset" in json.loads(raw_bad)["error"]
+
+    def _boom(_self, _body):
+        raise OSError("disk offline")
+
+    monkeypatch.setattr(_MassiveIngestAppState, "_build_estimate_payload", _boom)
+    status_err, _hdrs, raw_err = _http_req(
+        f"{base_url}/api/runs/estimate",
+        method="POST",
+        payload={"datasets": ["us_stocks_sip/day_aggs_v1"], "dates": ["2024-01-02"]},
+    )
+    assert status_err == 503
+    assert "disk offline" not in json.loads(raw_err)["error"]
+

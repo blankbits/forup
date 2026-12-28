@@ -87,6 +87,7 @@ const state = {
   dateMode: 'range',
   pollTimer: null,
   pollInFlight: false,
+  pollPending: false,
   pollingPausedForIdle: false,
   lastInteractionMs: Date.now(),
   // Ingested browser state
@@ -1285,8 +1286,8 @@ async function handleRunAction(action, runId) {
       await apiJson(`/api/runs/${encodeURIComponent(runId)}/${action}`, { method: 'POST' });
     }
     await refreshRuns();
-    if (state.selectedRunId === runId && els.detailModal.classList.contains('hidden')) {
-      await openRunDetail(runId);
+    if (state.selectedRunId === runId && !els.detailModal.classList.contains('hidden')) {
+      await refreshSelectedRunDetail();
     }
   } catch (err) {
     showBanner(`${action.toUpperCase()} failed: ${err.message}`, null, 'runs');
@@ -1372,8 +1373,12 @@ async function refreshSelectedRunDetail() {
 }
 
 async function refreshRuns() {
-  if (state.pollInFlight) return;
+  if (state.pollInFlight) {
+    state.pollPending = true;
+    return;
+  }
   state.pollInFlight = true;
+  state.pollPending = false;
   try {
     const data = await apiJson('/api/runs');
     state.runs = data.runs || [];
@@ -1386,6 +1391,11 @@ async function refreshRuns() {
     showBanner(`Failed fetching runs: ${err.message}`, () => refreshRuns(), 'runs');
   } finally {
     state.pollInFlight = false;
+  }
+  if (state.pollPending) {
+    state.pollPending = false;
+    await refreshRuns();
+    return;
   }
   scheduleQuietPoll();
 }
@@ -1670,11 +1680,7 @@ function wireEvents() {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      els.newRunModal.classList.add('hidden');
-      if (state.estimateTimer) {
-        clearTimeout(state.estimateTimer);
-        state.estimateTimer = null;
-      }
+      closeModalById('new-run-modal');
       switchView('runs');
       await refreshRuns();
       openRunDetail(created.run_id);

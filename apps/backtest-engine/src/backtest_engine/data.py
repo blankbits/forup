@@ -133,7 +133,7 @@ class DayQuotes:
                 ordered = [
                     q
                     for q in ordered
-                    if session.rth_open_ts_ns <= int(q.bucket_end_ts) <= session.rth_close_ts_ns
+                    if session.rth_open_ts_ns < int(q.bucket_end_ts) <= session.rth_close_ts_ns
                 ]
             if ordered:
                 clean_quotes[key] = ordered
@@ -415,8 +415,8 @@ class MarketDataLoader:
                 where_parts: list[str] = []
                 if self.config.execution.rth_quotes_only:
                     where_parts.append(
-                        f"bucket_end_ts BETWEEN {sess.rth_open_ts_ns}::BIGINT "
-                        f"AND {sess.rth_close_ts_ns}::BIGINT"
+                        f"q.bucket_end_ts > {sess.rth_open_ts_ns}::BIGINT "
+                        f"AND q.bucket_end_ts <= {sess.rth_close_ts_ns}::BIGINT"
                     )
                 if ticker_set is not None:
                     con.execute("CREATE TEMP TABLE req_tickers (ticker VARCHAR NOT NULL)")

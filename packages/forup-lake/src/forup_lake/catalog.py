@@ -189,7 +189,9 @@ def _describe_parquet_columns(parquet_path: Path | str) -> dict[str, str]:
     safe_path = str(parquet_path).replace("'", "''")
     con = duckdb.connect(database=":memory:")
     try:
-        rows = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{safe_path}')").fetchall()
+        rows = con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{safe_path}', hive_partitioning=false)"
+        ).fetchall()
     finally:
         con.close()
     return {str(r[0]): str(r[1]) for r in rows}
@@ -207,8 +209,16 @@ def validate_parquet_columns(parquet_path: Path | str, dataset_id: str) -> list[
     return [c.name for c in spec.columns if c.name not in present]
 
 
-def validate_parquet_schema(parquet_path: Path | str, dataset_id: str) -> list[str]:
+def validate_parquet_schema(
+    parquet_path: Path | str,
+    dataset_id: str,
+    *,
+    allow_extra: bool = False,
+) -> list[str]:
     """Verify a Parquet file matches catalog-declared column names and DuckDB types.
+
+    When `allow_extra=False` (default), undeclared columns present in the Parquet file
+    are also reported so writers and `datasets.yaml` cannot drift silently.
 
     Returns a list of mismatch descriptions (empty list means valid).
     """
@@ -227,6 +237,10 @@ def validate_parquet_schema(parquet_path: Path | str, dataset_id: str) -> list[s
             errors.append(
                 f"column {col.name!r} type mismatch: expected {expected_norm}, got {actual_norm}"
             )
+    if not allow_extra:
+        declared_names = {c.name for c in spec.columns}
+        for col_name in sorted(set(present.keys()) - declared_names):
+            errors.append(f"undeclared column {col_name!r} (not in datasets.yaml)")
     return errors
 
 

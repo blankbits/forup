@@ -133,12 +133,21 @@ export const PriceChartCanvas: React.FC<PriceChartCanvasProps> = ({
     return () => canvas.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Escape resets zoom
+  // Escape resets zoom (unless typing in a form field)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onResetZoom();
+      if (e.key !== 'Escape') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
       }
+      onResetZoom();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);

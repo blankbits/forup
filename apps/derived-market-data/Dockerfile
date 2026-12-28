@@ -20,9 +20,8 @@ COPY apps/signals/pyproject.toml apps/signals/README.md ./apps/signals/
 COPY packages/forup-lake/src ./packages/forup-lake/src
 COPY apps/derived-market-data ./apps/derived-market-data
 
-RUN uv sync --frozen --no-dev --package forup-derived-market-data --extra gcs \
-    && useradd --create-home --shell /bin/sh app \
-    && chown -R app:app /workspace
+RUN uv sync --frozen --no-cache --no-dev --package forup-derived-market-data --extra gcs \
+    && useradd --create-home --shell /bin/sh app
 
 USER app
 WORKDIR /workspace/apps/derived-market-data

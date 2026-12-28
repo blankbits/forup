@@ -155,3 +155,14 @@ def test_dsr_rejects_non_finite_denominator(monkeypatch: pytest.MonkeyPatch) -> 
     sample = np.array([0.01, -0.02, 0.015, 0.005, -0.01], dtype=float)
     with pytest.raises(ValueError, match="Non-finite DSR denominator"):
         compute_deflated_sharpe_ratio(sample, trial_count_m=1)
+
+
+def test_dsr_clamps_negative_sr0_and_spa_rejects_non_finite() -> None:
+    sample = np.array([0.01, -0.005, 0.008, 0.002, -0.001, 0.004], dtype=float)
+    res = compute_deflated_sharpe_ratio(sample, trial_count_m=2, effective_trials_m_eff=1.1)
+    assert res.expected_max_sr_non_annualized >= 0.0
+    assert res.expected_max_sr_annualized >= 0.0
+
+    bad = np.array([[0.01, float("nan")], [0.02, 0.01]], dtype=float)
+    with pytest.raises(ValueError, match="finite"):
+        compute_hansen_spa(bad, n_bootstrap=10)

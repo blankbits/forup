@@ -8,7 +8,7 @@ from pathlib import Path
 import duckdb
 import pytest
 from forup_lake.calendar import NS_PER_SECOND, session_info
-from forup_lake.catalog import validate_parquet_columns
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.paths import (
     massive_dataset_rel_path,
     rth_daily_summary_rel_path,
@@ -105,7 +105,7 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     assert res.row_count == 4
 
     out_path = Path(derived_storage.uri_for(trades_1s_rel_path(day)))
-    assert validate_parquet_columns(out_path, "derived.bars.trades_1s") == []
+    assert validate_parquet_schema(out_path, "derived.bars.trades_1s") == []
 
     con = duckdb.connect(":memory:")
     try:
@@ -169,8 +169,8 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     assert derived_storage.exists(tod10_rel)
     sum_path = Path(derived_storage.uri_for(summary_rel))
     tod_path = Path(derived_storage.uri_for(tod10_rel))
-    assert validate_parquet_columns(sum_path, "derived.rollups.rth_daily_summary") == []
-    assert validate_parquet_columns(tod_path, "derived.rollups.tod_10s_daily") == []
+    assert validate_parquet_schema(sum_path, "derived.rollups.rth_daily_summary") == []
+    assert validate_parquet_schema(tod_path, "derived.rollups.tod_10s_daily") == []
 
     con = duckdb.connect(":memory:")
     try:

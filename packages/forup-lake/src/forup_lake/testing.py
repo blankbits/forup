@@ -211,6 +211,9 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         3::UINTEGER AS universe_constituents,
                         3::UINTEGER AS active_constituents,
                         1::UINTEGER AS traded_constituents,
+                        0::UINTEGER AS corrected_constituents,
+                        0::UINTEGER AS outlier_step_constituents,
+                        0.0::DOUBLE AS max_constituent_abs_ret_1s,
                         0.0::DOUBLE AS ew_ret_1s,
                         1.0::DOUBLE AS ew_index,
                         0.0::DOUBLE AS ew_cum_log_ret,
@@ -227,7 +230,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
             l_rows = [
                 f"(DATE '{day.isoformat()}', '{figi}', '{sym}', {open_ns}::BIGINT, "
                 f"{open_ns + 23400 * _NS_PER_SEC}::BIGINT, 23400::INTEGER, false, "
-                f"{day_idx}::SMALLINT, {base_px - 1.0}::DOUBLE, "
+                f"{day_idx}::SMALLINT, {day_idx}::SMALLINT, {base_px - 1.0}::DOUBLE, "
                 f"400.0::DOUBLE, {(base_px - 1.0) * 400.0}::DOUBLE, "
                 f"{base_px + 0.5}::DOUBLE, {base_px - 0.5}::DOUBLE, "
                 f"DATE '{prev_day}', DATE '{prev_day}', "
@@ -238,8 +241,11 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                 f"{base_px + 3.0}::DOUBLE, {base_px - 3.0}::DOUBLE, "
                 f"DATE '{prev_day}', DATE '{prev_day}', "
                 f"NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, "
+                f"{day_idx}::SMALLINT, "
                 f"NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, "
+                f"{day_idx}::SMALLINT, "
                 f"NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, "
+                f"{day_idx}::SMALLINT, "
                 f"0.02::DOUBLE, false)"
                 for figi, sym in MINI_LAKE_SYMBOLS
             ]
@@ -249,7 +255,8 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                     SELECT * FROM (VALUES {", ".join(l_rows)})
                     AS t(
                         trading_date, composite_figi, ticker, rth_open_ts_ns, rth_close_ts_ns,
-                        session_duration_s, is_early_close, history_td_count, prev_close,
+                        session_duration_s, is_early_close, history_td_count,
+                        calendar_td_available, prev_close,
                         prev_rth_vol_1td, prev_rth_dollar_vol_1td,
                         high_1td, low_1td, high_1td_date, low_1td_date,
                         high_5td, low_5td, high_5td_date, low_5td_date,
@@ -257,10 +264,13 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         high_60td, low_60td, high_60td_date, low_60td_date,
                         avg_rth_vol_5td, std_rth_vol_5td,
                         avg_log_rth_vol_5td, std_log_rth_vol_5td, avg_rth_dollar_vol_5td,
+                        vol_sample_days_5td,
                         avg_rth_vol_20td, std_rth_vol_20td,
                         avg_log_rth_vol_20td, std_log_rth_vol_20td, avg_rth_dollar_vol_20td,
+                        vol_sample_days_20td,
                         avg_rth_vol_60td, std_rth_vol_60td,
                         avg_log_rth_vol_60td, std_log_rth_vol_60td, avg_rth_dollar_vol_60td,
+                        vol_sample_days_60td,
                         avg_range_pct_20td, split_adjusted_any
                     )
                 ) TO {quote_sql_str(str(lvl_path))} ({copy_opts})
@@ -301,6 +311,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         {base_px + 0.48}::DOUBLE AS trigger_vwap,
                         0.0::DOUBLE AS overshoot_bps,
                         {base_px}::DOUBLE AS rth_open_price,
+                        1::INTEGER AS rth_open_sec_since_open,
                         {base_px - 1.0}::DOUBLE AS prev_close,
                         100.0::DOUBLE AS overnight_gap_bps,
                         {base_px + 0.55}::DOUBLE AS intraday_high_so_far,
@@ -369,6 +380,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         {sig_ts}::BIGINT AS quote_bucket_end_ts,
                         {sig_ts}::BIGINT AS quote_last_sip_ts,
                         0.0::DOUBLE AS quote_age_ms,
+                        false AS is_stale_quote,
                         {base_px + 0.49}::DOUBLE AS bid_price,
                         {base_px + 0.51}::DOUBLE AS ask_price,
                         {base_px + 0.50}::DOUBLE AS mid_price,

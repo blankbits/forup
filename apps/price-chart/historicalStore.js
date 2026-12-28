@@ -407,7 +407,14 @@ export function createHistoricalStore(options = {}) {
     if (cleanPreset === 'custom') {
       targetDates = avail.dayDates.filter((d) => d >= cleanFrom && d <= cleanTo);
     } else {
-      const anchorCap = isValidDateString(cleanAsOf) ? cleanAsOf : avail.dayDates[avail.dayDates.length - 1];
+      if (cleanAsOf && !isValidDateString(cleanAsOf)) {
+        return {
+          ok: false,
+          status: 400,
+          message: 'Invalid asOf date (expected YYYY-MM-DD).',
+        };
+      }
+      const anchorCap = cleanAsOf || avail.dayDates[avail.dayDates.length - 1];
       const eligible = avail.dayDates.filter((d) => d <= anchorCap);
       const count = TRADING_DAY_SLICE[cleanPreset] ?? 60;
       targetDates = eligible.slice(Math.max(0, eligible.length - count));

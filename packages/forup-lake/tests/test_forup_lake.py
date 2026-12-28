@@ -200,6 +200,26 @@ def test_duckdb_utils_and_mini_lake_matches_catalog(tmp_path: Path) -> None:
     assert any("price_factor" in e and "DOUBLE" in e and "VARCHAR" in e for e in bad_errs)
     assert any("missing column 'volume_factor'" in e for e in bad_errs)
 
+    # Verify validate_parquet_schema rejects undeclared extra columns unless allow_extra=True.
+    extra_pq = tmp_path / "extra_tod.parquet"
+    con_extra = duckdb.connect(database=":memory:")
+    try:
+        con_extra.execute(
+            "CREATE TABLE t (trading_date DATE, composite_figi VARCHAR, "
+            "bin_idx SMALLINT, settled_volume BIGINT, bonus_col DOUBLE)"
+        )
+        con_extra.execute(f"COPY t TO {quote_sql_str(str(extra_pq))} (FORMAT PARQUET)")
+    finally:
+        con_extra.close()
+    extra_errs = validate_parquet_schema(extra_pq, "derived.rollups.tod_10s_daily")
+    assert any("undeclared column 'bonus_col'" in e for e in extra_errs)
+    assert (
+        validate_parquet_schema(
+            extra_pq, "derived.rollups.tod_10s_daily", allow_extra=True
+        )
+        == []
+    )
+
     ref = RefdataSnapshot.load(LocalStorage(ref_dir))
     assert len(ref.active_members(day)) == 3
 

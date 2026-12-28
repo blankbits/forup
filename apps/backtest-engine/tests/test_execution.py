@@ -205,3 +205,45 @@ def test_trades_1s_exit_fallback_rejects_pre_entry_bar() -> None:
     )
     assert res.fills == []
     assert res.skip_counts.get("exit_unresolved") == 1
+
+
+def test_day_quotes_excludes_rth_open_boundary_preserves_crossed_quotes() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                # Pre-market 09:29:59 right-closed bucket ends exactly at rth_open_ts_ns.
+                QuoteSnapshot(sess.rth_open_ts_ns, sess.rth_open_ts_ns, 99.0, 100.0, 10, 10, False),
+                # Crossed quote inside RTH must remain visible so execution rejects/rolls forward
+                # instead of silently falling back to a stale prior quote.
+                QuoteSnapshot(
+                    sess.rth_open_ts_ns + 1_000_000_000,
+                    sess.rth_open_ts_ns + 1_000_000_000,
+                    102.0,
+                    101.0,
+                    10,
+                    10,
+                    False,
+                ),
+                # First valid RTH quote at +2s.
+                QuoteSnapshot(
+                    sess.rth_open_ts_ns + 2_000_000_000,
+                    sess.rth_open_ts_ns + 2_000_000_000,
+                    100.0,
+                    100.05,
+                    10,
+                    10,
+                    False,
+                ),
+            ]
+        },
+        rth_only=True,
+    )
+    assert quotes.asof_quote("AAA", sess.rth_open_ts_ns) is None
+    q_crossed = quotes.asof_quote("AAA", sess.rth_open_ts_ns + 1_000_000_000)
+    assert q_crossed is not None and not q_crossed.is_clean()
+    q = quotes.asof_quote("AAA", sess.rth_open_ts_ns + 2_000_000_000)
+    assert q is not None and q.is_clean() and q.bid_price == 100.0 and q.ask_price == 100.05

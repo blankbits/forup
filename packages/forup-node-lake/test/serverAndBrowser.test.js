@@ -408,4 +408,60 @@ describe('forup-node-lake extra helpers', () => {
     assert.equal(destroyed, true);
     assert.match(writes.join(''), /^HTTP\/1\.1 403 /);
   });
+
+  it('normalizes internal .. in formatLakeObjectUri, enforces maxHubs, and resets reconnectAttempts on auth_success', async () => {
+    const { formatLakeObjectUri } = await import('../src/utils.js');
+    assert.throws(
+      () => formatLakeObjectUri(null, 'a/../../etc/passwd', '/tmp/lake', 'http://localhost:8080'),
+      /escapes local storage base/
+    );
+    assert.equal(
+      formatLakeObjectUri(null, 'silver/a/../b/data.parquet', '/tmp/lake', 'http://localhost:8080'),
+      'http://localhost:8080/silver/b/data.parquet'
+    );
+
+    const { EventEmitter } = await import('node:events');
+    class FakeWs extends EventEmitter {
+      constructor() {
+        super();
+        this.readyState = 1;
+        this.sent = [];
+      }
+      send(msg) {
+        this.sent.push(JSON.parse(msg));
+      }
+      close() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+    }
+    const created = [];
+    class StubUpstream extends FakeWs {
+      constructor(url) {
+        super();
+        this.url = url;
+        created.push(this);
+      }
+    }
+    const factory = createUpstreamHubFactory({
+      WebSocket: StubUpstream,
+      maxHubs: 1,
+      idleCloseMs: 60_000,
+      authTimeoutMs: 60_000,
+      getEventTopicKeys: () => [],
+    });
+    const h1 = factory.getOrCreateHub('wss://example.test/a', 'key-1');
+    assert.ok(h1);
+    assert.equal(factory.getOrCreateHub('wss://example.test/b', 'key-2'), null);
+    h1.addClient(new FakeWs());
+    created[0].emit('open');
+    assert.equal(h1.reconnectAttempts, 0);
+    // Simulate a failed attempt before auth_success; open alone must NOT reset reconnectAttempts.
+    h1.reconnectAttempts = 3;
+    created[0].emit('open');
+    assert.equal(h1.reconnectAttempts, 3);
+    created[0].emit('message', Buffer.from(JSON.stringify([{ ev: 'status', status: 'auth_success' }])));
+    assert.equal(h1.reconnectAttempts, 0);
+    factory.destroyAllHubs();
+  });
 });

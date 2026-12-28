@@ -21,9 +21,8 @@ COPY packages/forup-lake/src ./packages/forup-lake/src
 COPY packages/forup-web/src ./packages/forup-web/src
 COPY apps/refdata ./apps/refdata
 
-RUN uv sync --frozen --no-dev --package forup-refdata --extra gcs \
-    && useradd --create-home --shell /bin/sh app \
-    && chown -R app:app /workspace
+RUN uv sync --frozen --no-cache --no-dev --package forup-refdata --extra gcs \
+    && useradd --create-home --shell /bin/sh app
 
 USER app
 WORKDIR /workspace/apps/refdata

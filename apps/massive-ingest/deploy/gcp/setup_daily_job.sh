@@ -128,16 +128,16 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${QUEUE_JOB_NAME}
   --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
   --quiet
 
-if [[ "${DEPLOY_WEB}" == "true" ]]; then
-  echo "==> 7. Grant job-scoped roles/run.developer on ${JOB_NAME} to ${SA_EMAIL}"
-  gcloud run jobs add-iam-policy-binding "${JOB_NAME}" \
-    --project="${PROJECT_ID}" \
-    --billing-project="${PROJECT_ID}" \
-    --region="${REGION}" \
-    --member="serviceAccount:${SA_EMAIL}" \
-    --role="roles/run.developer" \
-    --quiet
+echo "==> 7. Grant job-scoped roles/run.developer on ${JOB_NAME} to ${SA_EMAIL}"
+gcloud run jobs add-iam-policy-binding "${JOB_NAME}" \
+  --project="${PROJECT_ID}" \
+  --billing-project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/run.developer" \
+  --quiet
 
+if [[ "${DEPLOY_WEB}" == "true" ]]; then
   echo "==> 8. Deploy Web UX Cloud Run Service: ${SERVICE_NAME} (${DOMAIN})"
   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "${SERVICE_NAME}" \
     --project="${PROJECT_ID}" \

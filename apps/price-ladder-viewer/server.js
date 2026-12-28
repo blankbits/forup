@@ -102,6 +102,10 @@ function toEpochNs(ts) {
 }
 
 function toEpochMs(ts) {
+  if (typeof ts === 'string' && /^\d+$/.test(ts.trim())) {
+    const s = ts.trim();
+    if (s.length >= 16) return Number(BigInt(s) / 1_000_000n);
+  }
   const n = Number(ts);
   if (!Number.isFinite(n) || n <= 0) return Date.now();
   // Massive v3 sip_timestamp is nanoseconds; normalize to milliseconds
@@ -109,6 +113,8 @@ function toEpochMs(ts) {
   if (n > 1e11) return Math.floor(n);
   return Math.floor(n * 1000);
 }
+
+const EXACT_INT_TIMESTAMP_KEYS = new Set(['sip_timestamp', 'participant_timestamp', 't']);
 
 async function fetchMassiveJson(url, apiKey) {
   const res = await fetch(url, {
@@ -120,7 +126,18 @@ async function fetchMassiveJson(url, apiKey) {
   });
   let body = null;
   try {
-    body = await res.json();
+    const raw = await res.text();
+    body = JSON.parse(raw, (key, value, ctx) => {
+      if (
+        typeof value === 'number' &&
+        EXACT_INT_TIMESTAMP_KEYS.has(key) &&
+        ctx?.source &&
+        /^\d{16,}$/.test(ctx.source)
+      ) {
+        return ctx.source;
+      }
+      return value;
+    });
   } catch {
     body = null;
   }
@@ -676,7 +693,9 @@ const server = http.createServer((req, res) => {
       },
       historical: {
         configured: Boolean(historicalStore.storageUri),
-        storageUri: historicalStore.storageUri,
+        storageBackend: String(historicalStore.storageUri || '').startsWith('gs://')
+          ? 'gcs'
+          : 'local',
       },
     });
     return;

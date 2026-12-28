@@ -36,7 +36,7 @@ export function createDuckDbLakeClient({
   memoryLimit = '512MB',
   threads = 2,
   duckdbHomeDir = '/tmp',
-  duckdbExtensionDir = '/tmp/duckdb_ext',
+  duckdbExtensionDir = process.env.DUCKDB_EXTENSION_DIR || '/tmp/duckdb_ext',
   fetchImpl = globalThis.fetch,
   listTimeoutMs = DEFAULT_LIST_TIMEOUT_MS,
 }) {

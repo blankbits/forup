@@ -157,7 +157,6 @@ export const App: React.FC = () => {
   const [customTo, setCustomTo] = useState<string>(todayEt);
   const [histAsOf, setHistAsOf] = useState<string>('');
   const [histAvailability, setHistAvailability] = useState<HistoricalAvailability | null>(null);
-  const [histAvailError, setHistAvailError] = useState<string | null>(null);
 
   // Data state
   const [loading, setLoading] = useState<boolean>(false);
@@ -176,6 +175,9 @@ export const App: React.FC = () => {
   const [liveReconnectNonce, setLiveReconnectNonce] = useState<number>(0);
   const [barsRetryNonce, setBarsRetryNonce] = useState<number>(0);
   const [histAvailRetryNonce, setHistAvailRetryNonce] = useState<number>(0);
+  const [resumeEpoch, setResumeEpoch] = useState<number>(0);
+  const modeRef = useRef<AppMode>(mode);
+  modeRef.current = mode;
 
   // Scale-to-zero idle / visibility pause
   const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
@@ -236,6 +238,9 @@ export const App: React.FC = () => {
     if (pauseReasonRef.current !== null) {
       pauseReasonRef.current = null;
       setPauseReason(null);
+      if (modeRef.current === 'live') {
+        setResumeEpoch((n) => n + 1);
+      }
     }
   }, []);
 
@@ -258,7 +263,6 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (mode !== 'historical' || histAvailability) return;
     const ctrl = new AbortController();
-    setHistAvailError(null);
     setHistAvailLoading(true);
     fetch('/api/historical/availability', { signal: ctrl.signal })
       .then(async (res) => {
@@ -286,7 +290,6 @@ export const App: React.FC = () => {
           }
         } else {
           const msg = data?.message || 'Unable to load historical date availability.';
-          setHistAvailError(msg);
           setHistAvailAlert({
             ...classifyConnectionError({ source: 'GCP', message: msg }),
             occurredAt: Date.now(),
@@ -298,7 +301,6 @@ export const App: React.FC = () => {
           setHistAvailLoading(false);
           const rawMsg = err instanceof Error ? err.message : String(err);
           const status = (err as { status?: number })?.status ?? null;
-          setHistAvailError(rawMsg);
           setHistAvailAlert({
             ...classifyConnectionError({
               source: 'GCP',
@@ -357,7 +359,7 @@ export const App: React.FC = () => {
 
   // Load OHLCV bars whenever query parameters change
   useEffect(() => {
-    if (mode === 'historical' && !histAvailability && !histAvailError) {
+    if (mode === 'historical' && !histAvailability) {
       return;
     }
     if (preset === 'custom' && (!customFrom || !customTo)) {
@@ -466,7 +468,7 @@ export const App: React.FC = () => {
     customTo,
     histAsOf,
     histAvailability,
-    histAvailError,
+    resumeEpoch,
     barsRetryNonce,
   ]);
 
@@ -512,7 +514,7 @@ export const App: React.FC = () => {
       }
     };
 
-    const reportError = (kind: 'lost' | 'connect_failed') => {
+    const reportError = (kind: 'lost' | 'connect_failed' | 'auth_failed') => {
       if (closed || errorReported) return;
       errorReported = true;
       setLiveSocketState('error');
@@ -521,9 +523,11 @@ export const App: React.FC = () => {
         source: 'MASSIVE',
         severity: 'error',
         message:
-          kind === 'lost'
-            ? 'Live feed disconnected — retrying…'
-            : 'Unable to connect to live feed — retrying…',
+          kind === 'auth_failed'
+            ? 'Massive WebSocket authentication failed'
+            : kind === 'lost'
+              ? 'Live feed disconnected — retrying…'
+              : 'Unable to connect to live feed — retrying…',
         occurredAt: Date.now(),
       });
     };
@@ -609,7 +613,7 @@ export const App: React.FC = () => {
             } else if (msg.status === 'auth_failed') {
               closed = true;
               clearTimers();
-              reportError(wasLive ? 'lost' : 'connect_failed');
+              reportError('auth_failed');
               try {
                 sock.close();
               } catch {
@@ -1057,6 +1061,8 @@ export const App: React.FC = () => {
           if (liveWsAlert) {
             resumeFeed();
             setLiveReconnectNonce((n) => n + 1);
+          } else if (mode === 'historical' && !histAvailability) {
+            setHistAvailRetryNonce((n) => n + 1);
           } else if (barsErrorAlert) {
             setBarsRetryNonce((n) => n + 1);
           } else if (histAvailAlert) {

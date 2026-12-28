@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -62,6 +63,8 @@ from backtest_engine.stats import (
     estimate_effective_trials,
 )
 from backtest_engine.strategy import FoldContext, Strategy
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -306,6 +309,7 @@ class BacktestRunner:
         lockbox_auth: LockboxAuthorization | None,
         git_sha: str,
         git_dirty: bool,
+        family_run_ids: dict[str, str] | None = None,
     ) -> tuple[bool, MarketDataLoader]:
         uses_lockbox = assert_dates_allowed(
             days,
@@ -320,7 +324,7 @@ class BacktestRunner:
         for strat in strategies:
             families.setdefault(strat.family_id, strat.strategy_id)
 
-        # Check ALL unique families BEFORE recording any audit entry.
+        # Check ALL unique families BEFORE claiming or recording any audit entry.
         for family_id in families:
             prior_audits = self.ledger.list_lockbox_audits(family_id=family_id)
             if prior_audits and not lockbox_auth.allow_reuse:
@@ -330,22 +334,43 @@ class BacktestRunner:
                 )
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        for idx, (family_id, strategy_id) in enumerate(families.items()):
-            audit_run_id = run_id if idx == 0 else f"{run_id}-{idx}"
-            audit = LockboxAuditEntry(
-                run_id=audit_run_id,
-                family_id=family_id,
-                strategy_id=strategy_id,
-                authorized_by=lockbox_auth.authorized_by,
-                reason=lockbox_auth.reason,
-                date_start=start_date.isoformat(),
-                date_end=end_date.isoformat(),
-                allow_reuse=lockbox_auth.allow_reuse,
-                created_at_utc=now_iso,
-                git_sha=git_sha,
-                git_dirty=git_dirty,
+        audits: list[LockboxAuditEntry] = []
+        for idx, (family_id, strategy_id) in enumerate(sorted(families.items())):
+            audit_run_id = (
+                family_run_ids[family_id]
+                if family_run_ids is not None and family_id in family_run_ids
+                else (run_id if idx == 0 else f"{run_id}-{idx}")
             )
-            self.ledger.record_lockbox_audit(audit)
+            audits.append(
+                LockboxAuditEntry(
+                    run_id=audit_run_id,
+                    family_id=family_id,
+                    strategy_id=strategy_id,
+                    authorized_by=lockbox_auth.authorized_by,
+                    reason=lockbox_auth.reason,
+                    date_start=start_date.isoformat(),
+                    date_end=end_date.isoformat(),
+                    allow_reuse=lockbox_auth.allow_reuse,
+                    created_at_utc=now_iso,
+                    git_sha=git_sha,
+                    git_dirty=git_dirty,
+                )
+            )
+
+        claimed_rels: list[str] = []
+        try:
+            if not lockbox_auth.allow_reuse:
+                for audit in audits:
+                    claimed_rels.append(self.ledger.claim_lockbox_family(audit.family_id, audit))
+            for audit in audits:
+                self.ledger.record_lockbox_audit(audit)
+        except Exception:
+            for rel in claimed_rels:
+                try:
+                    self.ledger.storage.delete_file(rel)
+                except Exception:
+                    logger.warning("Failed rolling back lockbox claim sentinel %s", rel)
+            raise
 
         audited_loader = MarketDataLoader(
             self.config,
@@ -356,6 +381,28 @@ class BacktestRunner:
             lockbox_audit_recorded=True,
         )
         return True, audited_loader
+
+    @staticmethod
+    def _lru_get(
+        cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any],
+        key: tuple[dt.date, tuple[str, ...]],
+    ) -> Any:
+        val = cache[key]
+        cache.move_to_end(key)
+        return val
+
+    @staticmethod
+    def _lru_put(
+        cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any],
+        key: tuple[dt.date, tuple[str, ...]],
+        value: Any,
+        *,
+        max_entries: int = 64,
+    ) -> None:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
 
     def _simulate_days(
         self,
@@ -368,8 +415,8 @@ class BacktestRunner:
         ebta_drift_per_s: float,
         *,
         hooks: ExecutionHooks | None = None,
-        day_quotes_cache: dict[tuple[dt.date, tuple[str, ...]], Any] | None = None,
-        day_trades_cache: dict[tuple[dt.date, tuple[str, ...]], Any] | None = None,
+        day_quotes_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] | None = None,
+        day_trades_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] | None = None,
     ) -> tuple[list[EvaluatedTrade], Counter[str], Counter[str]]:
         all_trades: list[EvaluatedTrade] = []
         skip_counts: Counter[str] = Counter()
@@ -383,11 +430,11 @@ class BacktestRunner:
             tickers = tuple(sorted({i.ticker for i in intents}))
             q_key = (day, tickers)
             if day_quotes_cache is not None and q_key in day_quotes_cache:
-                quotes = day_quotes_cache[q_key]
+                quotes = self._lru_get(day_quotes_cache, q_key)
             else:
                 quotes = loader.load_day_quotes(day, tickers=tickers)
                 if day_quotes_cache is not None:
-                    day_quotes_cache[q_key] = quotes
+                    self._lru_put(day_quotes_cache, q_key, quotes)
             figis = tuple(sorted({i.composite_figi for i in intents}))
             t_key = (day, figis)
 
@@ -397,10 +444,10 @@ class BacktestRunner:
                 _t_key: tuple[dt.date, tuple[str, ...]] = t_key,
             ) -> Any:
                 if day_trades_cache is not None and _t_key in day_trades_cache:
-                    return day_trades_cache[_t_key]
+                    return self._lru_get(day_trades_cache, _t_key)
                 loaded = loader.load_day_trades_close(_day, figis=_figis)
                 if day_trades_cache is not None:
-                    day_trades_cache[_t_key] = loaded
+                    self._lru_put(day_trades_cache, _t_key, loaded)
                 return loaded
 
             exec_res = self.execution_model.simulate_day(
@@ -472,8 +519,7 @@ class BacktestRunner:
 
         audit = compute_tape_correction_audit(trades, days)
         daily_rows = _daily_return_rows(trades, days)
-        trial_count_m = self.ledger.count_trials(strategy.family_id) + (1 if record_ledger else 0)
-        trial_count_m = max(1, trial_count_m)
+        trial_count_m = max(1, self.ledger.count_trials(strategy.family_id) + 1)
 
         res_daily = build_daily_return_series(
             trades, days, view="market_residual", aggregation="trade_weighted"
@@ -606,8 +652,8 @@ class BacktestRunner:
         block_oos_trades: dict[tuple[int, int, int], list[EvaluatedTrade]] = {}
         block_oos_skips: dict[tuple[int, int, int], Counter[str]] = {}
         block_oos_anoms: dict[tuple[int, int, int], Counter[str]] = {}
-        day_quotes_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
-        day_trades_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
+        day_quotes_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
+        day_trades_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
 
         for sp in cpcv_splits:
             train_slices = [slices_by_day[d] for d in sp.train_dates]
@@ -766,8 +812,8 @@ class BacktestRunner:
         anoms_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
         oos_date_order: list[dt.date] = []
         seen_dates: set[dt.date] = set()
-        day_quotes_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
-        day_trades_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
+        day_quotes_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
+        day_trades_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
         for sp in wf_splits:
             train_slices = [slices_by_day[d] for d in sp.train_dates]
             ebta_drift = compute_ebta_drift_per_s([benchmarks_by_day[d] for d in sp.train_dates])
@@ -842,6 +888,7 @@ class BacktestRunner:
         path_trades_by_strat: dict[str, list[list[EvaluatedTrade]]] | None = None,
         path_skips_by_strat: dict[str, list[Counter[str]]] | None = None,
         path_anoms_by_strat: dict[str, list[Counter[str]]] | None = None,
+        strategy_run_ids: dict[str, str] | None = None,
     ) -> CVRunReport:
         """Compute multiple-testing stats (SPA/RW/DSR) and optionally persist to ledger."""
         cv_plan_dict = asdict(plan)
@@ -904,7 +951,10 @@ class BacktestRunner:
             }
 
         for s_idx, strat in enumerate(strat_list):
-            run_id = batch_run_id if s_idx == 0 else generate_run_id(now_utc)
+            if strategy_run_ids is not None and strat.strategy_id in strategy_run_ids:
+                run_id = strategy_run_ids[strat.strategy_id]
+            else:
+                run_id = batch_run_id if s_idx == 0 else generate_run_id(now_utc)
             prior_m = prior_m_by_family[strat.family_id]
             fam_n = len(family_indices[strat.family_id])
             trial_count_m = max(1, prior_m + fam_n)
@@ -1090,7 +1140,11 @@ class BacktestRunner:
             strat_list, days, mode=mode, force_walk_forward=force_walk_forward
         )
         now_utc = dt.datetime.now(dt.UTC)
-        batch_run_id = generate_run_id(now_utc)
+        strategy_run_ids = {s.strategy_id: generate_run_id(now_utc) for s in strat_list}
+        batch_run_id = strategy_run_ids[strat_list[0].strategy_id]
+        family_run_ids: dict[str, str] = {}
+        for s in strat_list:
+            family_run_ids.setdefault(s.family_id, strategy_run_ids[s.strategy_id])
         git_sha, git_dirty = detect_git_state()
         uses_lockbox, active_loader = self._prepare_lockbox_and_loader(
             run_id=batch_run_id,
@@ -1101,6 +1155,7 @@ class BacktestRunner:
             lockbox_auth=lockbox_auth,
             git_sha=git_sha,
             git_dirty=git_dirty,
+            family_run_ids=family_run_ids,
         )
 
         slices_by_day = {d: active_loader.load_day_slice(d) for d in days}
@@ -1147,6 +1202,7 @@ class BacktestRunner:
                 path_trades_by_strat=path_trades_by_strat,
                 path_skips_by_strat=path_skips_by_strat,
                 path_anoms_by_strat=path_anoms_by_strat,
+                strategy_run_ids=strategy_run_ids,
             )
 
         (
@@ -1183,4 +1239,5 @@ class BacktestRunner:
             pbo_dict=None,
             n_bootstrap=n_bootstrap,
             record_ledger=record_ledger,
+            strategy_run_ids=strategy_run_ids,
         )

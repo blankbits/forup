@@ -296,6 +296,9 @@ datasets:
       - {name: universe_constituents, type: UINTEGER, description: Active PIT universe size}
       - {name: active_constituents, type: UINTEGER, description: Constituents with >=1 causal RTH print so far}
       - {name: traded_constituents, type: UINTEGER, description: Constituents printing in this second}
+      - {name: corrected_constituents, type: UINTEGER, description: Constituents printing in this second with a later-corrected SIP print}
+      - {name: outlier_step_constituents, type: UINTEGER, description: Constituents whose 1s step return hit the outlier clip bound}
+      - {name: max_constituent_abs_ret_1s, type: DOUBLE, description: Maximum absolute constituent 1s step return observed in second}
       - {name: ew_ret_1s, type: DOUBLE, description: Equal-weight 1s simple return}
       - {name: ew_index, type: DOUBLE, description: Cumulative intraday index starting at 1.0}
       - {name: ew_cum_log_ret, type: DOUBLE, description: Cumulative intraday log return}
@@ -325,6 +328,7 @@ datasets:
       - {name: session_duration_s, type: INTEGER, description: RTH duration in seconds}
       - {name: is_early_close, type: BOOLEAN, description: True on NYSE early-close sessions}
       - {name: history_td_count, type: SMALLINT, description: Prior trading days available (max 60)}
+      - {name: calendar_td_available, type: SMALLINT, description: Prior trading-day rollup/bar files available in window (up to max configured window)}
       - {name: prev_close, type: DOUBLE, description: Split-adjusted prior session close}
       - {name: prev_rth_vol_1td, type: DOUBLE, description: Split-adjusted prior 1td RTH share volume}
       - {name: prev_rth_dollar_vol_1td, type: DOUBLE, description: Prior 1td RTH dollar volume}
@@ -349,16 +353,19 @@ datasets:
       - {name: avg_log_rth_vol_5td, type: DOUBLE, description: Mean ln(1+volume) over prior 5 full-session td}
       - {name: std_log_rth_vol_5td, type: DOUBLE, description: Sample stddev of ln(1+volume) over prior 5 full-session td}
       - {name: avg_rth_dollar_vol_5td, type: DOUBLE, description: Mean full-session RTH dollar volume over prior 5td}
+      - {name: vol_sample_days_5td, type: SMALLINT, description: Non-early-close full sessions contributing to 5td volume stats}
       - {name: avg_rth_vol_20td, type: DOUBLE, description: Mean full-session RTH share volume over prior 20td}
       - {name: std_rth_vol_20td, type: DOUBLE, description: Sample stddev of full-session RTH share volume over prior 20td}
       - {name: avg_log_rth_vol_20td, type: DOUBLE, description: Mean ln(1+volume) over prior 20 full-session td}
       - {name: std_log_rth_vol_20td, type: DOUBLE, description: Sample stddev of ln(1+volume) over prior 20 full-session td}
       - {name: avg_rth_dollar_vol_20td, type: DOUBLE, description: Mean full-session RTH dollar volume over prior 20td}
+      - {name: vol_sample_days_20td, type: SMALLINT, description: Non-early-close full sessions contributing to 20td volume stats}
       - {name: avg_rth_vol_60td, type: DOUBLE, description: Mean full-session RTH share volume over prior 60td}
       - {name: std_rth_vol_60td, type: DOUBLE, description: Sample stddev of full-session RTH share volume over prior 60td}
       - {name: avg_log_rth_vol_60td, type: DOUBLE, description: Mean ln(1+volume) over prior 60 full-session td}
       - {name: std_log_rth_vol_60td, type: DOUBLE, description: Sample stddev of ln(1+volume) over prior 60 full-session td}
       - {name: avg_rth_dollar_vol_60td, type: DOUBLE, description: Mean full-session RTH dollar volume over prior 60td}
+      - {name: vol_sample_days_60td, type: SMALLINT, description: Non-early-close full sessions contributing to 60td volume stats}
       - {name: avg_range_pct_20td, type: DOUBLE, description: Mean (high-low)/close over prior 20td}
       - {name: split_adjusted_any, type: BOOLEAN, description: True if any prior bar was split-adjusted}
 
@@ -405,6 +412,7 @@ datasets:
       - {name: trigger_vwap, type: DOUBLE, description: Live-tape trigger bucket VWAP}
       - {name: overshoot_bps, type: DOUBLE, description: Price excursion beyond primary_level_price (bps)}
       - {name: rth_open_price, type: DOUBLE, description: Session RTH opening print price}
+      - {name: rth_open_sec_since_open, type: INTEGER, description: Seconds since RTH open when rth_open_price printed}
       - {name: prev_close, type: DOUBLE, description: Split-adjusted prior session close}
       - {name: overnight_gap_bps, type: DOUBLE, description: Open minus prior close return (bps)}
       - {name: intraday_high_so_far, type: DOUBLE, description: Running RTH high through signal second}
@@ -478,6 +486,7 @@ datasets:
       - {name: quote_bucket_end_ts, type: BIGINT, description: Matched NBBO quote bucket end (UTC ns)}
       - {name: quote_last_sip_ts, type: BIGINT, description: Latest quote SIP timestamp inside bucket (UTC ns)}
       - {name: quote_age_ms, type: DOUBLE, description: Quote staleness relative to signal_ts_ns (ms)}
+      - {name: is_stale_quote, type: BOOLEAN, description: True when quote_age_ms is null or exceeds max_nbbo_quote_age_ms (default 15000 ms)}
       - {name: bid_price, type: DOUBLE, description: Best bid price}
       - {name: ask_price, type: DOUBLE, description: Best ask price}
       - {name: mid_price, type: DOUBLE, description: Quote midpoint price}

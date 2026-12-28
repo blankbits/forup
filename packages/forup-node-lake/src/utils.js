@@ -149,11 +149,17 @@ export function resolveEnvDuckDbOptions(defaultMemoryLimit, defaultThreads) {
 export function formatLakeObjectUri(gsInfo, rawPath, localBase, httpBaseUrl) {
   if (httpBaseUrl) {
     const base = String(httpBaseUrl).replace(/\/+$/, '');
-    const rel = localBase && path.isAbsolute(rawPath) ? path.relative(localBase, rawPath) : rawPath;
-    if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`) || rel.startsWith('../')) {
+    const rawRel =
+      localBase && path.isAbsolute(rawPath) ? path.relative(localBase, rawPath) : rawPath;
+    const relPosix = String(rawRel).split(path.sep).join('/');
+    if (path.isAbsolute(rawRel) || relPosix.startsWith('/')) {
       throw new Error(`Object path escapes local storage base: ${rawPath}`);
     }
-    return `${base}/${encodeObjectPath(rel.replace(/^\/+/, '').split(path.sep).join('/'))}`;
+    const normalized = path.posix.normalize(relPosix);
+    if (normalized === '..' || normalized.startsWith('../') || path.posix.isAbsolute(normalized)) {
+      throw new Error(`Object path escapes local storage base: ${rawPath}`);
+    }
+    return `${base}/${encodeObjectPath(normalized.replace(/^\.\/+/, ''))}`;
   }
   if (gsInfo) {
     return `https://storage.googleapis.com/${gsInfo.bucket}/${encodeObjectPath(rawPath)}`;

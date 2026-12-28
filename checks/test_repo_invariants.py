@@ -394,3 +394,39 @@ def test_node_dockerfiles_copy_imported_root_js() -> None:
                 dep = match.group(1)
                 if dep not in seen:
                     queue.append(dep)
+
+
+def test_mini_lake_matches_strict_catalog_schema(tmp_path: Path) -> None:
+    from forup_lake.catalog import validate_parquet_schema
+    from forup_lake.paths import (
+        ew_benchmark_rel_path,
+        level_touches_rel_path,
+        nbbo_features_rel_path,
+        refdata_memberships_rel_path,
+        refdata_splits_rel_path,
+        rth_daily_summary_rel_path,
+        session_levels_rel_path,
+        tod_10s_daily_rel_path,
+        trades_1s_rel_path,
+    )
+    from forup_lake.testing import MINI_LAKE_DATES, build_mini_lake
+
+    root = build_mini_lake(tmp_path)
+    day = MINI_LAKE_DATES[-1]
+    checks = [
+        (root / "refdata" / refdata_memberships_rel_path(), "refdata.silver.universe_memberships"),
+        (root / "refdata" / refdata_splits_rel_path(), "refdata.silver.splits"),
+        (root / "derived" / trades_1s_rel_path(day), "derived.bars.trades_1s"),
+        (root / "derived" / rth_daily_summary_rel_path(day), "derived.rollups.rth_daily_summary"),
+        (root / "derived" / tod_10s_daily_rel_path(day), "derived.rollups.tod_10s_daily"),
+        (root / "derived" / ew_benchmark_rel_path(day), "derived.benchmarks.ew_sp500_1s"),
+        (root / "derived" / session_levels_rel_path(day), "derived.baselines.session_levels"),
+        (root / "signals" / level_touches_rel_path(day), "signals.level_touches"),
+        (root / "signals" / nbbo_features_rel_path(day), "signals.features.level_touches_nbbo"),
+    ]
+    failures: dict[str, list[str]] = {}
+    for path, ds_id in checks:
+        errs = validate_parquet_schema(path, ds_id)
+        if errs:
+            failures[ds_id] = errs
+    assert not failures, f"build_mini_lake() drifted from datasets.yaml: {failures}"

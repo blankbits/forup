@@ -33,7 +33,7 @@ class MassiveConfig:
 
 @dataclass(frozen=True)
 class StorageConfig:
-    root_uri: str = "./data"
+    root_uri: str = "./data/massive"
     keep_bronze: bool = False
     scratch_dir: str | None = None
 

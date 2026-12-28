@@ -17,7 +17,7 @@ Pass each reviewer subagent:
 1. **Intent** (1–2 sentences): what the change is supposed to do and what it must not break.
 2. **Diff & untracked scope**: the diff command (e.g., `git diff $(git merge-base origin/main HEAD)...HEAD`, or `git diff --cached` plus `git diff`) **and** explicit instruction to run `git status --short` and read untracked files.
 3. **Verification already run**: exact lint, typecheck, invariant, and test commands already executed (and their status).
-4. **Consumer fan-out flag**: explicitly state if `packages/*` or `catalog/datasets.yaml` changed so the reviewer audits all consuming `apps/*` across Python and Node.
+4. **Consumer fan-out flag**: explicitly state if `packages/*`, `catalog/datasets.yaml`, **or any Parquet writer in `apps/*`** changed output columns, semantics, or config hashes so the reviewer audits `datasets.yaml`, `docs/data-catalog.md`, `forup_lake.testing`, and all consuming `apps/*` across Python and Node.
 5. This rubric verbatim (especially the scoping, evidence, and negative rules).
 
 ### Diff-Size Triage
@@ -41,7 +41,7 @@ Before raising any finding, the reviewer must:
 
 2. **Shared Primitives & Consumer Parity**
    - Before accepting a new helper, search `packages/*` for an existing canonical primitive (storage/URI, DuckDB, calendar/NY time, HTTP/static, WS relay, alert strip, CSS tokens, idle/reconnect helpers).
-   - When `packages/*` or `catalog/datasets.yaml` changes, verify all downstream consumers across Python and Node apps stay compatible.
+   - Bidirectional schema/contract parity: when `packages/*` or `catalog/datasets.yaml` changes, verify downstream Python and Node consumers stay compatible; **when any writer in `apps/*` changes output columns, semantics, or config hashes**, verify `datasets.yaml`, `docs/data-catalog.md`, `forup_lake.testing`, and downstream readers are updated in sync.
    - Flag dead exports, unused parameters/flags, orphaned CSS, or leftover shims introduced by the diff.
 
 3. **Security, Secrets & Packaging Parity**
@@ -54,7 +54,7 @@ Before raising any finding, the reviewer must:
 - **Quant & Data Lake** (`packages/forup-lake/`, `apps/{derived-market-data,signals,backtest-engine,refdata,massive-ingest}/`):
   - **Causality & PIT rigor**: no lookahead leakage (`<= bucket_end_ts`, prior-day `d < trading_date`, `T -> T+1s` fills, CPCV purge/embargo, in-fold detrending); `composite_figi` identity across ticker renames; split adjustments strictly `<= as_of_date`; immutable experiment ledger and cumulative trial count (`M`, `M_eff`).
   - **Units, precision & lockbox**: trading units (e.g., round lots vs exact shares), DST-safe `America/New_York` session bounds, int64 ns/ms timestamp precision, NaN/Inf/zero-division handling, SIP correction sensitivity flags, and strict `2025` OOS lockbox compliance (including default-date/semantic paths).
-  - **Local-vs-GCS & schema parity**: flat GCS prefix listing (trailing `/`), blob `metadata` vs local drops, temp staging filename collisions (`*/data.parquet`), missing-input fail-closed behavior (`require_splits`), and catalog (`datasets.yaml`) ↔ writer ↔ reader (Python & Node) column/type/version parity.
+  - **Local-vs-GCS & semantic parity**: flat GCS prefix listing (trailing `/`), blob `metadata` vs local drops, temp staging filename collisions (`*/data.parquet`), missing-input fail-closed behavior (`require_splits`), and **semantic/description/consumer parity** (structural column/type parity is enforced by strict `validate_parquet_schema`, so focus review on whether units, window definitions, null semantics, `datasets.yaml` descriptions, and downstream reader assumptions stayed aligned).
 
 - **Web, Async Node & Frontend** (`packages/{forup-web,forup-node-lake}/`, `apps/{price-chart,price-ladder-viewer,forup-hub}/`, `*/web.py`, `*/static/*`):
   - **Async lifecycle & resources**: request abort/cancellation propagation, DuckDB connection/lock/promise poisoning and shutdown cleanup, WS reconnect/heartbeat/timer/listener leaks, Cloud Run `min-instances=0` scale-to-zero and hidden-tab idle pause.

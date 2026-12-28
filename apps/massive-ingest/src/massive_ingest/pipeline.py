@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from forup_lake.catalog import validate_parquet_columns
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.paths import (
     massive_bronze_rel_path as bronze_relative_path,
 )
@@ -318,11 +318,11 @@ class IngestionPipeline:
 
                 catalog_id = _MASSIVE_CATALOG_IDS.get(item.spec.prefix)
                 if catalog_id is not None:
-                    missing_cols = validate_parquet_columns(local_parquet, catalog_id)
-                    if missing_cols:
+                    schema_errs = validate_parquet_schema(local_parquet, catalog_id)
+                    if schema_errs:
                         raise RuntimeError(
-                            f"Refusing to upload {catalog_id} with missing catalog columns: "
-                            f"{missing_cols}"
+                            f"Refusing to upload {catalog_id} with catalog schema mismatches: "
+                            f"{schema_errs}"
                         )
 
                 silver_rel = silver_relative_path(item.spec.prefix, item.remote.trading_date)

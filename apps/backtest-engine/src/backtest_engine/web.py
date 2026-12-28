@@ -34,6 +34,7 @@ from backtest_engine.ledger import ExperimentLedger, validate_run_id
 from backtest_engine.metrics import sanitize_json
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+logger = logging.getLogger(__name__)
 
 
 def _parse_limit(raw: str | None, *, default: int = 100, maximum: int = 500) -> int:
@@ -180,11 +181,12 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
                         {"audits": [a.to_dict() for a in audits], "total": len(audits)},
                     )
                     return
-            except Exception as exc:
+            except Exception:
+                logger.exception("Ledger storage error handling GET %s", path)
                 send_error_json(
                     self,
                     HTTPStatus.SERVICE_UNAVAILABLE,
-                    f"Ledger storage unavailable: {exc}",
+                    "Experiment ledger temporarily unavailable.",
                 )
                 return
 

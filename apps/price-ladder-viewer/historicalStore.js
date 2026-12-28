@@ -102,12 +102,10 @@ export function createHistoricalStore(options = {}) {
 
   async function getAvailabilityMaps(forceRefresh = false) {
     const now = Date.now();
-    if (forceRefresh) {
-      boundsCache.clear();
-    }
     if (!forceRefresh && availabilityCache && now < availabilityCache.expiresAtMs) {
       return availabilityCache;
     }
+    boundsCache.clear();
 
     let quotes;
     let trades;

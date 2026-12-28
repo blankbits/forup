@@ -190,7 +190,10 @@ class DerivedMarketDataPipeline:
             )
         if stage == SESSION_LEVELS_STAGE:
             ref = self.refdata(require_splits=True)
-            max_w = max(self.config.baselines.level_windows_td)
+            max_w = max(
+                *self.config.baselines.level_windows_td,
+                *self.config.baselines.tod_windows_td,
+            )
             prior_available = discover_prior_baseline_inputs(
                 day,
                 max_w,

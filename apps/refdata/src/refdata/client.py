@@ -186,6 +186,7 @@ class RefdataClient:
         with self._lock:
             self._manifest_cache = None
             self._manifest_loaded_at = 0.0
+            self._has_splits_cache = None
             self._cached_tables.clear()
 
     def manifest(self) -> dict:

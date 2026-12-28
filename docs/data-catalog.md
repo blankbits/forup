@@ -304,6 +304,9 @@ Dense RTH 1-second equal-weight SP500 return index built strictly from active PI
 | `universe_constituents` | `UINTEGER` | Active PIT universe size |
 | `active_constituents` | `UINTEGER` | Constituents with >=1 causal RTH print so far |
 | `traded_constituents` | `UINTEGER` | Constituents printing in this second |
+| `corrected_constituents` | `UINTEGER` | Constituents printing in this second with a later-corrected SIP print |
+| `outlier_step_constituents` | `UINTEGER` | Constituents whose 1s step return hit the outlier clip bound |
+| `max_constituent_abs_ret_1s` | `DOUBLE` | Maximum absolute constituent 1s step return observed in second |
 | `ew_ret_1s` | `DOUBLE` | Equal-weight 1s simple return |
 | `ew_index` | `DOUBLE` | Cumulative intraday index starting at 1.0 |
 | `ew_cum_log_ret` | `DOUBLE` | Cumulative intraday log return |
@@ -330,6 +333,7 @@ Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range
 | `session_duration_s` | `INTEGER` | RTH duration in seconds |
 | `is_early_close` | `BOOLEAN` | True on NYSE early-close sessions |
 | `history_td_count` | `SMALLINT` | Prior trading days available (max 60) |
+| `calendar_td_available` | `SMALLINT` | Prior trading-day rollup/bar files available in window (up to max configured window) |
 | `prev_close` | `DOUBLE` | Split-adjusted prior session close |
 | `prev_rth_vol_1td` | `DOUBLE` | Split-adjusted prior 1td RTH share volume |
 | `prev_rth_dollar_vol_1td` | `DOUBLE` | Prior 1td RTH dollar volume |
@@ -354,16 +358,19 @@ Split-adjusted prior 1td/5td/20td/60td highs, lows, volume stats, and 20td range
 | `avg_log_rth_vol_5td` | `DOUBLE` | Mean ln(1+volume) over prior 5 full-session td |
 | `std_log_rth_vol_5td` | `DOUBLE` | Sample stddev of ln(1+volume) over prior 5 full-session td |
 | `avg_rth_dollar_vol_5td` | `DOUBLE` | Mean full-session RTH dollar volume over prior 5td |
+| `vol_sample_days_5td` | `SMALLINT` | Non-early-close full sessions contributing to 5td volume stats |
 | `avg_rth_vol_20td` | `DOUBLE` | Mean full-session RTH share volume over prior 20td |
 | `std_rth_vol_20td` | `DOUBLE` | Sample stddev of full-session RTH share volume over prior 20td |
 | `avg_log_rth_vol_20td` | `DOUBLE` | Mean ln(1+volume) over prior 20 full-session td |
 | `std_log_rth_vol_20td` | `DOUBLE` | Sample stddev of ln(1+volume) over prior 20 full-session td |
 | `avg_rth_dollar_vol_20td` | `DOUBLE` | Mean full-session RTH dollar volume over prior 20td |
+| `vol_sample_days_20td` | `SMALLINT` | Non-early-close full sessions contributing to 20td volume stats |
 | `avg_rth_vol_60td` | `DOUBLE` | Mean full-session RTH share volume over prior 60td |
 | `std_rth_vol_60td` | `DOUBLE` | Sample stddev of full-session RTH share volume over prior 60td |
 | `avg_log_rth_vol_60td` | `DOUBLE` | Mean ln(1+volume) over prior 60 full-session td |
 | `std_log_rth_vol_60td` | `DOUBLE` | Sample stddev of ln(1+volume) over prior 60 full-session td |
 | `avg_rth_dollar_vol_60td` | `DOUBLE` | Mean full-session RTH dollar volume over prior 60td |
+| `vol_sample_days_60td` | `SMALLINT` | Non-early-close full sessions contributing to 60td volume stats |
 | `avg_range_pct_20td` | `DOUBLE` | Mean (high-low)/close over prior 20td |
 | `split_adjusted_any` | `BOOLEAN` | True if any prior bar was split-adjusted |
 
@@ -405,6 +412,7 @@ Structural first-touch events across 1td/5td/20td/60td highs/lows with dense clo
 | `trigger_vwap` | `DOUBLE` | Live-tape trigger bucket VWAP |
 | `overshoot_bps` | `DOUBLE` | Price excursion beyond primary_level_price (bps) |
 | `rth_open_price` | `DOUBLE` | Session RTH opening print price |
+| `rth_open_sec_since_open` | `INTEGER` | Seconds since RTH open when rth_open_price printed |
 | `prev_close` | `DOUBLE` | Split-adjusted prior session close |
 | `overnight_gap_bps` | `DOUBLE` | Open minus prior close return (bps) |
 | `intraday_high_so_far` | `DOUBLE` | Running RTH high through signal second |
@@ -476,6 +484,7 @@ Causal NBBO microstructure snapshot attached to each level_touches event.
 | `quote_bucket_end_ts` | `BIGINT` | Matched NBBO quote bucket end (UTC ns) |
 | `quote_last_sip_ts` | `BIGINT` | Latest quote SIP timestamp inside bucket (UTC ns) |
 | `quote_age_ms` | `DOUBLE` | Quote staleness relative to signal_ts_ns (ms) |
+| `is_stale_quote` | `BOOLEAN` | True when quote_age_ms is null or exceeds max_nbbo_quote_age_ms (default 15000 ms) |
 | `bid_price` | `DOUBLE` | Best bid price |
 | `ask_price` | `DOUBLE` | Best ask price |
 | `mid_price` | `DOUBLE` | Quote midpoint price |

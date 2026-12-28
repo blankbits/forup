@@ -198,7 +198,10 @@ def compute_deflated_sharpe_ratio(
         z1 = float(scipy_stats.norm.ppf(1.0 - 1.0 / m_eff))
         z2 = float(scipy_stats.norm.ppf(1.0 - 1.0 / (m_eff * math.e)))
         sr_std_trials = 1.0 / math.sqrt(float(n - 1))
-        sr0 = sr_std_trials * ((1.0 - _EULER_MASCHERONI) * z1 + _EULER_MASCHERONI * z2)
+        sr0 = max(
+            0.0,
+            sr_std_trials * ((1.0 - _EULER_MASCHERONI) * z1 + _EULER_MASCHERONI * z2),
+        )
 
     denom_sq = 1.0 - skew * sr + ((kurt - 1.0) / 4.0) * (sr * sr)
     if not math.isfinite(denom_sq):
@@ -266,6 +269,8 @@ def _normalize_diff_matrix(differentials: np.ndarray) -> np.ndarray:
         mat = mat[:, None]
     if mat.ndim != 2 or mat.shape[0] < 2 or mat.shape[1] < 1:
         raise ValueError("differentials must be a 2D array with shape (n_obs >= 2, n_models >= 1)")
+    if not np.all(np.isfinite(mat)):
+        raise ValueError("differentials must contain only finite values")
     return mat
 
 

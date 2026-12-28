@@ -521,6 +521,12 @@ class _MassiveIngestAppState:
         datasets = list(dict.fromkeys(str(d).strip("/") for d in raw_datasets if str(d).strip()))
         if not datasets:
             return int(HTTPStatus.BAD_REQUEST), {"error": "Select at least one dataset."}
+        allowed_datasets = set(DATASET_REGISTRY) | set(REFERENCE_DATASETS)
+        invalid = [d for d in datasets if d not in allowed_datasets]
+        if invalid:
+            return int(HTTPStatus.BAD_REQUEST), {
+                "error": f"Unknown dataset(s): {', '.join(invalid)}"
+            }
 
         raw_dates = body.get("dates")
         date_tokens: list[str] | None = None
@@ -919,7 +925,15 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
                 return
-            status, payload = self.app._build_estimate_payload(body)
+            try:
+                status, payload = self.app._build_estimate_payload(body)
+            except STORAGE_ERRORS as exc:
+                logger.warning("POST %s storage error: %s", path, exc)
+                self._send_error_json(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "Storage temporarily unavailable.",
+                )
+                return
             self._send_json(status, payload)
             return
 

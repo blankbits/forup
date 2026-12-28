@@ -136,7 +136,8 @@ def test_validate_detects_tod_mismatch_and_60td_collapse(tmp_path: Path) -> None
     try:
         con.execute(
             f"COPY (SELECT trading_date, composite_figi, bin_idx, 1::BIGINT AS settled_volume "
-            f"FROM read_parquet('{tod_path}')) TO '{tod_path}.tmp' (FORMAT PARQUET)"
+            f"FROM read_parquet('{tod_path}', hive_partitioning=false)) "
+            f"TO '{tod_path}.tmp' (FORMAT PARQUET)"
         )
         Path(f"{tod_path}.tmp").replace(tod_path)
 
@@ -144,7 +145,8 @@ def test_validate_detects_tod_mismatch_and_60td_collapse(tmp_path: Path) -> None
         lv_path = Path(derived.uri_for(session_levels_rel_path(day)))
         con.execute(
             f"COPY (SELECT * REPLACE (60::SMALLINT AS history_td_count, "
-            f"NULL::DOUBLE AS avg_rth_vol_60td) FROM read_parquet('{lv_path}')) "
+            f"NULL::DOUBLE AS avg_rth_vol_60td) "
+            f"FROM read_parquet('{lv_path}', hive_partitioning=false)) "
             f"TO '{lv_path}.tmp' (FORMAT PARQUET)"
         )
         Path(f"{lv_path}.tmp").replace(lv_path)

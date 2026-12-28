@@ -430,16 +430,23 @@ export function createLiveVapBackfiller(options = {}) {
       if (signal?.aborted) {
         throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       }
-      if (
-        pagesFetched >= maxPagesPerSlice ||
-        budget.totalPages >= maxTotalPages ||
-        nowMsFn() >= budget.deadlineMs
-      ) {
+      const hasSharedBudgets = Array.isArray(budget.waiterBudgets) || budget.waiterBudgets instanceof Set;
+      const activeBudgets = hasSharedBudgets ? Array.from(budget.waiterBudgets) : [budget];
+      const nowMs = nowMsFn();
+      const allWaitersExhausted = hasSharedBudgets
+        ? activeBudgets.length === 0 ||
+          activeBudgets.every((b) => b.totalPages >= maxTotalPages || nowMs >= b.deadlineMs)
+        : activeBudgets.every((b) => b.totalPages >= maxTotalPages || nowMs >= b.deadlineMs);
+      if (pagesFetched >= maxPagesPerSlice || allWaitersExhausted) {
         truncated = true;
         break;
       }
 
-      budget.totalPages++;
+      if (hasSharedBudgets) {
+        for (const b of activeBudgets) b.totalPages++;
+      } else {
+        budget.totalPages++;
+      }
       pagesFetched++;
 
       const body = await fetchPageWithRetry(url, apiKey, signal);
@@ -605,6 +612,8 @@ export function createLiveVapBackfiller(options = {}) {
           let entry = inFlightSlices.get(cacheKey);
           if (!entry) {
             const controller = new AbortController();
+            const waiterBudgets = new Set();
+            const sliceBudget = { waiterBudgets };
             const promise = (async () => {
               await globalSemaphore.acquire(controller.signal);
               try {
@@ -613,7 +622,7 @@ export function createLiveVapBackfiller(options = {}) {
                   apiKey,
                   slice,
                   signal: controller.signal,
-                  budget,
+                  budget: sliceBudget,
                 });
                 if (!res.truncated) {
                   setCachedSlice(cacheKey, res);
@@ -623,7 +632,7 @@ export function createLiveVapBackfiller(options = {}) {
                 globalSemaphore.release();
               }
             })();
-            entry = { controller, waiters: 0, promise };
+            entry = { controller, waiters: 0, waiterBudgets, promise };
             inFlightSlices.set(cacheKey, entry);
             const createdEntry = entry;
             promise
@@ -636,6 +645,7 @@ export function createLiveVapBackfiller(options = {}) {
           }
 
           entry.waiters++;
+          entry.waiterBudgets.add(budget);
           let onWaiterAbort = null;
           try {
             const sliceRes = await new Promise((resolve, reject) => {
@@ -659,6 +669,7 @@ export function createLiveVapBackfiller(options = {}) {
             return;
           } finally {
             if (signal && onWaiterAbort) signal.removeEventListener('abort', onWaiterAbort);
+            entry.waiterBudgets.delete(budget);
             entry.waiters = Math.max(0, entry.waiters - 1);
             if (entry.waiters === 0 && inFlightSlices.get(cacheKey) === entry) {
               entry.controller.abort();

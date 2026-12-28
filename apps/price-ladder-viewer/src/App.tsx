@@ -543,7 +543,9 @@ export const App: React.FC = () => {
       // Quick-add next unused catalog symbol if input is empty
       const used = new Set(ladders.map((l) => l.spec.symbol));
       const pool =
-        config.mode === 'massive-realtime' || config.mode === 'massive-delayed'
+        appMode === 'historical' ||
+        config.mode === 'massive-realtime' ||
+        config.mode === 'massive-delayed'
           ? INSTRUMENT_CATALOG.filter((c) => c.assetClass === 'stocks')
           : INSTRUMENT_CATALOG;
       const candidate = pool.find((c) => !used.has(c.symbol)) ?? pool[0];

@@ -604,6 +604,11 @@ function setPaused(paused: boolean, reason?: string): void {
   syncFlushTimer();
 
   if (appMode === 'live') {
+    for (const vp of ladders.values()) {
+      vp.liveBootstrapDone = currentConfig.mode === 'custom-ws';
+      vp.lastBootstrapTradeMs = 0;
+      vp.preBootstrapTrades = [];
+    }
     for (const ac of getActiveAssetClasses()) {
       syncClusterSubscriptions(ac);
     }
@@ -1016,6 +1021,30 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       h.nextFromNs = msg.chunk.nextFromNs;
       h.hasMore = msg.chunk.hasMore;
       h.prefetchRequestedFromNs = null;
+      const nowMs = Date.now();
+      let applied = false;
+      while (h.cursor < h.queue.length && h.queue[h.cursor].t <= globalHistorical.currentTimeMs) {
+        applyHistoricalEvent(vp, h.queue[h.cursor], nowMs);
+        h.cursor++;
+        applied = true;
+      }
+      if (applied) {
+        vp.dirty = true;
+      }
+      const lastEventMs = h.queue[h.queue.length - 1]?.t ?? -Infinity;
+      if (
+        h.hasMore &&
+        h.nextFromNs !== null &&
+        h.cursor >= h.queue.length &&
+        globalHistorical.currentTimeMs >= lastEventMs
+      ) {
+        h.prefetchRequestedFromNs = h.nextFromNs;
+        self.postMessage({
+          type: 'historical-need-chunk',
+          ladderId: vp.ladderId,
+          fromNs: h.nextFromNs,
+        } satisfies WorkerOutboundMessage);
+      }
       break;
     }
 

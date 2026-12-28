@@ -309,6 +309,34 @@ class ExperimentLedger:
         self.storage = experiments_storage
         self.parquet_config = parquet_config or ParquetConfig()
 
+    def claim_lockbox_family(self, family_id: str, entry: LockboxAuditEntry) -> str:
+        """Atomically claim single-use 2025 lockbox ownership for `family_id`."""
+        from backtest_engine.lockbox import LockboxViolationError
+
+        safe_family = re.sub(r"[^A-Za-z0-9._-]", "_", family_id.strip())
+        if not safe_family:
+            raise ValueError(f"Invalid family_id for lockbox claim: {family_id!r}")
+        digest = hashlib.sha256(family_id.encode("utf-8")).hexdigest()[:12]
+        rel = f"_ledger/lockbox_2025/families/{safe_family[:64]}-{digest}.json"
+        content = json.dumps(entry.to_dict(), indent=2, sort_keys=False) + "\n"
+        try:
+            self.storage.write_text_exclusive(
+                rel,
+                content,
+                metadata={
+                    "run_id": entry.run_id,
+                    "family_id": entry.family_id,
+                    "strategy_id": entry.strategy_id,
+                    "created_at_utc": entry.created_at_utc,
+                },
+            )
+            return rel
+        except FileExistsError as exc:
+            raise LockboxViolationError(
+                f"2025 OOS lockbox already claimed for family_id={family_id!r}. "
+                "Single-use policy blocks concurrent or repeat runs."
+            ) from exc
+
     def record_lockbox_audit(self, entry: LockboxAuditEntry) -> str:
         """Persist an immutable 2025 lockbox audit record using exclusive create."""
         run_id = validate_run_id(entry.run_id)
@@ -331,6 +359,11 @@ class ExperimentLedger:
         entries: list[LockboxAuditEntry] = []
         for rel in sorted(listed.keys()):
             if not rel.endswith(".json"):
+                continue
+            # Skip atomic family claim sentinels under _ledger/lockbox_2025/families/.
+            prefix = "_ledger/lockbox_2025/"
+            sub = rel[len(prefix) :] if rel.startswith(prefix) else rel
+            if "/" in sub:
                 continue
             raw = self.storage.read_text(rel)
             if not raw:

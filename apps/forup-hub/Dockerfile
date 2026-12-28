@@ -20,9 +20,8 @@ COPY apps/signals/pyproject.toml apps/signals/README.md ./apps/signals/
 COPY packages/forup-web/src ./packages/forup-web/src
 COPY apps/forup-hub/src ./apps/forup-hub/src
 
-RUN uv sync --frozen --no-dev --package forup-hub \
-    && useradd --create-home --shell /bin/sh app \
-    && chown -R app:app /workspace
+RUN uv sync --frozen --no-cache --no-dev --package forup-hub \
+    && useradd --create-home --shell /bin/sh app
 
 USER app
 WORKDIR /workspace/apps/forup-hub

@@ -496,13 +496,13 @@ describe('inferPriceDecimals & formatPrice', () => {
     expect(updated[2].t).toBe(t0 + 120_000);
   });
 
-  it('ignores non-price-setting trade conditions (odd-lot 37, bunched sold 30, average price 2)', () => {
+  it('skips non-price/vol conditions and folds odd-lot 37 volume without mutating OHLC', () => {
     const t0 = Date.parse('2024-06-14T14:30:00Z');
     const baseBars: OhlcvBar[] = [
       { t: t0, tradingDate: '2024-06-14', o: 100, h: 101, l: 99, c: 100.5, v: 500, n: 12 },
     ];
     const opts = { symbol: 'SPY', timespan: 'minute' as const, bucketSec: 60, extendedHours: false };
-    for (const cond of [2, 10, 22, 30, 32, 33, 37]) {
+    for (const cond of [2, 10, 22, 30, 32, 33]) {
       const next = applyLiveEventToBars(
         baseBars,
         { ev: 'T', sym: 'SPY', p: 150, s: 10, t: t0 + 5_000, c: [cond] },
@@ -510,6 +510,71 @@ describe('inferPriceDecimals & formatPrice', () => {
       );
       expect(next).toBe(baseBars);
     }
+    // Odd-lot 37 updates volume and count on the active bar without changing OHLC.
+    const oddLot = applyLiveEventToBars(
+      baseBars,
+      { ev: 'T', sym: 'SPY', p: 150, s: 10, t: t0 + 5_000, c: [37] },
+      opts
+    );
+    expect(oddLot[0]).toMatchObject({ o: 100, h: 101, l: 99, c: 100.5, v: 510, n: 13 });
+    // Odd-lot 37 with a new bucket does not open a brand new bar.
+    expect(
+      applyLiveEventToBars(
+        baseBars,
+        { ev: 'T', sym: 'SPY', p: 150, s: 10, t: t0 + 65_000, c: [37] },
+        opts
+      )
+    ).toBe(baseBars);
+  });
+
+  it('splices late out-of-window AM bars in chronological order', () => {
+    const t0 = Date.parse('2024-06-14T14:30:00Z');
+    const baseBars: OhlcvBar[] = Array.from({ length: 12 }, (_, idx) => ({
+      t: t0 + idx * 60_000 * 2,
+      tradingDate: '2024-06-14',
+      o: 100,
+      h: 101,
+      l: 99,
+      c: 100,
+      v: 100,
+      n: 1,
+    }));
+    const updated = applyLiveEventToBars(
+      baseBars,
+      { ev: 'AM', sym: 'SPY', s: t0 + 60_000, o: 101, h: 102, l: 100, c: 101.5, v: 250 },
+      { symbol: 'SPY', timespan: 'minute', bucketSec: 60, extendedHours: false }
+    );
+    expect(updated).toHaveLength(13);
+    expect(updated[1].t).toBe(t0 + 60_000);
+    expect(updated[2].t).toBe(t0 + 120_000);
+
+    // When bars.length <= 10 and AM is older than bars[0], insert at index 0.
+    const shortBars: OhlcvBar[] = [
+      { t: t0 + 120_000, tradingDate: '2024-06-14', o: 100, h: 101, l: 99, c: 100, v: 50, n: 1 },
+      { t: t0 + 180_000, tradingDate: '2024-06-14', o: 100, h: 101, l: 99, c: 100, v: 50, n: 1 },
+    ];
+    const prepended = applyLiveEventToBars(
+      shortBars,
+      { ev: 'AM', sym: 'SPY', s: t0 + 60_000, o: 99, h: 100, l: 98, c: 99.5, v: 75 },
+      { symbol: 'SPY', timespan: 'minute', bucketSec: 60, extendedHours: false }
+    );
+    expect(prepended).toHaveLength(3);
+    expect(prepended[0].t).toBe(t0 + 60_000);
+    expect(prepended[1].t).toBe(t0 + 120_000);
+    expect(prepended[2].t).toBe(t0 + 180_000);
+  });
+
+  it('weights computeVolumeProfile by exact price overlap without boundary spillover', () => {
+    const bars: OhlcvBar[] = [
+      { t: 1, tradingDate: '2024-06-14', o: 100, h: 102, l: 100, c: 101, v: 100, n: 1 },
+      { t: 2, tradingDate: '2024-06-14', o: 100, h: 104, l: 100, c: 102, v: 100, n: 1 },
+    ];
+    const vp = computeVolumeProfile(bars, { startIndex: 0, endIndex: 1 }, 2);
+    expect(vp).not.toBeNull();
+    // Bin 0: [100, 102] gets 100 (bar 1, no spillover into [102, 104]) + 50 (bar 2) = 150.
+    // Bin 1: [102, 104] gets 50 (bar 2).
+    expect(vp!.bins[0].volume).toBeCloseTo(150, 6);
+    expect(vp!.bins[1].volume).toBeCloseTo(50, 6);
   });
 });
 

@@ -134,8 +134,9 @@ export async function serveStaticFile(req, res, distDir, options = {}) {
 
   const ext = path.extname(filePath).toLowerCase();
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const relServed = path.relative(resolvedDist, filePath).split(path.sep).join('/');
   const cacheControl =
-    safePath.startsWith('assets/') && ext !== '.html'
+    relServed.startsWith('assets/') && ext !== '.html'
       ? 'public, max-age=31536000, immutable'
       : 'no-cache';
 
@@ -174,6 +175,7 @@ export function createUpstreamHubFactory({
   normalizeIncoming = (msg) => msg,
   allowTopic = () => true,
   maxTopicsPerClient = 64,
+  maxHubs = 16,
   sendJsonToClient = (ws, payload) => {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
@@ -338,7 +340,27 @@ export function createUpstreamHubFactory({
       this.connecting = true;
       this.authenticated = false;
 
-      const ws = new WebSocket(this.upstreamUrl);
+      let ws;
+      try {
+        ws = new WebSocket(this.upstreamUrl);
+      } catch (err) {
+        this.connecting = false;
+        this.broadcastAll([
+          { ev: 'status', status: 'error', message: String(err?.message || 'Upstream connect error') },
+        ]);
+        if (!this.destroyed && this.clients.size > 0 && !this.authFailed) {
+          this.clearReconnectTimer();
+          const delay = Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempts, 4));
+          this.reconnectAttempts += 1;
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            if (!this.destroyed && this.clients.size > 0 && !this.authFailed) {
+              this.ensureConnected();
+            }
+          }, delay);
+        }
+        return;
+      }
       this.upstream = ws;
 
       this.authTimer = setTimeout(() => {
@@ -356,7 +378,6 @@ export function createUpstreamHubFactory({
           return;
         }
         this.connecting = false;
-        this.reconnectAttempts = 0;
         this.sendUpstream({ action: 'auth', params: this.apiKey });
       });
 
@@ -381,6 +402,7 @@ export function createUpstreamHubFactory({
             if (msg.status === 'auth_success') {
               this.authenticated = true;
               this.authFailed = false;
+              this.reconnectAttempts = 0;
               this.clearAuthTimer();
               const allTopics = Array.from(this.topicWire.values());
               if (allTopics.length > 0) {
@@ -484,6 +506,9 @@ export function createUpstreamHubFactory({
     const hubKey = `${upstreamUrl}|${hashKey(apiKey)}`;
     let hub = hubs.get(hubKey);
     if (!hub) {
+      if (hubs.size >= maxHubs) {
+        return null;
+      }
       hub = new UpstreamHub(hubKey, upstreamUrl, apiKey);
       hubs.set(hubKey, hub);
     }
@@ -575,6 +600,7 @@ export function attachRelayWebSocketServer({
   connectedMessage = 'Connected to relay',
   missingKeyMessage = 'Missing market data API key',
   allowedOrigins = null,
+  allowClientApiKey = false,
 }) {
   server.on('upgrade', (request, socket, head) => {
     const originHeader = request.headers?.origin;
@@ -636,7 +662,7 @@ export function attachRelayWebSocketServer({
 
         if (msg.action === 'auth') {
           const providedKey = typeof msg.params === 'string' ? msg.params.trim() : '';
-          const effectiveKey = providedKey || serverApiKey;
+          const effectiveKey = allowClientApiKey && providedKey ? providedKey : serverApiKey;
           if (!effectiveKey) {
             clientWs.send(
               JSON.stringify([
@@ -650,8 +676,21 @@ export function attachRelayWebSocketServer({
             return;
           }
 
-          clearTimeout(authTimer);
           const nextHub = getOrCreateHub(upstreamUrl, effectiveKey);
+          if (!nextHub) {
+            clientWs.send(
+              JSON.stringify([
+                {
+                  ev: 'status',
+                  status: 'error',
+                  message: 'Relay upstream connection capacity reached',
+                },
+              ])
+            );
+            clientWs.close(1013, 'Relay upstream connection capacity reached');
+            return;
+          }
+          clearTimeout(authTimer);
           if (attachedHub && attachedHub !== nextHub) {
             attachedHub.removeClient(clientWs);
             attachedHub = null;
@@ -659,6 +698,18 @@ export function attachRelayWebSocketServer({
           if (!attachedHub) {
             attachedHub = nextHub;
             attachedHub.addClient(clientWs);
+          } else if (attachedHub.authenticated) {
+            clientWs.send(
+              JSON.stringify([
+                { ev: 'status', status: 'auth_success', message: 'Authenticated' },
+              ])
+            );
+          } else if (attachedHub.authFailed) {
+            clientWs.send(
+              JSON.stringify([
+                { ev: 'status', status: 'auth_failed', message: 'Upstream authentication failed' },
+              ])
+            );
           }
           return;
         }

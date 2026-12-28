@@ -340,10 +340,13 @@ class GCSStorage:
         return self.uri_for(relative_path)
 
     def read_text(self, relative_path: str) -> str | None:
+        from google.api_core.exceptions import NotFound  # pyright: ignore[reportMissingImports]
+
         blob = self._bucket.blob(self._blob_name(relative_path))
-        if not blob.exists():
+        try:
+            return blob.download_as_text(encoding="utf-8")
+        except NotFound:
             return None
-        return blob.download_as_text(encoding="utf-8")
 
     def write_text(
         self,
@@ -567,18 +570,27 @@ def prune_staging_cache(
     if not staging_dir.exists():
         return
     keep = {p.resolve() for p in (keep_paths or set())}
-    files = [p for p in staging_dir.rglob("*") if p.is_file()]
-    if len(files) <= max_files:
-        return
-    files.sort(key=lambda p: p.stat().st_mtime)
-    excess = len(files) - max_files
-    removed = 0
-    for path in files:
-        if removed >= excess:
-            break
-        if path.resolve() in keep:
+    entries: list[tuple[float, Path]] = []
+    for p in staging_dir.rglob("*"):
+        if _is_temp_object(p.name):
             continue
         try:
+            if not p.is_file():
+                continue
+            entries.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    if len(entries) <= max_files:
+        return
+    entries.sort(key=lambda item: item[0])
+    excess = len(entries) - max_files
+    removed = 0
+    for _mtime, path in entries:
+        if removed >= excess:
+            break
+        try:
+            if path.resolve() in keep:
+                continue
             path.unlink()
             removed += 1
         except OSError:

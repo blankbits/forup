@@ -648,7 +648,7 @@ async function loadMembers(universeId, asOfDate) {
   state.membersAbort = controller;
 
   showBanner('');
-  el.filterCount.textContent = 'Loading…';
+  if (state.view === 'universes') el.filterCount.textContent = 'Loading…';
 
   try {
     const url = `/api/universes/${encodeURIComponent(universeId)}/members?date=${encodeURIComponent(
@@ -661,7 +661,7 @@ async function loadMembers(universeId, asOfDate) {
         () => loadMembers(universeId, asOfDate)
       );
       state.rows = [];
-      renderUniversesTable();
+      if (state.view === 'universes') renderUniversesTable();
       return;
     }
     const data = result.data;
@@ -678,10 +678,10 @@ async function loadMembers(universeId, asOfDate) {
 
     updateExportControls();
     syncUrlParams();
-    renderUniversesTable();
+    if (state.view === 'universes') renderUniversesTable();
   } catch (err) {
     if (err.name === 'AbortError') return;
-    el.filterCount.textContent = '—';
+    if (state.view === 'universes') el.filterCount.textContent = '—';
     showBanner(`Network error loading constituents: ${err.message}`, () =>
       loadMembers(universeId, asOfDate)
     );
@@ -690,7 +690,7 @@ async function loadMembers(universeId, asOfDate) {
 
 async function loadSplits({ append = false } = {}) {
   if (!state.splitsAvailable) {
-    renderSplitsTable();
+    if (state.view === 'splits') renderSplitsTable();
     return;
   }
   if (state.splitsAbort) state.splitsAbort.abort();
@@ -698,7 +698,7 @@ async function loadSplits({ append = false } = {}) {
   state.splitsAbort = controller;
 
   showBanner('');
-  if (!append) el.filterCount.textContent = 'Loading…';
+  if (!append && state.view === 'splits') el.filterCount.textContent = 'Loading…';
   const offset = append ? state.splitsRows.length : 0;
   const params = new URLSearchParams();
   params.set('scope', state.splitsScope || 'ALL');
@@ -719,7 +719,7 @@ async function loadSplits({ append = false } = {}) {
         () => loadSplits({ append })
       );
       if (!append) state.splitsRows = [];
-      renderSplitsTable();
+      if (state.view === 'splits') renderSplitsTable();
       return;
     }
     const data = result.data;
@@ -734,18 +734,20 @@ async function loadSplits({ append = false } = {}) {
 
     updateExportControls();
     syncUrlParams();
-    renderSplitsTable();
-    renderHelpSplitsValidation();
+    if (state.view === 'splits') {
+      renderSplitsTable();
+      renderHelpSplitsValidation();
+    }
   } catch (err) {
     if (err.name === 'AbortError') return;
-    if (!append) el.filterCount.textContent = '—';
+    if (!append && state.view === 'splits') el.filterCount.textContent = '—';
     showBanner(`Network error loading splits: ${err.message}`, () => loadSplits({ append }));
   }
 }
 
 async function loadChanges() {
   if (!state.changesUniverseId) {
-    renderChangesTable();
+    if (state.view === 'changes') renderChangesTable();
     return;
   }
   if (state.changesAbort) state.changesAbort.abort();
@@ -753,14 +755,13 @@ async function loadChanges() {
   state.changesAbort = controller;
 
   showBanner('');
-  el.filterCount.textContent = 'Loading…';
+  if (state.view === 'changes') el.filterCount.textContent = 'Loading…';
   const params = new URLSearchParams();
   if (state.changesAction && state.changesAction !== 'ALL') {
     params.set('action', state.changesAction);
   }
   if (state.changesStart) params.set('start', state.changesStart);
   if (state.changesEnd) params.set('end', state.changesEnd);
-  if (state.changesFilterText.trim()) params.set('q', state.changesFilterText.trim());
   const qs = params.toString();
   const url = `/api/universes/${encodeURIComponent(state.changesUniverseId)}/changes${
     qs ? `?${qs}` : ''
@@ -774,7 +775,7 @@ async function loadChanges() {
         () => loadChanges()
       );
       state.changesRows = [];
-      renderChangesTable();
+      if (state.view === 'changes') renderChangesTable();
       return;
     }
     const data = result.data;
@@ -785,12 +786,13 @@ async function loadChanges() {
     el.changesStartInput.max = data.coverage_end || '';
     el.changesEndInput.min = data.coverage_start || '';
     el.changesEndInput.max = data.coverage_end || '';
+
     updateExportControls();
     syncUrlParams();
-    renderChangesTable();
+    if (state.view === 'changes') renderChangesTable();
   } catch (err) {
     if (err.name === 'AbortError') return;
-    el.filterCount.textContent = '—';
+    if (state.view === 'changes') el.filterCount.textContent = '—';
     showBanner(`Network error loading changes: ${err.message}`, () => loadChanges());
   }
 }

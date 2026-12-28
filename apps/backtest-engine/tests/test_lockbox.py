@@ -166,3 +166,6 @@ def test_run_cv_checks_and_records_all_families_for_lockbox(
     )
     assert len(ledger.list_lockbox_audits(family_id="fam_c")) == 1
     assert len(ledger.list_lockbox_audits(family_id="fam_d")) == 1
+    # Sentinel files under _ledger/lockbox_2025/families/ must not appear in list_lockbox_audits.
+    assert {a.family_id for a in ledger.list_lockbox_audits()} == {"fam_b", "fam_c", "fam_d"}
+    assert len(ledger.storage.list_files("_ledger/lockbox_2025/families/")) == 3
