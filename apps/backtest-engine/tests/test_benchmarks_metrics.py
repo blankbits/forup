@@ -117,3 +117,69 @@ def test_ew_by_day_and_tape_correction_audit() -> None:
     assert audit.all_rows.trade_weighted.long.raw.n_trades == 4
     assert audit.all_rows.trade_weighted.short.raw.n_trades == 0
     assert audit.delta_mean_bps_raw == pytest.approx(-150.0)
+
+
+def test_summarize_distribution_and_aggregate_path_audits() -> None:
+    from backtest_engine.metrics import (
+        aggregate_path_audits,
+        summarize_cpcv_path_audits,
+        summarize_distribution,
+    )
+
+    empty = summarize_distribution([None, float("nan"), float("inf")])
+    assert empty["n"] == 0
+    assert empty["median"] is None
+    assert empty["iqr"] is None
+
+    dist = summarize_distribution([1.0, 2.0, 3.0, 4.0, 10.0, None])
+    assert dist["n"] == 5
+    assert dist["median"] == pytest.approx(3.0)
+    assert dist["q25"] == pytest.approx(2.0)
+    assert dist["q75"] == pytest.approx(4.0)
+    assert dist["iqr"] == pytest.approx(2.0)
+    assert dist["min"] == pytest.approx(1.0)
+    assert dist["max"] == pytest.approx(10.0)
+    assert dist["mean"] == pytest.approx(4.0)
+
+    d1, d2 = dt.date(2024, 1, 2), dt.date(2024, 1, 3)
+    bmap = {d1: _bench(d1, 0.0), d2: _bench(d2, 0.0)}
+
+    # Path 0: 1 trade (single day -> Sharpe is None); Path 1 & 2: 2 trades across both days.
+    p0 = compute_tape_correction_audit(
+        attach_benchmark_returns([_fill("p0a", d1, 1, 100.0, 101.0)], bmap, 0.0),
+        [d1],
+    )
+    p1 = compute_tape_correction_audit(
+        attach_benchmark_returns(
+            [_fill("p1a", d1, 1, 100.0, 102.0), _fill("p1b", d2, 1, 100.0, 100.0)],
+            bmap,
+            0.0,
+        ),
+        [d1, d2],
+    )
+    p2 = compute_tape_correction_audit(
+        attach_benchmark_returns(
+            [_fill("p2a", d1, 1, 100.0, 103.0), _fill("p2b", d2, 1, 100.0, 99.0)],
+            bmap,
+            0.0,
+        ),
+        [d1, d2],
+    )
+
+    with pytest.raises(ValueError):
+        aggregate_path_audits([])
+    with pytest.raises(ValueError):
+        summarize_cpcv_path_audits([])
+
+    agg = aggregate_path_audits([p0, p1, p2])
+    assert agg.all_rows.trade_weighted.combined.raw.n_trades == 2
+    assert agg.all_rows.trade_weighted.combined.raw.mean_trade_bps == pytest.approx(100.0)
+
+    summary = summarize_cpcv_path_audits([p0, p1, p2])
+    assert summary["n_paths"] == 3
+    assert summary["aggregation"] == "cpcv_path_median"
+    assert len(summary["by_path"]) == 3
+    sr_dist = summary["trade_weighted"]["market_residual"]["sharpe_annualized"]
+    # Path 0 has 1 trading day (Sharpe is None), so 2 paths contribute finite Sharpe values.
+    assert sr_dist["n"] == 2
+    assert sr_dist["min"] <= sr_dist["q25"] <= sr_dist["median"] <= sr_dist["q75"] <= sr_dist["max"]

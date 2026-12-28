@@ -255,6 +255,14 @@ def select_cpcv_params(
     )
 ```
 
+### CPCV Path Aggregation Policy (`apps/backtest-engine`)
+
+CPCV evaluates every reconstructed non-overlapping OOS path (`0 .. C(N-1, k-1)-1`) independently rather than pooling overlapping split trades or restricting statistics to `path_id == 0`:
+
+- **Headline metrics & audits:** Across-path medians (with IQR/min/max distributions in `stats_summary.cpcv_path_summary`) across all reconstructed paths.
+- **Multiple-testing stats (DSR, Hansen SPA, Romano-Wolf):** Evaluated on every path matrix independently and summarized by across-path median plus `path_distribution.by_path`.
+- **Artifacts:** `trades.parquet` tags each row with nullable `(path_id, split_id)`; `daily_returns.parquet` stores 1 across-path median row per `trading_date`; `cv_paths.parquet` stores per-path `(raw_ret, ebta_ret, residual_ret, raw_ew, ebta_ew, residual_ew, n_trades)`.
+
 ## 9. Initial Strategy-Layer Defaults (Not Engine-Hardcoded)
 
 Keep these defaults inside strategy modules rather than the backtesting engine:

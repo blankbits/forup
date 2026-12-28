@@ -323,3 +323,172 @@ def compute_tape_correction_audit(
             excl_tw.market_residual.mean_trade_bps, all_tw.market_residual.mean_trade_bps
         ),
     )
+
+
+def summarize_distribution(values: Sequence[float | int | None]) -> dict[str, float | int | None]:
+    """Summarize finite numeric values across CPCV paths (median, IQR, min/max, mean/std)."""
+    clean = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    if not clean:
+        return {
+            "n": 0,
+            "median": None,
+            "q25": None,
+            "q75": None,
+            "iqr": None,
+            "min": None,
+            "max": None,
+            "mean": None,
+            "std": None,
+        }
+    arr = np.asarray(clean, dtype=np.float64)
+    q25, med, q75 = (float(x) for x in np.percentile(arr, [25.0, 50.0, 75.0]))
+    std = float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0
+    return {
+        "n": int(len(arr)),
+        "median": med,
+        "q25": q25,
+        "q75": q75,
+        "iqr": q75 - q25,
+        "min": float(np.min(arr)),
+        "max": float(np.max(arr)),
+        "mean": float(np.mean(arr)),
+        "std": std,
+    }
+
+
+def _median_optional(values: Sequence[float | None]) -> float | None:
+    clean = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+    if not clean:
+        return None
+    return float(np.median(np.asarray(clean, dtype=np.float64)))
+
+
+def _median_int(values: Sequence[int]) -> int:
+    if not values:
+        return 0
+    return int(round(float(np.median(np.asarray(values, dtype=np.float64)))))
+
+
+def _aggregate_metric_bundles(bundles: Sequence[MetricBundle]) -> MetricBundle:
+    return MetricBundle(
+        n_trades=_median_int([b.n_trades for b in bundles]),
+        n_days_total=bundles[0].n_days_total,
+        n_days_active=_median_int([b.n_days_active for b in bundles]),
+        total_return=float(np.median([b.total_return for b in bundles])),
+        mean_trade_bps=_median_optional([b.mean_trade_bps for b in bundles]),
+        median_trade_bps=_median_optional([b.median_trade_bps for b in bundles]),
+        std_trade_bps=_median_optional([b.std_trade_bps for b in bundles]),
+        sharpe_annualized=_median_optional([b.sharpe_annualized for b in bundles]),
+        sortino_annualized=_median_optional([b.sortino_annualized for b in bundles]),
+        max_drawdown=float(np.median([b.max_drawdown for b in bundles])),
+        win_rate=_median_optional([b.win_rate for b in bundles]),
+        profit_factor=_median_optional([b.profit_factor for b in bundles]),
+        turnover_per_day=float(np.median([b.turnover_per_day for b in bundles])),
+    )
+
+
+def _aggregate_three_views(views: Sequence[ThreeViewMetrics]) -> ThreeViewMetrics:
+    return ThreeViewMetrics(
+        raw=_aggregate_metric_bundles([v.raw for v in views]),
+        ebta_detrended=_aggregate_metric_bundles([v.ebta_detrended for v in views]),
+        market_residual=_aggregate_metric_bundles([v.market_residual for v in views]),
+    )
+
+
+def _aggregate_direction_breakdowns(
+    breakdowns: Sequence[DirectionBreakdown],
+) -> DirectionBreakdown:
+    return DirectionBreakdown(
+        combined=_aggregate_three_views([b.combined for b in breakdowns]),
+        long=_aggregate_three_views([b.long for b in breakdowns]),
+        short=_aggregate_three_views([b.short for b in breakdowns]),
+    )
+
+
+def _aggregate_aggregation_reports(reports: Sequence[AggregationReport]) -> AggregationReport:
+    return AggregationReport(
+        trade_weighted=_aggregate_direction_breakdowns([r.trade_weighted for r in reports]),
+        equal_weight_by_day=_aggregate_direction_breakdowns(
+            [r.equal_weight_by_day for r in reports]
+        ),
+    )
+
+
+def aggregate_path_audits(audits: Sequence[TapeCorrectionAudit]) -> TapeCorrectionAudit:
+    """Aggregate per-path `TapeCorrectionAudit` objects using across-path medians."""
+    if not audits:
+        raise ValueError("aggregate_path_audits requires at least one path audit")
+    return TapeCorrectionAudit(
+        all_rows=_aggregate_aggregation_reports([a.all_rows for a in audits]),
+        excl_corrected=_aggregate_aggregation_reports([a.excl_corrected for a in audits]),
+        corrected_trade_count=_median_int([a.corrected_trade_count for a in audits]),
+        corrected_trade_frac=float(np.median([a.corrected_trade_frac for a in audits])),
+        delta_sharpe_raw=_median_optional([a.delta_sharpe_raw for a in audits]),
+        delta_sharpe_residual=_median_optional([a.delta_sharpe_residual for a in audits]),
+        delta_mean_bps_raw=_median_optional([a.delta_mean_bps_raw for a in audits]),
+        delta_mean_bps_residual=_median_optional([a.delta_mean_bps_residual for a in audits]),
+    )
+
+
+def summarize_cpcv_path_audits(audits: Sequence[TapeCorrectionAudit]) -> dict[str, Any]:
+    """Return distribution summary and per-path metrics across all reconstructed CPCV paths."""
+    if not audits:
+        raise ValueError("summarize_cpcv_path_audits requires at least one path audit")
+
+    tw_fields = (
+        "sharpe_annualized",
+        "total_return",
+        "max_drawdown",
+        "mean_trade_bps",
+        "win_rate",
+        "n_trades",
+    )
+    ew_fields = ("sharpe_annualized", "total_return", "max_drawdown")
+
+    trade_weighted: dict[str, dict[str, dict[str, float | int | None]]] = {}
+    for view in RETURN_VIEWS:
+        bundles = [getattr(a.all_rows.trade_weighted.combined, view) for a in audits]
+        trade_weighted[view] = {
+            field_name: summarize_distribution([getattr(b, field_name) for b in bundles])
+            for field_name in tw_fields
+        }
+
+    ew_res_bundles = [a.all_rows.equal_weight_by_day.combined.market_residual for a in audits]
+    equal_weight_by_day = {
+        "market_residual": {
+            field_name: summarize_distribution([getattr(b, field_name) for b in ew_res_bundles])
+            for field_name in ew_fields
+        }
+    }
+
+    by_path: list[dict[str, Any]] = []
+    for path_id, audit in enumerate(audits):
+        tw = audit.all_rows.trade_weighted.combined
+        ew_res = audit.all_rows.equal_weight_by_day.combined.market_residual
+        by_path.append(
+            {
+                "path_id": path_id,
+                "n_trades": tw.raw.n_trades,
+                "n_days_active": tw.raw.n_days_active,
+                "raw_sharpe": tw.raw.sharpe_annualized,
+                "ebta_sharpe": tw.ebta_detrended.sharpe_annualized,
+                "residual_sharpe": tw.market_residual.sharpe_annualized,
+                "ew_residual_sharpe": ew_res.sharpe_annualized,
+                "raw_total_return": tw.raw.total_return,
+                "residual_total_return": tw.market_residual.total_return,
+                "residual_max_drawdown": tw.market_residual.max_drawdown,
+                "residual_mean_trade_bps": tw.market_residual.mean_trade_bps,
+                "win_rate": tw.raw.win_rate,
+                "corrected_trade_count": audit.corrected_trade_count,
+            }
+        )
+
+    return sanitize_json(
+        {
+            "n_paths": len(audits),
+            "aggregation": "cpcv_path_median",
+            "trade_weighted": trade_weighted,
+            "equal_weight_by_day": equal_weight_by_day,
+            "by_path": by_path,
+        }
+    )

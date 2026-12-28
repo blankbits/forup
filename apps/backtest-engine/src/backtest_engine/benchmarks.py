@@ -28,6 +28,8 @@ class EvaluatedTrade:
     ebta_ret: float
     bench_interval_ret: float
     residual_ret: float
+    path_id: int | None = None
+    split_id: int | None = None
 
     def return_for_view(self, view: str) -> float:
         if view == "raw":

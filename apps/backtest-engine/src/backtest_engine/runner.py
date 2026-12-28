@@ -6,7 +6,7 @@ import datetime as dt
 import math
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -45,11 +45,16 @@ from backtest_engine.lockbox import (
 )
 from backtest_engine.metrics import (
     TapeCorrectionAudit,
+    aggregate_path_audits,
     build_daily_return_series,
     compute_tape_correction_audit,
     sanitize_json,
+    summarize_cpcv_path_audits,
 )
 from backtest_engine.stats import (
+    aggregate_path_dsr,
+    aggregate_path_romano_wolf,
+    aggregate_path_spa,
     compute_deflated_sharpe_ratio,
     compute_hansen_spa,
     compute_pbo,
@@ -78,9 +83,14 @@ class BacktestReport:
     audit: TapeCorrectionAudit
     stats_summary: dict[str, Any]
     cv_plan: dict[str, Any] | None = None
+    aggregation_scope: str = "single_path"
     trades: tuple[EvaluatedTrade, ...] = ()
     daily_return_rows: tuple[dict[str, Any], ...] = ()
     ledger_entry: LedgerEntry | None = None
+
+    def trades_for_path(self, path_id: int) -> tuple[EvaluatedTrade, ...]:
+        """Return executed trades belonging to one reconstructed CPCV/WF path."""
+        return tuple(t for t in self.trades if t.path_id == path_id)
 
     def to_dict(self) -> dict[str, Any]:
         return sanitize_json(
@@ -95,6 +105,7 @@ class BacktestReport:
                 "trading_days_count": self.trading_days_count,
                 "is_lockbox_2025": self.is_lockbox_2025,
                 "run_mode": self.run_mode,
+                "aggregation_scope": self.aggregation_scope,
                 "trial_count_m": self.trial_count_m,
                 "skip_summary": self.skip_summary,
                 "exit_anomaly_summary": self.exit_anomaly_summary,
@@ -148,6 +159,8 @@ def _trades_to_rows(trades: Sequence[EvaluatedTrade]) -> list[dict[str, Any]]:
                 "ebta_ret": float(t.ebta_ret),
                 "bench_interval_ret": float(t.bench_interval_ret),
                 "residual_ret": float(t.residual_ret),
+                "path_id": t.path_id,
+                "split_id": t.split_id,
             }
         )
     return rows
@@ -200,17 +213,66 @@ def _series_sharpe(series: np.ndarray) -> float:
     return math.sqrt(252.0) * (float(np.mean(series)) / std)
 
 
-def _headline_from_audit(audit: TapeCorrectionAudit) -> dict[str, Any]:
-    return sanitize_json(
-        {
-            "trade_weighted": asdict(audit.all_rows.trade_weighted),
-            "equal_weight_by_day": asdict(audit.all_rows.equal_weight_by_day),
-            "corrected_trade_count": audit.corrected_trade_count,
-            "corrected_trade_frac": audit.corrected_trade_frac,
-            "delta_sharpe_raw": audit.delta_sharpe_raw,
-            "delta_sharpe_residual": audit.delta_sharpe_residual,
-        }
-    )
+def _headline_from_audit(
+    audit: TapeCorrectionAudit,
+    *,
+    aggregation_scope: str = "single_path",
+    cpcv_n_paths: int | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "aggregation_scope": aggregation_scope,
+        "trade_weighted": asdict(audit.all_rows.trade_weighted),
+        "equal_weight_by_day": asdict(audit.all_rows.equal_weight_by_day),
+        "corrected_trade_count": audit.corrected_trade_count,
+        "corrected_trade_frac": audit.corrected_trade_frac,
+        "delta_sharpe_raw": audit.delta_sharpe_raw,
+        "delta_sharpe_residual": audit.delta_sharpe_residual,
+    }
+    if cpcv_n_paths is not None:
+        payload["cpcv_n_paths"] = int(cpcv_n_paths)
+    return sanitize_json(payload)
+
+
+def _aggregate_counter_medians(counters: Sequence[Counter[str]]) -> dict[str, int]:
+    """Compute across-path rounded median count for every key seen in any path counter."""
+    if not counters:
+        return {}
+    keys = sorted({k for c in counters for k in c})
+    return {
+        k: int(round(float(np.median([c.get(k, 0) for c in counters]))))
+        for k in keys
+    }
+
+
+def _aggregate_daily_rows_across_paths(
+    per_path_daily_rows: Sequence[Sequence[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Collapse per-path daily return tables to 1 row/date via across-path medians."""
+    if not per_path_daily_rows:
+        return []
+    n_days = len(per_path_daily_rows[0])
+    out: list[dict[str, Any]] = []
+    for i in range(n_days):
+        day = per_path_daily_rows[0][i]["trading_date"]
+        out.append(
+            {
+                "trading_date": day,
+                "raw_tw": float(np.median([rows[i]["raw_tw"] for rows in per_path_daily_rows])),
+                "ebta_tw": float(np.median([rows[i]["ebta_tw"] for rows in per_path_daily_rows])),
+                "residual_tw": float(
+                    np.median([rows[i]["residual_tw"] for rows in per_path_daily_rows])
+                ),
+                "raw_ew": float(np.median([rows[i]["raw_ew"] for rows in per_path_daily_rows])),
+                "ebta_ew": float(np.median([rows[i]["ebta_ew"] for rows in per_path_daily_rows])),
+                "residual_ew": float(
+                    np.median([rows[i]["residual_ew"] for rows in per_path_daily_rows])
+                ),
+                "n_trades": int(
+                    round(float(np.median([rows[i]["n_trades"] for rows in per_path_daily_rows])))
+                ),
+            }
+        )
+    return out
 
 
 class BacktestRunner:
@@ -524,15 +586,15 @@ class BacktestRunner:
         active_loader: MarketDataLoader,
         hooks: ExecutionHooks | None,
     ) -> tuple[
-        dict[str, list[EvaluatedTrade]],
-        dict[str, Counter[str]],
-        dict[str, Counter[str]],
+        dict[str, list[list[EvaluatedTrade]]],
+        dict[str, list[Counter[str]]],
+        dict[str, list[Counter[str]]],
         list[dt.date],
-        np.ndarray,
+        list[np.ndarray],
         list[dict[str, Any]],
         dict[str, Any] | None,
     ]:
-        """Evaluate all CPCV splits, reconstruct stitched OOS paths, and compute PBO."""
+        """Evaluate all CPCV splits, reconstruct non-overlapping OOS paths, and compute PBO."""
         assert plan.n_blocks is not None and plan.k_test is not None
         n_strats = len(strat_list)
         cpcv_splits = build_cpcv_splits(days, plan)
@@ -540,15 +602,10 @@ class BacktestRunner:
         paths = reconstruct_cpcv_paths(cpcv_splits, plan.n_blocks, plan.k_test)
         is_scores = np.zeros((len(cpcv_splits), n_strats), dtype=np.float64)
         oos_scores = np.zeros((len(cpcv_splits), n_strats), dtype=np.float64)
-        split_oos_daily: dict[tuple[int, int], dict[dt.date, dict[str, float]]] = {}
-        oos_trades_by_strat: dict[str, list[EvaluatedTrade]] = {
-            s.strategy_id: [] for s in strat_list
-        }
-        skips_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
-        anoms_by_strat: dict[str, Counter[str]] = {s.strategy_id: Counter() for s in strat_list}
-        seen_trade_keys: dict[str, set[tuple[int, str]]] = {
-            s.strategy_id: set() for s in strat_list
-        }
+
+        block_oos_trades: dict[tuple[int, int, int], list[EvaluatedTrade]] = {}
+        block_oos_skips: dict[tuple[int, int, int], Counter[str]] = {}
+        block_oos_anoms: dict[tuple[int, int, int], Counter[str]] = {}
         day_quotes_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
         day_trades_cache: dict[tuple[dt.date, tuple[str, ...]], Any] = {}
 
@@ -577,82 +634,103 @@ class BacktestRunner:
                     day_quotes_cache=day_quotes_cache,
                     day_trades_cache=day_trades_cache,
                 )
-                oos_trades, sk, an = self._simulate_days(
-                    strat,
-                    state,
-                    sp.test_dates,
-                    slices_by_day,
-                    benchmarks_by_day,
-                    active_loader,
-                    ebta_drift,
-                    hooks=hooks,
-                    day_quotes_cache=day_quotes_cache,
-                    day_trades_cache=day_trades_cache,
-                )
-                skips_by_strat[strat.strategy_id].update(sk)
-                anoms_by_strat[strat.strategy_id].update(an)
+                split_oos_trades: list[EvaluatedTrade] = []
+                for b_idx in sp.test_blocks:
+                    b_start, b_end = blocks[b_idx]
+                    b_dates = days[b_start:b_end]
+                    b_trades, b_sk, b_an = self._simulate_days(
+                        strat,
+                        state,
+                        b_dates,
+                        slices_by_day,
+                        benchmarks_by_day,
+                        active_loader,
+                        ebta_drift,
+                        hooks=hooks,
+                        day_quotes_cache=day_quotes_cache,
+                        day_trades_cache=day_trades_cache,
+                    )
+                    block_oos_trades[(sp.split_id, b_idx, s_idx)] = b_trades
+                    block_oos_skips[(sp.split_id, b_idx, s_idx)] = b_sk
+                    block_oos_anoms[(sp.split_id, b_idx, s_idx)] = b_an
+                    split_oos_trades.extend(b_trades)
 
                 is_ser = build_daily_return_series(
                     is_trades, sp.train_dates, view="market_residual", aggregation="trade_weighted"
                 )
                 oos_ser = build_daily_return_series(
-                    oos_trades, sp.test_dates, view="market_residual", aggregation="trade_weighted"
-                )
-                oos_raw = build_daily_return_series(
-                    oos_trades, sp.test_dates, view="raw", aggregation="trade_weighted"
-                )
-                oos_ebta = build_daily_return_series(
-                    oos_trades, sp.test_dates, view="ebta_detrended", aggregation="trade_weighted"
+                    split_oos_trades,
+                    sp.test_dates,
+                    view="market_residual",
+                    aggregation="trade_weighted",
                 )
                 is_scores[sp.split_id, s_idx] = _series_sharpe(is_ser)
                 oos_scores[sp.split_id, s_idx] = _series_sharpe(oos_ser)
 
-                split_oos_daily[(sp.split_id, s_idx)] = {
-                    d: {
-                        "raw": float(oos_raw[i]),
-                        "ebta": float(oos_ebta[i]),
-                        "residual": float(oos_ser[i]),
-                    }
-                    for i, d in enumerate(sp.test_dates)
-                }
-                for t in oos_trades:
-                    k = (sp.split_id, t.fill.event_id)
-                    if k not in seen_trade_keys[strat.strategy_id]:
-                        seen_trade_keys[strat.strategy_id].add(k)
-                        oos_trades_by_strat[strat.strategy_id].append(t)
-
+        n_paths = len(paths)
+        path_daily_matrices = [np.zeros((len(days), n_strats), dtype=np.float64) for _ in paths]
+        path_trades_by_strat: dict[str, list[list[EvaluatedTrade]]] = {
+            s.strategy_id: [[] for _ in range(n_paths)] for s in strat_list
+        }
+        path_skips_by_strat: dict[str, list[Counter[str]]] = {
+            s.strategy_id: [Counter() for _ in range(n_paths)] for s in strat_list
+        }
+        path_anoms_by_strat: dict[str, list[Counter[str]]] = {
+            s.strategy_id: [Counter() for _ in range(n_paths)] for s in strat_list
+        }
         cv_path_rows: list[dict[str, Any]] = []
-        path0_matrix = np.zeros((len(days), n_strats), dtype=np.float64)
+
         for s_idx, strat in enumerate(strat_list):
+            sid = strat.strategy_id
             for path_id, block_pairs in enumerate(paths):
+                p_trades: list[EvaluatedTrade] = []
+                p_skips: Counter[str] = Counter()
+                p_anoms: Counter[str] = Counter()
+                date_meta: dict[dt.date, tuple[int, int]] = {}
                 for block_idx, split_id in block_pairs:
                     b_start, b_end = blocks[block_idx]
-                    day_map = split_oos_daily[(split_id, s_idx)]
                     for d_idx in range(b_start, b_end):
-                        day = days[d_idx]
-                        vals = day_map[day]
-                        cv_path_rows.append(
-                            {
-                                "path_id": path_id,
-                                "strategy_id": strat.strategy_id,
-                                "trading_date": day,
-                                "block_idx": block_idx,
-                                "split_id": split_id,
-                                "raw_ret": vals["raw"],
-                                "ebta_ret": vals["ebta"],
-                                "residual_ret": vals["residual"],
-                            }
-                        )
-                        if path_id == 0:
-                            path0_matrix[d_idx, s_idx] = vals["residual"]
+                        date_meta[days[d_idx]] = (block_idx, split_id)
+                    p_trades.extend(
+                        replace(t, path_id=path_id, split_id=split_id)
+                        for t in block_oos_trades[(split_id, block_idx, s_idx)]
+                    )
+                    p_skips.update(block_oos_skips[(split_id, block_idx, s_idx)])
+                    p_anoms.update(block_oos_anoms[(split_id, block_idx, s_idx)])
+
+                path_trades_by_strat[sid][path_id] = p_trades
+                path_skips_by_strat[sid][path_id] = p_skips
+                path_anoms_by_strat[sid][path_id] = p_anoms
+
+                p_daily_rows = _daily_return_rows(p_trades, days)
+                for d_idx, row in enumerate(p_daily_rows):
+                    day = row["trading_date"]
+                    block_idx, split_id = date_meta[day]
+                    path_daily_matrices[path_id][d_idx, s_idx] = row["residual_tw"]
+                    cv_path_rows.append(
+                        {
+                            "path_id": path_id,
+                            "strategy_id": sid,
+                            "trading_date": day,
+                            "block_idx": block_idx,
+                            "split_id": split_id,
+                            "raw_ret": row["raw_tw"],
+                            "ebta_ret": row["ebta_tw"],
+                            "residual_ret": row["residual_tw"],
+                            "raw_ew": row["raw_ew"],
+                            "ebta_ew": row["ebta_ew"],
+                            "residual_ew": row["residual_ew"],
+                            "n_trades": row["n_trades"],
+                        }
+                    )
 
         pbo_dict = asdict(compute_pbo(is_scores, oos_scores)) if n_strats >= 2 else None
         return (
-            oos_trades_by_strat,
-            skips_by_strat,
-            anoms_by_strat,
+            path_trades_by_strat,
+            path_skips_by_strat,
+            path_anoms_by_strat,
             days,
-            path0_matrix,
+            path_daily_matrices,
             cv_path_rows,
             pbo_dict,
         )
@@ -721,7 +799,9 @@ class BacktestRunner:
                 )
                 skips_by_strat[strat.strategy_id].update(sk)
                 anoms_by_strat[strat.strategy_id].update(an)
-                oos_trades_by_strat[strat.strategy_id].extend(oos_trades)
+                oos_trades_by_strat[strat.strategy_id].extend(
+                    replace(t, path_id=0, split_id=sp.split_id) for t in oos_trades
+                )
 
         eval_dates_oos = oos_date_order or list(days)
         daily_matrix = np.column_stack(
@@ -758,20 +838,44 @@ class BacktestRunner:
         pbo_dict: dict[str, Any] | None,
         n_bootstrap: int,
         record_ledger: bool,
+        path_daily_matrices: Sequence[np.ndarray] | None = None,
+        path_trades_by_strat: dict[str, list[list[EvaluatedTrade]]] | None = None,
+        path_skips_by_strat: dict[str, list[Counter[str]]] | None = None,
+        path_anoms_by_strat: dict[str, list[Counter[str]]] | None = None,
     ) -> CVRunReport:
-        """Compute shared multiple-testing stats (SPA/RW/DSR) and optionally persist to ledger."""
+        """Compute multiple-testing stats (SPA/RW/DSR) and optionally persist to ledger."""
         cv_plan_dict = asdict(plan)
+        is_cpcv_multi = path_daily_matrices is not None
+        model_names = [s.strategy_id for s in strat_list]
+
         spa_dict: dict[str, Any] | None = None
         rw_dict: dict[str, Any] | None = None
         if len(eval_dates_oos) >= 2:
-            spa_dict = asdict(compute_hansen_spa(daily_matrix_for_tests, n_bootstrap=n_bootstrap))
-            rw_dict = asdict(
-                compute_romano_wolf_stepdown(
-                    daily_matrix_for_tests,
-                    model_names=[s.strategy_id for s in strat_list],
-                    n_bootstrap=n_bootstrap,
+            if is_cpcv_multi:
+                assert path_daily_matrices is not None
+                spa_by_path = [
+                    compute_hansen_spa(p_mat, n_bootstrap=n_bootstrap)
+                    for p_mat in path_daily_matrices
+                ]
+                rw_by_path = [
+                    compute_romano_wolf_stepdown(
+                        p_mat, model_names=model_names, n_bootstrap=n_bootstrap
+                    )
+                    for p_mat in path_daily_matrices
+                ]
+                spa_dict = aggregate_path_spa(spa_by_path)
+                rw_dict = aggregate_path_romano_wolf(rw_by_path, model_names)
+            else:
+                spa_dict = asdict(
+                    compute_hansen_spa(daily_matrix_for_tests, n_bootstrap=n_bootstrap)
                 )
-            )
+                rw_dict = asdict(
+                    compute_romano_wolf_stepdown(
+                        daily_matrix_for_tests,
+                        model_names=model_names,
+                        n_bootstrap=n_bootstrap,
+                    )
+                )
 
         reports: dict[str, BacktestReport] = {}
         ebta_full = compute_ebta_drift_per_s(list(benchmarks_by_day.values()))
@@ -781,33 +885,101 @@ class BacktestRunner:
         family_indices: dict[str, list[int]] = {}
         for idx, strat in enumerate(strat_list):
             family_indices.setdefault(strat.family_id, []).append(idx)
-        fam_m_eff_by_family = {
-            fid: estimate_effective_trials(daily_matrix_for_tests[:, idxs])
-            for fid, idxs in family_indices.items()
-        }
+
+        if is_cpcv_multi:
+            assert path_daily_matrices is not None
+            fam_m_eff_by_path: dict[str, list[float]] = {
+                fid: [
+                    float(estimate_effective_trials(p_mat[:, idxs]))
+                    for p_mat in path_daily_matrices
+                ]
+                for fid, idxs in family_indices.items()
+            }
+            fam_m_eff_single: dict[str, float] = {}
+        else:
+            fam_m_eff_by_path = {}
+            fam_m_eff_single = {
+                fid: float(estimate_effective_trials(daily_matrix_for_tests[:, idxs]))
+                for fid, idxs in family_indices.items()
+            }
+
         for s_idx, strat in enumerate(strat_list):
             run_id = batch_run_id if s_idx == 0 else generate_run_id(now_utc)
-            trades = oos_trades_by_strat[strat.strategy_id]
-            audit = compute_tape_correction_audit(trades, eval_dates_oos)
-            daily_rows = _daily_return_rows(trades, eval_dates_oos)
             prior_m = prior_m_by_family[strat.family_id]
             fam_n = len(family_indices[strat.family_id]) if record_ledger else 0
-            fam_m_eff = float(fam_m_eff_by_family[strat.family_id]) if record_ledger else 0.0
             trial_count_m = max(1, prior_m + fam_n)
-            effective_m = max(1.0, float(prior_m) + fam_m_eff)
-            dsr_res = compute_deflated_sharpe_ratio(
-                daily_matrix_for_tests[:, s_idx],
-                trial_count_m=trial_count_m,
-                effective_trials_m_eff=effective_m,
-            )
-            stats_summary = sanitize_json(
-                {
-                    "dsr_residual": asdict(dsr_res),
-                    "pbo": pbo_dict,
-                    "hansen_spa": spa_dict,
-                    "romano_wolf": rw_dict,
-                }
-            )
+
+            if is_cpcv_multi:
+                assert path_daily_matrices is not None
+                assert path_trades_by_strat is not None
+                assert path_skips_by_strat is not None
+                assert path_anoms_by_strat is not None
+                p_trades_list = path_trades_by_strat[strat.strategy_id]
+                path_audits = [
+                    compute_tape_correction_audit(p_trades, eval_dates_oos)
+                    for p_trades in p_trades_list
+                ]
+                audit = aggregate_path_audits(path_audits)
+                cpcv_path_summary = summarize_cpcv_path_audits(path_audits)
+                per_path_daily = [
+                    _daily_return_rows(p_trades, eval_dates_oos) for p_trades in p_trades_list
+                ]
+                daily_rows = _aggregate_daily_rows_across_paths(per_path_daily)
+                dsr_by_path = [
+                    compute_deflated_sharpe_ratio(
+                        p_mat[:, s_idx],
+                        trial_count_m=trial_count_m,
+                        effective_trials_m_eff=max(
+                            1.0,
+                            float(prior_m)
+                            + (
+                                fam_m_eff_by_path[strat.family_id][p_idx]
+                                if record_ledger
+                                else 0.0
+                            ),
+                        ),
+                    )
+                    for p_idx, p_mat in enumerate(path_daily_matrices)
+                ]
+                dsr_payload: dict[str, Any] = aggregate_path_dsr(dsr_by_path)
+                skip_summary = _aggregate_counter_medians(path_skips_by_strat[strat.strategy_id])
+                anomaly_summary = _aggregate_counter_medians(path_anoms_by_strat[strat.strategy_id])
+                trades = [t for p_trades in p_trades_list for t in p_trades]
+                aggregation_scope = "cpcv_path_median"
+                cpcv_n_paths: int | None = len(path_daily_matrices)
+                stats_summary = sanitize_json(
+                    {
+                        "dsr_residual": dsr_payload,
+                        "pbo": pbo_dict,
+                        "hansen_spa": spa_dict,
+                        "romano_wolf": rw_dict,
+                        "cpcv_path_summary": cpcv_path_summary,
+                    }
+                )
+            else:
+                trades = oos_trades_by_strat[strat.strategy_id]
+                audit = compute_tape_correction_audit(trades, eval_dates_oos)
+                daily_rows = _daily_return_rows(trades, eval_dates_oos)
+                fam_m_eff = fam_m_eff_single[strat.family_id] if record_ledger else 0.0
+                effective_m = max(1.0, float(prior_m) + fam_m_eff)
+                dsr_res = compute_deflated_sharpe_ratio(
+                    daily_matrix_for_tests[:, s_idx],
+                    trial_count_m=trial_count_m,
+                    effective_trials_m_eff=effective_m,
+                )
+                skip_summary = dict(skips_by_strat[strat.strategy_id])
+                anomaly_summary = dict(anoms_by_strat[strat.strategy_id])
+                aggregation_scope = "single_path"
+                cpcv_n_paths = None
+                stats_summary = sanitize_json(
+                    {
+                        "dsr_residual": asdict(dsr_res),
+                        "pbo": pbo_dict,
+                        "hansen_spa": spa_dict,
+                        "romano_wolf": rw_dict,
+                    }
+                )
+
             cfg_hash = compute_config_hash(
                 {
                     "strategy_id": strat.strategy_id,
@@ -829,9 +1001,10 @@ class BacktestRunner:
                 trading_days_count=len(days),
                 is_lockbox_2025=uses_lockbox,
                 run_mode=plan.method,
+                aggregation_scope=aggregation_scope,
                 trial_count_m=trial_count_m,
-                skip_summary=dict(skips_by_strat[strat.strategy_id]),
-                exit_anomaly_summary=dict(anoms_by_strat[strat.strategy_id]),
+                skip_summary=skip_summary,
+                exit_anomaly_summary=anomaly_summary,
                 ebta_drift_per_s=ebta_full,
                 audit=audit,
                 stats_summary=stats_summary,
@@ -859,9 +1032,13 @@ class BacktestRunner:
                     run_mode=plan.method,
                     cv_plan=cv_plan_dict,
                     trial_count_m=trial_count_m,
-                    skip_summary=dict(skips_by_strat[strat.strategy_id]),
-                    exit_anomaly_summary=dict(anoms_by_strat[strat.strategy_id]),
-                    headline_metrics=_headline_from_audit(audit),
+                    skip_summary=skip_summary,
+                    exit_anomaly_summary=anomaly_summary,
+                    headline_metrics=_headline_from_audit(
+                        audit,
+                        aggregation_scope=aggregation_scope,
+                        cpcv_n_paths=cpcv_n_paths,
+                    ),
                     stats_summary=stats_summary,
                 )
                 saved = self.ledger.record_run(
@@ -928,11 +1105,11 @@ class BacktestRunner:
 
         if plan.method == "cpcv" and plan.n_blocks is not None and plan.k_test is not None:
             (
-                oos_trades_by_strat,
-                skips_by_strat,
-                anoms_by_strat,
+                path_trades_by_strat,
+                path_skips_by_strat,
+                path_anoms_by_strat,
                 eval_dates_oos,
-                daily_matrix_for_tests,
+                path_daily_matrices,
                 cv_path_rows,
                 pbo_dict,
             ) = self._run_cpcv_splits(
@@ -944,25 +1121,46 @@ class BacktestRunner:
                 active_loader=active_loader,
                 hooks=hooks,
             )
-        else:
-            (
-                oos_trades_by_strat,
-                skips_by_strat,
-                anoms_by_strat,
-                eval_dates_oos,
-                daily_matrix_for_tests,
-            ) = self._run_walk_forward_splits(
+            return self._assemble_cv_reports(
                 strat_list,
                 days,
                 plan,
-                slices_by_day=slices_by_day,
+                batch_run_id=batch_run_id,
+                now_utc=now_utc,
+                git_sha=git_sha,
+                git_dirty=git_dirty,
+                uses_lockbox=uses_lockbox,
                 benchmarks_by_day=benchmarks_by_day,
-                active_loader=active_loader,
-                hooks=hooks,
+                oos_trades_by_strat={},
+                skips_by_strat={},
+                anoms_by_strat={},
+                eval_dates_oos=eval_dates_oos,
+                daily_matrix_for_tests=path_daily_matrices[0],
+                cv_path_rows=cv_path_rows,
+                pbo_dict=pbo_dict,
+                n_bootstrap=n_bootstrap,
+                record_ledger=record_ledger,
+                path_daily_matrices=path_daily_matrices,
+                path_trades_by_strat=path_trades_by_strat,
+                path_skips_by_strat=path_skips_by_strat,
+                path_anoms_by_strat=path_anoms_by_strat,
             )
-            cv_path_rows = []
-            pbo_dict = None
 
+        (
+            oos_trades_by_strat,
+            skips_by_strat,
+            anoms_by_strat,
+            eval_dates_oos,
+            daily_matrix_for_tests,
+        ) = self._run_walk_forward_splits(
+            strat_list,
+            days,
+            plan,
+            slices_by_day=slices_by_day,
+            benchmarks_by_day=benchmarks_by_day,
+            active_loader=active_loader,
+            hooks=hooks,
+        )
         return self._assemble_cv_reports(
             strat_list,
             days,
@@ -978,8 +1176,8 @@ class BacktestRunner:
             anoms_by_strat=anoms_by_strat,
             eval_dates_oos=eval_dates_oos,
             daily_matrix_for_tests=daily_matrix_for_tests,
-            cv_path_rows=cv_path_rows,
-            pbo_dict=pbo_dict,
+            cv_path_rows=[],
+            pbo_dict=None,
             n_bootstrap=n_bootstrap,
             record_ledger=record_ledger,
         )

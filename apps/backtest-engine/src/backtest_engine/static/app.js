@@ -207,6 +207,22 @@
         ['Trials (M)', entry.trial_count_m],
         ['Created', entry.created_at_utc],
       ];
+      const statsSummary = report.stats_summary || {};
+      const cpcvSummary = statsSummary.cpcv_path_summary;
+      if (cpcvSummary && cpcvSummary.n_paths) {
+        const resSrDist =
+          ((cpcvSummary.trade_weighted || {}).market_residual || {}).sharpe_annualized || {};
+        const dsrDist = ((statsSummary.dsr_residual || {}).path_distribution || {}).dsr || {};
+        metaRows.push(['CPCV Paths', cpcvSummary.n_paths]);
+        metaRows.push([
+          'Resid SR (Med / IQR / Min)',
+          fmtNum(resSrDist.median) + ' / ' + fmtNum(resSrDist.iqr) + ' / ' + fmtNum(resSrDist.min),
+        ]);
+        metaRows.push([
+          'DSR (Med / Min)',
+          fmtNum(dsrDist.median) + ' / ' + fmtNum(dsrDist.min),
+        ]);
+      }
       const metaHtml =
         '<div class="detail-grid">' +
         metaRows

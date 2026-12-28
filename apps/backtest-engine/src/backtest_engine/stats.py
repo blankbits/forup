@@ -11,11 +11,15 @@ Implements:
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy import stats as scipy_stats
+
+from backtest_engine.metrics import summarize_distribution
 
 _EULER_MASCHERONI = 0.5772156649015329
 
@@ -378,3 +382,136 @@ def compute_romano_wolf_stepdown(
         n_models=n_models,
         n_bootstrap=n_bootstrap,
     )
+
+
+def aggregate_path_dsr(results: Sequence[DSRResult]) -> dict[str, Any]:
+    """Aggregate per-path `DSRResult` objects across CPCV paths using medians."""
+    if not results:
+        raise ValueError("aggregate_path_dsr requires at least one DSRResult")
+    return {
+        "sharpe_non_annualized": float(np.median([r.sharpe_non_annualized for r in results])),
+        "sharpe_annualized": float(np.median([r.sharpe_annualized for r in results])),
+        "expected_max_sr_non_annualized": float(
+            np.median([r.expected_max_sr_non_annualized for r in results])
+        ),
+        "expected_max_sr_annualized": float(
+            np.median([r.expected_max_sr_annualized for r in results])
+        ),
+        "dsr": float(np.median([r.dsr for r in results])),
+        "skewness": float(np.median([r.skewness for r in results])),
+        "kurtosis": float(np.median([r.kurtosis for r in results])),
+        "n_obs": results[0].n_obs,
+        "trial_count_m": results[0].trial_count_m,
+        "effective_trials_m_eff": float(np.median([r.effective_trials_m_eff for r in results])),
+        "aggregation": "cpcv_path_median",
+        "path_distribution": {
+            "n_paths": len(results),
+            "dsr": summarize_distribution([r.dsr for r in results]),
+            "sharpe_annualized": summarize_distribution([r.sharpe_annualized for r in results]),
+            "effective_trials_m_eff": summarize_distribution(
+                [r.effective_trials_m_eff for r in results]
+            ),
+            "by_path": [
+                {
+                    "path_id": path_id,
+                    "dsr": r.dsr,
+                    "sharpe_annualized": r.sharpe_annualized,
+                    "expected_max_sr_annualized": r.expected_max_sr_annualized,
+                    "effective_trials_m_eff": r.effective_trials_m_eff,
+                }
+                for path_id, r in enumerate(results)
+            ],
+        },
+    }
+
+
+def aggregate_path_spa(results: Sequence[SPAResult]) -> dict[str, Any]:
+    """Aggregate per-path Hansen `SPAResult` objects across CPCV paths using medians."""
+    if not results:
+        raise ValueError("aggregate_path_spa requires at least one SPAResult")
+    counts = Counter(r.best_model_index for r in results)
+    modal_best_idx = min(counts.keys(), key=lambda idx: (-counts[idx], idx))
+    return {
+        "test_statistic": float(np.median([r.test_statistic for r in results])),
+        "p_value_lower": float(np.median([r.p_value_lower for r in results])),
+        "p_value_consistent": float(np.median([r.p_value_consistent for r in results])),
+        "p_value_upper": float(np.median([r.p_value_upper for r in results])),
+        "best_model_index": int(modal_best_idx),
+        "n_obs": results[0].n_obs,
+        "n_models": results[0].n_models,
+        "n_bootstrap": results[0].n_bootstrap,
+        "aggregation": "cpcv_path_median",
+        "path_distribution": {
+            "n_paths": len(results),
+            "test_statistic": summarize_distribution([r.test_statistic for r in results]),
+            "p_value_consistent": summarize_distribution([r.p_value_consistent for r in results]),
+            "by_path": [
+                {
+                    "path_id": path_id,
+                    "test_statistic": r.test_statistic,
+                    "p_value_lower": r.p_value_lower,
+                    "p_value_consistent": r.p_value_consistent,
+                    "p_value_upper": r.p_value_upper,
+                    "best_model_index": r.best_model_index,
+                }
+                for path_id, r in enumerate(results)
+            ],
+        },
+    }
+
+
+def aggregate_path_romano_wolf(
+    results: Sequence[RomanoWolfResult],
+    model_names: Sequence[str],
+) -> dict[str, Any]:
+    """Aggregate per-path `RomanoWolfResult` objects across CPCV paths using medians."""
+    if not results:
+        raise ValueError("aggregate_path_romano_wolf requires at least one RomanoWolfResult")
+    names = tuple(str(x) for x in model_names)
+    n_models = results[0].n_models
+    if len(names) != n_models:
+        raise ValueError("model_names length must match RomanoWolfResult.n_models")
+    alpha = results[0].alpha
+    med_adj_p = tuple(
+        float(np.median([r.adjusted_p_values[m] for r in results])) for m in range(n_models)
+    )
+    med_t_stats = tuple(
+        float(np.median([r.test_statistics[m] for r in results])) for m in range(n_models)
+    )
+    rejected = tuple(int(m) for m in range(n_models) if med_adj_p[m] < alpha)
+    rejected_names = tuple(names[m] for m in rejected)
+    n_paths = len(results)
+    rejection_rate_by_model = {
+        names[m]: float(sum(1 for r in results if m in r.rejected_indices)) / float(n_paths)
+        for m in range(n_models)
+    }
+    adjusted_p_by_model = {
+        names[m]: summarize_distribution([r.adjusted_p_values[m] for r in results])
+        for m in range(n_models)
+    }
+    return {
+        "adjusted_p_values": med_adj_p,
+        "test_statistics": med_t_stats,
+        "rejected_indices": rejected,
+        "rejected_names": rejected_names,
+        "alpha": alpha,
+        "n_obs": results[0].n_obs,
+        "n_models": n_models,
+        "n_bootstrap": results[0].n_bootstrap,
+        "aggregation": "cpcv_path_median",
+        "path_distribution": {
+            "n_paths": n_paths,
+            "rejection_rate_by_model": rejection_rate_by_model,
+            "adjusted_p_by_model": adjusted_p_by_model,
+            "by_path": [
+                {
+                    "path_id": path_id,
+                    "adjusted_p_values": r.adjusted_p_values,
+                    "test_statistics": r.test_statistics,
+                    "rejected_indices": r.rejected_indices,
+                    "rejected_names": r.rejected_names,
+                }
+                for path_id, r in enumerate(results)
+            ],
+        },
+    }

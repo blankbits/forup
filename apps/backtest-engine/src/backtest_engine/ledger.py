@@ -267,6 +267,8 @@ TRADE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("ebta_ret", "DOUBLE NOT NULL"),
     ("bench_interval_ret", "DOUBLE NOT NULL"),
     ("residual_ret", "DOUBLE NOT NULL"),
+    ("path_id", "INTEGER"),
+    ("split_id", "INTEGER"),
 )
 
 DAILY_RETURN_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -289,6 +291,10 @@ CV_PATH_COLUMNS: tuple[tuple[str, str], ...] = (
     ("raw_ret", "DOUBLE NOT NULL"),
     ("ebta_ret", "DOUBLE NOT NULL"),
     ("residual_ret", "DOUBLE NOT NULL"),
+    ("raw_ew", "DOUBLE NOT NULL"),
+    ("ebta_ew", "DOUBLE NOT NULL"),
+    ("residual_ew", "DOUBLE NOT NULL"),
+    ("n_trades", "INTEGER NOT NULL"),
 )
 
 

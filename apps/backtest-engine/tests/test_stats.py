@@ -85,3 +85,64 @@ def test_hansen_spa_and_romano_wolf() -> None:
     assert rw.adjusted_p_values[0] < 0.05
     assert rw.adjusted_p_values[0] <= rw.adjusted_p_values[1]
     assert rw.adjusted_p_values[0] <= rw.adjusted_p_values[2]
+
+
+def test_aggregate_path_stats_helpers() -> None:
+    from backtest_engine.stats import (
+        DSRResult,
+        RomanoWolfResult,
+        SPAResult,
+        aggregate_path_dsr,
+        aggregate_path_romano_wolf,
+        aggregate_path_spa,
+    )
+
+    with pytest.raises(ValueError):
+        aggregate_path_dsr([])
+    with pytest.raises(ValueError):
+        aggregate_path_spa([])
+    with pytest.raises(ValueError):
+        aggregate_path_romano_wolf([], ["a"])
+
+    dsrs = [
+        DSRResult(0.1, 1.5, 0.01, 0.1, 0.90, 0.1, 3.0, 20, 3, 2.0),
+        DSRResult(0.2, 3.0, 0.01, 0.1, 0.70, 0.0, 3.2, 20, 3, 1.5),
+        DSRResult(0.3, 4.5, 0.01, 0.1, 0.80, -0.1, 3.4, 20, 3, 2.5),
+    ]
+    dsr_agg = aggregate_path_dsr(dsrs)
+    assert dsr_agg["aggregation"] == "cpcv_path_median"
+    assert dsr_agg["dsr"] == pytest.approx(0.80)
+    assert dsr_agg["sharpe_annualized"] == pytest.approx(3.0)
+    assert dsr_agg["effective_trials_m_eff"] == pytest.approx(2.0)
+    assert dsr_agg["n_obs"] == 20
+    assert dsr_agg["trial_count_m"] == 3
+    assert len(dsr_agg["path_distribution"]["by_path"]) == 3
+
+    spas = [
+        SPAResult(2.0, 0.02, 0.03, 0.05, 1, 20, 2, 100),
+        SPAResult(1.0, 0.10, 0.20, 0.25, 0, 20, 2, 100),
+        SPAResult(3.0, 0.01, 0.01, 0.02, 1, 20, 2, 100),
+    ]
+    spa_agg = aggregate_path_spa(spas)
+    assert spa_agg["aggregation"] == "cpcv_path_median"
+    assert spa_agg["test_statistic"] == pytest.approx(2.0)
+    assert spa_agg["p_value_consistent"] == pytest.approx(0.03)
+    assert spa_agg["best_model_index"] == 1
+    assert len(spa_agg["path_distribution"]["by_path"]) == 3
+
+    rws = [
+        RomanoWolfResult((0.02, 0.40), (2.5, 0.5), (0,), ("alpha",), 0.05, 20, 2, 100),
+        RomanoWolfResult((0.04, 0.30), (2.0, 0.7), (0,), ("alpha",), 0.05, 20, 2, 100),
+        RomanoWolfResult((0.20, 0.50), (1.0, 0.2), (), (), 0.05, 20, 2, 100),
+    ]
+    rw_agg = aggregate_path_romano_wolf(rws, ["alpha", "noise"])
+    assert rw_agg["aggregation"] == "cpcv_path_median"
+    assert rw_agg["adjusted_p_values"] == pytest.approx((0.04, 0.40))
+    assert rw_agg["rejected_names"] == ("alpha",)
+    assert rw_agg["path_distribution"]["rejection_rate_by_model"] == pytest.approx(
+        {"alpha": 2.0 / 3.0, "noise": 0.0}
+    )
+    assert len(rw_agg["path_distribution"]["by_path"]) == 3
+
+    with pytest.raises(ValueError, match="model_names length"):
+        aggregate_path_romano_wolf(rws, ["only_one"])
