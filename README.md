@@ -30,13 +30,17 @@ forup/
 │   ├── forup-node-lake/            # Zero-dependency Node ESM lake URI, SQL/date helpers & DuckDB/GCS client
 │   └── forup-web/                  # Shared dark theme.css, canonical favicon.svg, HTTP/SIGTERM helpers
 ├── checks/
+│   ├── ci_code_review.py           # Mandatory server-side Vertex AI PR code review agent
 │   └── test_repo_invariants.py     # Mechanical CI guardrails (catalog sync, no dup storage, 2025 lint)
-├── .agents/skills/new-forup-app/   # On-demand skill for adding and deploying apps
+├── .agents/skills/
+│   ├── code-review/                # Canonical code review rubric enforced on PRs by ci_code_review.py
+│   └── new-forup-app/              # On-demand skill for adding and deploying apps
 ├── docs/
 │   ├── architecture.md             # App inventory, packages, GCS data lake, 4-layer separation
 │   ├── data-catalog.md             # Auto-generated GCS dataset & schema catalog (do not edit manually)
 │   └── research-methodology.md     # Backtesting, execution, detrending, CPCV, and lockbox rules
 ├── AGENTS.md                       # Lean repo-wide invariants & parallel-agent rules
+├── cloudbuild.code-review.yaml     # Root Cloud Build PR trigger running checks/ci_code_review.py
 ├── cloudbuild.yaml                 # Root Cloud Build CI running checks/test_repo_invariants.py
 ├── .dockerignore
 ├── .gcloudignore
