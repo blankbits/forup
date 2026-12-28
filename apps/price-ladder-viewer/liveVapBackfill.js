@@ -250,6 +250,26 @@ function isAbortError(err) {
   return err?.name === 'AbortError' || err?.code === 'ABORT_ERR';
 }
 
+function addVap(map, price, buyDelta, sellDelta) {
+  if (!(buyDelta > 0) && !(sellDelta > 0)) return;
+  const existing = map.get(price);
+  if (existing) {
+    existing.buyVol += buyDelta;
+    existing.sellVol += sellDelta;
+  } else {
+    map.set(price, { buyVol: buyDelta, sellVol: sellDelta });
+  }
+}
+
+function splitNeutral(vol) {
+  if (Number.isInteger(vol)) {
+    const buy = Math.floor(vol / 2);
+    return [buy, vol - buy];
+  }
+  const half = vol / 2;
+  return [half, vol - half];
+}
+
 /**
  * Parallel time-sliced Massive /v3/trades Volume-at-Price backfiller with bounded global &
  * per-job concurrency, retry/backoff on 429/5xx, immutable slice LRU caching, and in-flight
@@ -286,10 +306,10 @@ export function createLiveVapBackfiller(options = {}) {
 
   const globalSemaphore = new Semaphore(maxGlobalConcurrency);
 
-  /** @type {Map<string, { expiresAtMs: number; tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, number> }>} */
+  /** @type {Map<string, { expiresAtMs: number; tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, { buyVol: number; sellVol: number }>; firstPrice: number; leadingVol: number; lastPrice: number; lastSide: number }>} */
   const sliceCache = new Map();
 
-  /** @type {Map<string, Promise<{ tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, number> }>>} */
+  /** @type {Map<string, Promise<{ tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, { buyVol: number; sellVol: number }>; firstPrice: number; leadingVol: number; lastPrice: number; lastSide: number }>>} */
   const inFlightSlices = new Map();
 
   function getCachedSlice(key) {
@@ -391,8 +411,12 @@ export function createLiveVapBackfiller(options = {}) {
       `&timestamp.lt=${slice.endNs.toString()}` +
       `&limit=${pageLimit}&sort=timestamp&order=asc`;
 
-    /** @type {Map<number, number>} */
+    /** @type {Map<number, { buyVol: number; sellVol: number }>} */
     const vapMap = new Map();
+    let firstPrice = 0;
+    let leadingVol = 0;
+    let prevPrice = 0;
+    let prevSide = 0;
     let tradeCount = 0;
     let pagesFetched = 0;
     let truncated = false;
@@ -423,7 +447,28 @@ export function createLiveVapBackfiller(options = {}) {
         const price = Number(t.price);
         const size = Number(t.size);
         if (!(price > 0) || !(size > 0)) continue;
-        vapMap.set(price, (vapMap.get(price) ?? 0) + size);
+
+        if (prevPrice === 0) {
+          firstPrice = price;
+          prevPrice = price;
+          leadingVol += size;
+        } else if (price > prevPrice) {
+          prevSide = 1;
+          prevPrice = price;
+          addVap(vapMap, price, size, 0);
+        } else if (price < prevPrice) {
+          prevSide = -1;
+          prevPrice = price;
+          addVap(vapMap, price, 0, size);
+        } else {
+          if (prevSide === 0) {
+            leadingVol += size;
+          } else if (prevSide > 0) {
+            addVap(vapMap, price, size, 0);
+          } else {
+            addVap(vapMap, price, 0, size);
+          }
+        }
         tradeCount++;
       }
 
@@ -439,7 +484,16 @@ export function createLiveVapBackfiller(options = {}) {
       }
     }
 
-    return { tradeCount, pagesFetched, truncated, vapMap };
+    return {
+      tradeCount,
+      pagesFetched,
+      truncated,
+      vapMap,
+      firstPrice,
+      leadingVol,
+      lastPrice: prevPrice,
+      lastSide: prevSide,
+    };
   }
 
   /**
@@ -489,8 +543,8 @@ export function createLiveVapBackfiller(options = {}) {
     }
 
     const slices = buildTimeSlices(startNs, endNs, t0);
-    /** @type {Map<number, number>} */
-    const mergedVap = new Map();
+    /** @type {Array<{ tradeCount: number; pagesFetched: number; truncated: boolean; vapMap: Map<number, { buyVol: number; sellVol: number }>; firstPrice: number; leadingVol: number; lastPrice: number; lastSide: number } | null>} */
+    const sliceResults = new Array(slices.length).fill(null);
     const budget = {
       totalPages: 0,
       deadlineMs: t0 + maxDurationMs,
@@ -519,9 +573,7 @@ export function createLiveVapBackfiller(options = {}) {
             cacheHits++;
             tradeCount += cached.tradeCount;
             if (cached.truncated) truncated = true;
-            for (const [price, vol] of cached.vapMap.entries()) {
-              mergedVap.set(price, (mergedVap.get(price) ?? 0) + vol);
-            }
+            sliceResults[idx] = cached;
             continue;
           }
 
@@ -552,9 +604,7 @@ export function createLiveVapBackfiller(options = {}) {
             tradeCount += sliceRes.tradeCount;
             pagesFetched += sliceRes.pagesFetched;
             if (sliceRes.truncated) truncated = true;
-            for (const [price, vol] of sliceRes.vapMap.entries()) {
-              mergedVap.set(price, (mergedVap.get(price) ?? 0) + vol);
-            }
+            sliceResults[idx] = sliceRes;
           } catch (err) {
             if (isAbortError(err) && signal?.aborted) return;
             firstError = firstError ?? err;
@@ -571,9 +621,7 @@ export function createLiveVapBackfiller(options = {}) {
             tradeCount += sliceRes.tradeCount;
             pagesFetched += sliceRes.pagesFetched;
             if (sliceRes.truncated) truncated = true;
-            for (const [price, vol] of sliceRes.vapMap.entries()) {
-              mergedVap.set(price, (mergedVap.get(price) ?? 0) + vol);
-            }
+            sliceResults[idx] = sliceRes;
           } finally {
             globalSemaphore.release();
           }
@@ -603,7 +651,44 @@ export function createLiveVapBackfiller(options = {}) {
       };
     }
 
-    const entries = Array.from(mergedVap.entries()).sort((a, b) => a[0] - b[0]);
+    /** @type {Map<number, { buyVol: number; sellVol: number }>} */
+    const mergedVap = new Map();
+    let carryPrice = 0;
+    let carrySide = 0;
+
+    for (let i = 0; i < sliceResults.length; i++) {
+      const res = sliceResults[i];
+      if (!res || res.tradeCount === 0) continue;
+
+      let leadSide = 0;
+      if (carryPrice > 0) {
+        if (res.firstPrice > carryPrice) leadSide = 1;
+        else if (res.firstPrice < carryPrice) leadSide = -1;
+        else leadSide = carrySide;
+      }
+
+      if (res.leadingVol > 0) {
+        if (leadSide > 0) {
+          addVap(mergedVap, res.firstPrice, res.leadingVol, 0);
+        } else if (leadSide < 0) {
+          addVap(mergedVap, res.firstPrice, 0, res.leadingVol);
+        } else {
+          const [buyPart, sellPart] = splitNeutral(res.leadingVol);
+          addVap(mergedVap, res.firstPrice, buyPart, sellPart);
+        }
+      }
+
+      for (const [price, v] of res.vapMap.entries()) {
+        addVap(mergedVap, price, v.buyVol, v.sellVol);
+      }
+
+      carrySide = res.lastSide !== 0 ? res.lastSide : leadSide;
+      carryPrice = res.lastPrice;
+    }
+
+    const entries = Array.from(mergedVap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([price, v]) => [price, v.buyVol, v.sellVol]);
     return {
       ok: true,
       symbol: cleanSym,

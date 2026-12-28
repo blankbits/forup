@@ -16,6 +16,7 @@ import {
   type NormalizedQuote,
   type NormalizedTrade,
   type TimeSalesPrint,
+  type VapTuple,
 } from '../types/market';
 import {
   groupTickCeil,
@@ -142,7 +143,7 @@ export class OrderBookEngine {
     sessionComplete?: boolean;
     vapComplete?: boolean;
     vapBackfilling?: boolean;
-    sessionVap?: Array<[number, number]>;
+    sessionVap?: VapTuple[];
     session?: {
       open?: number;
       high?: number;
@@ -172,10 +173,15 @@ export class OrderBookEngine {
       if (s.low && s.low > 0) this.lowPrice = s.low;
     }
 
-    // Seed exact causal session VAP baseline BEFORE replaying bootstrap trades so
-    // replayed Time & Sales prints carry exact cumulative VAP with zero double-counting.
+    // Parse causal session VAP target before replaying bootstrap trades so replayed
+    // Time & Sales prints carry exact cumulative VAP with zero double-counting.
+    const bootstrapTradeVolByTick = new Map<number, number>();
+    const targetVapByTick = new Map<
+      number,
+      { buyVol: number; sellVol: number; baseVol: number; hasSplit: boolean }
+    >();
+
     if (Array.isArray(data.sessionVap) && data.sessionVap.length > 0) {
-      const bootstrapTradeVolByTick = new Map<number, number>();
       if (Array.isArray(data.trades)) {
         for (let i = 0; i < data.trades.length; i++) {
           const t = data.trades[i];
@@ -190,11 +196,33 @@ export class OrderBookEngine {
         const entry = data.sessionVap[i];
         if (!entry) continue;
         const price = Number(entry[0]);
-        const vol = Number(entry[1]);
-        if (!(price > 0) || !(vol > 0)) continue;
+        if (!(price > 0)) continue;
         const tk = priceToTick(price, this.spec.tickSize);
+
+        let target = targetVapByTick.get(tk);
+        if (!target) {
+          target = { buyVol: 0, sellVol: 0, baseVol: 0, hasSplit: false };
+        }
+
+        if (entry.length >= 3) {
+          const buy = Math.max(0, Number(entry[1]) || 0);
+          const sell = Math.max(0, Number(entry[2]) || 0);
+          if (buy + sell <= 0) continue;
+          target.buyVol += buy;
+          target.sellVol += sell;
+          target.hasSplit = true;
+        } else {
+          const vol = Math.max(0, Number(entry[1]) || 0);
+          if (vol <= 0) continue;
+          target.baseVol += vol;
+        }
+        targetVapByTick.set(tk, target);
+      }
+
+      for (const [tk, target] of targetVapByTick.entries()) {
+        const targetTotal = target.buyVol + target.sellVol + target.baseVol;
         const alreadyInReplay = bootstrapTradeVolByTick.get(tk) ?? 0;
-        const baseDelta = Math.max(0, vol - alreadyInReplay);
+        const baseDelta = Math.max(0, targetTotal - alreadyInReplay);
         if (baseDelta <= 0) continue;
         let v = this.vap.get(tk);
         if (!v) {
@@ -213,6 +241,20 @@ export class OrderBookEngine {
     if (Array.isArray(data.trades) && data.trades.length > 0) {
       for (let i = 0; i < data.trades.length; i++) {
         this.applyTrade(data.trades[i]);
+      }
+    }
+
+    // Reconcile causal buy/sell split after replay so replayed bootstrap trades classified
+    // against the t0 quote do not drift from the authoritative DuckDB causal split.
+    for (const [tk, target] of targetVapByTick.entries()) {
+      if (!target.hasSplit) continue;
+      const targetTotal = target.buyVol + target.sellVol + target.baseVol;
+      if ((bootstrapTradeVolByTick.get(tk) ?? 0) <= targetTotal) {
+        this.vap.set(tk, {
+          buyVol: target.buyVol,
+          sellVol: target.sellVol,
+          baseVol: target.baseVol,
+        });
       }
     }
 
@@ -244,34 +286,51 @@ export class OrderBookEngine {
    * Merge exact session VAP backfill entries into the live engine, updating POC and
    * adjusting existing Time & Sales cumAtPrice values with zero double-counting.
    */
-  mergeSessionVap(entries: Array<[number, number]>, complete = true): void {
-    const deltaByTick = new Map<number, number>();
+  mergeSessionVap(entries: VapTuple[], complete = true): void {
+    const deltaByTick = new Map<number, { buy: number; sell: number; base: number }>();
     if (Array.isArray(entries)) {
       for (let i = 0; i < entries.length; i++) {
-        const pair = entries[i];
-        if (!pair) continue;
-        const price = Number(pair[0]);
-        const vol = Number(pair[1]);
-        if (!(price > 0) || !(vol > 0)) continue;
+        const entry = entries[i];
+        if (!entry) continue;
+        const price = Number(entry[0]);
+        if (!(price > 0)) continue;
         const tk = priceToTick(price, this.spec.tickSize);
-        deltaByTick.set(tk, (deltaByTick.get(tk) ?? 0) + vol);
+
+        let d = deltaByTick.get(tk);
+        if (!d) {
+          d = { buy: 0, sell: 0, base: 0 };
+        }
+        if (entry.length >= 3) {
+          const buy = Math.max(0, Number(entry[1]) || 0);
+          const sell = Math.max(0, Number(entry[2]) || 0);
+          if (buy + sell <= 0) continue;
+          d.buy += buy;
+          d.sell += sell;
+        } else {
+          const vol = Math.max(0, Number(entry[1]) || 0);
+          if (vol <= 0) continue;
+          d.base += vol;
+        }
+        deltaByTick.set(tk, d);
       }
     }
 
-    for (const [tk, vol] of deltaByTick.entries()) {
+    for (const [tk, d] of deltaByTick.entries()) {
       let v = this.vap.get(tk);
       if (!v) {
         v = { buyVol: 0, sellVol: 0, baseVol: 0 };
         this.vap.set(tk, v);
       }
-      v.baseVol += vol;
+      v.buyVol += d.buy;
+      v.sellVol += d.sell;
+      v.baseVol += d.base;
     }
 
     for (let i = 0; i < this.prints.length; i++) {
       const p = this.prints[i];
-      const delta = deltaByTick.get(priceToTick(p.price, this.spec.tickSize));
-      if (delta) {
-        p.cumAtPrice += delta;
+      const d = deltaByTick.get(priceToTick(p.price, this.spec.tickSize));
+      if (d) {
+        p.cumAtPrice += d.buy + d.sell + d.base;
       }
     }
 
@@ -499,10 +558,14 @@ export class OrderBookEngine {
       v = { buyVol: 0, sellVol: 0, baseVol: 0 };
       this.vap.set(tick, v);
     }
-    if (side >= 0) {
+    if (side > 0) {
       v.buyVol += tr.size;
-    } else {
+    } else if (side < 0) {
       v.sellVol += tr.size;
+    } else {
+      const buyPart = Number.isInteger(tr.size) ? Math.floor(tr.size / 2) : tr.size / 2;
+      v.buyVol += buyPart;
+      v.sellVol += tr.size - buyPart;
     }
 
     const totalAtTick = v.baseVol + v.buyVol + v.sellVol;

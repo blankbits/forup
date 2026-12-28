@@ -65,9 +65,14 @@ const COLORS = {
   askBestText: '#ffffff',
   askGhostText: '#8f525a',
 
-  vapBar: 'rgba(56, 189, 248, 0.24)',
-  vapPocBar: 'rgba(56, 189, 248, 0.44)',
-  vapText: '#c7d4e6',
+  vapBuyBar: 'rgba(16, 185, 129, 0.44)',
+  vapSellBar: 'rgba(239, 68, 68, 0.44)',
+  vapBuyPocBar: 'rgba(16, 185, 129, 0.68)',
+  vapSellPocBar: 'rgba(239, 68, 68, 0.68)',
+  vapBaseBar: 'rgba(100, 116, 139, 0.30)',
+  vapPocBar: 'rgba(148, 163, 184, 0.46)',
+  vapPocAccent: 'rgba(248, 250, 252, 0.80)',
+  vapText: '#e2e8f0',
   vapPocText: '#ffffff',
   vapLoadingHeader: '#7dd3fc',
 
@@ -377,7 +382,10 @@ export class LadderCanvasRenderer {
       const tick = rows[base];
       const bidSize = rows[base + 2];
       const askSize = rows[base + 3];
-      const totalVap = rows[base + 6] + rows[base + 7] + rows[base + 8];
+      const vapBuy = rows[base + 6];
+      const vapSell = rows[base + 7];
+      const vapBase = rows[base + 8];
+      const totalVap = vapBuy + vapSell + vapBase;
       const flags = rows[base + 10];
       const flash = rows[base + 11];
 
@@ -516,11 +524,55 @@ export class LadderCanvasRenderer {
         );
       }
 
-      // Exact Session Volume-at-Price (VAP) profile column
+      // Exact Session Volume-at-Price (VAP) profile column (stacked aggressive buy / sell bars)
       if (l.vapW > 0 && header.hasFullSessionVap && totalVap > 0) {
-        const barW = Math.max(2, Math.round((totalVap / maxVap) * (l.vapW - 4)));
-        ctx.fillStyle = isPoc ? COLORS.vapPocBar : COLORS.vapBar;
-        ctx.fillRect(l.vapX + 2, y + 2, barW, rowH - 4);
+        const barX = l.vapX + 2;
+        const barY = y + 2;
+        const barH = Math.max(2, rowH - 4);
+        const maxBarW = Math.max(2, l.vapW - 4);
+        const fullW = Math.max(2, Math.round((totalVap / maxVap) * maxBarW));
+
+        let buyW = 0;
+        let sellW = 0;
+        let baseW = 0;
+
+        if (vapBase <= 0) {
+          buyW = Math.round((vapBuy / totalVap) * fullW);
+          if (vapBuy > 0 && vapSell > 0 && fullW >= 2) {
+            if (buyW === 0) buyW = 1;
+            else if (buyW === fullW) buyW = fullW - 1;
+          }
+          sellW = Math.max(0, fullW - buyW);
+        } else {
+          buyW = Math.round((vapBuy / totalVap) * fullW);
+          sellW = Math.round((vapSell / totalVap) * fullW);
+          if (buyW + sellW > fullW) {
+            if (buyW >= sellW) buyW = Math.max(0, fullW - sellW);
+            else sellW = Math.max(0, fullW - buyW);
+          }
+          baseW = Math.max(0, fullW - buyW - sellW);
+        }
+
+        let segX = barX;
+        if (buyW > 0) {
+          ctx.fillStyle = isPoc ? COLORS.vapBuyPocBar : COLORS.vapBuyBar;
+          ctx.fillRect(segX, barY, buyW, barH);
+          segX += buyW;
+        }
+        if (sellW > 0) {
+          ctx.fillStyle = isPoc ? COLORS.vapSellPocBar : COLORS.vapSellBar;
+          ctx.fillRect(segX, barY, sellW, barH);
+          segX += sellW;
+        }
+        if (baseW > 0) {
+          ctx.fillStyle = isPoc ? COLORS.vapPocBar : COLORS.vapBaseBar;
+          ctx.fillRect(segX, barY, baseW, barH);
+        }
+
+        if (isPoc) {
+          ctx.fillStyle = COLORS.vapPocAccent;
+          ctx.fillRect(l.vapX + 1, barY, 2, barH);
+        }
 
         ctx.font = isPoc ? monoBold : smallMono;
         ctx.textAlign = 'right';

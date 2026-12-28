@@ -17,6 +17,8 @@ export type PlaybackSpeed = 0.1 | 0.5 | 1 | 2 | 5 | 10;
 
 export const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = [0.1, 0.5, 1, 2, 5, 10];
 
+export type VapTuple = [number, number, number] | [number, number];
+
 export type FeedSourceMode = 'massive-realtime' | 'massive-delayed' | 'custom-ws';
 
 export type ConnectionRoute = 'relay' | 'direct';

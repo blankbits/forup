@@ -7,6 +7,7 @@ import type {
   InstrumentSpec,
   PackedLadderFrame,
   PlaybackSpeed,
+  VapTuple,
 } from '../types/market';
 import type {
   BootstrapPayload,
@@ -139,7 +140,7 @@ class FeedHub {
     this.post({ type: 'apply-bootstrap', ladderId, payload });
   }
 
-  mergeSessionVap(ladderId: string, entries: Array<[number, number]>, complete = true): void {
+  mergeSessionVap(ladderId: string, entries: VapTuple[], complete = true): void {
     this.post({ type: 'merge-session-vap', ladderId, entries, complete });
   }
 

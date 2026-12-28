@@ -630,13 +630,15 @@ describe('historical playback helpers & resetAll', () => {
     const engine = new OrderBookEngine(spec);
     const now = Date.now();
 
-    // Historical bootstrap: sessionVap already includes the 100 shares at 585.00 replayed in trades
+    // Historical bootstrap: 3-tuple sessionVap already includes the 100 shares at 585.00 replayed in trades.
+    // Replayed trade has sideHint: 1 (buy), while authoritative causal sessionVap says 120 buy / 130 sell:
+    // reconciliation preserves exact causal [120, 130] split with zero double-counting.
     engine.applyBootstrap({
       sessionComplete: true,
       vapComplete: true,
       sessionVap: [
-        [584.99, 500],
-        [585.0, 250],
+        [584.99, 300, 200],
+        [585.0, 120, 130],
       ],
       trades: [
         {
@@ -658,21 +660,59 @@ describe('historical playback helpers & resetAll', () => {
     expect(frame1.header.vapBackfilling).toBe(false);
     expect(frame1.header.pocTick).toBe(priceToTick(584.99, 0.01));
     expect(frame1.header.pocVolume).toBe(500);
-    // 585.00 total = 150 base + 100 buy = 250 (no double-count)
     const row585 = 2 * ROW_STRIDE;
-    expect(frame1.rows[row585 + 6] + frame1.rows[row585 + 7] + frame1.rows[row585 + 8]).toBe(250);
+    expect(frame1.rows[row585 + 6]).toBe(120); // vapBuy
+    expect(frame1.rows[row585 + 7]).toBe(130); // vapSell
+    expect(frame1.rows[row585 + 8]).toBe(0); // vapBase
     expect(frame1.recentPrints[0].cumAtPrice).toBe(250);
 
-    // Live backfill merge: adds 900 at 585.00 and flips POC to 585.00 (1150 total)
+    // Live 3-tuple backfill merge: adds 600 buy / 300 sell at 585.00 and flips POC to 585.00 (1150 total)
     engine.setVapBackfilling(true);
     expect(engine.vapBackfilling).toBe(true);
-    engine.mergeSessionVap([[585.0, 900]], true);
+    engine.mergeSessionVap([[585.0, 600, 300]], true);
     const frame2 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 20, 10, 5);
     expect(frame2.header.vapBackfilling).toBe(false);
     expect(frame2.header.hasFullSessionVap).toBe(true);
     expect(frame2.header.pocTick).toBe(priceToTick(585.0, 0.01));
     expect(frame2.header.pocVolume).toBe(1150);
-    expect(frame2.rows[row585 + 8]).toBe(1050);
+    expect(frame2.rows[row585 + 6]).toBe(720);
+    expect(frame2.rows[row585 + 7]).toBe(430);
+    expect(frame2.rows[row585 + 8]).toBe(0);
     expect(frame2.recentPrints[0].cumAtPrice).toBe(1150);
+
+    // Backward-compatible legacy 2-tuple merge deposits into vapBase without disturbing buy/sell split
+    engine.mergeSessionVap([[585.0, 50]], true);
+    const frame3 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 30, 10, 5);
+    expect(frame3.rows[row585 + 6]).toBe(720);
+    expect(frame3.rows[row585 + 7]).toBe(430);
+    expect(frame3.rows[row585 + 8]).toBe(50);
+    expect(frame3.header.pocVolume).toBe(1200);
+    expect(frame3.recentPrints[0].cumAtPrice).toBe(1200);
+
+    // Legacy 2-tuple applyBootstrap also works seamlessly
+    const legacy = new OrderBookEngine(spec);
+    legacy.applyBootstrap({
+      sessionComplete: true,
+      vapComplete: true,
+      sessionVap: [[585.0, 400]],
+      trades: [
+        {
+          kind: 'trade',
+          symbol: 'SPY',
+          price: 585.0,
+          size: 100,
+          exchange: 12,
+          sideHint: 0,
+          timestampMs: now,
+          exchangeTimestampMs: now,
+          receivedAtMs: now,
+        },
+      ],
+    });
+    const legacyFrame = legacy.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 10, 10, 5);
+    expect(legacyFrame.rows[row585 + 6]).toBe(50); // neutral 50/50 split on unknown-side trade
+    expect(legacyFrame.rows[row585 + 7]).toBe(50);
+    expect(legacyFrame.rows[row585 + 8]).toBe(300);
+    expect(legacyFrame.recentPrints[0].cumAtPrice).toBe(400);
   });
 });

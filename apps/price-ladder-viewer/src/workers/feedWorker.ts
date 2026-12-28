@@ -14,13 +14,14 @@ import type {
   NormalizedQuote,
   NormalizedTrade,
   PlaybackSpeed,
+  VapTuple,
 } from '../types/market';
 
 export interface BootstrapPayload {
   sessionComplete?: boolean;
   vapComplete?: boolean;
   vapBackfilling?: boolean;
-  sessionVap?: Array<[number, number]>;
+  sessionVap?: VapTuple[];
   lastTradeMs?: number;
   session?: {
     open?: number;
@@ -79,7 +80,7 @@ export type WorkerInboundMessage =
   | {
       type: 'merge-session-vap';
       ladderId: string;
-      entries: Array<[number, number]>;
+      entries: VapTuple[];
       complete: boolean;
     }
   | {

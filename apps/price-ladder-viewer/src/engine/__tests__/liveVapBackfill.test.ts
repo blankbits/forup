@@ -148,9 +148,10 @@ describe('liveVapBackfill', () => {
     expect(first.complete).toBe(true);
     expect(maxInFlight).toBeLessThanOrEqual(3);
     expect(first.entries).toEqual([
-      [600.0, 1100], // 11 slices * 100
-      [600.01, 100], // 25 + 75 from page2; corrected 999.99 excluded
+      [600.0, 400, 700], // 11 slices * 100 (carry-forward downtick from 600.01 after first RTH slice)
+      [600.01, 100, 0], // 25 + 75 uptick from 600.00; corrected 999.99 excluded
     ]);
+    expect(first.entries.reduce((sum: number, e: number[]) => sum + e[1] + e[2], 0)).toBe(1200);
     expect(first.tradeCount).toBe(13);
     expect(first.cacheHits).toBe(0);
 
@@ -167,5 +168,63 @@ describe('liveVapBackfill', () => {
     expect(second.cacheHits).toBe(10);
     expect(totalCalls - callsBeforeSecond).toBe(1);
     expect(second.entries).toEqual(first.entries);
+  });
+
+  it('maintains sequential tick-rule continuity across parallel slice boundaries', async () => {
+    const startNs = nsFromIso('2026-01-15T02:00:00.000Z'); // 21:00 EST
+    const untilNs = nsFromIso('2026-01-15T10:15:00.000Z'); // 05:15 EST -> 3 slices: overnight, 04-05, 05-05:15
+    const nowMs = Date.parse('2026-01-15T10:20:00.000Z');
+
+    const mockFetch = async (url: string) => {
+      const parsed = new URL(url);
+      const gte = BigInt(parsed.searchParams.get('timestamp.gte') || '0');
+      let results: Array<{ price: number; size: number; correction: number }> = [];
+      if (gte === startNs) {
+        // Slice 0: leading 100 neutral (50/50) at 100.00, then uptick 200 at 100.05 -> carry (100.05, +1)
+        results = [
+          { price: 100.0, size: 100, correction: 0 },
+          { price: 100.05, size: 200, correction: 0 },
+        ];
+      } else if (gte === nsFromIso('2026-01-15T09:00:00.000Z')) {
+        // Slice 1: same price 100.05 inherits +1 from slice 0 (buy 300), then same price 100.05 (buy 50)
+        results = [
+          { price: 100.05, size: 300, correction: 0 },
+          { price: 100.05, size: 50, correction: 0 },
+        ];
+      } else {
+        // Slice 2: downtick to 100.00 (sell 400), repeat 100.00 (sell 100)
+        results = [
+          { price: 100.0, size: 400, correction: 0 },
+          { price: 100.0, size: 100, correction: 0 },
+        ];
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ results }),
+      };
+    };
+
+    const backfiller = createLiveVapBackfiller({
+      perJobConcurrency: 3,
+      maxGlobalConcurrency: 3,
+      fetchFn: mockFetch as unknown as typeof fetch,
+      nowMsFn: () => nowMs,
+    });
+
+    const out = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs,
+    });
+
+    expect(out.ok).toBe(true);
+    expect(out.complete).toBe(true);
+    expect(out.entries).toEqual([
+      [100.0, 50, 550], // 50 buy / 50 sell neutral lead + 500 sell on slice 2
+      [100.05, 550, 0], // 200 buy in slice 0 + 350 carried buy in slice 1
+    ]);
   });
 });

@@ -249,9 +249,9 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
     expect(session.bootstrap.session.low).toBeCloseTo(584.9, 2);
     expect(session.bootstrap.session.volume).toBe(400);
     expect(session.bootstrap.sessionVap).toEqual([
-      [584.9, 100],
-      [585, 100],
-      [585.1, 200],
+      [584.9, 50, 50], // first trade before first quote -> neutral 50/50 split
+      [585, 0, 100], // 585.00 <= bid 585.00 (Lee-Ready quote rule) -> sell
+      [585.1, 200, 0], // 585.10 > prev 584.90 (tick rule fallback before first quote) -> buy
     ]);
     expect(session.bootstrap.quote.bidPrice).toBeCloseTo(585.01, 2);
     expect(session.bootstrap.trades).toHaveLength(3);

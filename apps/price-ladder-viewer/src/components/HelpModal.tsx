@@ -9,7 +9,7 @@ const COLUMN_DEFS = [
     badge: 'VAP',
     title: 'VAP — Session Volume-at-Price',
     description:
-      'Exact tick-level cumulative volume traded at each price level for the current session, with the session Point of Control (POC) highlighted. Live mode backfills the session in parallel slices; Historical mode aggregates all prior session prints causally.',
+      'Exact tick-level cumulative volume traded at each price level for the current session, drawn as horizontally stacked green (aggressive buy) and red (aggressive sell) ratio bars. The session Point of Control (POC) is highlighted with a bright left edge and bold white label. Buy/sell classification uses Lee-Ready against live NBBO on streaming updates and causal 1s NBBO in Historical mode; Live session backfill uses the sequential tick rule.',
   },
   {
     badge: 'Trail',

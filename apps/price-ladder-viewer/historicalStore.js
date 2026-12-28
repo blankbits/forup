@@ -584,26 +584,91 @@ export function createHistoricalStore(options = {}) {
             }
           : null;
 
-      // Exact causal session Volume-at-Price strictly before startTsNs
+      // Exact causal session Volume-at-Price split into aggressive buy/sell strictly before startTsNs
+      // using Lee-Ready against causal 1s NBBO (ASOF LEFT JOIN) with sequential tick-rule fallback.
       const vReader = await conn.runAndReadAll(
         `
+        WITH causal_trades AS (
+          SELECT
+            sip_timestamp,
+            COALESCE(sequence_number, 0) AS seq,
+            price,
+            CAST(size AS BIGINT) AS sz
+          FROM read_parquet(${sqlString(tradesUri)})
+          WHERE ticker = ${sqlString(cleanSym)}
+            AND sip_timestamp < ${startTsNs.toString()}::BIGINT
+            AND price > 0
+            AND size > 0
+            AND (correction IS NULL OR correction = 0)
+        ),
+        causal_quotes AS (
+          SELECT
+            bucket_end_ts,
+            bid_price,
+            ask_price
+          FROM read_parquet(${sqlString(quotesUri)})
+          WHERE ticker = ${sqlString(cleanSym)}
+            AND bucket_end_ts <= ${startTsNs.toString()}::BIGINT
+            AND bid_price > 0
+            AND ask_price > 0
+            AND bid_size > 0
+            AND ask_size > 0
+        ),
+        joined AS (
+          SELECT
+            t.sip_timestamp,
+            t.seq,
+            t.price,
+            t.sz,
+            q.bid_price,
+            q.ask_price,
+            LAG(t.price) OVER (ORDER BY t.sip_timestamp ASC, t.seq ASC) AS prev_price
+          FROM causal_trades t
+          ASOF LEFT JOIN causal_quotes q ON t.sip_timestamp >= q.bucket_end_ts
+        ),
+        raw_side AS (
+          SELECT
+            sip_timestamp,
+            seq,
+            price,
+            sz,
+            CASE
+              WHEN ask_price IS NOT NULL AND price >= ask_price THEN 1
+              WHEN bid_price IS NOT NULL AND price <= bid_price THEN -1
+              WHEN ask_price IS NOT NULL AND bid_price IS NOT NULL AND price > (bid_price + ask_price) / 2.0 THEN 1
+              WHEN ask_price IS NOT NULL AND bid_price IS NOT NULL AND price < (bid_price + ask_price) / 2.0 THEN -1
+              WHEN prev_price IS NOT NULL AND price > prev_price THEN 1
+              WHEN prev_price IS NOT NULL AND price < prev_price THEN -1
+              ELSE NULL
+            END AS raw_aggressor
+          FROM joined
+        ),
+        classified AS (
+          SELECT
+            price,
+            sz,
+            COALESCE(
+              LAST_VALUE(raw_aggressor IGNORE NULLS) OVER (
+                ORDER BY sip_timestamp ASC, seq ASC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+              ),
+              0
+            ) AS side
+          FROM raw_side
+        )
         SELECT
           price,
-          SUM(size)::BIGINT AS vol
-        FROM read_parquet(${sqlString(tradesUri)})
-        WHERE ticker = ${sqlString(cleanSym)}
-          AND sip_timestamp < ${startTsNs.toString()}::BIGINT
-          AND price > 0
-          AND size > 0
-          AND (correction IS NULL OR correction = 0)
+          SUM(CASE WHEN side > 0 THEN sz WHEN side < 0 THEN 0 ELSE sz // 2 END)::BIGINT AS buy_vol,
+          SUM(CASE WHEN side < 0 THEN sz WHEN side > 0 THEN 0 ELSE sz - (sz // 2) END)::BIGINT AS sell_vol
+        FROM classified
         GROUP BY price
         ORDER BY price ASC
         `
       );
       const sessionVap = vReader
         .getRowObjects()
-        .map((r) => [toNum(r.price), toNum(r.vol)])
-        .filter(([p, v]) => p > 0 && v > 0);
+        .map((r) => [toNum(r.price), toNum(r.buy_vol), toNum(r.sell_vol)])
+        .filter(([p, b, s]) => p > 0 && b + s > 0);
 
       // Latest 1s NBBO snapshot at or before startTsNs
       const qReader = await conn.runAndReadAll(
