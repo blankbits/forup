@@ -6,6 +6,7 @@ steps:
     entrypoint: bash
     env:
       - "GCP_PROJECT=$PROJECT_ID"
+      - "COMMIT_SHA=$COMMIT_SHA"
       - "FORUP_REVIEW_MODEL=gemini-4-neon"
       - "FORUP_REVIEW_LOCATION=global"
     args:
@@ -18,7 +19,7 @@ steps:
           git fetch --no-tags --unshallow origin 2>/dev/null || true
           git fetch --no-tags https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
         fi
-        python3 checks/ci_code_review.py --base-ref origin/main --pr-sha "${COMMIT_SHA:-HEAD}"
+        python3 checks/ci_code_review.py --base-ref origin/main --pr-sha "$${COMMIT_SHA:-HEAD}"
 
 timeout: 600s
 options:

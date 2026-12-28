@@ -72,7 +72,7 @@ _TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "name": "search_repo",
         "description": (
-            "Search tracked text files with `git grep -n -I --max-count=50`. "
+            "Search tracked text files with `git grep -E -n -I --max-count=50`. "
             "Use this to inspect callers, tests, schemas, and shared primitives."
         ),
         "parameters": {
@@ -236,14 +236,18 @@ def _tool_read_file(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     if not target.is_file():
         return {"error": f"File not found: {raw_path}"}
 
-    start_raw = args.get("start_line", 1)
-    end_raw = args.get("end_line", 200)
+    start_raw = args.get("start_line")
     try:
-        start_line = int(start_raw)
-        end_line = int(end_raw)
+        start_line = 1 if start_raw is None else int(start_raw)
     except (TypeError, ValueError):
-        return {"error": "`start_line` and `end_line` must be integers."}
+        return {"error": "`start_line` must be an integer."}
     start_line = max(start_line, 1)
+
+    end_raw = args.get("end_line")
+    try:
+        end_line = start_line + 199 if end_raw is None else int(end_raw)
+    except (TypeError, ValueError):
+        return {"error": "`end_line` must be an integer."}
     if end_line < start_line:
         return {"error": "`end_line` must be >= `start_line`."}
     if end_line - start_line + 1 > _MAX_READ_LINES:
@@ -309,7 +313,7 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     except ValueError as exc:
         return {"error": str(exc)}
 
-    cmd = ["grep", "-n", "-I", "--max-count=50", "-e", pattern]
+    cmd = ["grep", "-E", "-n", "-I", "--max-count=50", "-e", pattern]
     if safe_glob:
         cmd.extend(["--", safe_glob])
     rc, stdout, stderr = _run_git(repo_root, cmd, timeout=20, strip=False)
@@ -566,7 +570,7 @@ def _load_review_context(
     repo_root: Path,
     base_ref: str,
     head_ref: str,
-) -> tuple[str, str, str, str, str]:
+) -> tuple[str, str, str]:
     rc, base_sha, stderr = _run_git(repo_root, ["merge-base", base_ref, head_ref])
     if rc != 0 or not base_sha:
         raise RuntimeError(f"git merge-base {base_ref} {head_ref} failed: {stderr}")
@@ -647,7 +651,7 @@ def _load_review_context(
         "using `read_file`, `search_repo`, and `list_files` as needed. "
         "When finished, call `submit_review` exactly once with your verified findings and verdict."
     )
-    return base_sha, head_sha, user_prompt, stat_out, "\n".join(changed_files)
+    return base_sha, head_sha, user_prompt
 
 
 def _build_system_instruction(repo_root: Path) -> str:
@@ -701,7 +705,7 @@ def run_review(
     quota_project: str = "",
 ) -> int:
     system_instruction = _build_system_instruction(repo_root)
-    base_sha, head_sha, user_prompt, _, _ = _load_review_context(repo_root, base_ref, head_ref)
+    base_sha, head_sha, user_prompt = _load_review_context(repo_root, base_ref, head_ref)
     access_token = token if token is not None else _get_access_token()
     endpoint = _vertex_endpoint(project, location, model)
 

@@ -317,9 +317,23 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "1: def add" in read_ok["content"]
     assert read_ok["total_lines"] == 2
 
-    # search_repo & list_files work inside repo and reject escapes.
+    # read_file handles start_line > 200 with omitted/None end_line and explicit None start_line.
+    long_file = repo / "apps" / "demo" / "long.py"
+    long_file.write_text("".join(f"v{i} = {i}\n" for i in range(1, 261)), encoding="utf-8")
+    read_tail = mod._tool_read_file(repo, {"path": "apps/demo/long.py", "start_line": 250})
+    assert "250: v250 = 250" in read_tail["content"]
+    assert read_tail["end_line"] == 260
+    read_none = mod._tool_read_file(
+        repo, {"path": "apps/demo/long.py", "start_line": None, "end_line": None}
+    )
+    assert read_none["start_line"] == 1
+    assert read_none["end_line"] == 200
+
+    # search_repo & list_files work inside repo (including extended regex) and reject escapes.
     search_ok = mod._tool_search_repo(repo, {"pattern": "def add"})
     assert search_ok["match_count"] == 1
+    search_alt = mod._tool_search_repo(repo, {"pattern": "def add|nonexistent_symbol"})
+    assert search_alt["match_count"] == 1
     assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": "../secret.txt"})
     assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": ".git/config"})
     list_ok = mod._tool_list_files(repo, {"directory": "apps/demo"})
@@ -516,7 +530,10 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     )
 
     _git("checkout", "feat/change")
-    with patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
+    with (
+        patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}),
+        patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("HTTP 500")) as mock_call,
+    ):
         assert (
             mod.main(
                 [
@@ -530,6 +547,7 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
             )
             == 1
         )
+        mock_call.assert_called_once()
 
     no_tool_response = {
         "candidates": [{"content": {"role": "model", "parts": [{"text": "Looks good!"}]}}]
