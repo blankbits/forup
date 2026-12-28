@@ -184,6 +184,15 @@ def _is_lockbox_data_path(rel_posix: str) -> bool:
     return suffix in _DATA_EXTENSIONS and bool(_LOCKBOX_YEAR_FILE_RE.search(norm))
 
 
+def _is_secret_path(rel_posix: str) -> bool:
+    name = Path(rel_posix.replace("\\", "/")).name.lower()
+    if name == ".env":
+        return True
+    if name.startswith(".env.") and name != ".env.example":
+        return True
+    return name.endswith(".secrets.yaml")
+
+
 def _resolve_safe_path(repo_root: Path, raw_path: str, *, allow_empty: bool = False) -> Path:
     if "\x00" in raw_path:
         raise ValueError("Path contains NUL byte.")
@@ -214,6 +223,8 @@ def _resolve_safe_path(repo_root: Path, raw_path: str, *, allow_empty: bool = Fa
         raise ValueError("Access to .git/ is not allowed.")
     if _is_lockbox_data_path(rel_posix):
         raise ValueError("Access to 2025 OOS lockbox data paths is prohibited.")
+    if _is_secret_path(rel_posix):
+        raise ValueError("Access to secret/env files is not allowed.")
     return candidate
 
 
@@ -325,7 +336,7 @@ def _tool_search_repo(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     filtered: list[str] = []
     for line in stdout.splitlines():
         path_part = line.split(":", 1)[0]
-        if _is_lockbox_data_path(path_part):
+        if _is_lockbox_data_path(path_part) or _is_secret_path(path_part):
             continue
         filtered.append(line)
 
@@ -358,7 +369,11 @@ def _tool_list_files(repo_root: Path, args: dict[str, Any]) -> dict[str, Any]:
     rc, stdout, stderr = _run_git(repo_root, cmd, timeout=20, strip=False)
     if rc != 0:
         return {"error": stderr or f"git ls-files failed with exit code {rc}"}
-    files = [line for line in stdout.splitlines() if line and not _is_lockbox_data_path(line)]
+    files = [
+        line
+        for line in stdout.splitlines()
+        if line and not _is_lockbox_data_path(line) and not _is_secret_path(line)
+    ]
     truncated = len(files) > _MAX_LIST_ENTRIES
     return {
         "directory": rel,

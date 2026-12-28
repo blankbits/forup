@@ -315,6 +315,17 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "error" in mod._tool_read_file(repo, {"path": "data/2025.parquet"})
     assert "error" in mod._tool_read_file(repo, {"path": "data/trades_2025.parquet"})
 
+    # Secret/env files matching .gitignore/.gcloudignore are blocked; .env.example is allowed.
+    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / "apps" / "demo" / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "deploy.secrets.yaml").write_text("key: val\n", encoding="utf-8")
+    (repo / "apps" / "demo" / ".env.example").write_text("FOO=bar\n", encoding="utf-8")
+    assert "error" in mod._tool_read_file(repo, {"path": ".env"})
+    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/.env.local"})
+    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/deploy.secrets.yaml"})
+    env_example = mod._tool_read_file(repo, {"path": "apps/demo/.env.example"})
+    assert "1: FOO=bar" in env_example["content"]
+
     read_ok = mod._tool_read_file(repo, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2})
     assert "1: def add" in read_ok["content"]
     assert read_ok["total_lines"] == 2
