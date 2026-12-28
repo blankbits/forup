@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HelpModal } from './components/HelpModal';
-import { LiveFeedErrorModal, type LiveFeedError } from './components/LiveFeedErrorModal';
+import { ConnectionAlertStrip } from './components/ConnectionAlertStrip';
 import { PriceChartCanvas } from './components/PriceChartCanvas';
 import { TopBarClock } from './components/TopBarClock';
+import { classifyConnectionError, type ConnectionAlert } from 'forup-node-lake/browser';
 import {
   computeNiceTicks,
   computeVisibleExtents,
@@ -165,8 +166,13 @@ export const App: React.FC = () => {
   const [hoverBar, setHoverBar] = useState<OhlcvBar | null>(null);
   const [hoverBarIndex, setHoverBarIndex] = useState<number | null>(null);
   const [liveSocketState, setLiveSocketState] = useState<LiveSocketState>('idle');
-  const [liveFeedError, setLiveFeedError] = useState<LiveFeedError | null>(null);
+  const [liveWsAlert, setLiveWsAlert] = useState<ConnectionAlert | null>(null);
+  const [barsErrorAlert, setBarsErrorAlert] = useState<ConnectionAlert | null>(null);
+  const [histAvailAlert, setHistAvailAlert] = useState<ConnectionAlert | null>(null);
+  const [dismissedAlertKey, setDismissedAlertKey] = useState<string | null>(null);
   const [liveReconnectNonce, setLiveReconnectNonce] = useState<number>(0);
+  const [barsRetryNonce, setBarsRetryNonce] = useState<number>(0);
+  const [histAvailRetryNonce, setHistAvailRetryNonce] = useState<number>(0);
 
   // Scale-to-zero idle / visibility pause
   const [pauseReason, setPauseReason] = useState<FeedPauseReason | null>(null);
@@ -295,12 +301,22 @@ export const App: React.FC = () => {
     if (mode !== 'historical' || histAvailability) return;
     let cancelled = false;
     setHistAvailError(null);
+    setHistAvailAlert(null);
     fetch('/api/historical/availability')
-      .then((res) => res.json())
+      .then(async (res) => {
+        const data = (await res.json()) as HistoricalAvailability;
+        if (!res.ok) {
+          const err = new Error(data?.message || `HTTP ${res.status}`) as Error & { status?: number };
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      })
       .then((data: HistoricalAvailability) => {
         if (cancelled) return;
         if (data?.ok && data.maxDate) {
           setHistAvailability(data);
+          setHistAvailAlert(null);
           if (!histDefaultsAppliedRef.current) {
             histDefaultsAppliedRef.current = true;
             setHistAsOf((prev) => prev || data.maxDate || '');
@@ -310,24 +326,44 @@ export const App: React.FC = () => {
             );
           }
         } else {
-          setHistAvailError(data?.message || 'Unable to load historical date availability.');
+          const msg = data?.message || 'Unable to load historical date availability.';
+          setHistAvailError(msg);
+          setHistAvailAlert({
+            ...classifyConnectionError({ source: 'GCP', message: msg }),
+            occurredAt: Date.now(),
+          });
         }
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
         if (!cancelled) {
-          setHistAvailError(`Historical availability failed: ${String(err)}`);
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const status = (err as { status?: number })?.status ?? null;
+          setHistAvailError(rawMsg);
+          setHistAvailAlert({
+            ...classifyConnectionError({
+              source: 'GCP',
+              status,
+              message: rawMsg,
+              fallbackMessage: 'Unable to reach GCP storage — historical availability unavailable',
+            }),
+            occurredAt: Date.now(),
+          });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [mode, histAvailability, todayEt]);
+  }, [mode, histAvailability, todayEt, histAvailRetryNonce]);
 
   // Adjust custom date bounds & snap incompatible barSize when switching between modes
   const handleModeChange = (nextMode: AppMode) => {
     if (nextMode === mode) return;
     resumeFeed();
     setErrorMsg(null);
+    setBarsErrorAlert(null);
+    setLiveWsAlert(null);
+    setHistAvailAlert(null);
+    setDismissedAlertKey(null);
     setHoverBar(null);
     setHoverBarIndex(null);
     setMode(nextMode);
@@ -374,6 +410,7 @@ export const App: React.FC = () => {
       setHoverBar(null);
       setHoverBarIndex(null);
       metaRef.current = null;
+      setBarsErrorAlert(null);
       setErrorMsg('Start date must be on or before end date.');
       return;
     }
@@ -381,6 +418,7 @@ export const App: React.FC = () => {
     const controller = new AbortController();
     setLoading(true);
     setErrorMsg(null);
+    setBarsErrorAlert(null);
     setHoverBar(null);
     setHoverBarIndex(null);
 
@@ -405,13 +443,18 @@ export const App: React.FC = () => {
       .then(async (res) => {
         const data = (await res.json()) as BarsResponse;
         if (!res.ok || !data.ok) {
-          throw new Error(data?.message || `Request failed (HTTP ${res.status})`);
+          const err = new Error(
+            data?.message || `Request failed (HTTP ${res.status})`
+          ) as Error & { status?: number };
+          err.status = res.status;
+          throw err;
         }
         return data;
       })
       .then((data) => {
         if (controller.signal.aborted) return;
         const { bars: nextBars, ...meta } = data;
+        setBarsErrorAlert(null);
         setResponseMeta(meta);
         setBars(nextBars);
         setViewRange({
@@ -431,7 +474,18 @@ export const App: React.FC = () => {
         setBars([]);
         setResponseMeta(null);
         metaRef.current = null;
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const status = (err as { status?: number })?.status ?? null;
+        setErrorMsg(rawMsg);
+        setDismissedAlertKey(null);
+        setBarsErrorAlert({
+          ...classifyConnectionError({
+            source: mode === 'live' ? 'MASSIVE' : 'GCP',
+            status,
+            message: rawMsg,
+          }),
+          occurredAt: Date.now(),
+        });
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
@@ -450,6 +504,7 @@ export const App: React.FC = () => {
     histAsOf,
     histAvailability,
     histAvailError,
+    barsRetryNonce,
   ]);
 
   // Live WebSocket stream (only in Live mode, when range includes today, and not paused)
@@ -461,7 +516,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!shouldStreamLive) {
-      setLiveFeedError(null);
+      setLiveWsAlert(null);
       setLiveSocketState(pauseReason !== null && mode === 'live' ? 'paused' : 'idle');
       return;
     }
@@ -492,19 +547,19 @@ export const App: React.FC = () => {
       errorReported = true;
       clearTimers();
       setLiveSocketState('error');
-      setLiveFeedError({
-        kind,
-        title: kind === 'lost' ? 'Live Feed Connection Lost' : 'Unable to Connect to Live Feed',
+      setDismissedAlertKey(null);
+      setLiveWsAlert({
+        source: 'MASSIVE',
+        severity: 'error',
         message:
           kind === 'lost'
-            ? 'The live market data stream was interrupted. Displayed prices are static until reconnected.'
-            : 'Could not establish a connection to the Massive live stream. Displayed prices are static until connected.',
-        symbol,
+            ? 'Live feed disconnected — prices are static'
+            : 'Unable to connect to live feed — prices are static',
         occurredAt: Date.now(),
       });
     };
 
-    setLiveFeedError(null);
+    setLiveWsAlert(null);
     setLiveSocketState('connecting');
 
     connectTimer = window.setTimeout(() => {
@@ -560,7 +615,7 @@ export const App: React.FC = () => {
                   : `T.${target.symbol}`;
               ws.send(JSON.stringify({ action: 'subscribe', params: subscribedTopic }));
             }
-            setLiveFeedError(null);
+            setLiveWsAlert(null);
             setLiveSocketState('live');
           } else if (msg.status === 'auth_failed' || msg.status === 'error') {
             reportError(wasLive ? 'lost' : 'connect_failed');
@@ -971,6 +1026,43 @@ export const App: React.FC = () => {
         </button>
       </header>
 
+      {(() => {
+        const rawAlert =
+          liveWsAlert ?? barsErrorAlert ?? (mode === 'historical' ? histAvailAlert : null);
+        const alertKey = rawAlert
+          ? `${rawAlert.source}:${rawAlert.message}:${rawAlert.occurredAt}`
+          : null;
+        const visibleAlert = rawAlert && alertKey !== dismissedAlertKey ? rawAlert : null;
+        const isRetrying =
+          (Boolean(liveWsAlert) && liveSocketState === 'connecting') ||
+          (Boolean(barsErrorAlert) && loading);
+        const handleRetry = () => {
+          setDismissedAlertKey(null);
+          if (liveWsAlert) {
+            setLiveWsAlert(null);
+            resumeFeed();
+            setLiveReconnectNonce((n) => n + 1);
+          } else if (barsErrorAlert) {
+            setBarsErrorAlert(null);
+            setBarsRetryNonce((n) => n + 1);
+          } else if (histAvailAlert) {
+            setHistAvailAlert(null);
+            setHistAvailRetryNonce((n) => n + 1);
+          }
+        };
+        return (
+          <ConnectionAlertStrip
+            alert={visibleAlert}
+            timeZone={timeZone}
+            retrying={isRetrying}
+            onRetry={handleRetry}
+            onDismiss={() => {
+              if (alertKey) setDismissedAlertKey(alertKey);
+            }}
+          />
+        );
+      })()}
+
       <section className="info-ribbon" aria-label="Chart summary and hover readout">
         <div className="info-left">
           <span className="info-symbol">{symbol}</span>
@@ -1057,12 +1149,6 @@ export const App: React.FC = () => {
       </section>
 
       <main className="chart-stage">
-        {histAvailError && mode === 'historical' && (
-          <div className="stage-banner stage-banner-error" role="alert">
-            {histAvailError}
-          </div>
-        )}
-
         {errorMsg ? (
           <div className="stage-message stage-message-error" role="alert">
             <strong>Unable to load chart data</strong>
@@ -1095,19 +1181,6 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
-
-      {liveFeedError && mode === 'live' && (
-        <LiveFeedErrorModal
-          error={liveFeedError}
-          timeZone={timeZone}
-          onReconnect={() => {
-            setLiveFeedError(null);
-            resumeFeed();
-            setLiveReconnectNonce((n) => n + 1);
-          }}
-          onDismiss={() => setLiveFeedError(null)}
-        />
-      )}
 
       {showHelpModal && <HelpModal onClose={() => setShowHelpModal(false)} />}
     </div>

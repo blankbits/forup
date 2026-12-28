@@ -149,6 +149,7 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert b"footer-status" not in body
     assert b"DEFINED UNIVERSES" not in body
     assert b"telemetry-strip" not in body
+    assert b"forup-alert-strip" in body
     assert b"massive" not in body.lower()
 
     status, headers, body = _http_get(f"{base_url}/favicon.svg")
@@ -161,11 +162,17 @@ def test_static_assets_and_path_traversal_guard(web_server: tuple[str, Path]) ->
     assert "text/css" in headers["content-type"]
     assert b"--bg-root" in body
 
+    from forup_web import alert_strip_js_bytes
+
+    shared_js = alert_strip_js_bytes()
     status, headers, body = _http_get(f"{base_url}/assets/app.js")
     assert status == 200
     assert "javascript" in headers["content-type"]
     assert b"/api/splits" in body
-    assert b"massive" not in body.lower()
+    assert b"ForupAlertStrip" in body
+    assert body.startswith(shared_js)
+    app_only_js = body.removeprefix(shared_js)
+    assert b"massive" not in app_only_js.lower()
 
     status, _headers, _body = _http_get(f"{base_url}/assets/../__init__.py")
     assert status == 404

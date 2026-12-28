@@ -106,7 +106,6 @@ const state = {
 const els = {
   runsView: document.getElementById('runs-view'),
   ingestedView: document.getElementById('ingested-view'),
-  errorBanner: document.getElementById('error-banner'),
   runsTbody: document.getElementById('runs-tbody'),
   tableEmpty: document.getElementById('table-empty'),
   searchInput: document.getElementById('search-input'),
@@ -119,7 +118,6 @@ const els = {
   // Ingested browser
   storageTree: document.getElementById('storage-tree'),
   ingestedBreadcrumb: document.getElementById('ingested-breadcrumb'),
-  ingestedErrorBanner: document.getElementById('ingested-error-banner'),
   ingestedTbody: document.getElementById('ingested-tbody'),
   ingestedEmpty: document.getElementById('ingested-empty'),
   ingestedFooterStatus: document.getElementById('ingested-footer-status'),
@@ -170,6 +168,8 @@ const els = {
   // Help modal
   helpModal: document.getElementById('help-modal'),
 };
+
+const alertStrip = window.ForupAlertStrip.mount('conn-alert-strip');
 
 function esc(value) {
   return String(value ?? '')
@@ -368,14 +368,18 @@ function renderBatchEtaPill(model) {
   els.batchEtaPill.classList.remove('hidden');
 }
 
-function showBanner(msg, target = els.errorBanner) {
+function showBanner(msg, onRetry) {
   if (!msg) {
-    target.classList.add('hidden');
-    target.textContent = '';
+    alertStrip.clear();
     return;
   }
-  target.textContent = msg;
-  target.classList.remove('hidden');
+  const classified = window.ForupAlertStrip.classifyError(msg, 'GCP');
+  alertStrip.show({
+    source: classified.source,
+    severity: classified.severity,
+    message: classified.message,
+    onRetry: typeof onRetry === 'function' ? onRetry : undefined,
+  });
 }
 
 function showFormError(msg) {
@@ -764,11 +768,11 @@ async function refreshIngested(force = false) {
     params.set('prefix', state.ingestedPrefix);
   }
   try {
-    showBanner('', els.ingestedErrorBanner);
+    showBanner('');
     state.ingested = await apiJson(`/api/ingested?${params.toString()}`);
     renderIngestedTable();
   } catch (err) {
-    showBanner(`Failed loading ingested files: ${err.message}`, els.ingestedErrorBanner);
+    showBanner(`Failed loading ingested files: ${err.message}`, () => refreshIngested(force));
   }
 }
 
@@ -1267,7 +1271,7 @@ async function refreshMeta(force = false) {
     state.meta = await apiJson(`/api/meta${force ? '?refresh=1' : ''}`);
     renderNewRunOptions();
   } catch (err) {
-    showBanner(`Failed loading metadata: ${err.message}`);
+    showBanner(`Failed loading metadata: ${err.message}`, () => refreshMeta(force));
   }
 }
 
@@ -1310,7 +1314,7 @@ async function refreshRuns() {
       refreshSelectedRunDetail();
     }
   } catch (err) {
-    showBanner(`Failed fetching runs: ${err.message}`);
+    showBanner(`Failed fetching runs: ${err.message}`, () => refreshRuns());
   } finally {
     state.pollInFlight = false;
   }

@@ -68,9 +68,6 @@ const el = {
   universesView: document.getElementById('universes-view'),
   splitsView: document.getElementById('splits-view'),
   changesView: document.getElementById('changes-view'),
-  errorBanner: document.getElementById('error-banner'),
-  splitsErrorBanner: document.getElementById('splits-error-banner'),
-  changesErrorBanner: document.getElementById('changes-error-banner'),
   tableHeadRow: document.getElementById('table-head-row'),
   tableBody: document.getElementById('table-body'),
   tableEmpty: document.getElementById('table-empty'),
@@ -92,6 +89,8 @@ const el = {
   btnCloseHelp: document.getElementById('btn-close-help'),
   btnCloseHelpFooter: document.getElementById('btn-close-help-footer'),
 };
+
+const alertStrip = window.ForupAlertStrip.mount('conn-alert-strip');
 
 function createEl(tag, className, text) {
   const node = document.createElement(tag);
@@ -190,14 +189,18 @@ function clampDate(isoDate, start, end) {
   return isoDate;
 }
 
-function showBanner(bannerEl, msg) {
+function showBanner(msg, onRetry) {
   if (!msg) {
-    bannerEl.textContent = '';
-    bannerEl.classList.add('hidden');
+    alertStrip.clear();
     return;
   }
-  bannerEl.textContent = msg;
-  bannerEl.classList.remove('hidden');
+  const classified = window.ForupAlertStrip.classifyError(msg, 'GCP');
+  alertStrip.show({
+    source: classified.source,
+    severity: classified.severity,
+    message: classified.message,
+    onRetry: typeof onRetry === 'function' ? onRetry : undefined,
+  });
 }
 
 function buildSplitsExportUrl() {
@@ -626,7 +629,7 @@ async function loadMembers(universeId, asOfDate) {
   const controller = new AbortController();
   state.membersAbort = controller;
 
-  showBanner(el.errorBanner, '');
+  showBanner('');
   el.filterCount.textContent = 'Loading…';
 
   try {
@@ -637,8 +640,8 @@ async function loadMembers(universeId, asOfDate) {
     const data = await res.json();
     if (!res.ok) {
       showBanner(
-        el.errorBanner,
-        data.error || `Failed to load ${universeId} constituents (${res.status})`
+        data.error || `Failed to load ${universeId} constituents (${res.status})`,
+        () => loadMembers(universeId, asOfDate)
       );
       state.rows = [];
       renderUniversesTable();
@@ -659,7 +662,9 @@ async function loadMembers(universeId, asOfDate) {
     renderUniversesTable();
   } catch (err) {
     if (err.name === 'AbortError') return;
-    showBanner(el.errorBanner, `Network error loading constituents: ${err.message}`);
+    showBanner(`Network error loading constituents: ${err.message}`, () =>
+      loadMembers(universeId, asOfDate)
+    );
   }
 }
 
@@ -672,7 +677,7 @@ async function loadSplits({ append = false } = {}) {
   const controller = new AbortController();
   state.splitsAbort = controller;
 
-  showBanner(el.splitsErrorBanner, '');
+  showBanner('');
   if (!append) el.filterCount.textContent = 'Loading…';
   const offset = append ? state.splitsRows.length : 0;
   const params = new URLSearchParams();
@@ -690,7 +695,10 @@ async function loadSplits({ append = false } = {}) {
     const res = await fetch(`/api/splits?${params.toString()}`, { signal: controller.signal });
     const data = await res.json();
     if (!res.ok) {
-      showBanner(el.splitsErrorBanner, data.error || `Failed to load splits (${res.status})`);
+      showBanner(
+        data.error || `Failed to load splits (${res.status})`,
+        () => loadSplits({ append })
+      );
       if (!append) state.splitsRows = [];
       renderSplitsTable();
       return;
@@ -710,7 +718,7 @@ async function loadSplits({ append = false } = {}) {
     renderHelpSplitsValidation();
   } catch (err) {
     if (err.name === 'AbortError') return;
-    showBanner(el.splitsErrorBanner, `Network error loading splits: ${err.message}`);
+    showBanner(`Network error loading splits: ${err.message}`, () => loadSplits({ append }));
   }
 }
 
@@ -723,7 +731,7 @@ async function loadChanges() {
   const controller = new AbortController();
   state.changesAbort = controller;
 
-  showBanner(el.changesErrorBanner, '');
+  showBanner('');
   el.filterCount.textContent = 'Loading…';
   const params = new URLSearchParams();
   if (state.changesAction && state.changesAction !== 'ALL') {
@@ -741,7 +749,10 @@ async function loadChanges() {
     const res = await fetch(url, { signal: controller.signal });
     const data = await res.json();
     if (!res.ok) {
-      showBanner(el.changesErrorBanner, data.error || `Failed to load changes (${res.status})`);
+      showBanner(
+        data.error || `Failed to load changes (${res.status})`,
+        () => loadChanges()
+      );
       state.changesRows = [];
       renderChangesTable();
       return;
@@ -759,7 +770,7 @@ async function loadChanges() {
     renderChangesTable();
   } catch (err) {
     if (err.name === 'AbortError') return;
-    showBanner(el.changesErrorBanner, `Network error loading changes: ${err.message}`);
+    showBanner(`Network error loading changes: ${err.message}`, () => loadChanges());
   }
 }
 
@@ -1041,12 +1052,6 @@ async function copyTsvToClipboard() {
   if (!url || url === '#') return;
   const original = el.btnCopyTsv.textContent;
   el.btnCopyTsv.disabled = true;
-  const banner =
-    state.view === 'universes'
-      ? el.errorBanner
-      : state.view === 'splits'
-        ? el.splitsErrorBanner
-        : el.changesErrorBanner;
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1057,7 +1062,7 @@ async function copyTsvToClipboard() {
       el.btnCopyTsv.textContent = original;
     }, 1500);
   } catch (err) {
-    showBanner(banner, `Could not copy TSV: ${err.message}`);
+    showBanner(`Could not copy TSV: ${err.message}`);
     el.btnCopyTsv.textContent = original;
   } finally {
     el.btnCopyTsv.disabled = false;
@@ -1245,7 +1250,7 @@ async function init() {
     renderHelpSplitsValidation();
 
     if (state.universes.length === 0) {
-      showBanner(el.errorBanner, 'No universes are defined in _meta/manifest.json.');
+      showBanner('No universes are defined in _meta/manifest.json.', () => init());
       return;
     }
 
@@ -1307,7 +1312,7 @@ async function init() {
       setView('universes');
     }
   } catch (err) {
-    showBanner(el.errorBanner, `Failed to load universes: ${err.message}`);
+    showBanner(`Failed to load universes: ${err.message}`, () => init());
   }
 }
 

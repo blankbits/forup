@@ -271,3 +271,47 @@ def test_pre_push_guard_script() -> None:
     )
     assert json.loads(proc.stdout) == {"decision": "allow"}
 
+
+def test_shared_connection_alert_strip_contract() -> None:
+    theme_css = (
+        REPO_ROOT / "packages/forup-web/src/forup_web/static/theme.css"
+    ).read_text(encoding="utf-8")
+    assert ".forup-alert-strip" in theme_css, "theme.css must define .forup-alert-strip"
+
+    alert_strip_js = (
+        REPO_ROOT / "packages/forup-web/src/forup_web/static/alert_strip.js"
+    )
+    assert alert_strip_js.is_file(), "Missing shared alert_strip.js in packages/forup-web"
+    assert "ForupAlertStrip" in alert_strip_js.read_text(encoding="utf-8")
+
+    node_browser_js = (
+        REPO_ROOT / "packages/forup-node-lake/src/browser.js"
+    ).read_text(encoding="utf-8")
+    assert "classifyConnectionError" in node_browser_js
+    assert "formatAlertTime" in node_browser_js
+
+    for node_app in ("price-chart", "price-ladder-viewer"):
+        strip_tsx = (
+            REPO_ROOT / f"apps/{node_app}/src/components/ConnectionAlertStrip.tsx"
+        )
+        assert strip_tsx.is_file(), f"Missing ConnectionAlertStrip.tsx in apps/{node_app}"
+        assert "forup-alert-strip" in strip_tsx.read_text(encoding="utf-8")
+
+    for py_app, pkg_name in (
+        ("backtest-engine", "backtest_engine"),
+        ("refdata", "refdata"),
+        ("massive-ingest", "massive_ingest"),
+    ):
+        index_html = (
+            REPO_ROOT / f"apps/{py_app}/src/{pkg_name}/static/index.html"
+        ).read_text(encoding="utf-8")
+        assert "forup-alert-strip" in index_html, (
+            f"apps/{py_app} index.html must mount .forup-alert-strip"
+        )
+        web_py = (
+            REPO_ROOT / f"apps/{py_app}/src/{pkg_name}/web.py"
+        ).read_text(encoding="utf-8")
+        assert "compose_app_js" in web_py, (
+            f"apps/{py_app} web.py must compose shared alert_strip.js via compose_app_js"
+        )
+

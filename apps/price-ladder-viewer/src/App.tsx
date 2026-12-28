@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ConnectionAlertStrip } from './components/ConnectionAlertStrip';
 import { ConnectionModal } from './components/ConnectionModal';
 import { HelpModal } from './components/HelpModal';
 import { PriceLadderPanel } from './components/PriceLadderPanel';
 import { TimeZonePickerButton, TopBarClock } from './components/TopBarClock';
+import { classifyConnectionError, type ConnectionAlert } from 'forup-node-lake/browser';
 import { feedHub } from './engine/FeedHub';
 import {
   ACTIVITY_THROTTLE_MS,
@@ -162,10 +164,29 @@ export const App: React.FC = () => {
   const [statusMap, setStatusMap] = useState<
     Partial<Record<AssetClass, { state: ConnectionState; message: string }>>
   >({});
+  const [bootstrapErrors, setBootstrapErrors] = useState<Record<string, string>>({});
+  const [histAvailRetryNonce, setHistAvailRetryNonce] = useState(0);
+  const [disconnectAlertActive, setDisconnectAlertActive] = useState(false);
+  const [dismissedAlertKey, setDismissedAlertKey] = useState<string | null>(null);
+  const [alertRetrying, setAlertRetrying] = useState(false);
+
+  const handleBootstrapError = useCallback((ladderId: string, message: string | null) => {
+    setBootstrapErrors((prev) => {
+      if (!message) {
+        if (!(ladderId in prev)) return prev;
+        const next = { ...prev };
+        delete next[ladderId];
+        return next;
+      }
+      if (prev[ladderId] === message) return prev;
+      return { ...prev, [ladderId]: message };
+    });
+  }, []);
 
   const lastInteractionRef = useRef(Date.now());
   const pauseReasonRef = useRef<FeedPauseReason | null>(null);
   const hiddenTimerRef = useRef<number | null>(null);
+  const lastAlertTsRef = useRef<{ key: string; ts: number } | null>(null);
   pauseReasonRef.current = pauseReason;
 
   // Top-bar quick add symbol form
@@ -331,12 +352,19 @@ export const App: React.FC = () => {
     let cancelled = false;
     setHistoricalAvailError(null);
     fetch('/api/historical/availability')
-      .then((res) => res.json())
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.message || `HTTP ${res.status}`);
+        }
+        return data;
+      })
       .then((data) => {
         if (cancelled) return;
         if (data?.ok && Array.isArray(data.dates)) {
           setHistoricalAvailability(data as HistoricalAvailability);
           setHistoricalAvailError(null);
+          setDismissedAlertKey(null);
         } else {
           setHistoricalAvailError(
             data?.message || 'Unable to load historical trading date availability.'
@@ -345,13 +373,31 @@ export const App: React.FC = () => {
       })
       .catch((err) => {
         if (!cancelled) {
-          setHistoricalAvailError(`Historical availability unavailable: ${String(err)}`);
+          const msg = err instanceof Error ? err.message : String(err);
+          setHistoricalAvailError(msg);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [appMode, historicalAvailability]);
+  }, [appMode, historicalAvailability, histAvailRetryNonce]);
+
+  // Wait 4s before surfacing transient WS disconnects in the shared alert strip
+  const hasDisconnectedLiveClass =
+    appMode === 'live' &&
+    pauseReason === null &&
+    ladders.some((slot) => statusMap[slot.spec.assetClass]?.state === 'disconnected');
+
+  useEffect(() => {
+    if (!hasDisconnectedLiveClass) {
+      setDisconnectAlertActive(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDisconnectAlertActive(true);
+    }, 4_000);
+    return () => window.clearTimeout(timer);
+  }, [hasDisconnectedLiveClass]);
 
   // Subscribe to worker connection statuses, global historical clock & push initial config
   useEffect(() => {
@@ -845,6 +891,81 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {(() => {
+        let draft: Omit<ConnectionAlert, 'occurredAt'> | null = null;
+        if (appMode === 'historical') {
+          if (historicalAvailError) {
+            draft = classifyConnectionError({
+              source: 'GCP',
+              message: historicalAvailError,
+              fallbackMessage: 'Unable to reach GCP storage — historical availability unavailable',
+            });
+          }
+        } else if (pauseReason === null) {
+          const errClass = ladders
+            .map((slot) => statusMap[slot.spec.assetClass])
+            .find((st) => st?.state === 'error');
+          const firstBootstrapErr = Object.values(bootstrapErrors)[0];
+          if (errClass) {
+            draft = classifyConnectionError({
+              source: 'MASSIVE',
+              message: errClass.message,
+              fallbackMessage: 'Unable to connect to Massive live feed',
+            });
+          } else if (firstBootstrapErr) {
+            draft = classifyConnectionError({
+              source: 'MASSIVE',
+              message: firstBootstrapErr,
+              fallbackMessage: 'Unable to load Massive snapshot data',
+            });
+          } else if (disconnectAlertActive) {
+            draft = {
+              source: 'MASSIVE',
+              severity: 'error',
+              message: 'Live feed disconnected — reconnecting automatically',
+            };
+          }
+        }
+
+        const alertKey = draft ? `${appMode}:${draft.source}:${draft.message}` : null;
+        let occurredAt = Date.now();
+        if (alertKey) {
+          if (lastAlertTsRef.current?.key === alertKey) {
+            occurredAt = lastAlertTsRef.current.ts;
+          } else {
+            lastAlertTsRef.current = { key: alertKey, ts: occurredAt };
+          }
+        } else {
+          lastAlertTsRef.current = null;
+        }
+        const candidate: ConnectionAlert | null = draft ? { ...draft, occurredAt } : null;
+        const visibleAlert = candidate && alertKey !== dismissedAlertKey ? candidate : null;
+        const handleRetry = () => {
+          setDismissedAlertKey(null);
+          setAlertRetrying(true);
+          if (appMode === 'historical') {
+            setHistoricalAvailError(null);
+            setHistAvailRetryNonce((n) => n + 1);
+          } else {
+            resumeFeed();
+            feedHub.setConfig(config);
+          }
+          window.setTimeout(() => setAlertRetrying(false), 900);
+        };
+
+        return (
+          <ConnectionAlertStrip
+            alert={visibleAlert}
+            timeZone={timeZone}
+            retrying={alertRetrying}
+            onRetry={handleRetry}
+            onDismiss={() => {
+              if (alertKey) setDismissedAlertKey(alertKey);
+            }}
+          />
+        );
+      })()}
+
       {ladders.length > 0 && (
         <nav className="mobile-ladder-tabs" aria-label="Open price ladders">
           {ladders.map((slot) => {
@@ -916,6 +1037,7 @@ export const App: React.FC = () => {
                   message: appMode === 'historical' ? 'Historical Replay' : 'Initializing stream…',
                 }
               }
+              onBootstrapError={handleBootstrapError}
               onFocus={() => setFocusedId(slot.id)}
               onChangeSpec={(nextSpec) => updateLadderSpec(slot.id, nextSpec)}
               onRemove={() => removeLadder(slot.id)}

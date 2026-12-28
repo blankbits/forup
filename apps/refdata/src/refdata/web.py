@@ -13,6 +13,7 @@ from urllib.parse import unquote, urlparse
 
 from forup_web import (
     compose_app_css,
+    compose_app_js,
     favicon_svg_bytes,
     parse_query_params,
     send_bytes,
@@ -205,6 +206,8 @@ class RefdataHandler(BaseHTTPRequestHandler):
         body = candidate.read_bytes()
         if filename == "app.css":
             body = compose_app_css(body)
+        elif filename == "app.js":
+            body = compose_app_js(body)
         cache = "no-store" if candidate.suffix.lower() == ".html" else "public, max-age=300"
         self._send_bytes(
             HTTPStatus.OK,

@@ -13,6 +13,7 @@
   const elDetailBody = document.getElementById('detail-body');
   const elDetailClose = document.getElementById('detail-close');
 
+  const alertStrip = window.ForupAlertStrip.mount('conn-alert-strip');
   let lockboxLoaded = false;
 
   function esc(val) {
@@ -68,6 +69,7 @@
       const resp = await fetch('/api/runs');
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const data = await resp.json();
+      alertStrip.clear();
       const runs = data.runs || [];
       if (runs.length === 0) {
         elRunsTbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No runs recorded.</td></tr>';
@@ -96,6 +98,17 @@
         })
         .join('');
     } catch (err) {
+      const classified = window.ForupAlertStrip.classifyError(
+        err,
+        'GCP',
+        'Unable to reach GCP storage — ledger unavailable'
+      );
+      alertStrip.show({
+        source: classified.source,
+        severity: classified.severity,
+        message: 'Ledger unavailable — ' + classified.message,
+        onRetry: loadRuns,
+      });
       renderErrorRow(elRunsTbody, 7, 'Unavailable (' + (err.message || 'error') + ').', 'retry-runs');
     }
   }
@@ -106,6 +119,7 @@
       const resp = await fetch('/api/lockbox');
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const data = await resp.json();
+      alertStrip.clear();
       lockboxLoaded = true;
       const audits = data.audits || [];
       if (audits.length === 0) {
@@ -128,6 +142,17 @@
         })
         .join('');
     } catch (err) {
+      const classified = window.ForupAlertStrip.classifyError(
+        err,
+        'GCP',
+        'Unable to reach GCP storage — lockbox audit unavailable'
+      );
+      alertStrip.show({
+        source: classified.source,
+        severity: classified.severity,
+        message: 'Lockbox audit unavailable — ' + classified.message,
+        onRetry: loadLockbox,
+      });
       renderErrorRow(elLockboxTbody, 6, 'Unavailable (' + (err.message || 'error') + ').', 'retry-lockbox');
     }
   }
@@ -144,6 +169,7 @@
       const resp = await fetch('/api/runs/' + encodeURIComponent(runId));
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       const data = await resp.json();
+      alertStrip.clear();
       const entry = data.entry || {};
       const report = data.report || {};
       const metaRows = [
@@ -172,6 +198,17 @@
         '<pre class="detail-json">' + esc(JSON.stringify(report, null, 2)) + '</pre>';
       elDetailBody.innerHTML = metaHtml + jsonBlock;
     } catch (err) {
+      const classified = window.ForupAlertStrip.classifyError(
+        err,
+        'GCP',
+        'Unable to reach GCP storage — run detail unavailable'
+      );
+      alertStrip.show({
+        source: classified.source,
+        severity: classified.severity,
+        message: 'Run detail unavailable — ' + classified.message,
+        onRetry: function () { return openRunDetail(runId); },
+      });
       elDetailBody.innerHTML =
         '<div class="neg">Failed to load run detail (' + esc(err.message || 'error') + ').</div>';
     }

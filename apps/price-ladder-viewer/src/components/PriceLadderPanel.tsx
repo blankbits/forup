@@ -47,6 +47,7 @@ interface PriceLadderPanelProps {
   timeZone: string;
   resumeEpoch?: number;
   connectionStatus: { state: ConnectionState; message: string };
+  onBootstrapError?: (ladderId: string, message: string | null) => void;
   onFocus: () => void;
   onChangeSpec: (nextSpec: InstrumentSpec) => void;
   onRemove: () => void;
@@ -98,6 +99,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
   timeZone,
   resumeEpoch = 0,
   connectionStatus,
+  onBootstrapError,
   onFocus,
   onChangeSpec,
   onRemove,
@@ -956,11 +958,13 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   const isHistNoData = appMode === 'historical' && histStatus === 'no-data';
 
-  // Keep ladder headers visually identical between Live and Historical modes.
-  const alertMessage =
-    appMode === 'historical'
-      ? null
-      : bootstrapError || (connectionStatus.state === 'error' ? connectionStatus.message : null);
+  useEffect(() => {
+    if (!onBootstrapError) return;
+    onBootstrapError(ladderId, appMode === 'live' ? bootstrapError : null);
+    return () => {
+      onBootstrapError(ladderId, null);
+    };
+  }, [appMode, bootstrapError, ladderId, onBootstrapError]);
 
   return (
     <section
@@ -1103,12 +1107,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             </button>
           </div>
         </div>
-
-        {alertMessage && (
-          <div className="ladder-alert-banner" role="alert">
-            {alertMessage}
-          </div>
-        )}
 
         {/* Session Markers (consistent with M column) & Summary Stats */}
         {showSessionStats && (

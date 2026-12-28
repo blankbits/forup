@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from forup_lake.storage import create_storage_backend
 from forup_web import (
     compose_app_css,
+    compose_app_js,
     favicon_svg_bytes,
     method_not_allowed,
     send_bytes,
@@ -55,7 +56,7 @@ def _make_handler(ledger: ExperimentLedger) -> type[BaseHTTPRequestHandler]:
     static_bytes = {
         "index.html": (STATIC_DIR / "index.html").read_bytes(),
         "app.css": compose_app_css((STATIC_DIR / "app.css").read_bytes()),
-        "app.js": (STATIC_DIR / "app.js").read_bytes(),
+        "app.js": compose_app_js((STATIC_DIR / "app.js").read_bytes()),
         "favicon.svg": favicon_svg_bytes(),
     }
 

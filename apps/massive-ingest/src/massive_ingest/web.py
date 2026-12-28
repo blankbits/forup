@@ -29,6 +29,7 @@ from forup_lake.storage import create_storage_backend
 from forup_web import DEFAULT_CONTENT_TYPES as _MIME_TYPES
 from forup_web import (
     compose_app_css,
+    compose_app_js,
     favicon_svg_bytes,
     method_not_allowed,
     parse_query_params,
@@ -721,6 +722,8 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
         body = candidate.read_bytes()
         if filename == "app.css":
             body = compose_app_css(body)
+        elif filename == "app.js":
+            body = compose_app_js(body)
         cache = (
             "no-store"
             if candidate.suffix.lower() in {".html", ".js", ".css"}
