@@ -897,18 +897,6 @@ select {
   gap: 3px;
 }
 
-.control-select {
-  height: 22px;
-  max-width: 96px;
-  padding: 0 5px;
-  background: #070b11;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-primary);
-}
-
 /* Ladder Body + Bottom Time & Sales */
 .ladder-body {
   flex: 1;
@@ -1621,7 +1609,6 @@ select {
     padding: 0 8px;
   }
 
-  .control-select,
   .add-symbol-select,
   .add-symbol-input,
   .historical-date-input,

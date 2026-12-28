@@ -6,7 +6,6 @@ import {
   formatCompactNumber,
   formatPrice,
   formatSize,
-  formatTickSize,
   formatTimestampMs,
   getExchangeLabel,
   inferInstrumentSpec,
@@ -72,10 +71,8 @@ const MIN_CANVAS_HEIGHT_PX = 120;
 const DEFAULT_DISPLAY: LadderDisplayConfig = {
   showVapCol: true,
   showDepthBars: true,
-  showGhostTrail: true,
   autoCenter: true,
   rowHeight: 18,
-  groupMult: 1,
 };
 
 export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
@@ -204,8 +201,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           ladderId,
           centerTickRef.current,
           rows,
-          displayRef.current.groupMult,
-          displayRef.current.showGhostTrail,
           displayRef.current.autoCenter
         );
       }
@@ -233,8 +228,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       spec,
       centerTickRef.current,
       rowCountRef.current,
-      displayRef.current.groupMult,
-      displayRef.current.showGhostTrail,
       displayRef.current.autoCenter,
       (frame) => {
         centerTickRef.current = frame.header.centerTick;
@@ -607,8 +600,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
       ladderId,
       centerTickRef.current,
       rowCountRef.current,
-      display.groupMult,
-      display.showGhostTrail,
       display.autoCenter
     );
   }, [ladderId, display]);
@@ -654,7 +645,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   const scrollByTicks = useCallback(
     (deltaRows: number) => {
-      const nextCenter = centerTickRef.current - deltaRows * displayRef.current.groupMult;
+      const nextCenter = centerTickRef.current - deltaRows;
       centerTickRef.current = nextCenter;
       if (displayRef.current.autoCenter) {
         setDisplay((prev) => ({ ...prev, autoCenter: false }));
@@ -663,8 +654,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         ladderId,
         nextCenter,
         rowCountRef.current,
-        displayRef.current.groupMult,
-        displayRef.current.showGhostTrail,
         false
       );
     },
@@ -794,7 +783,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
     const dy = e.clientY - dragStartYRef.current;
     const rowDelta = Math.round(dy / displayRef.current.rowHeight);
-    const nextCenter = dragStartTickRef.current + rowDelta * displayRef.current.groupMult;
+    const nextCenter = dragStartTickRef.current + rowDelta;
     if (nextCenter !== centerTickRef.current) {
       centerTickRef.current = nextCenter;
       if (displayRef.current.autoCenter) {
@@ -804,8 +793,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
         ladderId,
         nextCenter,
         rowCountRef.current,
-        displayRef.current.groupMult,
-        displayRef.current.showGhostTrail,
         false
       );
     }
@@ -1150,26 +1137,6 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           >
             Auto
           </button>
-
-          <select
-            className="control-select"
-            aria-label="Tick aggregation grouping"
-            value={display.groupMult}
-            onChange={(e) =>
-              setDisplay((d) => ({ ...d, groupMult: Number(e.target.value) || 1 }))
-            }
-            title="Price tick grouping multiplier"
-          >
-            <option value={1}>1× ({formatTickSize(spec.tickSize)})</option>
-            <option value={2}>2×</option>
-            <option value={4}>4×</option>
-            <option value={5}>5×</option>
-            <option value={10}>10×</option>
-            <option value={25}>25×</option>
-          </select>
-        </div>
-
-        <div className="control-group">
           <button
             type="button"
             className={`btn btn-xs ${display.showVapCol ? 'btn-toggle-on' : ''}`}
@@ -1180,41 +1147,34 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           </button>
           <button
             type="button"
-            className={`btn btn-xs ${display.showGhostTrail ? 'btn-toggle-on' : ''}`}
-            onClick={() => setDisplay((d) => ({ ...d, showGhostTrail: !d.showGhostTrail }))}
-            title="Show fading trail of recently visited L1 BBO levels"
-          >
-            Trail
-          </button>
-          <button
-            type="button"
             className={`btn btn-xs ${showTape ? 'btn-toggle-on' : ''}`}
             onClick={() => setShowTape((v) => !v)}
             title="Toggle live Time & Sales tape"
           >
             Tape
           </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs"
-            onClick={() => {
-              setDisplay({ ...DEFAULT_DISPLAY });
-              setShowTape(DEFAULT_SHOW_TAPE);
-              setTapeHeightPx(null);
-              if (appMode === 'live') {
-                feedHub.resetSession(ladderId);
-                setLiveBootstrapSeq((n) => n + 1);
-              }
-            }}
-            title={
-              appMode === 'historical'
-                ? 'Reset columns to defaults'
-                : 'Reset columns to defaults & clear session stats'
-            }
-          >
-            Reset
-          </button>
         </div>
+
+        <button
+          type="button"
+          className="btn btn-ghost btn-xs"
+          onClick={() => {
+            setDisplay({ ...DEFAULT_DISPLAY });
+            setShowTape(DEFAULT_SHOW_TAPE);
+            setTapeHeightPx(null);
+            if (appMode === 'live') {
+              feedHub.resetSession(ladderId);
+              setLiveBootstrapSeq((n) => n + 1);
+            }
+          }}
+          title={
+            appMode === 'historical'
+              ? 'Reset columns to defaults'
+              : 'Reset columns to defaults & clear session stats'
+          }
+        >
+          Reset
+        </button>
       </div>
 
       {/* Main High-Frequency Canvas + Optional Bottom Time & Sales */}

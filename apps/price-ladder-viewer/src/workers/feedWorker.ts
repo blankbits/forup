@@ -48,8 +48,6 @@ export type WorkerInboundMessage =
       spec: InstrumentSpec;
       centerTick: number;
       rowCount: number;
-      groupMult: number;
-      showGhostTrail: boolean;
       autoCenter: boolean;
     }
   | {
@@ -61,8 +59,6 @@ export type WorkerInboundMessage =
       ladderId: string;
       centerTick: number;
       rowCount: number;
-      groupMult: number;
-      showGhostTrail: boolean;
       autoCenter: boolean;
     }
   | {
@@ -182,8 +178,6 @@ interface LadderViewport {
   engine: OrderBookEngine;
   centerTick: number;
   rowCount: number;
-  groupMult: number;
-  showGhostTrail: boolean;
   autoCenter: boolean;
   dirty: boolean;
   initializedCenter: boolean;
@@ -275,7 +269,7 @@ function maybeAutoCenter(vp: LadderViewport): void {
     return;
   }
   if (!vp.autoCenter) return;
-  const maxDriftTicks = Math.max(3, Math.floor(vp.rowCount * 0.28)) * vp.groupMult;
+  const maxDriftTicks = Math.max(3, Math.floor(vp.rowCount * 0.28));
   if (Math.abs(mid - vp.centerTick) > maxDriftTicks) {
     vp.centerTick = mid;
   }
@@ -723,8 +717,6 @@ function flushDirtyFrames(): void {
       vp.ladderId,
       vp.centerTick,
       vp.rowCount,
-      vp.groupMult,
-      vp.showGhostTrail,
       nowMs,
       currentMsgPerSec,
       ewmaProcessUs
@@ -756,8 +748,6 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         engine,
         centerTick: msg.centerTick,
         rowCount: msg.rowCount,
-        groupMult: msg.groupMult,
-        showGhostTrail: msg.showGhostTrail,
         autoCenter: msg.autoCenter,
         dirty: true,
         initializedCenter: false,
@@ -815,8 +805,6 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       if (!vp) return;
       vp.centerTick = msg.centerTick;
       vp.rowCount = msg.rowCount;
-      vp.groupMult = msg.groupMult;
-      vp.showGhostTrail = msg.showGhostTrail;
       vp.autoCenter = msg.autoCenter;
       vp.dirty = true;
       break;

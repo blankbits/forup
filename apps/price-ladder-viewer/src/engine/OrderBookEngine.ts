@@ -1,12 +1,11 @@
 import {
   ROW_FLAG_BEST_ASK,
   ROW_FLAG_BEST_BID,
-  ROW_FLAG_GHOST_ASK,
-  ROW_FLAG_GHOST_BID,
   ROW_FLAG_HIGH,
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
+  ROW_FLAG_POC,
   ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
@@ -17,20 +16,13 @@ import {
   type TimeSalesPrint,
   type VapTuple,
 } from '../types/market';
-import {
-  groupTickCeil,
-  groupTickFloor,
-  groupTickNearest,
-  priceToTick,
-  tickToPrice,
-} from './priceUtils';
+import { priceToTick, tickToPrice } from './priceUtils';
 
 interface DepthEntry {
   size: number;
   orderCount: number;
   exchange: number;
   updatedMs: number;
-  isGhost: boolean;
 }
 
 interface VapEntry {
@@ -45,7 +37,6 @@ interface FlashEntry {
   updatedMs: number;
 }
 
-const GHOST_TTL_MS = 18_000;
 const FLASH_HALF_LIFE_MS = 260;
 const MAX_PRINTS = 100;
 
@@ -356,40 +347,22 @@ export class OrderBookEngine {
     const prevBestBid = this.bestBidTick;
     const prevBestAsk = this.bestAskTick;
 
-    // Demote previous live touch to ghost trail so trader sees recent BBO footprints
-    if (prevBestBid >= 0) {
-      const old = this.bids.get(prevBestBid);
-      if (old && !old.isGhost) {
-        old.isGhost = true;
-        old.updatedMs = now;
-      }
-    }
-    if (prevBestAsk >= 0) {
-      const old = this.asks.get(prevBestAsk);
-      if (old && !old.isGhost) {
-        old.isGhost = true;
-        old.updatedMs = now;
-      }
-    }
-
     if (q.bidPrice !== null && q.bidPrice > 0 && q.bidSize > 0) {
       const bTick = priceToTick(q.bidPrice, this.spec.tickSize);
+      if (prevBestBid >= 0 && prevBestBid !== bTick) {
+        this.bids.delete(prevBestBid);
+      }
       const existing = this.bids.get(bTick);
-      const prevSize = existing && !existing.isGhost ? existing.size : 0;
+      const prevSize = existing ? existing.size : 0;
       const diff = q.bidSize - prevSize;
       this.bids.set(bTick, {
         size: q.bidSize,
         orderCount: 1,
         exchange: q.bidExchange,
         updatedMs: now,
-        isGhost: false,
       });
       this.bestBidTick = bTick;
       this.bestBidExchange = q.bidExchange;
-      // Remove any stale ghost ask at or below the new bid
-      for (const [aTick, aEntry] of this.asks) {
-        if (aTick <= bTick && aEntry.isGhost) this.asks.delete(aTick);
-      }
       if (bTick !== prevBestBid || diff !== 0) {
         this.flashes.set(bTick, { value: diff >= 0 ? 0.65 : 0.35, updatedMs: now });
       }
@@ -397,30 +370,28 @@ export class OrderBookEngine {
 
     if (q.askPrice !== null && q.askPrice > 0 && q.askSize > 0) {
       const aTick = priceToTick(q.askPrice, this.spec.tickSize);
+      if (prevBestAsk >= 0 && prevBestAsk !== aTick) {
+        this.asks.delete(prevBestAsk);
+      }
       const existing = this.asks.get(aTick);
-      const prevSize = existing && !existing.isGhost ? existing.size : 0;
+      const prevSize = existing ? existing.size : 0;
       const diff = q.askSize - prevSize;
       this.asks.set(aTick, {
         size: q.askSize,
         orderCount: 1,
         exchange: q.askExchange,
         updatedMs: now,
-        isGhost: false,
       });
       this.bestAskTick = aTick;
       this.bestAskExchange = q.askExchange;
-      // Remove any stale ghost bid at or above the new ask
-      for (const [bTick, bEntry] of this.bids) {
-        if (bTick >= aTick && bEntry.isGhost) this.bids.delete(bTick);
-      }
       if (aTick !== prevBestAsk || diff !== 0) {
         this.flashes.set(aTick, { value: diff >= 0 ? -0.65 : -0.35, updatedMs: now });
       }
     }
 
-    // Prune expired ghosts periodically
+    // Prune expired flashes periodically
     if ((this.seq & 31) === 0) {
-      this.pruneGhosts(now);
+      this.pruneFlashes(now);
     }
   }
 
@@ -444,7 +415,6 @@ export class OrderBookEngine {
           orderCount: lvl.orderCount ?? 1,
           exchange: 0,
           updatedMs: now,
-          isGhost: false,
         });
         if (diff !== 0) {
           this.flashes.set(tick, { value: diff > 0 ? 0.55 : 0.25, updatedMs: now });
@@ -464,7 +434,6 @@ export class OrderBookEngine {
           orderCount: lvl.orderCount ?? 1,
           exchange: 0,
           updatedMs: now,
-          isGhost: false,
         });
         if (diff !== 0) {
           this.flashes.set(tick, { value: diff > 0 ? -0.55 : -0.25, updatedMs: now });
@@ -485,7 +454,6 @@ export class OrderBookEngine {
             orderCount: lvl.orderCount ?? prev?.orderCount ?? 1,
             exchange: 0,
             updatedMs: now,
-            isGhost: false,
           });
           if (diff !== 0) {
             this.flashes.set(tick, { value: diff > 0 ? 0.55 : 0.25, updatedMs: now });
@@ -505,7 +473,6 @@ export class OrderBookEngine {
             orderCount: lvl.orderCount ?? prev?.orderCount ?? 1,
             exchange: 0,
             updatedMs: now,
-            isGhost: false,
           });
           if (diff !== 0) {
             this.flashes.set(tick, { value: diff > 0 ? -0.55 : -0.25, updatedMs: now });
@@ -617,13 +584,13 @@ export class OrderBookEngine {
   private recomputeTopOfBook(): void {
     let bestBid = -1;
     for (const [tick, entry] of this.bids) {
-      if (!entry.isGhost && entry.size > 0 && tick > bestBid) {
+      if (entry.size > 0 && tick > bestBid) {
         bestBid = tick;
       }
     }
     let bestAsk = Number.MAX_SAFE_INTEGER;
     for (const [tick, entry] of this.asks) {
-      if (!entry.isGhost && entry.size > 0 && tick < bestAsk) {
+      if (entry.size > 0 && tick < bestAsk) {
         bestAsk = tick;
       }
     }
@@ -631,17 +598,7 @@ export class OrderBookEngine {
     this.bestAskTick = bestAsk === Number.MAX_SAFE_INTEGER ? -1 : bestAsk;
   }
 
-  private pruneGhosts(now: number): void {
-    for (const [tick, entry] of this.bids) {
-      if (entry.isGhost && now - entry.updatedMs > GHOST_TTL_MS) {
-        this.bids.delete(tick);
-      }
-    }
-    for (const [tick, entry] of this.asks) {
-      if (entry.isGhost && now - entry.updatedMs > GHOST_TTL_MS) {
-        this.asks.delete(tick);
-      }
-    }
+  private pruneFlashes(now: number): void {
     for (const [tick, fl] of this.flashes) {
       if (now - fl.updatedMs > 1200) {
         this.flashes.delete(tick);
@@ -650,122 +607,74 @@ export class OrderBookEngine {
   }
 
   /**
-   * Pack the visible price ladder window into a contiguous Float64Array
+   * Pack the visible 1x price ladder window into a contiguous Float64Array
    * ready for zero-copy transfer to the main-thread Canvas renderer.
    */
   packFrame(
     ladderId: string,
     centerTick: number,
     rowCount: number,
-    groupMult: number,
-    showGhostTrail: boolean,
     nowMs: number,
     msgPerSec: number,
     workerProcessUs: number
   ): { header: LadderFrameHeader; rows: Float64Array; recentPrints: TimeSalesPrint[] } {
-    const mult = Math.max(1, Math.floor(groupMult));
-    const alignedCenter = groupTickNearest(centerTick, mult);
     const half = Math.floor(rowCount / 2);
-    const topTick = alignedCenter + half * mult;
+    const topTick = centerTick + half;
 
     const rows = new Float64Array(rowCount * ROW_STRIDE);
 
-    const bestBidGrouped = this.bestBidTick >= 0 ? groupTickFloor(this.bestBidTick, mult) : -1;
-    const bestAskGrouped = this.bestAskTick >= 0 ? groupTickCeil(this.bestAskTick, mult) : -1;
-    const lastGrouped = this.lastTick >= 0 ? groupTickNearest(this.lastTick, mult) : -1;
+    const bestBidTick = this.bestBidTick;
+    const bestAskTick = this.bestAskTick;
+    const lastTick = this.lastTick;
+    const pocTick = this.hasFullSessionVap && this.pocTick >= 0 ? this.pocTick : -1;
     const hasFull = this.hasFullSessionStats;
-    const highGrouped =
-      hasFull && this.highPrice > 0
-        ? groupTickNearest(priceToTick(this.highPrice, this.spec.tickSize), mult)
-        : -1;
-    const lowGrouped =
-      hasFull && this.lowPrice > 0
-        ? groupTickNearest(priceToTick(this.lowPrice, this.spec.tickSize), mult)
-        : -1;
+    const highTick =
+      hasFull && this.highPrice > 0 ? priceToTick(this.highPrice, this.spec.tickSize) : -1;
+    const lowTick =
+      hasFull && this.lowPrice > 0 ? priceToTick(this.lowPrice, this.spec.tickSize) : -1;
     const vwapPrice = hasFull && this.totalVolume > 0 ? this.notionalSum / this.totalVolume : 0;
-    const vwapGrouped =
-      vwapPrice > 0 ? groupTickNearest(priceToTick(vwapPrice, this.spec.tickSize), mult) : -1;
-    const openGrouped =
-      hasFull && this.openPrice > 0
-        ? groupTickNearest(priceToTick(this.openPrice, this.spec.tickSize), mult)
-        : -1;
+    const vwapTick = vwapPrice > 0 ? priceToTick(vwapPrice, this.spec.tickSize) : -1;
+    const openTick =
+      hasFull && this.openPrice > 0 ? priceToTick(this.openPrice, this.spec.tickSize) : -1;
 
     let maxRowDepth = 1;
     let maxRowVap = 1;
 
     for (let i = 0; i < rowCount; i++) {
-      const rowTick = topTick - i * mult;
+      const rowTick = topTick - i;
       const base = i * ROW_STRIDE;
 
-      let bidSize = 0;
-      let askSize = 0;
-      let bidOrders = 0;
-      let askOrders = 0;
-      let vapBuy = 0;
-      let vapSell = 0;
-      let vapBase = 0;
-      let hasLiveBid = false;
-      let hasLiveAsk = false;
-      let hasGhostBid = false;
-      let hasGhostAsk = false;
+      const b = this.bids.get(rowTick);
+      const bidSize = b && b.size > 0 ? b.size : 0;
+      const bidOrders = bidSize > 0 ? b!.orderCount : 0;
+
+      const a = this.asks.get(rowTick);
+      const askSize = a && a.size > 0 ? a.size : 0;
+      const askOrders = askSize > 0 ? a!.orderCount : 0;
+
+      const v = this.vap.get(rowTick);
+      const vapBuy = v ? v.buyVol : 0;
+      const vapSell = v ? v.sellVol : 0;
+      const vapBase = v ? v.baseVol : 0;
+
       let flashVal = 0;
-
-      // Aggregate sub-ticks within this grouped price bucket
-      for (let sub = 0; sub < mult; sub++) {
-        const t = rowTick + sub;
-        const b = this.bids.get(t);
-        if (b && b.size > 0) {
-          if (!b.isGhost) {
-            bidSize += b.size;
-            bidOrders += b.orderCount;
-            hasLiveBid = true;
-          } else if (showGhostTrail && nowMs - b.updatedMs <= GHOST_TTL_MS) {
-            bidSize += b.size;
-            hasGhostBid = true;
-          }
-        }
-
-        const a = this.asks.get(t);
-        if (a && a.size > 0) {
-          if (!a.isGhost) {
-            askSize += a.size;
-            askOrders += a.orderCount;
-            hasLiveAsk = true;
-          } else if (showGhostTrail && nowMs - a.updatedMs <= GHOST_TTL_MS) {
-            askSize += a.size;
-            hasGhostAsk = true;
-          }
-        }
-
-        const v = this.vap.get(t);
-        if (v) {
-          vapBuy += v.buyVol;
-          vapSell += v.sellVol;
-          vapBase += v.baseVol;
-        }
-
-        const fl = this.flashes.get(t);
-        if (fl) {
-          const dt = nowMs - fl.updatedMs;
-          if (dt < 1000) {
-            const decayed = fl.value * Math.exp(-dt / FLASH_HALF_LIFE_MS);
-            if (Math.abs(decayed) > Math.abs(flashVal)) {
-              flashVal = decayed;
-            }
-          }
+      const fl = this.flashes.get(rowTick);
+      if (fl) {
+        const dt = nowMs - fl.updatedMs;
+        if (dt < 1000) {
+          flashVal = fl.value * Math.exp(-dt / FLASH_HALF_LIFE_MS);
         }
       }
 
       let flags = 0;
-      if (rowTick === bestBidGrouped) flags |= ROW_FLAG_BEST_BID;
-      if (rowTick === bestAskGrouped) flags |= ROW_FLAG_BEST_ASK;
-      if (rowTick === lastGrouped) flags |= ROW_FLAG_LAST_TRADE;
-      if (rowTick === highGrouped) flags |= ROW_FLAG_HIGH;
-      if (rowTick === lowGrouped) flags |= ROW_FLAG_LOW;
-      if (rowTick === vwapGrouped) flags |= ROW_FLAG_VWAP;
-      if (rowTick === openGrouped) flags |= ROW_FLAG_OPEN;
-      if (!hasLiveBid && hasGhostBid) flags |= ROW_FLAG_GHOST_BID;
-      if (!hasLiveAsk && hasGhostAsk) flags |= ROW_FLAG_GHOST_ASK;
+      if (rowTick === bestBidTick) flags |= ROW_FLAG_BEST_BID;
+      if (rowTick === bestAskTick) flags |= ROW_FLAG_BEST_ASK;
+      if (rowTick === lastTick) flags |= ROW_FLAG_LAST_TRADE;
+      if (rowTick === pocTick) flags |= ROW_FLAG_POC;
+      if (rowTick === highTick) flags |= ROW_FLAG_HIGH;
+      if (rowTick === lowTick) flags |= ROW_FLAG_LOW;
+      if (rowTick === vwapTick) flags |= ROW_FLAG_VWAP;
+      if (rowTick === openTick) flags |= ROW_FLAG_OPEN;
 
       if (bidSize > maxRowDepth) maxRowDepth = bidSize;
       if (askSize > maxRowDepth) maxRowDepth = askSize;
@@ -794,15 +703,14 @@ export class OrderBookEngine {
       symbol: this.spec.symbol,
       assetClass: this.spec.assetClass,
       tickSize: this.spec.tickSize,
-      groupMult: mult,
       rowCount,
-      centerTick: alignedCenter,
+      centerTick,
       bestBidTick: this.bestBidTick,
       bestAskTick: this.bestAskTick,
       bestBidPrice: this.bestBidTick >= 0 ? tickToPrice(this.bestBidTick, this.spec.tickSize) : 0,
       bestAskPrice: this.bestAskTick >= 0 ? tickToPrice(this.bestAskTick, this.spec.tickSize) : 0,
-      bestBidSize: bestBidEntry && !bestBidEntry.isGhost ? bestBidEntry.size : 0,
-      bestAskSize: bestAskEntry && !bestAskEntry.isGhost ? bestAskEntry.size : 0,
+      bestBidSize: bestBidEntry ? bestBidEntry.size : 0,
+      bestAskSize: bestAskEntry ? bestAskEntry.size : 0,
       bestBidExchange: this.bestBidExchange,
       bestAskExchange: this.bestAskExchange,
       lastPrice: this.lastPrice,

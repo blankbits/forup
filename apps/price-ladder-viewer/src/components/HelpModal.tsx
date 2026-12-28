@@ -9,13 +9,7 @@ const COLUMN_DEFS = [
     badge: 'VAP',
     title: 'VAP — Session Volume-at-Price',
     description:
-      'Exact tick-level cumulative volume traded at each price level for the current session, drawn as horizontally stacked green (aggressive buy) and red (aggressive sell) ratio bars. Buy/sell classification uses Lee-Ready against live NBBO on streaming updates and causal 1s NBBO in Historical mode; Live session backfill uses the sequential tick rule.',
-  },
-  {
-    badge: 'Trail',
-    title: 'Touched BBO Trail',
-    description:
-      'Fading memory of recently visited best bid/offer sizes as the inside market shifts. Especially helpful on Level 1 NBBO feeds to visualize recent liquidity footprints.',
+      'Exact tick-level cumulative volume traded at each price level for the current session, drawn as horizontally stacked green (aggressive buy) and red (aggressive sell) ratio bars. The session Point of Control (POC) is highlighted in magenta on the highest-volume row. Buy/sell classification uses Lee-Ready against live NBBO on streaming updates and causal 1s NBBO in Historical mode; Live session backfill uses the sequential tick rule.',
   },
   {
     badge: 'Tape',
@@ -33,7 +27,7 @@ const COLUMN_DEFS = [
     badge: 'M',
     title: 'Markers Column & Navigation',
     description:
-      'H = Session High, L = Session Low, VW = Session VWAP, O = Session Open (shown when full-session data is available). Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
+      'H = Session High, L = Session Low, POC = Session Point of Control (magenta), VW = Session VWAP, O = Session Open (shown when full-session data is available). Hovering displays the tick offset from the inside midpoint. Double-click or middle-click the canvas, double-tap or 2-finger tap on touch screens, or press Space to recenter. Scroll with a 1-finger drag, vertical drag, or mouse wheel.',
   },
   {
     badge: 'Mode',

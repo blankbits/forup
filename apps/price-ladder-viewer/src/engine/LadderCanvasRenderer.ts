@@ -1,12 +1,11 @@
 import {
   ROW_FLAG_BEST_ASK,
   ROW_FLAG_BEST_BID,
-  ROW_FLAG_GHOST_ASK,
-  ROW_FLAG_GHOST_BID,
   ROW_FLAG_HIGH,
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
   ROW_FLAG_OPEN,
+  ROW_FLAG_POC,
   ROW_FLAG_VWAP,
   ROW_STRIDE,
   type InstrumentSpec,
@@ -50,24 +49,26 @@ const COLORS = {
   bidBestBg: '#1d4ed8',
   bidBestBorder: '#60a5fa',
   bidBar: 'rgba(37, 99, 235, 0.36)',
-  bidGhostBar: 'rgba(59, 130, 246, 0.16)',
   bidText: '#93c5fd',
   bidBestText: '#ffffff',
-  bidGhostText: '#4c6790',
 
   askZoneBg: '#1f0c11',
   askBestBg: '#b91c1c',
   askBestBorder: '#f87171',
   askBar: 'rgba(220, 38, 38, 0.36)',
-  askGhostBar: 'rgba(239, 68, 68, 0.16)',
   askText: '#fca5a5',
   askBestText: '#ffffff',
-  askGhostText: '#8f525a',
 
   vapBuyBar: 'rgba(16, 185, 129, 0.44)',
   vapSellBar: 'rgba(239, 68, 68, 0.44)',
+  vapBuyPocBar: 'rgba(16, 185, 129, 0.66)',
+  vapSellPocBar: 'rgba(239, 68, 68, 0.66)',
   vapBaseBar: 'rgba(100, 116, 139, 0.30)',
+  vapBasePocBar: 'rgba(148, 163, 184, 0.46)',
+  vapPocAccent: '#e879f9',
+  vapPocBorder: 'rgba(232, 121, 249, 0.55)',
   vapText: '#e2e8f0',
+  vapPocText: '#ffffff',
   vapLoadingHeader: '#7dd3fc',
 
   lastBuyBg: '#059669',
@@ -82,6 +83,7 @@ const COLORS = {
   markerHighGlow: 'rgba(56, 189, 248, 0.24)',
   markerLow: '#fb923c',
   markerLowGlow: 'rgba(251, 146, 60, 0.24)',
+  markerPoc: '#e879f9',
   markerVwap: '#fbbf24',
   markerOpen: '#94a3b8',
 };
@@ -219,7 +221,7 @@ export class LadderCanvasRenderer {
 
   private computeLayout(totalW: number): ColumnLayout {
     const headerHeight = 24;
-    const markerW = totalW < 360 ? 18 : 22;
+    const markerW = totalW < 360 ? 24 : 26;
     const priceW = Math.max(
       66,
       Math.min(Math.round(totalW * 0.34), Math.ceil(this.measuredPriceW) + 14)
@@ -386,12 +388,11 @@ export class LadderCanvasRenderer {
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;
       const isLast = (flags & ROW_FLAG_LAST_TRADE) !== 0;
+      const isPoc = (flags & ROW_FLAG_POC) !== 0;
       const isHigh = (flags & ROW_FLAG_HIGH) !== 0;
       const isLow = (flags & ROW_FLAG_LOW) !== 0;
       const isVwap = (flags & ROW_FLAG_VWAP) !== 0;
       const isOpen = (flags & ROW_FLAG_OPEN) !== 0;
-      const isGhostBid = (flags & ROW_FLAG_GHOST_BID) !== 0;
-      const isGhostAsk = (flags & ROW_FLAG_GHOST_ASK) !== 0;
 
       if (isHigh) highRowY = y;
       if (isLow) lowRowY = y;
@@ -424,12 +425,12 @@ export class LadderCanvasRenderer {
       if (this.display.showDepthBars) {
         if (bidSize > 0 && !isBestBid) {
           const barW = Math.max(2, Math.round((bidSize / maxDepth) * (l.bidSizeW - 2)));
-          ctx.fillStyle = isGhostBid ? COLORS.bidGhostBar : COLORS.bidBar;
+          ctx.fillStyle = COLORS.bidBar;
           ctx.fillRect(l.bidSizeX + l.bidSizeW - barW, y + 1, barW, rowH - 2);
         }
         if (askSize > 0 && !isBestAsk) {
           const barW = Math.max(2, Math.round((askSize / maxDepth) * (l.askSizeW - 2)));
-          ctx.fillStyle = isGhostAsk ? COLORS.askGhostBar : COLORS.askBar;
+          ctx.fillStyle = COLORS.askBar;
           ctx.fillRect(l.askSizeX, y + 1, barW, rowH - 2);
         }
       }
@@ -455,7 +456,7 @@ export class LadderCanvasRenderer {
         ctx.fillRect(l.priceX + 2, y + 1, l.priceW - 4, rowH - 2);
       }
 
-      // Marker column badges (H / L / VW / O)
+      // Marker column badges (H / L / POC / VW / O)
       ctx.textAlign = 'center';
       ctx.font = `700 9px "JetBrains Mono", monospace`;
       if (isHigh) {
@@ -464,6 +465,10 @@ export class LadderCanvasRenderer {
       } else if (isLow) {
         ctx.fillStyle = COLORS.markerLow;
         ctx.fillText('L', l.markerX + l.markerW / 2, textY, Math.max(8, l.markerW - 2));
+      } else if (isPoc) {
+        ctx.font = `700 8.5px "JetBrains Mono", monospace`;
+        ctx.fillStyle = COLORS.markerPoc;
+        ctx.fillText('POC', l.markerX + l.markerW / 2, textY, Math.max(16, l.markerW - 2));
       } else if (isVwap) {
         ctx.fillStyle = COLORS.markerVwap;
         ctx.fillText('VW', l.markerX + l.markerW / 2, textY, Math.max(10, l.markerW - 2));
@@ -476,11 +481,7 @@ export class LadderCanvasRenderer {
       if (bidSize > 0) {
         ctx.font = isBestBid ? monoBold : monoFont;
         ctx.textAlign = 'right';
-        ctx.fillStyle = isBestBid
-          ? COLORS.bidBestText
-          : isGhostBid
-            ? COLORS.bidGhostText
-            : COLORS.bidText;
+        ctx.fillStyle = isBestBid ? COLORS.bidBestText : COLORS.bidText;
         ctx.fillText(
           formatSize(bidSize, assetClass),
           l.bidSizeX + l.bidSizeW - 5,
@@ -504,11 +505,7 @@ export class LadderCanvasRenderer {
       if (askSize > 0) {
         ctx.font = isBestAsk ? monoBold : monoFont;
         ctx.textAlign = 'left';
-        ctx.fillStyle = isBestAsk
-          ? COLORS.askBestText
-          : isGhostAsk
-            ? COLORS.askGhostText
-            : COLORS.askText;
+        ctx.fillStyle = isBestAsk ? COLORS.askBestText : COLORS.askText;
         ctx.fillText(
           formatSize(askSize, assetClass),
           l.askSizeX + 5,
@@ -548,23 +545,31 @@ export class LadderCanvasRenderer {
 
         let segX = barX;
         if (buyW > 0) {
-          ctx.fillStyle = COLORS.vapBuyBar;
+          ctx.fillStyle = isPoc ? COLORS.vapBuyPocBar : COLORS.vapBuyBar;
           ctx.fillRect(segX, barY, buyW, barH);
           segX += buyW;
         }
         if (sellW > 0) {
-          ctx.fillStyle = COLORS.vapSellBar;
+          ctx.fillStyle = isPoc ? COLORS.vapSellPocBar : COLORS.vapSellBar;
           ctx.fillRect(segX, barY, sellW, barH);
           segX += sellW;
         }
         if (baseW > 0) {
-          ctx.fillStyle = COLORS.vapBaseBar;
+          ctx.fillStyle = isPoc ? COLORS.vapBasePocBar : COLORS.vapBaseBar;
           ctx.fillRect(segX, barY, baseW, barH);
         }
 
-        ctx.font = smallMono;
+        if (isPoc) {
+          ctx.fillStyle = COLORS.vapPocAccent;
+          ctx.fillRect(l.vapX + 1, y + 1, 2, rowH - 2);
+          ctx.fillStyle = COLORS.vapPocBorder;
+          ctx.fillRect(l.vapX + 1, y, l.vapW - 1, 1);
+          ctx.fillRect(l.vapX + 1, y + rowH - 1, l.vapW - 1, 1);
+        }
+
+        ctx.font = isPoc ? monoBold : smallMono;
         ctx.textAlign = 'right';
-        ctx.fillStyle = COLORS.vapText;
+        ctx.fillStyle = isPoc ? COLORS.vapPocText : COLORS.vapText;
         ctx.fillText(
           formatSize(totalVap, assetClass),
           l.vapX + l.vapW - 4,
@@ -587,7 +592,7 @@ export class LadderCanvasRenderer {
         ctx.stroke();
 
         const refTick = bestBidTick >= 0 && bestAskTick >= 0 ? Math.round((bestBidTick + bestAskTick) / 2) : header.centerTick;
-        const diffTicks = Math.round((tick - refTick) / Math.max(1, header.groupMult));
+        const diffTicks = tick - refTick;
         if (diffTicks !== 0) {
           const distLabel = `${diffTicks > 0 ? '+' : ''}${diffTicks}t`;
           ctx.font = `600 9px "JetBrains Mono", monospace`;
@@ -666,9 +671,8 @@ export class LadderCanvasRenderer {
     // Mid-spread emphasis rule between Best Ask and Best Bid
     if (bestBidTick >= 0 && bestAskTick >= 0) {
       const topTick = rows[0];
-      const mult = Math.max(1, header.groupMult);
-      const askIdx = Math.round((topTick - bestAskTick) / mult);
-      const bidIdx = Math.round((topTick - bestBidTick) / mult);
+      const askIdx = topTick - bestAskTick;
+      const bidIdx = topTick - bestBidTick;
       if (askIdx >= 0 && bidIdx < rowCount && bidIdx === askIdx + 1) {
         const midY = l.headerHeight + bidIdx * rowH;
         ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';

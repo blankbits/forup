@@ -85,8 +85,6 @@ class FeedHub {
     spec: InstrumentSpec,
     centerTick: number,
     rowCount: number,
-    groupMult: number,
-    showGhostTrail: boolean,
     autoCenter: boolean,
     onFrame: FrameListener
   ): void {
@@ -97,8 +95,6 @@ class FeedHub {
       spec,
       centerTick,
       rowCount,
-      groupMult,
-      showGhostTrail,
       autoCenter,
     });
   }
@@ -113,8 +109,6 @@ class FeedHub {
     ladderId: string,
     centerTick: number,
     rowCount: number,
-    groupMult: number,
-    showGhostTrail: boolean,
     autoCenter: boolean
   ): void {
     this.post({
@@ -122,8 +116,6 @@ class FeedHub {
       ladderId,
       centerTick,
       rowCount,
-      groupMult,
-      showGhostTrail,
       autoCenter,
     });
   }

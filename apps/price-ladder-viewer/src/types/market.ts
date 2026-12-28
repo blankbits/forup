@@ -145,7 +145,7 @@ export interface TimeSalesPrint {
  *  7: vapSell (session sell-aggressor volume at price)
  *  8: vapBase (backfilled / causal session baseline volume at price)
  *  9: reserved (0)
- * 10: flags bitmask (1=bestBid, 2=bestAsk, 4=lastTrade, 8=poc, 16=high, 32=low, 64=vwap, 128=open, 256=ghostBid, 512=ghostAsk)
+ * 10: flags bitmask (1=bestBid, 2=bestAsk, 4=lastTrade, 8=poc, 16=high, 32=low, 64=vwap, 128=open)
  * 11: flashIntensity (-1..+1: >0 bid/buy flash, <0 ask/sell flash, magnitude decays)
  */
 export const ROW_STRIDE = 12;
@@ -158,15 +158,12 @@ export const ROW_FLAG_HIGH = 16;
 export const ROW_FLAG_LOW = 32;
 export const ROW_FLAG_VWAP = 64;
 export const ROW_FLAG_OPEN = 128;
-export const ROW_FLAG_GHOST_BID = 256;
-export const ROW_FLAG_GHOST_ASK = 512;
 
 export interface LadderFrameHeader {
   ladderId: string;
   symbol: string;
   assetClass: AssetClass;
   tickSize: number;
-  groupMult: number;
   rowCount: number;
   centerTick: number;
   bestBidTick: number;
@@ -210,10 +207,8 @@ export interface PackedLadderFrame {
 export interface LadderDisplayConfig {
   showVapCol: boolean;
   showDepthBars: boolean;
-  showGhostTrail: boolean;
   autoCenter: boolean;
   rowHeight: number;
-  groupMult: number;
 }
 
 export interface HistoricalQuoteEvent {

@@ -31,7 +31,6 @@ import {
   PLAYBACK_SPEEDS,
   ROW_FLAG_BEST_ASK,
   ROW_FLAG_BEST_BID,
-  ROW_FLAG_GHOST_BID,
   ROW_FLAG_HIGH,
   ROW_FLAG_LAST_TRADE,
   ROW_FLAG_LOW,
@@ -229,7 +228,7 @@ describe('OrderBookEngine binary frame packing', () => {
     });
 
     const centerTick = priceToTick(6042.5, 0.25);
-    const frame = engine.packFrame('test', centerTick, 11, 1, true, now + 20, 1200, 18);
+    const frame = engine.packFrame('test', centerTick, 11, now + 20, 1200, 18);
 
     expect(frame.header.bestBidPrice).toBe(6042.5);
     expect(frame.header.bestAskPrice).toBe(6042.75);
@@ -261,38 +260,10 @@ describe('OrderBookEngine binary frame packing', () => {
     expect(frame.rows[askIdx + 3]).toBe(30);
     expect(frame.rows[askIdx + 10] & ROW_FLAG_BEST_ASK).not.toBe(0);
 
-    // Row below center (6042.25 = ghost bid trail)
-    const ghostIdx = 6 * ROW_STRIDE;
-    expect(frame.rows[ghostIdx + 1]).toBe(6042.25);
-    expect(frame.rows[ghostIdx + 2]).toBe(40);
-    expect(frame.rows[ghostIdx + 10] & ROW_FLAG_GHOST_BID).not.toBe(0);
-  });
-
-  it('aggregates multiple price ticks cleanly when groupMult > 1', () => {
-    const spec = inferInstrumentSpec('NVDA');
-    const engine = new OrderBookEngine(spec);
-    const now = Date.now();
-
-    engine.applyDepth({
-      kind: 'depth',
-      symbol: 'NVDA',
-      snapshot: true,
-      bids: [
-        { price: 138.4, size: 100 },
-        { price: 138.41, size: 200 },
-        { price: 138.42, size: 300 },
-      ],
-      asks: [{ price: 138.45, size: 500 }],
-      timestampMs: now,
-      receivedAtMs: now,
-    });
-
-    const centerTick = priceToTick(138.4, 0.01);
-    const frame = engine.packFrame('eq', centerTick, 5, 5, false, now + 5, 100, 10);
-    // Center row bucket covers [138.40 .. 138.44] -> 100 + 200 + 300 = 600 shares
-    const centerIdx = 2 * ROW_STRIDE;
-    expect(frame.rows[centerIdx + 1]).toBe(138.4);
-    expect(frame.rows[centerIdx + 2]).toBe(600);
+    // Row below center (6042.25 = cleared previous bid, no ghost trail)
+    const oldBidIdx = 6 * ROW_STRIDE;
+    expect(frame.rows[oldBidIdx + 1]).toBe(6042.25);
+    expect(frame.rows[oldBidIdx + 2]).toBe(0);
   });
 
   it('seeds session OHLC/VWAP, initial quote, and recent trades via applyBootstrap', () => {
@@ -349,7 +320,7 @@ describe('OrderBookEngine binary frame packing', () => {
     });
 
     const centerTick = priceToTick(601.18, 0.01);
-    const frame = engine.packFrame('spy', centerTick, 9, 1, true, now, 50, 12);
+    const frame = engine.packFrame('spy', centerTick, 9, now, 50, 12);
 
     expect(frame.header.bestBidPrice).toBe(601.18);
     expect(frame.header.bestAskPrice).toBe(601.19);
@@ -392,7 +363,7 @@ describe('OrderBookEngine binary frame packing', () => {
         },
       ],
     });
-    const liveFrame = liveFut.packFrame('fut-live', priceToTick(6042.5, 0.25), 5, 1, false, now + 5, 1, 5);
+    const liveFrame = liveFut.packFrame('fut-live', priceToTick(6042.5, 0.25), 5, now + 5, 1, 5);
     expect(liveFrame.header.hasFullSessionStats).toBe(false);
     expect(liveFrame.header.openPrice).toBe(0);
     expect(liveFrame.header.highPrice).toBe(0);
@@ -421,7 +392,7 @@ describe('OrderBookEngine binary frame packing', () => {
       exchangeTimestampMs: now,
       receivedAtMs: now,
     });
-    const histFrame = histFut.packFrame('fut-hist', priceToTick(6042.5, 0.25), 5, 1, false, now + 5, 1, 5);
+    const histFrame = histFut.packFrame('fut-hist', priceToTick(6042.5, 0.25), 5, now + 5, 1, 5);
     expect(histFrame.header.hasFullSessionStats).toBe(true);
     expect(histFrame.header.openPrice).toBe(6042.5);
     expect(histFrame.header.highPrice).toBe(6042.5);
@@ -472,7 +443,7 @@ describe('OrderBookEngine binary frame packing', () => {
     });
 
     const centerTick = priceToTick(601.19, 0.01);
-    const frame = engine.packFrame('spy', centerTick, 9, 1, false, now + 30, 10, 5);
+    const frame = engine.packFrame('spy', centerTick, 9, now + 30, 10, 5);
     expect(frame.recentPrints).toHaveLength(3);
     expect(frame.recentPrints[0]).toMatchObject({ price: 601.19, size: 250, cumAtPrice: 350 });
     expect(frame.recentPrints[1]).toMatchObject({ price: 601.18, size: 50, cumAtPrice: 50 });
@@ -498,7 +469,7 @@ describe('OrderBookEngine binary frame packing', () => {
       });
     }
 
-    const frame = engine.packFrame('spy', priceToTick(601, 0.01), 9, 1, false, now + 200, 10, 5);
+    const frame = engine.packFrame('spy', priceToTick(601, 0.01), 9, now + 200, 10, 5);
     expect(frame.recentPrints).toHaveLength(100);
     expect(frame.recentPrints[0].size).toBe(120);
     expect(frame.recentPrints[99].size).toBe(21);
@@ -594,7 +565,7 @@ describe('historical playback helpers & resetAll', () => {
     expect(engine.totalVolume).toBe(0);
     expect(engine.pocTick).toBe(-1);
     expect(engine.lastEventTimestampMs).toBe(0);
-    const frame = engine.packFrame('spy', priceToTick(585, 0.01), 9, 1, false, now + 20, 0, 0);
+    const frame = engine.packFrame('spy', priceToTick(585, 0.01), 9, now + 20, 0, 0);
     expect(frame.recentPrints).toHaveLength(0);
   });
 
@@ -658,22 +629,25 @@ describe('historical playback helpers & resetAll', () => {
       ],
     });
 
-    const frame1 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 10, 10, 5);
+    const frame1 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, now + 10, 10, 5);
     expect(frame1.header.hasFullSessionVap).toBe(true);
     expect(frame1.header.vapBackfilling).toBe(false);
     expect(frame1.header.pocTick).toBe(priceToTick(584.99, 0.01));
     expect(frame1.header.pocVolume).toBe(500);
     const row585 = 2 * ROW_STRIDE;
+    const row58499 = 3 * ROW_STRIDE;
     expect(frame1.rows[row585 + 6]).toBe(120); // vapBuy
     expect(frame1.rows[row585 + 7]).toBe(130); // vapSell
     expect(frame1.rows[row585 + 8]).toBe(0); // vapBase
+    expect(frame1.rows[row58499 + 10] & ROW_FLAG_POC).toBe(ROW_FLAG_POC);
+    expect(frame1.rows[row585 + 10] & ROW_FLAG_POC).toBe(0);
     expect(frame1.recentPrints[0].cumAtPrice).toBe(250);
 
     // Live 3-tuple backfill merge: adds 600 buy / 300 sell at 585.00 and flips POC to 585.00 (1150 total)
     engine.setVapBackfilling(true);
     expect(engine.vapBackfilling).toBe(true);
     engine.mergeSessionVap([[585.0, 600, 300]], true);
-    const frame2 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 20, 10, 5);
+    const frame2 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, now + 20, 10, 5);
     expect(frame2.header.vapBackfilling).toBe(false);
     expect(frame2.header.hasFullSessionVap).toBe(true);
     expect(frame2.header.pocTick).toBe(priceToTick(585.0, 0.01));
@@ -682,18 +656,42 @@ describe('historical playback helpers & resetAll', () => {
     expect(frame2.rows[row585 + 7]).toBe(430);
     expect(frame2.rows[row585 + 8]).toBe(0);
     expect(frame2.recentPrints[0].cumAtPrice).toBe(1150);
-    for (let i = 0; i < frame2.header.rowCount; i++) {
-      expect(frame2.rows[i * ROW_STRIDE + 10] & ROW_FLAG_POC).toBe(0);
-    }
+    expect(frame2.rows[row585 + 10] & ROW_FLAG_POC).toBe(ROW_FLAG_POC);
+    expect(frame2.rows[row58499 + 10] & ROW_FLAG_POC).toBe(0);
 
     // Backward-compatible legacy 2-tuple merge deposits into vapBase without disturbing buy/sell split
     engine.mergeSessionVap([[585.0, 50]], true);
-    const frame3 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 30, 10, 5);
+    const frame3 = engine.packFrame('spy', priceToTick(585.0, 0.01), 5, now + 30, 10, 5);
     expect(frame3.rows[row585 + 6]).toBe(720);
     expect(frame3.rows[row585 + 7]).toBe(430);
     expect(frame3.rows[row585 + 8]).toBe(50);
     expect(frame3.header.pocVolume).toBe(1200);
     expect(frame3.recentPrints[0].cumAtPrice).toBe(1200);
+
+    // Partial session (vapComplete: false) must NOT emit ROW_FLAG_POC while live backfill is incomplete
+    const partial = new OrderBookEngine(spec);
+    partial.applyBootstrap({
+      sessionComplete: true,
+      vapComplete: false,
+      trades: [
+        {
+          kind: 'trade',
+          symbol: 'SPY',
+          price: 585.0,
+          size: 100,
+          exchange: 12,
+          sideHint: 1,
+          timestampMs: now,
+          exchangeTimestampMs: now,
+          receivedAtMs: now,
+        },
+      ],
+    });
+    const partialFrame = partial.packFrame('spy', priceToTick(585.0, 0.01), 5, now + 10, 10, 5);
+    expect(partialFrame.header.hasFullSessionVap).toBe(false);
+    for (let i = 0; i < partialFrame.header.rowCount; i++) {
+      expect(partialFrame.rows[i * ROW_STRIDE + 10] & ROW_FLAG_POC).toBe(0);
+    }
 
     // Legacy 2-tuple applyBootstrap also works seamlessly
     const legacy = new OrderBookEngine(spec);
@@ -715,10 +713,11 @@ describe('historical playback helpers & resetAll', () => {
         },
       ],
     });
-    const legacyFrame = legacy.packFrame('spy', priceToTick(585.0, 0.01), 5, 1, false, now + 10, 10, 5);
+    const legacyFrame = legacy.packFrame('spy', priceToTick(585.0, 0.01), 5, now + 10, 10, 5);
     expect(legacyFrame.rows[row585 + 6]).toBe(50); // neutral 50/50 split on unknown-side trade
     expect(legacyFrame.rows[row585 + 7]).toBe(50);
     expect(legacyFrame.rows[row585 + 8]).toBe(300);
+    expect(legacyFrame.rows[row585 + 10] & ROW_FLAG_POC).toBe(ROW_FLAG_POC);
     expect(legacyFrame.recentPrints[0].cumAtPrice).toBe(400);
   });
 });
@@ -854,7 +853,7 @@ describe('tradeConditions parser & cross-asset COND resolver', () => {
       exchangeTimestampMs: now,
       receivedAtMs: now,
     });
-    const frame = engine.packFrame('spy', priceToTick(600.01, 0.01), 5, 1, false, now + 5, 1, 1);
+    const frame = engine.packFrame('spy', priceToTick(600.01, 0.01), 5, now + 5, 1, 1);
     expect(frame.recentPrints[0].conditions).toEqual([14, 37]);
   });
 });
