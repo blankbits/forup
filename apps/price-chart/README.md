@@ -9,7 +9,7 @@ Minimalist dark trading-desk price and volume chart web app hosted at **https://
 
 ## Features
 
-- **Time period presets & configurable bar size (`barScaling.js`):** Defaults to **60td** with presets for `Today`, `1td`, `5td`, `20td`, `60td`, `1 Year`, and `Custom`. The bar size dropdown (`1m`, `5m`, `15m`, `30m`, `1h`, `1D`, `1W`) snaps automatically to a visually balanced interval whenever the time period changes and can be overridden manually (with automatic daily fallback for pre-2021 historical dates without `minute_aggs_v1`).
+- **Time period presets & configurable bar size (`barScaling.js`):** Defaults to **60td** with presets for `Today` (Live mode only), `1td`, `5td`, `20td`, `60td`, `1 Year`, and `Custom`. The bar size dropdown (`1m`, `5m`, `15m`, `30m`, `1h`, `1D`, `1W`) snaps automatically to a visually balanced interval whenever the time period changes and can be overridden manually (with automatic daily fallback for pre-2021 historical dates without `minute_aggs_v1`).
 - **Chart types & volume:** Defaults to **Candlestick** (`#10b981` up / `#ef4444` down) and supports a **white Line** plot (`#ffffff`), paired with flat solid **gray** volume bars underneath.
 - **Dynamic right-axis formatting:** Automatically infers tick precision (equities, index futures, Treasury/rate futures, FX, and sub-dollar instruments) and sizes the right axis and marker pills to fit long formatted prices cleanly on one line.
 - **High/Low/POC & optional VAP:** Toggleable **H/L/POC** horizontal dashed lines and right-axis pills (**High `#38bdf8`**, **Low `#fb923c`**, **POC `#94a3b8`**), optional **VAP** toggle (default OFF) displaying matching gray Volume-at-Price bars on the right, and an upper-right **`?`** help modal.

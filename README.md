@@ -38,6 +38,7 @@ forup/
 │   └── research-methodology.md     # Backtesting, execution, detrending, CPCV, and lockbox rules
 ├── AGENTS.md                       # Lean repo-wide invariants & parallel-agent rules
 ├── cloudbuild.yaml                 # Root Cloud Build CI running checks/test_repo_invariants.py
+├── .dockerignore
 ├── .gcloudignore
 ├── .gitignore
 └── README.md
@@ -122,10 +123,9 @@ refdata serve
 ### Massive Flat-File Ingestion (`apps/massive-ingest`)
 
 ```bash
-cd apps/massive-ingest
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[gcs,research,dev]"
-cp .env.example .env
+uv sync --frozen --package massive-ingest --extra gcs --extra dev
+source .venv/bin/activate
+cp apps/massive-ingest/.env.example apps/massive-ingest/.env
 massive-ingest sync --dry-run
 ```
 
@@ -147,7 +147,7 @@ MASSIVE_API_KEY=your_key npm start
 
 ## Monorepo Conventions (Adding New Apps)
 
-- **Self-contained apps under `apps/<kebab-case-name>/`:** Each app owns its own dependency manifest (`pyproject.toml` or `package.json`), `.env.example`, `.gitignore`, tests, `README.md`, and root-context `Dockerfile` / `cloudbuild.yaml` (using the root `.gcloudignore`). Vendor-specific ingestion apps (like `apps/massive-ingest`) are encouraged.
+- **Self-contained apps under `apps/<kebab-case-name>/`:** Each app owns its own dependency manifest (`pyproject.toml` or `package.json`), `.env.example`, `.gitignore`, tests, `README.md`, and root-context `Dockerfile` / `cloudbuild.yaml` (using the root `.dockerignore` and `.gcloudignore`). Vendor-specific ingestion apps (like `apps/massive-ingest`) are encouraged.
 - **Scoped package names:** Keep Python package names scoped to the app (e.g., `massive_ingest`, not top-level `forup`) so multiple Python apps can coexist without import collisions.
 - **Extract shared code only when reused:** Keep vendor-agnostic helpers cleanly decoupled inside an app (for example, `storage.py`, `manifest.py`, `convert.py`, and `query.py` in `apps/massive-ingest`) and promote them into `packages/<pkg-name>/` only once a second app needs them.
 - **Shared cloud data & secret conventions:**

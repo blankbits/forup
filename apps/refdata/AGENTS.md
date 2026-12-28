@@ -6,7 +6,7 @@ Sole writer of `refdata/` (`silver/universe_memberships.parquet`, `silver/splits
 - **Invariants:** Zero live Massive API calls—read untouched vendor files from `massive/bronze/reference/` and `massive/silver/us_stocks_sip/day_aggs_v1/`.
 - **Verify:**
   ```bash
-  uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ../../packages/forup-web -e ".[dev]"
-  .venv/bin/ruff check src tests main.py && .venv/bin/pytest -v
+  uv sync --frozen --package refdata --extra dev
+  .venv/bin/ruff check apps/refdata/src apps/refdata/tests && .venv/bin/pytest apps/refdata -v
   ```
-- **Deploy:** `PROJECT_ID=blankbits ./deploy/gcp/deploy.sh`.
+- **Deploy:** `PROJECT_ID=blankbits ./apps/refdata/deploy/gcp/deploy.sh`.

@@ -33,9 +33,9 @@ Default datasets include **both raw `us_stocks_sip/trades_v1` and raw `us_stocks
 ## CLI Quickstart
 
 ```bash
-cd apps/massive-ingest
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[gcs,research,dev]"
+# From repo root (recommended)
+uv sync --frozen --package massive-ingest --extra gcs --extra dev
+source .venv/bin/activate
 
 # Ingest full-market trades + quotes + bars for explicit dates
 massive-ingest ingest --dates 2026-12-18 2026-12-22

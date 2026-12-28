@@ -29,7 +29,7 @@ seeds/sp500/
 
 ### Invariants Enforced on `build`
 - Every `valid_from` lies within `[coverage_start, coverage_end]`; `valid_from < valid_to` when closed.
-- Zero overlapping `[valid_from, valid_to)` intervals per `(universe_id, symbol)`.
+- Zero overlapping `[valid_from, valid_to)` intervals per `(universe_id, ticker)`.
 - Active constituent count stays within `count_bounds` (`[498, 508]` for `SP500`) across every boundary date.
 
 ### Strict Availability Rules Enforced on `validate`
@@ -40,9 +40,9 @@ seeds/sp500/
 ## Quickstart
 
 ```bash
-cd apps/refdata
-uv venv .venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
+# From repo root (recommended)
+uv sync --frozen --package refdata --extra dev
+source .venv/bin/activate
 
 # Compile canonical seed CSVs -> Silver ZSTD Parquet + manifest (100% offline)
 refdata build
@@ -59,7 +59,7 @@ refdata members SP500 --date 2026-12-22 --format tsv
 
 # Export a structured TSV for external validation (stdout or --out file)
 refdata export SP500 --date 2026-12-22 --out sp500_2026-12-22.tsv
-refdata export SP500 --date 2026-12-22 --columns symbol,composite_figi,cik,name
+refdata export SP500 --date 2026-12-22 --columns ticker,composite_figi,cik,name
 
 # Launch the web viewer locally (defaults to http://127.0.0.1:8080)
 refdata serve
@@ -77,7 +77,7 @@ refdata resolve-figi --source massive --massive-uri gs://blankbits-forup-market-
 
 ## Web Viewer & HTTP API
 
-The built-in stdlib HTTP server (`refdata serve` / `python3 main.py`) serves a responsive dark trading-desk UI (matching `apps/price-ladder-viewer`) to browse all defined universes, filter and sort constituents for any covered date, inspect per-symbol membership history, and copy or download the canonical TSV.
+The built-in stdlib HTTP server (`refdata serve`) serves a responsive dark trading-desk UI (matching `apps/price-ladder-viewer`) to browse all defined universes, filter and sort constituents for any covered date, inspect per-symbol membership history, and copy or download the canonical TSV.
 
 Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-r.cloud.run**.
 
@@ -92,8 +92,8 @@ Hosted on Google Cloud Run (`blankbits`, `us-east1`) at **https://forup-r.cloud.
 | `GET /api/universes/<universe_id>/history?symbol=<SYMBOL>[&as_of=YYYY-MM-DD]` | Membership intervals, FIGI-linked corporate splits, and cumulative PIT factors |
 | `GET /api/universes/<universe_id>/changes[?action=...&start=...&end=...&q=...]` | Derived `ADDED`, `REMOVED`, and FIGI/CIK-linked `RENAMED` universe events |
 | `GET /api/universes/<universe_id>/changes.tsv[?action=...&start=...&end=...&q=...&columns=...]` | Downloadable canonical TSV of matching universe changes |
-| `GET /api/splits[?scope=<UNIVERSE\|ALL>&start=...&end=...&q=...&limit=...&offset=...]` | Filterable, paginated corporate splits table |
-| `GET /api/splits/export.tsv[?scope=...&start=...&end=...&q=...&columns=...]` | Downloadable canonical TSV of all matching splits |
+| `GET /api/splits[?scope=<UNIVERSE\|ALL>&status=...&sort=...&dir=...&start=...&end=...&q=...&limit=...&offset=...]` | Filterable, server-sorted, paginated corporate splits table (`verified_small_ratio` status supported) |
+| `GET /api/splits/export.tsv[?scope=...&status=...&start=...&end=...&q=...&columns=...]` | Downloadable canonical TSV of all matching splits |
 | `GET /api/splits/instrument?composite_figi=<FIGI>[&ticker=<SYM>]` | Splits and membership intervals linked to one instrument |
 
 ## Python API
@@ -130,7 +130,7 @@ rel = con.sql("""
                       hive_partitioning=true) d
     JOIN universe_memberships m
       ON m.universe_id = 'SP500'
-     AND m.symbol = d.ticker
+     AND m.ticker = d.ticker
      AND d.date >= m.valid_from
      AND (m.valid_to IS NULL OR d.date < m.valid_to)
 """)
@@ -140,6 +140,6 @@ rel = con.sql("""
 
 ```bash
 cd apps/refdata
-.venv/bin/ruff check src tests main.py
-.venv/bin/pytest -v
+../../.venv/bin/ruff check src tests
+../../.venv/bin/pytest -v
 ```

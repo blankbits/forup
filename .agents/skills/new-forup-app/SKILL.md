@@ -32,7 +32,6 @@ apps/<kebab-case-name>/
 ├── deploy/gcp/                # deploy.sh or setup_job.sh (FORUP_STORAGE_URI=gs://$BUCKET_NAME)
 ├── pyproject.toml             # Or package.json (+ bun.lock)
 ├── .gitignore
-├── .gcloudignore
 └── README.md
 ```
 

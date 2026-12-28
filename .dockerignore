@@ -1,0 +1,17 @@
+.git/
+.env
+.env.*
+!.env.example
+*.secrets.yaml
+**/.venv/
+**/node_modules/
+**/dist/
+**/data/
+**/.scratch/
+**/__pycache__/
+**/.pytest_cache/
+**/.ruff_cache/
+*.pyc
+*.parquet
+*.csv.gz
+*.duckdb*
