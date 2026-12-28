@@ -102,6 +102,24 @@ def validate_no_overlaps(intervals: list[MembershipInterval]) -> None:
                         f"[{iv.valid_from}, {iv.valid_to}) and [{nxt.valid_from}, {nxt.valid_to})"
                     )
 
+    by_figi: dict[tuple[str, str], list[MembershipInterval]] = defaultdict(list)
+    for iv in intervals:
+        figi = (iv.composite_figi or "").strip()
+        if figi:
+            by_figi[(iv.universe_id, figi)].append(iv)
+
+    for (universe_id, figi), group in by_figi.items():
+        ordered = sorted(group, key=lambda x: x.valid_from)
+        for idx, iv in enumerate(ordered):
+            if idx + 1 < len(ordered):
+                nxt = ordered[idx + 1]
+                if iv.valid_to is None or iv.valid_to > nxt.valid_from:
+                    raise ValueError(
+                        f"Overlapping intervals for {universe_id}/{figi} "
+                        f"({iv.symbol} vs {nxt.symbol}): "
+                        f"[{iv.valid_from}, {iv.valid_to}) and [{nxt.valid_from}, {nxt.valid_to})"
+                    )
+
 
 def validate_count_bounds(
     universe_id: str,

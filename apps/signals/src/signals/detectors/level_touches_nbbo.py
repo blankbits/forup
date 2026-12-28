@@ -57,7 +57,7 @@ def nbbo_features_config_hash(config: SignalsConfig) -> str:
             "warmup_td": config.universe.warmup_td,
         },
         "candidates_version": config.level_touches.version,
-        "quote_policy": "rth_valid_nbbo_v2",
+        "quote_policy": "rth_valid_nbbo_v3",
         "max_nbbo_quote_age_ms": config.level_touches.max_nbbo_quote_age_ms,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -163,6 +163,8 @@ def enrich_level_touches_nbbo_for_date(
                     SEMI JOIN (SELECT DISTINCT ticker FROM c) AS ct
                       ON upper(q.ticker) = ct.ticker
                     WHERE q.bucket_end_ts > {sess.rth_open_ts_ns}
+                      AND isfinite(q.bid_price)
+                      AND isfinite(q.ask_price)
                       AND q.bid_price > 0
                       AND q.ask_price > 0
                       AND q.bid_price <= q.ask_price
@@ -411,4 +413,29 @@ class LevelTouchesNbboDetector:
                     "non-positive prices, negative spreads, or crossed quotes.",
                 )
             )
+
+        cand_rel = level_touches_rel_path(trading_date, version=config.level_touches.version)
+        if signals_storage.exists(cand_rel):
+            cand_local = stage_local_input(signals_storage, cand_rel, tmp_dir)
+            cand_sql = _quote_sql_str(str(cand_local))
+            mismatch_row = con.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM (SELECT DISTINCT event_id FROM read_parquet({cand_sql})) AS c
+                FULL OUTER JOIN (SELECT DISTINCT event_id FROM read_parquet({sql_path})) AS n
+                  ON c.event_id = n.event_id
+                WHERE c.event_id IS NULL OR n.event_id IS NULL
+                """
+            ).fetchone()
+            assert mismatch_row is not None
+            (unmatched_ev,) = mismatch_row
+            if unmatched_ev > 0:
+                issues.append(
+                    ValidationIssue(
+                        self.name,
+                        day_iso,
+                        "event_id_parity",
+                        f"Found {unmatched_ev} unmatched event_id rows vs level_touches.",
+                    )
+                )
         return issues

@@ -348,7 +348,7 @@ def match_bronze_ticker(
         if not candidates:
             return None
 
-    def _rank(rec: dict[str, Any]) -> tuple[int, float, int, int, str]:
+    def _rank(rec: dict[str, Any]) -> tuple[int, float, int, int, int]:
         delisted_raw = str(rec.get("delisted_utc") or "").strip()
         delisted_date = delisted_raw[:10] if len(delisted_raw) >= 10 else ""
         list_raw = str(rec.get("list_date") or "").strip()
@@ -370,7 +370,12 @@ def match_bronze_ticker(
         has_figi = 1 if str(rec.get("composite_figi") or "").strip() else 0
         active_score = 1 if is_active else 0
         # Prefer tightest delisted_date >= as_of_iso (or active if no delisted_date).
-        recency = delisted_date or "9999-12-31"
+        delisted_digits = delisted_date.replace("-", "")
+        recency = (
+            -int(delisted_digits)
+            if (len(delisted_digits) == 8 and delisted_digits.isdigit())
+            else 0
+        )
         return (date_ok, round(name_score, 4), has_figi, active_score, recency)
 
     ranked = sorted(candidates, key=_rank, reverse=True)

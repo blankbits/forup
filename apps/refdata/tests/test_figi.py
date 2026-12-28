@@ -281,3 +281,41 @@ def test_normalize_company_name_preserves_interior_single_letter() -> None:
     assert normalize_company_name("J C PENNEY CO INC") == "J C PENNEY"
     assert normalize_company_name("Alphabet Inc Class A") == "ALPHABET"
     assert normalize_company_name("ACME CORP B") == "ACME"
+
+
+def test_match_bronze_ticker_prefers_tightest_delisted_date() -> None:
+    index = {
+        "XYZ": [
+            {
+                "ticker": "XYZ",
+                "name": "Acme Corp",
+                "composite_figi": "BBG_ACME",
+                "share_class_figi": "SC_LATER",
+                "cik": "0000000001",
+                "active": False,
+                "delisted_utc": "2023-06-01T00:00:00Z",
+            },
+            {
+                "ticker": "XYZ",
+                "name": "Acme Corp",
+                "composite_figi": "BBG_ACME",
+                "share_class_figi": "SC_TIGHTER",
+                "cik": "0000000001",
+                "active": False,
+                "delisted_utc": "2022-03-01T00:00:00Z",
+            },
+            {
+                "ticker": "XYZ",
+                "name": "Acme Corp",
+                "composite_figi": "BBG_ACME",
+                "share_class_figi": "SC_TOO_EARLY",
+                "cik": "0000000001",
+                "active": False,
+                "delisted_utc": "2020-01-01T00:00:00Z",
+            },
+        ]
+    }
+    match = match_bronze_ticker("XYZ", dt.date(2021, 6, 15), "Acme Corp", index)
+    assert match is not None
+    assert match["composite_figi"] == "BBG_ACME"
+    assert match["share_class_figi"] == "SC_TIGHTER"

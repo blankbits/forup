@@ -247,3 +247,190 @@ def test_day_quotes_excludes_rth_open_boundary_preserves_crossed_quotes() -> Non
     assert q_crossed is not None and not q_crossed.is_clean()
     q = quotes.asof_quote("AAA", sess.rth_open_ts_ns + 2_000_000_000)
     assert q is not None and q.is_clean() and q.bid_price == 100.0 and q.ask_price == 100.05
+
+
+def test_stale_exit_rolls_forward_to_post_halt_quote() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "HALT": [
+                # Entry quote at sec=101 (fresh).
+                QuoteSnapshot(
+                    t0 + 101 * NS_PER_SECOND,
+                    t0 + 101 * NS_PER_SECOND,
+                    99.98,
+                    100.02,
+                    100,
+                    100,
+                    False,
+                ),
+                # Halted during target exit sec=161 (pre-halt quote is 60s old > 15s).
+                # Resumes at sec=220 down 10%.
+                QuoteSnapshot(
+                    t0 + 220 * NS_PER_SECOND,
+                    t0 + 220 * NS_PER_SECOND,
+                    89.98,
+                    90.02,
+                    100,
+                    100,
+                    False,
+                ),
+            ]
+        },
+    )
+    res = NBBOQuoteExecutionModel().simulate_day(
+        [_intent(day, 100, ticker="HALT", figi="BBG_HALT", horizon_s=60)],
+        quotes,
+        sess,
+    )
+    assert len(res.fills) == 1
+    f = res.fills[0]
+    assert f.exit_price == pytest.approx(89.98)
+    assert "exit_rolled_forward_quote" in f.exit_anomalies
+    assert "exit_rolled_from_stale_quote" in f.exit_anomalies
+
+
+def test_trades_1s_fallback_prefers_forward_and_rejects_entry_second() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    entry_ts = t0 + 101 * NS_PER_SECOND
+    exit_ts = t0 + 161 * NS_PER_SECOND
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "FWD": [
+                QuoteSnapshot(entry_ts, entry_ts, 99.98, 100.02, 100, 100, False),
+                QuoteSnapshot(exit_ts, exit_ts, 100.0, 100.0, 100, 100, True),
+            ],
+            "EQ": [
+                QuoteSnapshot(entry_ts, entry_ts, 99.98, 100.02, 100, 100, False),
+                QuoteSnapshot(exit_ts, exit_ts, 100.0, 100.0, 100, 100, True),
+            ],
+        },
+    )
+    fb = DayTradesClose(
+        trading_date=day,
+        _secs={"BBG_FWD": [120, 175], "BBG_EQ": [101]},
+        _closes={"BBG_FWD": [101.0, 95.0], "BBG_EQ": [100.0]},
+    )
+    res = NBBOQuoteExecutionModel().simulate_day(
+        [
+            _intent(day, 100, event_id="fwd", ticker="FWD", figi="BBG_FWD", horizon_s=60),
+            _intent(day, 100, event_id="eq", ticker="EQ", figi="BBG_EQ", horizon_s=60),
+        ],
+        quotes,
+        sess,
+        trades_close_fallback=fb,
+    )
+    assert len(res.fills) == 1
+    assert res.fills[0].event_id == "fwd"
+    assert res.fills[0].exit_price == pytest.approx(95.0)
+    assert res.skip_counts == {"exit_unresolved": 1}
+
+
+def test_eod_buffer_clamp_and_invalid_hook_rejection() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    # Custom eod_buffer_before_close_s=600 -> cutoff at 22,800s.
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                QuoteSnapshot(
+                    t0 + 22_701 * NS_PER_SECOND,
+                    t0 + 22_701 * NS_PER_SECOND,
+                    99.98,
+                    100.02,
+                    100,
+                    100,
+                    False,
+                ),
+                QuoteSnapshot(
+                    t0 + 22_800 * NS_PER_SECOND,
+                    t0 + 22_800 * NS_PER_SECOND,
+                    100.98,
+                    101.02,
+                    100,
+                    100,
+                    False,
+                ),
+            ]
+        },
+    )
+    model = NBBOQuoteExecutionModel(QuoteHygieneConfig(eod_buffer_before_close_s=600))
+    res = model.simulate_day([_intent(day, 22_700, horizon_s=500)], quotes, sess)
+    assert len(res.fills) == 1
+    assert res.fills[0].exit_ts_ns == t0 + 22_800 * NS_PER_SECOND
+    assert res.fills[0].exit_price == pytest.approx(100.98)
+
+    with pytest.raises(ValueError, match="tick_replay_hook"):
+        model.simulate_day(
+            [_intent(day, 22_700, horizon_s=500)],
+            quotes,
+            sess,
+            hooks=ExecutionHooks(tick_replay_hook=lambda _i, _s: (float("nan"), 100.0)),
+        )
+    with pytest.raises(ValueError, match="depth_cap_hook"):
+        model.simulate_day(
+            [_intent(day, 22_700, horizon_s=500)],
+            quotes,
+            sess,
+            hooks=ExecutionHooks(depth_cap_hook=lambda _i, _q: -1.0),
+        )
+
+
+def test_stale_exit_preferred_over_older_backward_trades_1s_fallback() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                QuoteSnapshot(
+                    t0 + 101 * NS_PER_SECOND,
+                    t0 + 101 * NS_PER_SECOND,
+                    99.98,
+                    100.02,
+                    100,
+                    100,
+                    False,
+                ),
+                # Clean quote at sec=140 (21s stale at exit sec=161, newer than sec=110 trade).
+                QuoteSnapshot(
+                    t0 + 140 * NS_PER_SECOND,
+                    t0 + 140 * NS_PER_SECOND,
+                    101.98,
+                    102.02,
+                    100,
+                    100,
+                    False,
+                ),
+            ]
+        },
+    )
+    fb = DayTradesClose(
+        trading_date=day,
+        _secs={"BBG_AAA": [110]},
+        _closes={"BBG_AAA": [99.0]},
+    )
+    res = NBBOQuoteExecutionModel().simulate_day(
+        [_intent(day, 100, horizon_s=60)],
+        quotes,
+        sess,
+        trades_close_fallback=fb,
+    )
+    assert len(res.fills) == 1
+    assert res.fills[0].exit_price == pytest.approx(101.98)
+    assert "exit_stale_quote" in res.fills[0].exit_anomalies
+    assert "exit_fallback_trades_1s" not in res.fills[0].exit_anomalies
+

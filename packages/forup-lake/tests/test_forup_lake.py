@@ -478,6 +478,7 @@ def test_bars_scope_members_rename_and_reuse_guards() -> None:
             MembershipInterval("SP500", "MID", dt.date(2024, 6, 5), dt.date(2024, 6, 8), "F_MID"),
             MembershipInterval("SP500", "MID", dt.date(2024, 6, 12), None, "F_NEW2"),
             MembershipInterval("SP500", "ADD", dt.date(2024, 6, 12), None, "F_ADD"),
+            MembershipInterval("SP500", "ADD2", dt.date(2024, 6, 20), None, "F_ADD"),
         ],
         splits=[],
         memberships_sha256="m",
@@ -492,6 +493,7 @@ def test_bars_scope_members_rename_and_reuse_guards() -> None:
     assert ("F_MID", "MID") in scoped_set
     assert ("F_NEW2", "MID") not in scoped_set
     assert ("F_ADD", "ADD") in scoped_set
+    assert ("F_ADD", "ADD2") not in scoped_set
 
 
 def test_local_storage_resolve_rejects_traversal(tmp_path: Path) -> None:

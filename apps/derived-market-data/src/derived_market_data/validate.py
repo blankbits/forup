@@ -142,6 +142,10 @@ def validate_derived_dates(
                             SELECT COUNT(*)
                             FROM read_parquet({bars_sql})
                             WHERE (high IS NOT NULL AND low IS NOT NULL AND low > high + 1e-9)
+                               OR (open IS NOT NULL AND low IS NOT NULL AND open < low - 1e-9)
+                               OR (open IS NOT NULL AND high IS NOT NULL AND open > high + 1e-9)
+                               OR (close IS NOT NULL AND low IS NOT NULL AND close < low - 1e-9)
+                               OR (close IS NOT NULL AND high IS NOT NULL AND close > high + 1e-9)
                                OR volume < 0
                                OR stale_volume < 0
                                OR dollar_volume < 0
@@ -203,6 +207,11 @@ def validate_derived_dates(
                             SELECT COUNT(*)
                             FROM read_parquet({sum_sql})
                             WHERE settled_low > settled_high + 1e-9
+                               OR (settled_close IS NOT NULL AND settled_close < settled_low - 1e-9)
+                               OR (
+                                   settled_close IS NOT NULL
+                                   AND settled_close > settled_high + 1e-9
+                               )
                                OR settled_rth_volume < 0
                                OR settled_rth_dollar_volume < 0
                             """,
@@ -295,9 +304,9 @@ def validate_derived_dates(
                         )
                         SELECT COUNT(*)
                         FROM read_parquet({sum_sql_valid}) AS r
-                        LEFT JOIN tod_tot AS t
+                        FULL OUTER JOIN tod_tot AS t
                           ON r.composite_figi = t.composite_figi
-                        WHERE r.settled_rth_volume != COALESCE(t.tod_vol, 0)
+                        WHERE COALESCE(r.settled_rth_volume, 0) != COALESCE(t.tod_vol, 0)
                         """,
                     )
                     if vol_mismatch > 0:

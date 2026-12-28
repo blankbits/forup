@@ -187,9 +187,23 @@ def _build_v10s_blend_pool_rows(
             for sb in base_map.get(c_bin, [c_bin]):
                 rows.append((t_bin, c_bin, c_wt, sb, sb))
         else:
-            for k in range(-pool_radius, pool_radius + 1):
-                open_src = min(max(1, t_bin + k), interior_hi)
-                close_src = min(max(1, c_bin + k), interior_hi)
+            r = (
+                min(1, pool_radius)
+                if (t_bin <= 5 or t_bin >= last_bin - 5 or c_bin <= 5 or c_bin >= last_bin - 5)
+                else pool_radius
+            )
+            open_lo = max(1, last_bin - 5) if t_bin >= last_bin - 5 else 1
+            open_hi = min(5, interior_hi) if t_bin <= 5 else interior_hi
+            close_lo = max(1, last_bin - 5) if c_bin >= last_bin - 5 else 1
+            close_hi = min(5, interior_hi) if c_bin <= 5 else interior_hi
+            seen_pairs: set[tuple[int, int]] = set()
+            for k in range(-r, r + 1):
+                open_src = min(max(open_lo, t_bin + k), open_hi)
+                close_src = min(max(close_lo, c_bin + k), close_hi)
+                pair = (open_src, close_src)
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
                 rows.append((t_bin, c_bin, c_wt, open_src, close_src))
     return rows
 

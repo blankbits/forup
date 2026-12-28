@@ -250,7 +250,7 @@ class RefdataSnapshot:
                     f"{by_ticker[ticker]!r} and {figi!r}"
                 )
             by_ticker[ticker] = figi
-        active_figis = set(by_ticker.values())
+        seen_figis = set(by_ticker.values())
 
         if warmup_td > 0 and future_days_fn is not None:
             future = future_days_fn(trading_date, warmup_td)
@@ -259,7 +259,7 @@ class RefdataSnapshot:
                 if (
                     trading_date < iv.valid_from <= horizon
                     and iv.ticker not in by_ticker
-                    and iv.composite_figi not in active_figis
+                    and iv.composite_figi not in seen_figis
                 ):
                     reused = any(
                         other.composite_figi != iv.composite_figi
@@ -271,6 +271,7 @@ class RefdataSnapshot:
                     if reused:
                         continue
                     by_ticker[iv.ticker] = iv.composite_figi
+                    seen_figis.add(iv.composite_figi)
 
         return sorted(((figi, tkr) for tkr, figi in by_ticker.items()), key=lambda x: (x[1], x[0]))
 

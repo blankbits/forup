@@ -13,7 +13,7 @@ Key guarantees:
 - **Strictly causal (`<= signal_ts_ns`)**: zero forward returns or future data.
 - **No materialized `tod_volume_profiles`**: computes lossless `DOUBLE` TOD baselines on demand
   via `signals.tod.compute_tod_baselines_for_points` only for touched `(figi, bin_end_s)` points.
-- **Receipt invalidation**: bumped `config_hash` (`strict_calendar_td_v3` +
+- **Receipt invalidation**: bumped `config_hash` (`strict_calendar_td_v4` +
   `early_close_close_anchor_s`) so stale `2021–2024` partitions rebuild cleanly on backfill.
 """
 
@@ -199,7 +199,7 @@ def level_touches_config_hash(config: SignalsConfig) -> str:
             "tod_bin_width_s": config.tod.tod_bin_width_s,
             "tod_v10s_pool_radius_bins": config.tod.tod_v10s_pool_radius_bins,
             "early_close_close_anchor_s": config.tod.early_close_close_anchor_s,
-            "tod_window_policy": "strict_calendar_td_v3",
+            "tod_window_policy": "strict_calendar_td_v4",
         },
         "candidates": {
             "version": config.level_touches.version,
@@ -1012,24 +1012,68 @@ def _enrich_events_with_tod_baselines(
         tod_lo = tod_lookup.get((figi, bin_lo)) if bin_lo >= bin_width_s else None
 
         for w in _TOD_WINDOWS:
-            for win_label, prof_key, obs_key in (
-                ("10s", "v10s", "vol_10s"),
-                ("60s", "v60s", "vol_60s"),
-                ("300s", "v300s", "vol_300s"),
+            for win_label, win_s, prof_key, obs_key in (
+                ("10s", 10, "v10s", "vol_10s"),
+                ("60s", 60, "v60s", "vol_60s"),
+                ("300s", 300, "v300s", "vol_300s"),
             ):
+                if sec < win_s:
+                    cand[f"vol_z_{win_label}_{w}td"] = None
+                    cand[f"vol_rz_{win_label}_{w}td"] = None
+                    continue
                 obs_v = float(cand[obs_key])
-                cand[f"vol_z_{win_label}_{w}td"] = _safe_z(
-                    obs_v,
-                    tod_hi.get(f"{prof_key}_log_mean_{w}td"),
-                    tod_hi.get(f"{prof_key}_log_std_{w}td"),
-                    z_eps,
-                )
-                cand[f"vol_rz_{win_label}_{w}td"] = _safe_z(
-                    obs_v,
-                    tod_hi.get(f"{prof_key}_log_med_{w}td"),
-                    tod_hi.get(f"{prof_key}_log_mad_{w}td"),
-                    z_eps,
-                )
+                # Avoid blending isolated opening-auction (bin_lo == win_s) or closing-auction
+                # (bin_hi == sess_duration_s for v10s) bins into rolling-window baselines.
+                if (
+                    win_label == "10s"
+                    and bin_hi == sess_duration_s
+                    and sec < sess_duration_s
+                    and tod_lo is not None
+                ):
+                    lm = tod_lo.get(f"{prof_key}_log_mean_{w}td")
+                    ls = tod_lo.get(f"{prof_key}_log_std_{w}td")
+                    lmed = tod_lo.get(f"{prof_key}_log_med_{w}td")
+                    lmad = tod_lo.get(f"{prof_key}_log_mad_{w}td")
+                else:
+                    use_lerp = tod_lo is not None and bin_lo != win_s
+                    lm = (
+                        _lerp(
+                            tod_lo.get(f"{prof_key}_log_mean_{w}td"),
+                            tod_hi.get(f"{prof_key}_log_mean_{w}td"),
+                            alpha,
+                        )
+                        if (use_lerp and tod_lo is not None)
+                        else tod_hi.get(f"{prof_key}_log_mean_{w}td")
+                    )
+                    ls = (
+                        _lerp(
+                            tod_lo.get(f"{prof_key}_log_std_{w}td"),
+                            tod_hi.get(f"{prof_key}_log_std_{w}td"),
+                            alpha,
+                        )
+                        if (use_lerp and tod_lo is not None)
+                        else tod_hi.get(f"{prof_key}_log_std_{w}td")
+                    )
+                    lmed = (
+                        _lerp(
+                            tod_lo.get(f"{prof_key}_log_med_{w}td"),
+                            tod_hi.get(f"{prof_key}_log_med_{w}td"),
+                            alpha,
+                        )
+                        if (use_lerp and tod_lo is not None)
+                        else tod_hi.get(f"{prof_key}_log_med_{w}td")
+                    )
+                    lmad = (
+                        _lerp(
+                            tod_lo.get(f"{prof_key}_log_mad_{w}td"),
+                            tod_hi.get(f"{prof_key}_log_mad_{w}td"),
+                            alpha,
+                        )
+                        if (use_lerp and tod_lo is not None)
+                        else tod_hi.get(f"{prof_key}_log_mad_{w}td")
+                    )
+                cand[f"vol_z_{win_label}_{w}td"] = _safe_z(obs_v, lm, ls, z_eps)
+                cand[f"vol_rz_{win_label}_{w}td"] = _safe_z(obs_v, lmed, lmad, z_eps)
 
             cum_v = float(cand["cum_vol"])
             c_lmean = (
@@ -1071,9 +1115,16 @@ def _enrich_events_with_tod_baselines(
             cand[f"cum_vol_z_{w}td"] = _safe_z(cum_v, c_lmean, c_lstd, z_eps)
             cand[f"cum_vol_rz_{w}td"] = _safe_z(cum_v, c_lmed, c_lmad, z_eps)
 
-        cand["rvol_60s_20td"] = _safe_ratio(
-            float(cand["vol_60s"]), tod_hi.get("v60s_mean_20td")
-        )
+        if sec < 60:
+            cand["rvol_60s_20td"] = None
+        else:
+            v60_mean_20 = (
+                _lerp(tod_lo.get("v60s_mean_20td"), tod_hi.get("v60s_mean_20td"), alpha)
+                if (tod_lo is not None and bin_lo != 60)
+                else tod_hi.get("v60s_mean_20td")
+            )
+            cand["rvol_60s_20td"] = _safe_ratio(float(cand["vol_60s"]), v60_mean_20)
+        # Do not scale bin_idx=0 vcum_mean_20td by alpha=sec/10 (opening auctions cluster at s=1).
         c_mean_20 = (
             _lerp(
                 tod_lo.get("vcum_mean_20td"),
@@ -1081,11 +1132,7 @@ def _enrich_events_with_tod_baselines(
                 alpha,
             )
             if tod_lo is not None
-            else (
-                (tod_hi.get("vcum_mean_20td") or 0.0) * alpha
-                if tod_hi.get("vcum_mean_20td") is not None
-                else None
-            )
+            else tod_hi.get("vcum_mean_20td")
         )
         cand["cum_rvol_20td"] = _safe_ratio(float(cand["cum_vol"]), c_mean_20)
 

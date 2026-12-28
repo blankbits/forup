@@ -92,12 +92,13 @@ def _write_trades_1s(
             settled_low_override DOUBLE,
             settled_close_override DOUBLE,
             settled_volume_override BIGINT,
+            settled_dollar_volume_override DOUBLE,
             has_later_corrected_trade BOOLEAN
         )
         """
     )
     con.executemany(
-        "INSERT INTO bars VALUES (" + ", ".join("?" for _ in range(25)) + ")",
+        "INSERT INTO bars VALUES (" + ", ".join("?" for _ in range(26)) + ")",
         [
             (
                 figi,
@@ -120,6 +121,7 @@ def _write_trades_1s(
                 0,
                 sec == 1,
                 False,
+                None,
                 None,
                 None,
                 None,
@@ -187,17 +189,17 @@ def test_ew_benchmark_staggered_entry_carry_forward_and_warmup_exclusion(tmp_pat
     assert rows[0][5] == pytest.approx(1.0)
     assert rows[0][7] == pytest.approx(1000.0)
     assert rows[1][1:4] == (2, 2, 2)
-    assert rows[1][4] == pytest.approx(0.05)
-    assert rows[1][5] == pytest.approx(1.05)
-    assert rows[1][6] == pytest.approx(math.log(1.05))
+    assert rows[1][4] == pytest.approx(0.10)  # Undiluted: only prior-active AAA moved +10%!
+    assert rows[1][5] == pytest.approx(1.10)
+    assert rows[1][6] == pytest.approx(math.log(1.10))
     assert rows[1][7] == pytest.approx(6200.0)
     assert rows[2][1:4] == (2, 2, 1)
     assert rows[2][4] == pytest.approx(-0.01)
-    assert rows[2][5] == pytest.approx(1.05 * 0.99)
+    assert rows[2][5] == pytest.approx(1.10 * 0.99)
     assert rows[2][7] == pytest.approx(1960.0)
     assert rows[3][1:4] == (2, 2, 0)
     assert rows[3][4] == pytest.approx(0.0)
-    assert rows[3][5] == pytest.approx(1.05 * 0.99)
+    assert rows[3][5] == pytest.approx(1.10 * 0.99)
     assert rows[3][7] == pytest.approx(0.0)
 
     report = validate_derived_dates([day], config=config, derived_storage=derived)

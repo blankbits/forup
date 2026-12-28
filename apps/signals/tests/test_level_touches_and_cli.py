@@ -87,6 +87,7 @@ def _write_trades_1s(
                 has_opening_print BOOLEAN, has_closing_print BOOLEAN,
                 settled_high_override DOUBLE, settled_low_override DOUBLE,
                 settled_close_override DOUBLE, settled_volume_override BIGINT,
+                settled_dollar_volume_override DOUBLE,
                 has_later_corrected_trade BOOLEAN
             )
             """
@@ -117,12 +118,13 @@ def _write_trades_1s(
                 None,
                 None,
                 None,
+                None,
                 corr,
             )
             for figi, sym, sec, px, vol, iso_vol, odd_vol, corr in rows
         ]
         con.executemany(
-            "INSERT INTO b VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO b VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             formatted,
         )
         con.execute(f"COPY b TO '{dest}' (FORMAT PARQUET)")
@@ -381,6 +383,11 @@ def test_end_to_end_level_touches_collapse_tod_nbbo_and_cli(
     assert m["approach_side"] == "gapped_beyond"
     assert m["levels_touched"] == ["1td_high", "5td_high"]
     assert m["has_later_corrected_trade"] is True
+    assert m["vol_z_10s_5td"] is None
+    assert m["vol_rz_10s_5td"] is None
+    assert m["vol_z_60s_5td"] is None
+    assert m["vol_z_300s_5td"] is None
+    assert m["rvol_60s_20td"] is None
 
     nbbo_path = runner.signals_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
     con = duckdb.connect(":memory:")
@@ -635,3 +642,108 @@ def test_nbbo_excludes_premarket_invalid_quotes_and_flags_stale(tmp_path: Path) 
         [target_day], config=config, signals_storage=runner.signals_storage
     )
     assert ok_report.ok, f"Unexpected validation issues: {ok_report.issues}"
+
+
+def test_tod_lerp_unscaled_opening_cum_rvol_and_event_id_parity(tmp_path: Path) -> None:
+    _seed_refdata(tmp_path / "refdata")
+    massive = LocalStorage(tmp_path / "massive")
+    derived = LocalStorage(tmp_path / "derived")
+
+    target_day = dt.date(2024, 6, 14)
+    prior20 = prior_trading_days(target_day, 20, exclude_early_close=True)
+    for d in prior20:
+        _write_tod_10s(
+            derived,
+            d,
+            [
+                # AAPL: bin 0 has 1000, bin 1 has 100 -> sec=1 cum_rvol_20td = 1000 / 1000 = 1.0
+                # (would be 10.0 if multiplied by alpha = 0.1!).
+                ("BBG_AAPL", 0, 1000),
+                ("BBG_AAPL", 1, 100),
+                # MSFT: bin 0=100000 (opening auction) must NOT bleed into sec=11 (bin 1)!
+                # Bin 1 varies slightly across days so std > 0 and vol_z_10s_20td is finite.
+                ("BBG_MSFT", 0, 100_000),
+                ("BBG_MSFT", 1, 100 + (d.day % 2) * 10),
+                ("BBG_MSFT", 2, 100),
+                ("BBG_MSFT", 3, 100),
+                ("BBG_MSFT", 4, 100),
+                ("BBG_MSFT", 5, 100),
+                ("BBG_MSFT", 6, 100),
+            ],
+        )
+
+    _write_session_levels(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 105.0, prior20[-1], 105.0, prior20[-1], 99.0, prior20[0], 104.0),
+            ("BBG_MSFT", "MSFT", 205.0, prior20[-1], 205.0, prior20[-1], 195.0, prior20[0], 203.0),
+        ],
+    )
+    _write_trades_1s(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 1, 106.0, 1000, 0, 0, False),
+            ("BBG_MSFT", "MSFT", 11, 206.0, 180, 0, 0, False),
+        ],
+    )
+    t0 = session_info(target_day).rth_open_ts_ns
+    _write_quotes(
+        massive,
+        target_day,
+        [
+            ("AAPL", t0 + NS_PER_SECOND, t0 + 900_000_000, 105.9, 10, 106.1, 10, 1, False),
+            ("MSFT", t0 + 11 * NS_PER_SECOND, t0 + 10_900_000_000, 205.9, 10, 206.1, 10, 1, False),
+        ],
+    )
+
+    config = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    runner = SignalsRunner(config)
+    summaries = runner.run_detectors(["level_touches", "level_touches_nbbo"], [target_day])
+    assert all(s.failed == 0 and s.built == 1 for s in summaries)
+
+    cand_path = runner.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.sql(
+            f"""
+            SELECT composite_figi, sec_since_open, cum_rvol_20td,
+                   vol_z_10s_20td, rvol_60s_20td
+            FROM read_parquet('{cand_path}')
+            ORDER BY composite_figi
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    a_row, m_row = rows
+    assert a_row[0] == "BBG_AAPL" and a_row[1] == 1
+    assert a_row[2] == pytest.approx(1.0)
+    assert a_row[3] is None
+    assert a_row[4] is None
+
+    assert m_row[0] == "BBG_MSFT" and m_row[1] == 11
+    # Opening-auction bin 0 (100,000) is excluded, so vol_10s=180 vs bin 1 (~105) is strongly > 0.
+    assert m_row[3] is not None and m_row[3] > 2.0
+    assert m_row[4] is None
+
+    # Corrupt NBBO event_id so FULL OUTER JOIN parity check catches mismatch.
+    nbbo_path = runner.signals_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE nb AS SELECT * FROM read_parquet('{nbbo_path}');
+            DELETE FROM nb WHERE composite_figi = 'BBG_MSFT';
+            COPY nb TO '{nbbo_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+
+    bad_report = validate_signals_dates(
+        [target_day], config=config, signals_storage=runner.signals_storage
+    )
+    assert not bad_report.ok
+    assert any(i.rule == "event_id_parity" for i in bad_report.issues)

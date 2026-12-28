@@ -299,3 +299,34 @@ def test_convert_preserves_existing_parquet_on_failure(tmp_path: Path) -> None:
         )
     assert parquet_out.exists()
     assert parquet_out.read_bytes() == sentinel
+
+
+def test_convert_quotes_1s_filters_non_finite_prices(tmp_path: Path) -> None:
+    csv_text = (
+        "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,"
+        "conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,"
+        "tape,trf_timestamp\n"
+        "AAPL,12,NaN,1,11,100.00,1,1,,1766068200100000000,1,1766068200100000000,3,\n"
+        "AAPL,12,100.10,1,11,inf,1,1,,1766068200200000000,2,1766068200200000000,3,\n"
+        "AAPL,12,100.10,5,11,100.00,4,1,,1766068200300000000,3,1766068200300000000,3,\n"
+    )
+    csv_gz = tmp_path / "quotes_nonfinite.csv.gz"
+    parquet_out = tmp_path / "quotes_nonfinite.parquet"
+    _write_gz(csv_gz, csv_text)
+
+    stats = convert_csv_gz_to_parquet(
+        csv_gz_path=csv_gz,
+        parquet_path=parquet_out,
+        spec=get_dataset_spec("us_stocks_sip/quotes_v1"),
+        parquet_config=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+        temp_dir=tmp_path / "tmp",
+    )
+    assert stats.row_count == 1
+    con = duckdb.connect(":memory:")
+    try:
+        row = con.execute(
+            f"SELECT bid_price, ask_price, quote_updates FROM read_parquet('{parquet_out}')"
+        ).fetchone()
+        assert row == (100.00, 100.10, 1)
+    finally:
+        con.close()

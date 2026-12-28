@@ -178,6 +178,17 @@ def test_validate_no_overlaps_detects_collision() -> None:
     with pytest.raises(ValueError, match="Overlapping"):
         validate_no_overlaps(overlapping)
 
+    figi_overlapping = [
+        MembershipInterval(
+            "SP500", "OLD", dt.date(2020, 1, 1), dt.date(2020, 6, 1), "OLD", composite_figi="BBG1"
+        ),
+        MembershipInterval(
+            "SP500", "NEW", dt.date(2020, 5, 1), None, "NEW", composite_figi="BBG1"
+        ),
+    ]
+    with pytest.raises(ValueError, match="Overlapping.*composite_figi|BBG1"):
+        validate_no_overlaps(figi_overlapping)
+
 
 def test_build_refdata_writes_parquet_and_manifest(tmp_path: Path) -> None:
     out_dir = tmp_path / "refdata"
@@ -187,5 +198,5 @@ def test_build_refdata_writes_parquet_and_manifest(tmp_path: Path) -> None:
     assert (out_dir / "_meta" / "manifest.json").is_file()
     st = result.universes["SP500"]
     assert st.active_count == 503
-    assert st.figi_resolved_rows == 750
+    assert st.figi_resolved_rows == 751
     assert st.figi_total_rows == 782

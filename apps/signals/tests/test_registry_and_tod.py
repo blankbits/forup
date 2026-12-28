@@ -196,8 +196,8 @@ def test_plugin_extensibility_via_runner_and_validator(tmp_path: Path) -> None:
 
 def test_default_config_hashes_are_stable() -> None:
     cfg = SignalsConfig()
-    assert LevelTouchesDetector().config_hash(cfg) == "c7fd6c9a3ee87986"
-    assert LevelTouchesNbboDetector().config_hash(cfg) == "cc984979d7da1da2"
+    assert LevelTouchesDetector().config_hash(cfg) == "bd873bd88c7feff3"
+    assert LevelTouchesNbboDetector().config_hash(cfg) == "e2e9c4c06d73bdfe"
 
 
 def test_validate_mini_lake_nbbo_compatibility(tmp_path: Path) -> None:

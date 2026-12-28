@@ -193,6 +193,9 @@ class DayBenchmark:
     ew_ret_1s: np.ndarray
     ew_index: np.ndarray
     ew_cum_log_ret: np.ndarray
+    corrected_constituents: np.ndarray | None = None
+    outlier_step_constituents: np.ndarray | None = None
+    max_constituent_abs_ret_1s: np.ndarray | None = None
 
     def interval_return(self, entry_sec_since_open: int, exit_sec_since_open: int) -> float:
         """Return benchmark simple return over `[entry_sec, exit_sec]` (1-indexed seconds)."""
@@ -223,6 +226,18 @@ class DayTradesClose:
             return None
         idx = bisect.bisect_right(secs, int(max_sec_since_open)) - 1
         if idx < 0:
+            return None
+        return secs[idx], self._closes[composite_figi][idx]
+
+    def next_close_after(
+        self, composite_figi: str, min_sec_since_open: int, max_sec_since_open: int
+    ) -> tuple[int, float] | None:
+        """Return earliest RTH `trades_1s` close with `min_sec <= sec <= max_sec`."""
+        secs = self._secs.get(composite_figi)
+        if not secs:
+            return None
+        idx = bisect.bisect_left(secs, int(min_sec_since_open))
+        if idx >= len(secs) or secs[idx] > int(max_sec_since_open):
             return None
         return secs[idx], self._closes[composite_figi][idx]
 
@@ -323,6 +338,17 @@ class MarketDataLoader:
                 cand_sql = _quote_sql_str(str(cand_local))
                 if nbbo_local is not None:
                     nbbo_sql = _quote_sql_str(str(nbbo_local))
+                    nbbo_cols = {
+                        str(r[0])
+                        for r in con.execute(
+                            f"DESCRIBE SELECT * FROM read_parquet({nbbo_sql})"
+                        ).fetchall()
+                    }
+                    stale_sel = (
+                        "n.is_stale_quote AS nbbo_is_stale_quote"
+                        if "is_stale_quote" in nbbo_cols
+                        else "NULL::BOOLEAN AS nbbo_is_stale_quote"
+                    )
                     rel = con.sql(
                         f"""
                         SELECT
@@ -330,6 +356,7 @@ class MarketDataLoader:
                             n.quote_bucket_end_ts AS nbbo_quote_bucket_end_ts,
                             n.quote_last_sip_ts AS nbbo_quote_last_sip_ts,
                             n.quote_age_ms AS nbbo_quote_age_ms,
+                            {stale_sel},
                             n.bid_price AS nbbo_bid_price,
                             n.ask_price AS nbbo_ask_price,
                             n.mid_price AS nbbo_mid_price,
@@ -363,16 +390,32 @@ class MarketDataLoader:
         # Verify strict causality on attached NBBO snapshot timestamps.
         for rec in rows:
             q_ts = rec.get("nbbo_quote_bucket_end_ts")
+            q_sip_ts = rec.get("nbbo_quote_last_sip_ts")
+            q_age_ms = rec.get("nbbo_quote_age_ms")
             sig_ts = rec.get("signal_ts_ns")
             if q_ts is not None and sig_ts is not None and int(q_ts) > int(sig_ts):
                 raise CausalityViolationError(
                     f"NBBO feature timestamp {q_ts} > signal_ts_ns {sig_ts} "
                     f"for event_id={rec.get('event_id')} on {trading_date.isoformat()}"
                 )
+            if q_sip_ts is not None and sig_ts is not None and int(q_sip_ts) > int(sig_ts):
+                raise CausalityViolationError(
+                    f"NBBO SIP timestamp {q_sip_ts} > signal_ts_ns {sig_ts} "
+                    f"for event_id={rec.get('event_id')} on {trading_date.isoformat()}"
+                )
+            if q_age_ms is not None:
+                age_f = float(q_age_ms)
+                if not (math.isfinite(age_f) and age_f >= 0.0):
+                    raise CausalityViolationError(
+                        f"NBBO quote_age_ms {q_age_ms!r} is negative or non-finite "
+                        f"for event_id={rec.get('event_id')} on {trading_date.isoformat()}"
+                    )
             if sig_ts is not None:
                 rec["signal_ts_ns"] = int(sig_ts)
             if q_ts is not None:
                 rec["nbbo_quote_bucket_end_ts"] = int(q_ts)
+            if q_sip_ts is not None:
+                rec["nbbo_quote_last_sip_ts"] = int(q_sip_ts)
 
         return DaySlice(trading_date=trading_date, session=sess, candidates=tuple(rows))
 
@@ -498,14 +541,33 @@ class MarketDataLoader:
             con = duckdb.connect(database=":memory:")
             try:
                 _configure_duckdb(con, self.config, duck_tmp)
+                bm_sql = _quote_sql_str(str(local))
+                bm_cols = {
+                    str(r[0])
+                    for r in con.execute(
+                        f"DESCRIBE SELECT * FROM read_parquet({bm_sql})"
+                    ).fetchall()
+                }
+                has_audit = {
+                    "corrected_constituents",
+                    "outlier_step_constituents",
+                    "max_constituent_abs_ret_1s",
+                }.issubset(bm_cols)
+                audit_sel = (
+                    ", corrected_constituents::UINTEGER, "
+                    "outlier_step_constituents::UINTEGER, "
+                    "max_constituent_abs_ret_1s::DOUBLE"
+                    if has_audit
+                    else ""
+                )
                 rows = con.execute(
                     f"""
                     SELECT
                         sec_since_open::INTEGER,
                         ew_ret_1s::DOUBLE,
                         ew_index::DOUBLE,
-                        ew_cum_log_ret::DOUBLE
-                    FROM read_parquet({_quote_sql_str(str(local))})
+                        ew_cum_log_ret::DOUBLE{audit_sel}
+                    FROM read_parquet({bm_sql})
                     ORDER BY sec_since_open
                     """
                 ).fetchall()
@@ -516,12 +578,34 @@ class MarketDataLoader:
         ew_ret = np.zeros(d, dtype=np.float64)
         ew_idx = np.ones(d, dtype=np.float64)
         ew_cum_log = np.zeros(d, dtype=np.float64)
-        for sec, ret_v, idx_v, log_v in rows:
+        corr_cnt = np.zeros(d, dtype=np.uint32) if has_audit else None
+        out_cnt = np.zeros(d, dtype=np.uint32) if has_audit else None
+        max_abs = np.zeros(d, dtype=np.float64) if has_audit else None
+        for r in rows:
+            sec, ret_v, idx_v, log_v = r[0], r[1], r[2], r[3]
             pos = int(sec) - 1
             if 0 <= pos < d:
-                ew_ret[pos] = float(ret_v) if ret_v is not None else 0.0
-                ew_idx[pos] = float(idx_v) if idx_v is not None else 1.0
-                ew_cum_log[pos] = float(log_v) if log_v is not None else 0.0
+                r_f = float(ret_v) if ret_v is not None else 0.0
+                i_f = float(idx_v) if idx_v is not None else 1.0
+                l_f = float(log_v) if log_v is not None else 0.0
+                if not (math.isfinite(r_f) and math.isfinite(i_f) and math.isfinite(l_f)):
+                    raise ValueError(
+                        f"Non-finite benchmark value on {trading_date.isoformat()} "
+                        f"at sec={sec}: ret={r_f!r}, index={i_f!r}, cum_log={l_f!r}"
+                    )
+                ew_ret[pos] = r_f
+                ew_idx[pos] = i_f
+                ew_cum_log[pos] = l_f
+                if (
+                    has_audit
+                    and corr_cnt is not None
+                    and out_cnt is not None
+                    and max_abs is not None
+                ):
+                    corr_cnt[pos] = int(r[4]) if r[4] is not None else 0
+                    out_cnt[pos] = int(r[5]) if r[5] is not None else 0
+                    m_f = float(r[6]) if r[6] is not None else 0.0
+                    max_abs[pos] = m_f if math.isfinite(m_f) else 0.0
 
         return DayBenchmark(
             trading_date=trading_date,
@@ -529,6 +613,9 @@ class MarketDataLoader:
             ew_ret_1s=ew_ret,
             ew_index=ew_idx,
             ew_cum_log_ret=ew_cum_log,
+            corrected_constituents=corr_cnt,
+            outlier_step_constituents=out_cnt,
+            max_constituent_abs_ret_1s=max_abs,
         )
 
     def load_day_trades_close(

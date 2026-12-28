@@ -226,6 +226,13 @@ def build_ew_benchmark_1s_for_date(
                             ORDER BY sec_since_open
                             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                         )::UINTEGER AS active_constituents,
+                        COALESCE(
+                            SUM(new_entrants) OVER (
+                                ORDER BY sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                            ),
+                            0
+                        )::UINTEGER AS prior_active_constituents,
                         traded_constituents,
                         corrected_constituents,
                         outlier_step_constituents,
@@ -243,10 +250,10 @@ def build_ew_benchmark_1s_for_date(
                         outlier_step_constituents,
                         max_constituent_abs_ret_1s,
                         CASE
-                            WHEN active_constituents > 0
+                            WHEN prior_active_constituents > 0
                             THEN GREATEST(
                                 -0.999999::DOUBLE,
-                                sum_step_ret / active_constituents::DOUBLE
+                                sum_step_ret / prior_active_constituents::DOUBLE
                             )
                             ELSE 0.0::DOUBLE
                         END AS ew_ret_1s,

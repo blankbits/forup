@@ -83,9 +83,9 @@ datasets:
       - {name: bucket_end_ts, type: BIGINT, description: Right-closed 1s bucket end (UTC ns)}
       - {name: last_sip_timestamp, type: BIGINT, description: Latest quote SIP timestamp inside bucket (UTC ns)}
       - {name: bid_price, type: DOUBLE, description: National best bid price}
-      - {name: bid_size, type: UINTEGER, description: National best bid size}
+      - {name: bid_size, type: UINTEGER, description: National best bid size (round lots)}
       - {name: ask_price, type: DOUBLE, description: National best ask price}
-      - {name: ask_size, type: UINTEGER, description: National best ask size}
+      - {name: ask_size, type: UINTEGER, description: National best ask size (round lots)}
       - {name: bid_exchange, type: SMALLINT, description: National best bid exchange code}
       - {name: ask_exchange, type: SMALLINT, description: National best ask exchange code}
       - {name: tape, type: TINYINT, description: "SIP tape identifier (1=A, 2=B, 3=C)"}
@@ -230,6 +230,7 @@ datasets:
       - {name: settled_low_override, type: DOUBLE, description: Populated only when has_later_corrected_trade is true}
       - {name: settled_close_override, type: DOUBLE, description: Populated only when has_later_corrected_trade is true}
       - {name: settled_volume_override, type: BIGINT, description: Populated only when has_later_corrected_trade is true}
+      - {name: settled_dollar_volume_override, type: DOUBLE, description: "Nullable sparse settled dollar volume override when has_later_corrected_trade is true"}
       - {name: has_later_corrected_trade, type: BOOLEAN, description: "True if bucket contains correction IN (1, 7, 8)"}
 
   - id: derived.rollups.rth_daily_summary

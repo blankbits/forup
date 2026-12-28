@@ -132,6 +132,8 @@ def _build_nbbo_1s_select_sql(
             ) AS src
             WHERE src."ticker" IS NOT NULL
               AND src."sip_timestamp" IS NOT NULL
+              AND isfinite(src."bid_price")
+              AND isfinite(src."ask_price")
               AND src."bid_price" > 0
               AND src."ask_price" > 0
               AND src."bid_size" > 0

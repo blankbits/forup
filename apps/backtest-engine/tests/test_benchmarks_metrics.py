@@ -35,6 +35,7 @@ def _fill(
     *,
     entry_sec: int = 100,
     exit_sec: int = 200,
+    weight: float = 1.0,
     corrected: bool = False,
 ) -> TradeFill:
     return TradeFill(
@@ -60,7 +61,7 @@ def _fill(
         exit_ask=exit_px,
         exit_spread_bps=1.0,
         exit_quote_age_s=0.0,
-        weight=1.0,
+        weight=weight,
         has_later_corrected_trade=corrected,
     )
 
@@ -107,6 +108,14 @@ def test_ew_by_day_and_tape_correction_audit() -> None:
     )
     assert ew_daily[0] == pytest.approx(-0.01)
     assert ew_daily[1] == pytest.approx(0.05)
+
+    tw_daily = build_daily_return_series(
+        ev, [d1, d2], view="raw", aggregation="trade_weighted"
+    )
+    # Total weight = 4 across 2 active days (avg=2/day): d1 = 3*(-0.01)/2 = -0.015, d2 = +0.05/2.
+    assert tw_daily[0] == pytest.approx(-0.015)
+    assert tw_daily[1] == pytest.approx(0.025)
+    assert float(tw_daily.mean()) == pytest.approx(0.005)  # (-0.01*3 + 0.05*1) / 4
 
     audit = compute_tape_correction_audit(ev, [d1, d2])
     assert audit.corrected_trade_count == 1
@@ -183,3 +192,25 @@ def test_summarize_distribution_and_aggregate_path_audits() -> None:
     # Path 0 has 1 trading day (Sharpe is None), so 2 paths contribute finite Sharpe values.
     assert sr_dist["n"] == 2
     assert sr_dist["min"] <= sr_dist["q25"] <= sr_dist["median"] <= sr_dist["q75"] <= sr_dist["max"]
+
+
+def test_trade_weighted_eval_dates_filter_and_wipeout_floor() -> None:
+    d1, d2 = dt.date(2024, 1, 2), dt.date(2024, 1, 3)
+    bmap = {d1: _bench(d1, 0.0), d2: _bench(d2, 0.0)}
+    t_in = _fill("in_d1", d1, 1, 100.0, 101.0, weight=1.0)
+    t_out = _fill("out_d2", d2, 1, 100.0, 100.0, weight=100.0)
+    ev = attach_benchmark_returns([t_in, t_out], bmap, 0.0)
+    s_in = build_daily_return_series(ev, [d1], view="raw", aggregation="trade_weighted")
+    assert s_in.tolist() == pytest.approx([0.01])
+
+    # Wipeout cluster day (daily return < -1.0) must floor equity at 0.0 (MDD=1.0, tot_ret=-1.0).
+    from backtest_engine.metrics import compute_metric_bundle
+
+    days = [dt.date(2024, 1, 2) + dt.timedelta(days=i) for i in range(10)]
+    bm_many = {d: _bench(d, 0.0) for d in days}
+    loss_trades = [_fill(f"l{i}", days[0], 1, 100.0, 80.0, weight=1.0) for i in range(10)]
+    flat_trades = [_fill(f"f{i}", days[i], 1, 100.0, 95.0, weight=1.0) for i in range(1, 10)]
+    ev_wipe = attach_benchmark_returns(loss_trades + flat_trades, bm_many, 0.0)
+    bundle = compute_metric_bundle(ev_wipe, days, view="raw", aggregation="trade_weighted")
+    assert bundle.total_return == pytest.approx(-1.0)
+    assert bundle.max_drawdown == pytest.approx(1.0)

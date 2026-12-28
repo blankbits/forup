@@ -101,9 +101,9 @@ Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Ma
 | `bucket_end_ts` | `BIGINT` | Right-closed 1s bucket end (UTC ns) |
 | `last_sip_timestamp` | `BIGINT` | Latest quote SIP timestamp inside bucket (UTC ns) |
 | `bid_price` | `DOUBLE` | National best bid price |
-| `bid_size` | `UINTEGER` | National best bid size |
+| `bid_size` | `UINTEGER` | National best bid size (round lots) |
 | `ask_price` | `DOUBLE` | National best ask price |
-| `ask_size` | `UINTEGER` | National best ask size |
+| `ask_size` | `UINTEGER` | National best ask size (round lots) |
 | `bid_exchange` | `SMALLINT` | National best bid exchange code |
 | `ask_exchange` | `SMALLINT` | National best ask exchange code |
 | `tape` | `TINYINT` | SIP tape identifier (1=A, 2=B, 3=C) |
@@ -242,6 +242,7 @@ Cleaned, causal right-closed 1-second sparse trade bars scoped to PIT universe +
 | `settled_low_override` | `DOUBLE` | Populated only when has_later_corrected_trade is true |
 | `settled_close_override` | `DOUBLE` | Populated only when has_later_corrected_trade is true |
 | `settled_volume_override` | `BIGINT` | Populated only when has_later_corrected_trade is true |
+| `settled_dollar_volume_override` | `DOUBLE` | Nullable sparse settled dollar volume override when has_later_corrected_trade is true |
 | `has_later_corrected_trade` | `BOOLEAN` | True if bucket contains correction IN (1, 7, 8) |
 
 ### `derived.rollups.rth_daily_summary`

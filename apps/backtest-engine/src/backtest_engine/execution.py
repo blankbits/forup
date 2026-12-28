@@ -19,6 +19,7 @@ Deferred v2 plugin hooks are typed and wired as no-ops on `ExecutionHooks`:
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -146,8 +147,10 @@ class NBBOQuoteExecutionModel:
 
         for intent in intents:
             entry_target_ts_ns = int(intent.signal_ts_ns) + int(h.entry_delay_s) * NS_PER_SECOND
-            exit_target_ts_ns = int(
-                intent.exit_spec.resolve_exit_ts_ns(entry_target_ts_ns, session)
+            eod_cutoff_ts_ns = session.eod_cutoff_ts_ns(h.eod_buffer_before_close_s)
+            exit_target_ts_ns = min(
+                int(intent.exit_spec.resolve_exit_ts_ns(entry_target_ts_ns, session)),
+                int(eod_cutoff_ts_ns),
             )
             if entry_target_ts_ns >= exit_target_ts_ns:
                 skip_counter["entry_after_exit_cutoff"] += 1
@@ -262,15 +265,39 @@ class NBBOQuoteExecutionModel:
                 else None
             )
             if hook_override is not None:
-                entry_price = float(hook_override[0])
+                h_entry, h_exit = float(hook_override[0]), float(hook_override[1])
+                if not (math.isfinite(h_entry) and h_entry > 0.0):
+                    raise ValueError(
+                        f"tick_replay_hook returned invalid entry_price={h_entry!r} "
+                        f"for event_id={intent.event_id}"
+                    )
+                if not (math.isfinite(h_exit) and h_exit > 0.0):
+                    raise ValueError(
+                        f"tick_replay_hook returned invalid exit_price={h_exit!r} "
+                        f"for event_id={intent.event_id}"
+                    )
+                entry_price = h_entry
             weight = float(intent.weight)
             if active_hooks.depth_cap_hook is not None:
                 weight = float(active_hooks.depth_cap_hook(intent, entry_q))
+                if not (math.isfinite(weight) and weight >= 0.0):
+                    raise ValueError(
+                        f"depth_cap_hook returned invalid weight={weight!r} "
+                        f"for event_id={intent.event_id}"
+                    )
 
             # Exit resolution: never silently drop an already-entered trade.
             exit_anomalies: list[str] = []
             exit_ts_ns = exit_target_ts_ns
             exit_q = quotes.asof_quote(intent.ticker, exit_target_ts_ns)
+            exit_q_clean = exit_q is not None and exit_q.is_clean(
+                reject_locked_or_crossed=h.reject_locked_or_crossed
+            )
+            exit_q_fresh = (
+                exit_q is not None
+                and exit_q_clean
+                and exit_q.age_s(exit_target_ts_ns) <= h.max_quote_age_s
+            )
             exit_price: float | None = None
             exit_bid: float | None = None
             exit_ask: float | None = None
@@ -280,17 +307,13 @@ class NBBOQuoteExecutionModel:
             if hook_override is not None:
                 exit_price = float(hook_override[1])
                 exit_anomalies.append("tick_replay_hook")
-            elif exit_q is not None and exit_q.is_clean(
-                reject_locked_or_crossed=h.reject_locked_or_crossed
-            ):
+            elif exit_q_fresh and exit_q is not None:
                 assert exit_q.bid_price is not None and exit_q.ask_price is not None
                 exit_bid = exit_q.bid_price
                 exit_ask = exit_q.ask_price
                 exit_price = exit_bid if intent.side == 1 else exit_ask
                 exit_spread_bps = exit_q.spread_bps()
                 exit_age_s = exit_q.age_s(exit_target_ts_ns)
-                if exit_age_s > h.max_quote_age_s:
-                    exit_anomalies.append("exit_stale_quote")
                 if exit_spread_bps is not None and exit_spread_bps > h.max_spread_bps:
                     exit_anomalies.append("exit_wide_spread")
             else:
@@ -309,6 +332,8 @@ class NBBOQuoteExecutionModel:
                     exit_spread_bps = rolled.spread_bps()
                     exit_age_s = rolled.age_s(exit_ts_ns)
                     exit_anomalies.append("exit_rolled_forward_quote")
+                    if exit_q_clean:
+                        exit_anomalies.append("exit_rolled_from_stale_quote")
                     if exit_spread_bps is not None and exit_spread_bps > h.max_spread_bps:
                         exit_anomalies.append("exit_wide_spread")
                 else:
@@ -320,13 +345,34 @@ class NBBOQuoteExecutionModel:
                         min_entry_sec = max(1, min(session.session_duration_s, raw_e_sec))
                         raw_max_sec = session.sec_since_open(exit_target_ts_ns)
                         max_sec = max(min_entry_sec, min(session.session_duration_s, raw_max_sec))
-                        fb = resolved_fallback.asof_close(intent.composite_figi, max_sec)
+                        fb = resolved_fallback.next_close_after(
+                            intent.composite_figi, max_sec, session.session_duration_s
+                        )
+                        if fb is None:
+                            asof_fb = resolved_fallback.asof_close(intent.composite_figi, max_sec)
+                            if asof_fb is not None and asof_fb[0] > min_entry_sec:
+                                asof_ts_ns = session.rth_open_ts_ns + asof_fb[0] * NS_PER_SECOND
+                                if (
+                                    not exit_q_clean
+                                    or exit_q is None
+                                    or asof_ts_ns > int(exit_q.bucket_end_ts)
+                                ):
+                                    fb = asof_fb
                         if fb is not None:
                             fb_sec, fb_close = fb
-                            if fb_sec >= min_entry_sec:
-                                exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
-                                exit_price = float(fb_close)
-                                exit_anomalies.append("exit_fallback_trades_1s")
+                            exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
+                            exit_price = float(fb_close)
+                            exit_anomalies.append("exit_fallback_trades_1s")
+                    if exit_price is None and exit_q_clean and exit_q is not None:
+                        assert exit_q.bid_price is not None and exit_q.ask_price is not None
+                        exit_bid = exit_q.bid_price
+                        exit_ask = exit_q.ask_price
+                        exit_price = exit_bid if intent.side == 1 else exit_ask
+                        exit_spread_bps = exit_q.spread_bps()
+                        exit_age_s = exit_q.age_s(exit_target_ts_ns)
+                        exit_anomalies.append("exit_stale_quote")
+                        if exit_spread_bps is not None and exit_spread_bps > h.max_spread_bps:
+                            exit_anomalies.append("exit_wide_spread")
 
             if exit_price is None:
                 skip_counter["exit_unresolved"] += 1
