@@ -37,3 +37,32 @@ export function createIdleController(params: {
   manualResume: () => void;
   destroy: () => void;
 };
+
+export type ConnectionAlertSource = 'MASSIVE' | 'GCP';
+export type ConnectionAlertSeverity = 'error' | 'warn';
+
+export interface ConnectionAlert {
+  source: ConnectionAlertSource;
+  severity: ConnectionAlertSeverity;
+  message: string;
+  occurredAt: number;
+}
+
+export function formatAlertTime(epochMs: number, timeZone?: string): string;
+
+export function classifyConnectionError(params?: {
+  source?: ConnectionAlertSource | string;
+  status?: number | null;
+  message?: string;
+  fallbackMessage?: string;
+}): {
+  source: ConnectionAlertSource;
+  severity: ConnectionAlertSeverity;
+  message: string;
+};
+
+export function computeReconnectDelayMs(
+  attempt: number,
+  baseMs?: number,
+  maxMs?: number
+): number;

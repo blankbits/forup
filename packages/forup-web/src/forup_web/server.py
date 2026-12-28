@@ -14,6 +14,7 @@ from urllib.parse import parse_qs
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 THEME_CSS_PATH = STATIC_DIR / "theme.css"
+ALERT_STRIP_JS_PATH = STATIC_DIR / "alert_strip.js"
 FAVICON_SVG_PATH = STATIC_DIR / "favicon.svg"
 
 DEFAULT_CONTENT_TYPES: dict[str, str] = {
@@ -32,6 +33,11 @@ def theme_css_bytes() -> bytes:
     return THEME_CSS_PATH.read_bytes()
 
 
+def alert_strip_js_bytes() -> bytes:
+    """Return the canonical `forup` vanilla-JS connection alert strip helper."""
+    return ALERT_STRIP_JS_PATH.read_bytes()
+
+
 def favicon_svg_bytes() -> bytes:
     """Return the canonical `forup` double-chevron SVG favicon."""
     return FAVICON_SVG_PATH.read_bytes()
@@ -41,6 +47,12 @@ def compose_app_css(app_css: bytes | str) -> bytes:
     """Prepend `theme.css` to app-specific CSS so `/assets/app.css` stays one request."""
     body = app_css.encode("utf-8") if isinstance(app_css, str) else app_css
     return theme_css_bytes() + b"\n" + body
+
+
+def compose_app_js(app_js: bytes | str) -> bytes:
+    """Prepend `alert_strip.js` to app-specific JS so `/assets/app.js` stays one request."""
+    body = app_js.encode("utf-8") if isinstance(app_js, str) else app_js
+    return alert_strip_js_bytes() + b"\n" + body
 
 
 def parse_query_params(raw_query: str) -> dict[str, list[str]]:

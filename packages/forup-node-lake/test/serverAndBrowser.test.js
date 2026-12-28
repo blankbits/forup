@@ -14,6 +14,9 @@ import {
 import {
   DEFAULT_TIME_ZONE,
   TIME_ZONE_OPTIONS,
+  classifyConnectionError,
+  computeReconnectDelayMs,
+  formatAlertTime,
   formatCompactNumber,
   getNyDateString,
   isValidTimeZone,
@@ -117,6 +120,28 @@ describe('forup-node-lake/browser', () => {
       shouldPauseForIdle({ isHidden: false, hiddenSinceMs: null, lastActivityMs: 0, nowMs: 1000 }),
       null
     );
+  });
+
+  it('provides connection alert formatting, classification, and reconnect backoff', () => {
+    const formatted = formatAlertTime(Date.UTC(2024, 0, 2, 14, 42, 18), 'America/New_York');
+    assert.equal(formatted, '09:42:18 EST');
+
+    assert.deepEqual(
+      classifyConnectionError({ source: 'MASSIVE', status: 429, message: 'Error: Rate limit exceeded' }),
+      { source: 'MASSIVE', severity: 'warn', message: 'Rate limit exceeded' }
+    );
+    assert.deepEqual(
+      classifyConnectionError({ source: 'GCP', message: 'NetworkError: GCS bucket unreachable' }),
+      { source: 'GCP', severity: 'error', message: 'GCS bucket unreachable' }
+    );
+    assert.deepEqual(
+      classifyConnectionError({ source: 'GCP', message: 'Massive API returned 503' }),
+      { source: 'MASSIVE', severity: 'error', message: 'Massive API returned 503' }
+    );
+
+    assert.equal(computeReconnectDelayMs(0), 1000);
+    assert.equal(computeReconnectDelayMs(1), 1800);
+    assert.equal(computeReconnectDelayMs(10), 15_000);
   });
 });
 

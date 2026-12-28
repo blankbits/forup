@@ -1,11 +1,14 @@
 """Shared zero-dependency web assets and HTTP server helpers for `forup`."""
 
 from forup_web.server import (
+    ALERT_STRIP_JS_PATH,
     DEFAULT_CONTENT_TYPES,
     FAVICON_SVG_PATH,
     STATIC_DIR,
     THEME_CSS_PATH,
+    alert_strip_js_bytes,
     compose_app_css,
+    compose_app_js,
     favicon_svg_bytes,
     first_query_param,
     method_not_allowed,
@@ -19,11 +22,14 @@ from forup_web.server import (
 )
 
 __all__ = [
+    "ALERT_STRIP_JS_PATH",
     "DEFAULT_CONTENT_TYPES",
     "FAVICON_SVG_PATH",
     "STATIC_DIR",
     "THEME_CSS_PATH",
+    "alert_strip_js_bytes",
     "compose_app_css",
+    "compose_app_js",
     "favicon_svg_bytes",
     "first_query_param",
     "method_not_allowed",

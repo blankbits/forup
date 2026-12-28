@@ -8,7 +8,9 @@ from http import HTTPStatus
 from pathlib import Path
 
 from forup_web import (
+    alert_strip_js_bytes,
     compose_app_css,
+    compose_app_js,
     favicon_svg_bytes,
     first_query_param,
     parse_query_params,
@@ -38,9 +40,18 @@ def test_shared_theme_and_favicon_assets() -> None:
     css = theme_css_bytes().decode("utf-8")
     assert "--bg-root: #070a0f;" in css
     assert "--accent-cyan: #38bdf8;" in css
+    assert ".forup-alert-strip" in css
+    assert ".forup-alert-strip__retry" in css
     composed = compose_app_css(".app-shell { display: flex; }").decode("utf-8")
     assert composed.startswith(":root {")
     assert ".app-shell { display: flex; }" in composed
+
+    alert_js = alert_strip_js_bytes().decode("utf-8")
+    assert "ForupAlertStrip" in alert_js
+    assert "classifyError" in alert_js
+    composed_js = compose_app_js("console.log('app');").decode("utf-8")
+    assert "ForupAlertStrip" in composed_js
+    assert "console.log('app');" in composed_js
 
     fav = favicon_svg_bytes().decode("utf-8")
     assert "<svg" in fav

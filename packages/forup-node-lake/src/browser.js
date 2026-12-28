@@ -149,3 +149,88 @@ export function createIdleController({
     },
   };
 }
+
+export function formatAlertTime(epochMs, timeZone = DEFAULT_TIME_ZONE) {
+  const ts = typeof epochMs === 'number' && Number.isFinite(epochMs) ? epochMs : Date.now();
+  const safeTz = isValidTimeZone(timeZone) ? timeZone.trim() : DEFAULT_TIME_ZONE;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: safeTz,
+      hourCycle: 'h23',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      timeZoneName: 'short',
+    }).formatToParts(new Date(ts));
+    let hour = '00';
+    let minute = '00';
+    let second = '00';
+    let abbr = '';
+    for (const part of parts) {
+      if (part.type === 'hour') hour = part.value === '24' ? '00' : part.value;
+      else if (part.type === 'minute') minute = part.value;
+      else if (part.type === 'second') second = part.value;
+      else if (part.type === 'timeZoneName') abbr = part.value;
+    }
+    return abbr ? `${hour}:${minute}:${second} ${abbr}` : `${hour}:${minute}:${second}`;
+  } catch {
+    return `${new Date(ts).toISOString().slice(11, 19)} UTC`;
+  }
+}
+
+export function classifyConnectionError({
+  source = 'GCP',
+  status = null,
+  message = '',
+  fallbackMessage = '',
+} = {}) {
+  const raw = String(message || '')
+    .trim()
+    .replace(/^(Error|TypeError|NetworkError)\s*:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const lower = raw.toLowerCase();
+
+  const isRateLimit =
+    status === 429 ||
+    /\b429\b/.test(lower) ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests');
+
+  let resolvedSource = String(source || 'GCP').toUpperCase() === 'MASSIVE' ? 'MASSIVE' : 'GCP';
+  if (lower.includes('massive') || lower.includes('polygon') || isRateLimit) {
+    resolvedSource = 'MASSIVE';
+  } else if (
+    lower.includes('gcs') ||
+    lower.includes('gcp') ||
+    lower.includes('bigquery') ||
+    lower.includes('parquet') ||
+    lower.includes('bucket') ||
+    lower.includes('storage')
+  ) {
+    resolvedSource = 'GCP';
+  }
+
+  const severity = isRateLimit ? 'warn' : 'error';
+  const finalMessage =
+    raw ||
+    fallbackMessage ||
+    (isRateLimit
+      ? 'API rate limit reached — retrying automatically'
+      : resolvedSource === 'MASSIVE'
+        ? 'Unable to reach Massive API'
+        : 'Unable to reach GCP storage');
+
+  return {
+    source: resolvedSource,
+    severity,
+    message: finalMessage,
+  };
+}
+
+export function computeReconnectDelayMs(attempt, baseMs = 1000, maxMs = 15_000) {
+  const safeAttempt = Math.max(0, Number.isFinite(attempt) ? Math.floor(attempt) : 0);
+  const safeBase = Math.max(100, Number.isFinite(baseMs) ? baseMs : 1000);
+  const safeMax = Math.max(safeBase, Number.isFinite(maxMs) ? maxMs : 15_000);
+  return Math.min(safeMax, Math.round(safeBase * 1.8 ** safeAttempt));
+}
