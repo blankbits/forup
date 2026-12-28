@@ -45,6 +45,7 @@ class LevelTouchesConfig:
     retouch_excursion_bps: float = 25.0
     retouch_cooldown_s: int = 60
     z_eps: float = 0.05
+    max_nbbo_quote_age_ms: float = 15_000.0
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,7 @@ def load_config(config_path: Path | None = None) -> SignalsConfig:
         retouch_excursion_bps=float(lt_raw.get("retouch_excursion_bps", 25.0)),
         retouch_cooldown_s=int(lt_raw.get("retouch_cooldown_s", 60)),
         z_eps=float(lt_raw.get("z_eps", 0.05)),
+        max_nbbo_quote_age_ms=float(lt_raw.get("max_nbbo_quote_age_ms", 15_000.0)),
     )
     detectors: dict[str, dict[str, Any]] = {}
     if isinstance(d_raw, dict):

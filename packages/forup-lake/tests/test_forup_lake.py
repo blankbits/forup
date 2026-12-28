@@ -312,13 +312,18 @@ def test_refdata_snapshot_excludes_out_of_scope_splits(tmp_path: Path) -> None:
     try:
         con.execute(
             """
-            CREATE TABLE m AS SELECT
+            CREATE TABLE m AS
+            SELECT
                 'SP500'::VARCHAR AS universe_id,
                 'AAPL'::VARCHAR AS ticker,
                 DATE '2020-01-01' AS valid_from,
                 NULL::DATE AS valid_to,
                 'BBG_AAPL'::VARCHAR AS composite_figi,
                 '0000320193'::VARCHAR AS cik
+            UNION ALL
+            SELECT
+                'SP500', 'NOFG', DATE '2020-01-01', NULL::DATE,
+                NULL::VARCHAR, '0000999999'
             """
         )
         con.execute(
@@ -333,6 +338,15 @@ def test_refdata_snapshot_excludes_out_of_scope_splits(tmp_path: Path) -> None:
                    0.5::DOUBLE AS price_factor, 2.0::DOUBLE AS volume_factor,
                    'verified'::VARCHAR AS validation_status
             UNION ALL
+            SELECT 's_small', 'BBG_AAPL', 'AAPL', DATE '2024-05-10',
+                   0.99, 1.01, 'verified_small_ratio'
+            UNION ALL
+            SELECT 's_unv', 'BBG_AAPL', 'AAPL', DATE '2024-04-10',
+                   0.5, 2.0, 'unverified_no_bars'
+            UNION ALL
+            SELECT 's_mis', 'BBG_AAPL', 'AAPL', DATE '2024-03-10',
+                   0.5, 2.0, 'mismatch'
+            UNION ALL
             SELECT 's_out', 'BBG_AAPL', 'AAPL', DATE '2021-10-04',
                    0.5, 2.0, 'out_of_scope'
             """
@@ -344,7 +358,8 @@ def test_refdata_snapshot_excludes_out_of_scope_splits(tmp_path: Path) -> None:
         con.close()
 
     snap = RefdataSnapshot.load(LocalStorage(ref_dir))
-    assert [sp.split_id for sp in snap.splits] == ["s_in"]
+    assert [sp.split_id for sp in snap.splits] == ["s_unv", "s_small", "s_in"]
+    assert snap.fallback_key_count == 1
 
 
 def test_stage_local_input_reuse_cached(tmp_path: Path) -> None:

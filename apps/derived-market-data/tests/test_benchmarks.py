@@ -238,3 +238,35 @@ def test_ew_benchmark_early_close_and_idempotent_pipeline_skip(tmp_path: Path) -
 
     report = validate_derived_dates([day], config=config, derived_storage=derived)
     assert report.ok, report.issues
+
+
+def test_ew_benchmark_clips_extreme_step_return_and_records_audit_cols(tmp_path: Path) -> None:
+    day = dt.date(2024, 6, 14)
+    derived = LocalStorage(tmp_path / "derived")
+    config = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    refdata = _make_refdata(day=day, active_figis=[("FIGI_A", "AAA")])
+    _write_trades_1s(
+        derived,
+        day,
+        [
+            ("FIGI_A", "AAA", 1, True, 100.0, 1000.0, 1),
+            ("FIGI_A", "AAA", 2, True, 10_000.0, 100_000.0, 1),  # +9900% fat-finger
+        ],
+    )
+    build_ew_benchmark_1s_for_date(day, config=config, derived_storage=derived, refdata=refdata)
+    out_path = derived.uri_for(ew_benchmark_rel_path(day, universe_id="SP500"))
+    con = duckdb.connect(":memory:")
+    try:
+        row = con.execute(
+            f"""
+            SELECT ew_ret_1s, outlier_step_constituents, max_constituent_abs_ret_1s
+            FROM read_parquet('{out_path}')
+            WHERE sec_since_open = 2
+            """
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None
+    assert row[0] == pytest.approx(4.0)
+    assert row[1] == 1
+    assert row[2] == pytest.approx(99.0)

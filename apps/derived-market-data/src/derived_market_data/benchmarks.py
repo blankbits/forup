@@ -33,6 +33,8 @@ from derived_market_data.config import DerivedMarketDataConfig
 
 EW_BENCHMARK_STAGE = "ew_sp500_1s"
 EW_BENCHMARK_SCHEMA_VERSION = 1
+_MIN_CONSTITUENT_STEP_RET = -0.90
+_MAX_CONSTITUENT_STEP_RET = 4.0
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,20 @@ def build_ew_benchmark_1s_for_date(
                         close
                     FROM eligible
                 ),
+                step_rets AS (
+                    SELECT
+                        composite_figi,
+                        sec_since_open,
+                        dollar_volume,
+                        has_later_corrected_trade,
+                        prev_close,
+                        CASE
+                            WHEN prev_close IS NOT NULL AND prev_close > 0
+                            THEN (close / prev_close) - 1.0
+                            ELSE 0.0
+                        END AS raw_step_ret
+                    FROM steps
+                ),
                 per_sec AS (
                     SELECT
                         sec_since_open,
@@ -159,15 +175,27 @@ def build_ew_benchmark_1s_for_date(
                         COUNT(DISTINCT composite_figi) FILTER (
                             WHERE has_later_corrected_trade
                         )::UINTEGER AS corrected_constituents,
+                        COUNT(DISTINCT composite_figi) FILTER (
+                            WHERE prev_close IS NOT NULL AND prev_close > 0
+                              AND (
+                                raw_step_ret < {_MIN_CONSTITUENT_STEP_RET}
+                                OR raw_step_ret > {_MAX_CONSTITUENT_STEP_RET}
+                              )
+                        )::UINTEGER AS outlier_step_constituents,
+                        COALESCE(MAX(ABS(raw_step_ret)), 0.0)::DOUBLE
+                            AS max_constituent_abs_ret_1s,
                         SUM(
                             CASE
                                 WHEN prev_close IS NOT NULL AND prev_close > 0
-                                THEN (close / prev_close) - 1.0
+                                THEN LEAST(
+                                    {_MAX_CONSTITUENT_STEP_RET}::DOUBLE,
+                                    GREATEST({_MIN_CONSTITUENT_STEP_RET}::DOUBLE, raw_step_ret)
+                                )
                                 ELSE 0.0
                             END
                         )::DOUBLE AS sum_step_ret,
                         SUM(dollar_volume)::DOUBLE AS ew_dollar_volume_1s
-                    FROM steps
+                    FROM step_rets
                     GROUP BY sec_since_open
                 ),
                 grid AS (
@@ -181,6 +209,10 @@ def build_ew_benchmark_1s_for_date(
                         COALESCE(p.new_entrants, 0) AS new_entrants,
                         COALESCE(p.traded_constituents, 0)::UINTEGER AS traded_constituents,
                         COALESCE(p.corrected_constituents, 0)::UINTEGER AS corrected_constituents,
+                        COALESCE(p.outlier_step_constituents, 0)::UINTEGER
+                            AS outlier_step_constituents,
+                        COALESCE(p.max_constituent_abs_ret_1s, 0.0)::DOUBLE
+                            AS max_constituent_abs_ret_1s,
                         COALESCE(p.sum_step_ret, 0.0)::DOUBLE AS sum_step_ret,
                         COALESCE(p.ew_dollar_volume_1s, 0.0)::DOUBLE AS ew_dollar_volume_1s
                     FROM grid AS g
@@ -196,6 +228,8 @@ def build_ew_benchmark_1s_for_date(
                         )::UINTEGER AS active_constituents,
                         traded_constituents,
                         corrected_constituents,
+                        outlier_step_constituents,
+                        max_constituent_abs_ret_1s,
                         sum_step_ret,
                         ew_dollar_volume_1s
                     FROM dense
@@ -206,6 +240,8 @@ def build_ew_benchmark_1s_for_date(
                         active_constituents,
                         traded_constituents,
                         corrected_constituents,
+                        outlier_step_constituents,
+                        max_constituent_abs_ret_1s,
                         CASE
                             WHEN active_constituents > 0
                             THEN GREATEST(
@@ -226,6 +262,8 @@ def build_ew_benchmark_1s_for_date(
                     active_constituents,
                     traded_constituents,
                     corrected_constituents,
+                    outlier_step_constituents,
+                    max_constituent_abs_ret_1s,
                     ew_ret_1s,
                     EXP(
                         SUM(LN(1.0 + ew_ret_1s)) OVER (

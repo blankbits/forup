@@ -49,6 +49,8 @@ level_touches:
   retouch_cooldown_s: 60
   # Minimum denominator floor in log-space z-score computations.
   z_eps: 0.05
+  # Quotes older than this threshold (ms) are flagged is_stale_quote=true (matches backtest-engine 15s default).
+  max_nbbo_quote_age_ms: 15000.0
 
 # Extensible per-detector configuration map for future plugins (e.g. orb, vwap_reversion).
 detectors: {}

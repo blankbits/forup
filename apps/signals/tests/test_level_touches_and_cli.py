@@ -359,6 +359,7 @@ def test_end_to_end_level_touches_collapse_tod_nbbo_and_cli(
 
     a = by_figi["BBG_AAPL"]
     assert a["sec_since_open"] == 200
+    assert a["rth_open_sec_since_open"] == 10
     assert a["level_side"] == "high"
     assert a["approach_side"] == "from_below"
     assert a["levels_touched"] == ["1td_high", "5td_high"]
@@ -376,6 +377,7 @@ def test_end_to_end_level_touches_collapse_tod_nbbo_and_cli(
 
     m = by_figi["BBG_MSFT"]
     assert m["sec_since_open"] == 1
+    assert m["rth_open_sec_since_open"] == 1
     assert m["approach_side"] == "gapped_beyond"
     assert m["levels_touched"] == ["1td_high", "5td_high"]
     assert m["has_later_corrected_trade"] is True
@@ -477,7 +479,7 @@ def test_cooldown_retouch_and_from_above_pullback(tmp_path: Path) -> None:
             ("BBG_AAPL", "AAPL", 1, 102.0, 100, 0, 0, False),
             ("BBG_AAPL", "AAPL", 10, 102.0, 100, 0, 0, False),
             ("BBG_AAPL", "AAPL", 80, 102.0, 100, 0, 0, False),
-            ("BBG_AAPL", "AAPL", 90, 100.0, 200, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 90, 99.9, 200, 0, 0, False),
         ],
     )
 
@@ -499,13 +501,137 @@ def test_cooldown_retouch_and_from_above_pullback(tmp_path: Path) -> None:
     try:
         rows = con.sql(
             f"SELECT sec_since_open, level_side, approach_side, touch_rank, "
-            f"is_first_touch_max_window "
+            f"is_first_touch_max_window, overshoot_bps, rth_open_sec_since_open "
             f"FROM read_parquet('{cand_path}') ORDER BY sec_since_open"
         ).fetchall()
     finally:
         con.close()
 
-    assert rows == [
-        (1, "high", "gapped_beyond", 1, True),
-        (90, "high", "from_above", 2, False),
-    ]
+    assert len(rows) == 2
+    assert rows[0][:5] == (1, "high", "gapped_beyond", 1, True)
+    assert rows[0][5] == pytest.approx(200.0)
+    assert rows[0][6] == 1
+    assert rows[1][:5] == (90, "high", "from_above", 2, False)
+    assert rows[1][5] == pytest.approx(10.0)
+    assert rows[1][6] == 1
+
+
+def test_nbbo_excludes_premarket_invalid_quotes_and_flags_stale(tmp_path: Path) -> None:
+    _seed_refdata(tmp_path / "refdata")
+    massive = LocalStorage(tmp_path / "massive")
+    derived = LocalStorage(tmp_path / "derived")
+
+    target_day = dt.date(2024, 6, 14)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=True)
+    for d in prior5:
+        _write_tod_10s(derived, d, [("BBG_AAPL", 0, 100), ("BBG_MSFT", 0, 100)])
+
+    _write_session_levels(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 105.0, prior5[-1], 105.0, prior5[-1], 99.0, prior5[0], 104.0),
+            ("BBG_MSFT", "MSFT", 204.0, prior5[-1], 204.0, prior5[-1], 195.0, prior5[0], 203.0),
+        ],
+    )
+    _write_trades_1s(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 10, 105.0, 100, 0, 0, False),
+            ("BBG_MSFT", "MSFT", 5, 205.0, 100, 0, 0, False),
+        ],
+    )
+
+    t0 = session_info(target_day).rth_open_ts_ns
+    _write_quotes(
+        massive,
+        target_day,
+        [
+            # Pre-market quote at exact RTH open boundary MUST be excluded.
+            ("MSFT", t0, t0 - 1_000_000, 204.0, 100, 204.1, 100, 1, False),
+            # Valid fresh quote for AAPL at sec=9.
+            (
+                "AAPL",
+                t0 + 9 * NS_PER_SECOND,
+                t0 + 9 * NS_PER_SECOND - 500_000_000,
+                104.9,
+                100,
+                105.1,
+                100,
+                4,
+                False,
+            ),
+            # Crossed quote at sec=10 MUST be excluded so sec=9 is selected instead.
+            (
+                "AAPL",
+                t0 + 10 * NS_PER_SECOND,
+                t0 + 10 * NS_PER_SECOND - 100_000_000,
+                106.0,
+                100,
+                105.0,
+                100,
+                2,
+                False,
+            ),
+            # Zero-bid quote at sec=10 MUST also be excluded.
+            (
+                "AAPL",
+                t0 + 10 * NS_PER_SECOND,
+                t0 + 10 * NS_PER_SECOND - 50_000_000,
+                0.0,
+                100,
+                105.1,
+                100,
+                2,
+                False,
+            ),
+            # Stale RTH quote for MSFT (age 20,000 ms > 15,000 ms) MUST be flagged stale.
+            (
+                "MSFT",
+                t0 + 5 * NS_PER_SECOND,
+                t0 + 5 * NS_PER_SECOND - 20_000 * 1_000_000,
+                204.9,
+                100,
+                205.1,
+                100,
+                1,
+                False,
+            ),
+        ],
+    )
+
+    config = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    runner = SignalsRunner(config)
+    summaries = runner.run_detectors(["level_touches", "level_touches_nbbo"], [target_day])
+    assert all(s.failed == 0 and s.built == 1 for s in summaries)
+
+    nbbo_path = runner.signals_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.sql(
+            f"SELECT composite_figi, quote_bucket_end_ts, bid_price, ask_price, "
+            f"quote_age_ms, is_stale_quote FROM read_parquet('{nbbo_path}') "
+            f"ORDER BY composite_figi"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert len(rows) == 2
+    a_row, m_row = rows
+    assert a_row[0] == "BBG_AAPL"
+    assert a_row[1] == t0 + 9 * NS_PER_SECOND
+    assert a_row[2] == pytest.approx(104.9)
+    assert a_row[3] == pytest.approx(105.1)
+    assert a_row[4] == pytest.approx(1500.0)
+    assert a_row[5] is False
+
+    assert m_row[0] == "BBG_MSFT"
+    assert m_row[1] == t0 + 5 * NS_PER_SECOND
+    assert m_row[4] == pytest.approx(20_000.0)
+    assert m_row[5] is True
+
+    ok_report = validate_signals_dates(
+        [target_day], config=config, signals_storage=runner.signals_storage
+    )
+    assert ok_report.ok, f"Unexpected validation issues: {ok_report.issues}"

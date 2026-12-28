@@ -196,8 +196,8 @@ def test_plugin_extensibility_via_runner_and_validator(tmp_path: Path) -> None:
 
 def test_default_config_hashes_are_stable() -> None:
     cfg = SignalsConfig()
-    assert LevelTouchesDetector().config_hash(cfg) == "b11e040303d5cb5f"
-    assert LevelTouchesNbboDetector().config_hash(cfg) == "55e26fd4788001eb"
+    assert LevelTouchesDetector().config_hash(cfg) == "c7fd6c9a3ee87986"
+    assert LevelTouchesNbboDetector().config_hash(cfg) == "cc984979d7da1da2"
 
 
 def test_validate_mini_lake_nbbo_compatibility(tmp_path: Path) -> None:
@@ -465,3 +465,78 @@ def test_tod_dual_anchor_early_close_alignment(tmp_path: Path) -> None:
     assert stats["v300s_mean_5td"] == pytest.approx(900.0)
     assert stats["vcum_mean_5td"] == pytest.approx(100.0)
 
+
+def test_tod_dual_anchor_early_close_smooth_blend(tmp_path: Path) -> None:
+    from signals.tod import _map_rate_bin_blend
+
+    # Early-close 2024-11-29: 12,600s session, anchor_start=10,800s, ramp_s=900s -> mid 11,250s.
+    c_bin, c_wt = _map_rate_bin_blend(
+        1124,
+        is_early_close=True,
+        target_num_bins=1260,
+        full_num_bins=2340,
+        bin_width_s=10,
+        session_duration_s=12_600,
+        close_anchor_s=1800,
+    )
+    assert c_bin == 2204
+    assert c_wt == pytest.approx(0.5)
+
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 11, 29)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=False)
+    assert all(not session_info(d).is_early_close for d in prior5)
+    figi = "BBG000BLEND1"
+
+    # Populate pool radius=2 around open-anchored 1124 (100/bin) and close-anchored 2204 (900/bin).
+    value_tuples = [(b, 100) for b in range(1122, 1127)] + [(b, 900) for b in range(2202, 2207)]
+    con = duckdb.connect(":memory:")
+    try:
+        for d in prior5:
+            tod_path = Path(
+                derived.uri_for(
+                    f"rollups/tod_10s_daily/v=1/year={d:%Y}/month={d:%m}/"
+                    f"date={d:%Y-%m-%d}/data.parquet"
+                )
+            )
+            tod_path.parent.mkdir(parents=True, exist_ok=True)
+            vals = ", ".join(
+                f"(DATE '{d.isoformat()}', '{figi}'::VARCHAR, {b}::SMALLINT, {v}::BIGINT)"
+                for b, v in value_tuples
+            )
+            con.execute(
+                f"""
+                COPY (
+                    SELECT * FROM (VALUES {vals})
+                    AS t(trading_date, composite_figi, bin_idx, settled_volume)
+                ) TO '{tod_path}' (FORMAT PARQUET)
+                """
+            )
+    finally:
+        con.close()
+
+    ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "BLD", dt.date(2020, 1, 1), None, figi)
+        ],
+        splits=[],
+        memberships_sha256="m" * 64,
+        splits_sha256="s" * 64,
+    )
+    cfg = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    lookup, hist_days = compute_tod_baselines_for_points(
+        target_day,
+        {(figi, 11_250)},
+        config=cfg,
+        derived_storage=derived,
+        refdata=ref,
+    )
+    assert hist_days == 5
+    stats = lookup[(figi, 11_250)]
+    # 0.5 * 100 + 0.5 * 900 = 500.0 for v10s; 3 bins in [1122..1124] & [2202..2204] -> 1500.0.
+    assert stats["v10s_mean_5td"] == pytest.approx(500.0)
+    assert stats["v60s_mean_5td"] == pytest.approx(1500.0)
+    assert stats["v300s_mean_5td"] == pytest.approx(1500.0)
+    # Cumulative stays 100% open-anchored: 3 bins * 100 = 300.0.
+    assert stats["vcum_mean_5td"] == pytest.approx(300.0)

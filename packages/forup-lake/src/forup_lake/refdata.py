@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import logging
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Sequence
@@ -12,6 +13,8 @@ from pathlib import Path
 
 from forup_lake.paths import refdata_memberships_rel_path, refdata_splits_rel_path
 from forup_lake.storage import StorageBackend, stage_local_input
+
+LOGGER = logging.getLogger(__name__)
 
 MEMBERSHIPS_REL_PATH = refdata_memberships_rel_path()
 SPLITS_REL_PATH = refdata_splits_rel_path()
@@ -70,12 +73,14 @@ class RefdataSnapshot:
         splits: list[SplitEvent],
         memberships_sha256: str,
         splits_sha256: str,
+        fallback_key_count: int = 0,
     ) -> None:
         self.universe_id = universe_id.upper()
         self.memberships = memberships
         self.splits = splits
         self.memberships_sha256 = memberships_sha256
         self.splits_sha256 = splits_sha256
+        self.fallback_key_count = int(fallback_key_count)
 
         self._splits_by_figi: dict[str, list[SplitEvent]] = defaultdict(list)
         for sp in splits:
@@ -112,12 +117,15 @@ class RefdataSnapshot:
                 ).fetchall()
 
                 memberships: list[MembershipInterval] = []
+                fallback_key_count = 0
                 for r in mem_rows:
                     tkr = str(r[1]).strip().upper()
                     vf = coerce_date(r[2])
                     vt = None if r[3] is None else coerce_date(r[3])
                     iid = str(r[4]).strip() if r[4] else ""
                     cik = str(r[5]).strip() if r[5] else ""
+                    if not iid:
+                        fallback_key_count += 1
                     key = iid or (f"CIK:{cik}" if cik else f"TICKER:{tkr}")
                     memberships.append(
                         MembershipInterval(
@@ -127,6 +135,13 @@ class RefdataSnapshot:
                             valid_to=vt,
                             composite_figi=key,
                         )
+                    )
+                if fallback_key_count > 0:
+                    LOGGER.warning(
+                        "Loaded %d %s membership rows without composite_figi; "
+                        "falling back to CIK/TICKER keys (splits join requires composite_figi).",
+                        fallback_key_count,
+                        uid,
                     )
 
                 splits: list[SplitEvent] = []
@@ -141,9 +156,27 @@ class RefdataSnapshot:
                             [str(sp_path)],
                         ).fetchall()
                     }
+                    has_status = "validation_status" in sp_cols
+                    if has_status:
+                        mis_row = con.execute(
+                            """
+                            SELECT COUNT(*)
+                            FROM read_parquet(?)
+                            WHERE composite_figi IS NOT NULL
+                              AND COALESCE(validation_status, '') = 'mismatch'
+                            """,
+                            [str(sp_path)],
+                        ).fetchone()
+                        mismatch_cnt = int(mis_row[0]) if mis_row is not None else 0
+                        if mismatch_cnt > 0:
+                            LOGGER.warning(
+                                "Skipping %d splits with validation_status='mismatch' from %s.",
+                                mismatch_cnt,
+                                SPLITS_REL_PATH,
+                            )
                     scope_filter = (
-                        "AND COALESCE(validation_status, '') != 'out_of_scope'"
-                        if "validation_status" in sp_cols
+                        "AND COALESCE(validation_status, '') NOT IN ('out_of_scope', 'mismatch')"
+                        if has_status
                         else ""
                     )
                     sp_rows = con.execute(
@@ -183,6 +216,7 @@ class RefdataSnapshot:
             splits=splits,
             memberships_sha256=mem_sha,
             splits_sha256=splits_sha,
+            fallback_key_count=fallback_key_count,
         )
 
     def active_members(self, trading_date: dt.date) -> list[tuple[str, str]]:

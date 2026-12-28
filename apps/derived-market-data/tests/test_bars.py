@@ -211,14 +211,16 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
         # Fat-finger cancelled print in same second as legitimate trade -> exact settled dvol
         ("AAPL", t0 + 100, 1, "legit", 0, 100.0, 100, ""),
         ("AAPL", t0 + 200, 2, "fat", 8, 999.0, 10, ""),
+        # Cash Sale (non-regular settlement, cond='7') must be excluded from price AND volume
+        ("AAPL", t0 + 300, 7, "cash", 0, 99.0, 40, "7"),
         # Unmatched corr=1 (no corr=12 row)
         ("AAPL", t0 + 5 * NS_PER_SECOND + 100, 3, "unm", 1, 101.0, 50, ""),
         # Last RTH print before close
         ("AAPL", t_close - 100, 4, "last_rth", 0, 102.0, 200, ""),
-        # Official closing auction print arriving 2s after early close (cond='8', is_rth=False)
-        ("AAPL", t_close + 2 * NS_PER_SECOND, 5, "cls_auc", 0, 103.5, 500, "8"),
-        # Late print after close + 60s must NOT override official closing auction
-        ("AAPL", t_close + 90 * NS_PER_SECOND, 6, "late_cls", 0, 120.0, 50, "8"),
+        # Official closing auction print arriving 120s after early close (cond='8', is_rth=False)
+        ("AAPL", t_close + 120 * NS_PER_SECOND, 5, "cls_auc", 0, 103.5, 500, "8"),
+        # Late print after close + 300s must NOT override official closing auction
+        ("AAPL", t_close + 360 * NS_PER_SECOND, 6, "late_cls", 0, 120.0, 50, "8"),
     ]
     _write_raw_trades(massive_storage, day, rows)
 

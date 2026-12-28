@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 import duckdb
+from forup_lake.calendar import session_info
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import (
     configure_duckdb_from_config,
@@ -49,13 +50,15 @@ def _parquet_copy_options(config: SignalsConfig) -> str:
 
 
 def nbbo_features_config_hash(config: SignalsConfig) -> str:
-    """Canonical SHA-256 config digest matching legacy `level_touches_nbbo` GCS receipts."""
+    """Canonical SHA-256 config digest for `level_touches_nbbo` receipts."""
     payload = {
         "universe": {
             "universe_id": config.universe.universe_id,
             "warmup_td": config.universe.warmup_td,
         },
         "candidates_version": config.level_touches.version,
+        "quote_policy": "rth_valid_nbbo_v2",
+        "max_nbbo_quote_age_ms": config.level_touches.max_nbbo_quote_age_ms,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
@@ -90,6 +93,8 @@ def enrich_level_touches_nbbo_for_date(
     scratch_root: Path | None = None,
 ) -> DetectorBuildResult:
     """Attach strictly-causal NBBO features (`<= signal_ts_ns`) to `level_touches`."""
+    sess = session_info(trading_date)
+    max_age_ms = float(config.level_touches.max_nbbo_quote_age_ms)
     version = int(config.level_touches.version)
     cand_rel = level_touches_rel_path(trading_date, version=version)
     quotes_rel = massive_dataset_rel_path(RAW_QUOTES_DATASET, trading_date)
@@ -157,6 +162,10 @@ def enrich_level_touches_nbbo_for_date(
                     FROM read_parquet({quotes_sql}) AS q
                     SEMI JOIN (SELECT DISTINCT ticker FROM c) AS ct
                       ON upper(q.ticker) = ct.ticker
+                    WHERE q.bucket_end_ts > {sess.rth_open_ts_ns}
+                      AND q.bid_price > 0
+                      AND q.ask_price > 0
+                      AND q.bid_price <= q.ask_price
                 ),
                 joined AS (
                     SELECT
@@ -174,13 +183,18 @@ def enrich_level_touches_nbbo_for_date(
                         q.bid_price,
                         q.ask_price,
                         CASE
-                            WHEN q.bid_price IS NOT NULL AND q.ask_price IS NOT NULL
+                            WHEN q.bid_price > 0
+                             AND q.ask_price > 0
+                             AND q.bid_price <= q.ask_price
                             THEN (q.bid_price + q.ask_price) / 2.0
                         END AS mid_price,
                         q.bid_size,
                         q.ask_size,
                         q.quote_updates,
-                        q.is_locked,
+                        CASE
+                            WHEN q.quote_bucket_end_ts IS NOT NULL
+                            THEN (COALESCE(q.is_locked, false) OR q.bid_price >= q.ask_price)
+                        END AS is_locked,
                         c.trigger_close,
                         c.primary_level_price
                     FROM c
@@ -197,13 +211,17 @@ def enrich_level_touches_nbbo_for_date(
                     quote_bucket_end_ts,
                     quote_last_sip_ts,
                     quote_age_ms,
+                    (quote_age_ms IS NULL OR quote_age_ms > {max_age_ms}) AS is_stale_quote,
                     bid_price,
                     ask_price,
                     mid_price,
                     bid_size,
                     ask_size,
                     CASE
-                        WHEN mid_price > 0
+                        WHEN bid_price > 0
+                         AND ask_price > 0
+                         AND bid_price <= ask_price
+                         AND mid_price > 0
                         THEN ((ask_price - bid_price) / mid_price) * 10000.0
                     END AS spread_bps,
                     CASE
@@ -212,11 +230,17 @@ def enrich_level_touches_nbbo_for_date(
                              / (bid_size::DOUBLE + ask_size::DOUBLE)
                     END AS bid_ask_imbalance,
                     CASE
-                        WHEN mid_price > 0
+                        WHEN bid_price > 0
+                         AND ask_price > 0
+                         AND bid_price <= ask_price
+                         AND mid_price > 0
                         THEN ((trigger_close - mid_price) / mid_price) * 10000.0
                     END AS trade_vs_mid_bps,
                     CASE
-                        WHEN mid_price > 0
+                        WHEN bid_price > 0
+                         AND ask_price > 0
+                         AND bid_price <= ask_price
+                         AND mid_price > 0
                         THEN ((primary_level_price - mid_price) / mid_price) * 10000.0
                     END AS level_vs_mid_bps,
                     quote_updates,
@@ -368,7 +392,11 @@ class LevelTouchesNbboDetector:
             FROM read_parquet({sql_path})
             WHERE (quote_bucket_end_ts IS NOT NULL AND quote_bucket_end_ts > signal_ts_ns)
                {last_sip_check}
+               OR (bid_price IS NOT NULL AND bid_price <= 0)
+               OR (ask_price IS NOT NULL AND ask_price <= 0)
                OR (bid_price IS NOT NULL AND ask_price IS NOT NULL AND bid_price > ask_price)
+               OR (spread_bps IS NOT NULL AND spread_bps < 0)
+               OR (quote_age_ms IS NOT NULL AND quote_age_ms < 0)
             """
         ).fetchone()
         assert bad_row is not None
@@ -379,7 +407,8 @@ class LevelTouchesNbboDetector:
                     self.name,
                     day_iso,
                     "strict_nbbo_causality",
-                    f"Found {bad_nbbo} rows with future quote timestamps or crossed quotes.",
+                    f"Found {bad_nbbo} rows with future/negative quote timestamps, "
+                    "non-positive prices, negative spreads, or crossed quotes.",
                 )
             )
         return issues

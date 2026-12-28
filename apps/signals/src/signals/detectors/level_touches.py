@@ -13,7 +13,7 @@ Key guarantees:
 - **Strictly causal (`<= signal_ts_ns`)**: zero forward returns or future data.
 - **No materialized `tod_volume_profiles`**: computes lossless `DOUBLE` TOD baselines on demand
   via `signals.tod.compute_tod_baselines_for_points` only for touched `(figi, bin_end_s)` points.
-- **Receipt invalidation**: bumped `config_hash` (`strict_calendar_td_v2` +
+- **Receipt invalidation**: bumped `config_hash` (`strict_calendar_td_v3` +
   `early_close_close_anchor_s`) so stale `2021–2024` partitions rebuild cleanly on backfill.
 """
 
@@ -147,7 +147,7 @@ def _classify_touch(
     bar_open: float,
     bar_high: float,
     bar_low: float,
-    prev_rth_close: float | None,
+    prev_bar_close: float | None,
     is_first_price_bar: bool,
     eps: float,
 ) -> str | None:
@@ -162,7 +162,7 @@ def _classify_touch(
             if bar_high >= hi_thresh:
                 return "from_below"
             return None
-        if prev_rth_close is not None and prev_rth_close > lo_thresh:
+        if prev_bar_close is not None and prev_bar_close > lo_thresh:
             if bar_low <= lo_thresh:
                 return "from_above"
             return None
@@ -177,7 +177,7 @@ def _classify_touch(
         if bar_low <= lo_thresh:
             return "from_above"
         return None
-    if prev_rth_close is not None and prev_rth_close < hi_thresh:
+    if prev_bar_close is not None and prev_bar_close < hi_thresh:
         if bar_high >= hi_thresh:
             return "from_below"
         return None
@@ -199,7 +199,7 @@ def level_touches_config_hash(config: SignalsConfig) -> str:
             "tod_bin_width_s": config.tod.tod_bin_width_s,
             "tod_v10s_pool_radius_bins": config.tod.tod_v10s_pool_radius_bins,
             "early_close_close_anchor_s": config.tod.early_close_close_anchor_s,
-            "tod_window_policy": "strict_calendar_td_v2",
+            "tod_window_policy": "strict_calendar_td_v3",
         },
         "candidates": {
             "version": config.level_touches.version,
@@ -325,7 +325,7 @@ def _load_candidate_bars(
                         PARTITION BY b.composite_figi
                         ORDER BY b.sec_since_open
                         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                    ) AS prev_rth_close,
+                    ) AS prev_bar_close,
                     COUNT(b.high) OVER (
                         PARTITION BY b.composite_figi
                         ORDER BY b.sec_since_open
@@ -353,12 +353,12 @@ def _load_candidate_bars(
                         (b.price_bar_seq = 1
                             AND (b.open >= al.hi_thresh OR b.high >= al.hi_thresh))
                         OR (b.price_bar_seq > 1
-                            AND b.prev_rth_close IS NOT NULL
-                            AND b.prev_rth_close > al.lo_thresh
+                            AND b.prev_bar_close IS NOT NULL
+                            AND b.prev_bar_close > al.lo_thresh
                             AND b.low <= al.lo_thresh)
                         OR (b.price_bar_seq > 1
-                            AND (b.prev_rth_close IS NULL
-                                OR b.prev_rth_close <= al.lo_thresh)
+                            AND (b.prev_bar_close IS NULL
+                                OR b.prev_bar_close <= al.lo_thresh)
                             AND b.high >= al.hi_thresh)
                     )
                 ) OR (
@@ -366,12 +366,12 @@ def _load_candidate_bars(
                         (b.price_bar_seq = 1
                             AND (b.open <= al.lo_thresh OR b.low <= al.lo_thresh))
                         OR (b.price_bar_seq > 1
-                            AND b.prev_rth_close IS NOT NULL
-                            AND b.prev_rth_close < al.hi_thresh
+                            AND b.prev_bar_close IS NOT NULL
+                            AND b.prev_bar_close < al.hi_thresh
                             AND b.high >= al.hi_thresh)
                         OR (b.price_bar_seq > 1
-                            AND (b.prev_rth_close IS NULL
-                                OR b.prev_rth_close >= al.hi_thresh)
+                            AND (b.prev_bar_close IS NULL
+                                OR b.prev_bar_close >= al.hi_thresh)
                             AND b.low <= al.lo_thresh)
                     )
                 )
@@ -441,12 +441,15 @@ def _load_candidate_bars(
                     arg_min(b.open, b.sec_since_open) FILTER (
                         WHERE b.open IS NOT NULL
                     ) AS rth_open_price,
+                    MIN(b.sec_since_open) FILTER (
+                        WHERE b.open IS NOT NULL
+                    )::INTEGER AS rth_open_sec_since_open,
                     max(b.high) AS intraday_high_so_far,
                     min(b.low) AS intraday_low_so_far,
                     arg_max(b.close, b.sec_since_open) FILTER (
                         WHERE b.close IS NOT NULL
                           AND b.sec_since_open < tp.sec_since_open
-                    ) AS prev_rth_close,
+                    ) AS prev_bar_close,
                     COUNT(b.high) AS price_bar_seq
                 FROM touched_points AS tp
                 INNER JOIN read_parquet({bars_sql}) AS b
@@ -481,9 +484,10 @@ def _load_candidate_bars(
                 a.iso_vol_60s,
                 a.odd_lot_vol_60s,
                 a.rth_open_price,
+                a.rth_open_sec_since_open,
                 a.intraday_high_so_far,
                 a.intraday_low_so_far,
-                a.prev_rth_close,
+                a.prev_bar_close,
                 a.price_bar_seq
             FROM agg AS a
             INNER JOIN read_parquet({bars_sql}) AS b
@@ -590,6 +594,11 @@ def _load_candidate_bars(
                         ORDER BY sec_since_open
                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                     ) AS rth_open_price,
+                    MIN(CASE WHEN open IS NOT NULL THEN sec_since_open END) OVER (
+                        PARTITION BY composite_figi
+                        ORDER BY sec_since_open
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    )::INTEGER AS rth_open_sec_since_open,
                     max(high) OVER (
                         PARTITION BY composite_figi
                         ORDER BY sec_since_open
@@ -604,7 +613,7 @@ def _load_candidate_bars(
                         PARTITION BY composite_figi
                         ORDER BY sec_since_open
                         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                    ) AS prev_rth_close,
+                    ) AS prev_bar_close,
                     COUNT(high) OVER (
                         PARTITION BY composite_figi
                         ORDER BY sec_since_open
@@ -682,8 +691,8 @@ def _compute_first_touch_events(
             b_close = float(row[col_idx["close"]])
             prev_close_rth = (
                 None
-                if row[col_idx["prev_rth_close"]] is None
-                else float(row[col_idx["prev_rth_close"]])
+                if row[col_idx["prev_bar_close"]] is None
+                else float(row[col_idx["prev_bar_close"]])
             )
             is_first_bar = int(row[col_idx["price_bar_seq"]]) == 1
 
@@ -716,7 +725,7 @@ def _compute_first_touch_events(
                         bar_open=b_open,
                         bar_high=b_high,
                         bar_low=b_low,
-                        prev_rth_close=prev_close_rth,
+                        prev_bar_close=prev_close_rth,
                         is_first_price_bar=is_first_bar,
                         eps=eps,
                     )
@@ -744,7 +753,9 @@ def _compute_first_touch_events(
                     f"{trading_date.isoformat()}:{figi}:{side}:{max_w}td:ep{t_rank}"
                 )
 
-                if side == "high":
+                if primary_approach == "from_below" or (
+                    primary_approach == "gapped_beyond" and side == "high"
+                ):
                     overshoot_bps = ((b_high - primary_px) / primary_px) * 10_000.0
                 else:
                     overshoot_bps = ((primary_px - b_low) / primary_px) * 10_000.0
@@ -753,6 +764,11 @@ def _compute_first_touch_events(
                     None
                     if row[col_idx["rth_open_price"]] is None
                     else float(row[col_idx["rth_open_price"]])
+                )
+                rth_open_sec = (
+                    None
+                    if row[col_idx["rth_open_sec_since_open"]] is None
+                    else int(row[col_idx["rth_open_sec_since_open"]])
                 )
                 prev_close_1td = (
                     None if lv.get("prev_close") is None else float(lv["prev_close"])
@@ -805,6 +821,7 @@ def _compute_first_touch_events(
                         ),
                         "overshoot_bps": overshoot_bps,
                         "rth_open_price": rth_open_px,
+                        "rth_open_sec_since_open": rth_open_sec,
                         "prev_close": prev_close_1td,
                         "overnight_gap_bps": overnight_gap_bps,
                         "intraday_high_so_far": float(row[col_idx["intraday_high_so_far"]]),
@@ -1107,6 +1124,7 @@ def _write_and_verify_level_touches(
         ("trigger_vwap", "DOUBLE"),
         ("overshoot_bps", "DOUBLE NOT NULL"),
         ("rth_open_price", "DOUBLE"),
+        ("rth_open_sec_since_open", "INTEGER"),
         ("prev_close", "DOUBLE"),
         ("overnight_gap_bps", "DOUBLE"),
         ("intraday_high_so_far", "DOUBLE NOT NULL"),

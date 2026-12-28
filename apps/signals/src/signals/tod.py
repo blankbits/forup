@@ -132,7 +132,7 @@ def discover_prior_tod_inputs(
     )
 
 
-def _map_rate_bin(
+def _map_rate_bin_blend(
     target_bin: int,
     *,
     is_early_close: bool,
@@ -141,15 +141,57 @@ def _map_rate_bin(
     bin_width_s: int,
     session_duration_s: int,
     close_anchor_s: int,
-) -> int:
-    """Align final `close_anchor_s` rate bins of early closes to matching `sec_to_close` bins."""
-    if (
-        is_early_close
-        and close_anchor_s > 0
-        and (target_bin + 1) * bin_width_s > session_duration_s - close_anchor_s
-    ):
-        return full_num_bins - (target_num_bins - target_bin)
-    return target_bin
+) -> tuple[int, float]:
+    """Return `(close_bin, close_weight)` smoothly blending open- to close-anchored rate bins.
+
+    On regular sessions, returns `(target_bin, 0.0)`.
+    On early-close sessions with `close_anchor_s > 0`, linearly ramps `close_weight` from `0.0`
+    at `session_duration_s - close_anchor_s` to `1.0` over the first half of the anchor window
+    (`ramp_s = max(bin_width_s, close_anchor_s // 2)`), keeping `close_weight = 1.0` in the
+    final half so the closing auction matches prior full sessions exactly.
+    """
+    if not is_early_close or close_anchor_s <= 0:
+        return target_bin, 0.0
+    anchor_start_s = session_duration_s - close_anchor_s
+    ramp_s = max(bin_width_s, close_anchor_s // 2)
+    bin_end_s = (target_bin + 1) * bin_width_s
+    close_bin = full_num_bins - (target_num_bins - target_bin)
+    if bin_end_s <= anchor_start_s:
+        return target_bin, 0.0
+    if bin_end_s >= anchor_start_s + ramp_s:
+        return close_bin, 1.0
+    close_weight = (bin_end_s - anchor_start_s) / float(ramp_s)
+    return close_bin, close_weight
+
+
+def _build_v10s_blend_pool_rows(
+    needed_bin_specs: set[tuple[int, int, float]],
+    num_bins: int,
+    pool_radius: int,
+) -> list[tuple[int, int, float, int, int]]:
+    """Build `(target_bin, close_bin, close_weight, open_src, close_src)` pooling map."""
+    if num_bins <= 0 or not needed_bin_specs:
+        return []
+    last_bin = num_bins - 1
+    interior_hi = max(1, last_bin - 1)
+    base_map: dict[int, list[int]] = {}
+    for tb, sb in _build_v10s_pool_pairs(num_bins, pool_radius):
+        base_map.setdefault(tb, []).append(sb)
+
+    rows: list[tuple[int, int, float, int, int]] = []
+    for t_bin, c_bin, c_wt in sorted(needed_bin_specs):
+        if c_wt <= 0.0:
+            for sb in base_map.get(t_bin, [t_bin]):
+                rows.append((t_bin, c_bin, c_wt, sb, sb))
+        elif c_wt >= 1.0:
+            for sb in base_map.get(c_bin, [c_bin]):
+                rows.append((t_bin, c_bin, c_wt, sb, sb))
+        else:
+            for k in range(-pool_radius, pool_radius + 1):
+                open_src = min(max(1, t_bin + k), interior_hi)
+                close_src = min(max(1, c_bin + k), interior_hi)
+                rows.append((t_bin, c_bin, c_wt, open_src, close_src))
+    return rows
 
 
 def compute_tod_baselines_for_points(
@@ -166,8 +208,9 @@ def compute_tod_baselines_for_points(
     """Compute lossless `DOUBLE` TOD baselines on-demand ONLY for requested `(figi, bin_end_s)`.
 
     Enforces strict NYSE calendar windows `[T - W, T - 1]` (censoring early closes inside the
-    window without stretching past `T - W`), dual-anchor close alignment on early-close target
-    sessions, symmetric open/close auction isolation, and `MAD == 0` fallback to `stddev_samp`.
+    window without stretching past `T - W`), smooth dual-anchor close blending on early-close
+    target sessions, symmetric open/close auction isolation, and `MAD == 0` fallback to
+    `stddev_samp`.
 
     Returns `(lookup, history_days_used)` where `lookup[(figi, bin_end_s)]` maps stat name -> float.
     """
@@ -218,28 +261,29 @@ def compute_tod_baselines_for_points(
         return {}, 0
 
     hist_days = [d for d, _rel, _sz, _is_rollup in full_prior_available]
-    needed_triples: list[tuple[str, int, int]] = sorted(
-        {
-            (
-                figi,
-                (bin_end_s // bin_width_s) - 1,
-                _map_rate_bin(
-                    (bin_end_s // bin_width_s) - 1,
-                    is_early_close=sess.is_early_close,
-                    target_num_bins=target_num_bins,
-                    full_num_bins=full_num_bins,
-                    bin_width_s=bin_width_s,
-                    session_duration_s=sess.session_duration_s,
-                    close_anchor_s=close_anchor_s,
-                ),
-            )
-            for figi, bin_end_s in needed_bins
-            if bin_width_s <= bin_end_s <= sess.session_duration_s
-        }
-    )
-    if not needed_triples:
+    needed_quads: list[tuple[str, int, int, float]] = []
+    seen_quads: set[tuple[str, int]] = set()
+    for figi, bin_end_s in sorted(needed_bins):
+        if not (bin_width_s <= bin_end_s <= sess.session_duration_s):
+            continue
+        t_bin = (bin_end_s // bin_width_s) - 1
+        if (figi, t_bin) in seen_quads:
+            continue
+        seen_quads.add((figi, t_bin))
+        c_bin, c_wt = _map_rate_bin_blend(
+            t_bin,
+            is_early_close=sess.is_early_close,
+            target_num_bins=target_num_bins,
+            full_num_bins=full_num_bins,
+            bin_width_s=bin_width_s,
+            session_duration_s=sess.session_duration_s,
+            close_anchor_s=close_anchor_s,
+        )
+        needed_quads.append((figi, t_bin, c_bin, c_wt))
+
+    if not needed_quads:
         return {}, len(full_prior_available)
-    needed_figis = sorted({figi for figi, _tb, _rb in needed_triples})
+    needed_figis = sorted({figi for figi, _tb, _cb, _cw in needed_quads})
 
     base_scratch = scratch_root or (
         Path(config.storage.scratch_dir) if config.storage.scratch_dir else None
@@ -281,16 +325,13 @@ def compute_tod_baselines_for_points(
             if figi in needed_figis_set
         ]
 
-        needed_by_figi: dict[str, list[tuple[int, int]]] = {}
-        for f_id, t_bin, r_bin in needed_triples:
-            needed_by_figi.setdefault(f_id, []).append((t_bin, r_bin))
+        needed_by_figi: dict[str, list[tuple[int, int, float]]] = {}
+        needed_specs: set[tuple[int, int, float]] = set()
+        for f_id, t_bin, c_bin, c_wt in needed_quads:
+            needed_by_figi.setdefault(f_id, []).append((t_bin, c_bin, c_wt))
+            needed_specs.add((t_bin, c_bin, c_wt))
 
-        needed_rate_bins = {r_bin for _f, _t, r_bin in needed_triples}
-        pool_pairs = [
-            (tb, sb)
-            for tb, sb in _build_v10s_pool_pairs(full_num_bins, pool_radius)
-            if tb in needed_rate_bins
-        ]
+        pool_rows = _build_v10s_blend_pool_rows(needed_specs, full_num_bins, pool_radius)
 
         v60_stats = _tod_metric_stats_sql("v60s", "lv60s", "v60s", tod_windows)
         v300_stats = _tod_metric_stats_sql("v300s", "lv300s", "v300s", tod_windows)
@@ -349,13 +390,21 @@ def compute_tod_baselines_for_points(
                 sparse_split_rows,
             )
             con.execute(
-                "CREATE TEMP TABLE v10s_pool_map (target_bin SMALLINT, src_bin SMALLINT)"
+                """
+                CREATE TEMP TABLE v10s_pool_map (
+                    target_bin SMALLINT,
+                    close_bin SMALLINT,
+                    close_weight DOUBLE,
+                    open_src SMALLINT,
+                    close_src SMALLINT
+                )
+                """
             )
             _bulk_insert_unnest(
                 con,
                 "v10s_pool_map",
-                ("SMALLINT", "SMALLINT"),
-                pool_pairs,
+                ("SMALLINT", "SMALLINT", "DOUBLE", "SMALLINT", "SMALLINT"),
+                pool_rows,
             )
 
             paths_sql = _sql_path_list(rollup_paths) if rollup_paths else ""
@@ -366,9 +415,9 @@ def compute_tod_baselines_for_points(
                     batch_start : batch_start + _TOD_INSTRUMENT_BATCH_SIZE
                 ]
                 batch_rows = [
-                    (f_id, t_bin, r_bin)
+                    (f_id, t_bin, c_bin, c_wt)
                     for f_id in batch_figis
-                    for t_bin, r_bin in needed_by_figi[f_id]
+                    for t_bin, c_bin, c_wt in needed_by_figi[f_id]
                 ]
                 con.execute("CREATE OR REPLACE TEMP TABLE batch_figis (composite_figi VARCHAR)")
                 _bulk_insert_unnest(
@@ -379,12 +428,13 @@ def compute_tod_baselines_for_points(
                 )
                 con.execute(
                     "CREATE OR REPLACE TEMP TABLE needed_bins "
-                    "(composite_figi VARCHAR, target_bin SMALLINT, rate_bin SMALLINT)"
+                    "(composite_figi VARCHAR, target_bin SMALLINT, "
+                    "close_bin SMALLINT, close_weight DOUBLE)"
                 )
                 _bulk_insert_unnest(
                     con,
                     "needed_bins",
-                    ("VARCHAR", "SMALLINT", "SMALLINT"),
+                    ("VARCHAR", "SMALLINT", "SMALLINT", "DOUBLE"),
                     batch_rows,
                 )
                 con.execute(
@@ -513,82 +563,100 @@ def compute_tod_baselines_for_points(
                             nb.composite_figi,
                             fd.td_offset,
                             nb.target_bin,
-                            nb.rate_bin,
-                            CAST(nb.rate_bin - {bins_per_60s} AS SMALLINT) AS m60_bin,
-                            CAST(nb.rate_bin - {bins_per_300s} AS SMALLINT) AS m300_bin
+                            nb.close_bin,
+                            nb.close_weight,
+                            CAST(nb.target_bin - {bins_per_60s} AS SMALLINT) AS o60_bin,
+                            CAST(nb.target_bin - {bins_per_300s} AS SMALLINT) AS o300_bin,
+                            CAST(nb.close_bin - {bins_per_60s} AS SMALLINT) AS c60_bin,
+                            CAST(nb.close_bin - {bins_per_300s} AS SMALLINT) AS c300_bin
                         FROM needed_bins AS nb
                         INNER JOIN figi_days AS fd
                           ON nb.composite_figi = fd.composite_figi
                     ),
-                    target_cum_a AS (
-                        SELECT
-                            g.composite_figi,
-                            g.td_offset,
-                            g.target_bin,
-                            g.rate_bin,
-                            g.m60_bin,
-                            g.m300_bin,
-                            COALESCE(sc.cum_vol, 0.0) AS vcum
+                    t_o0 AS (
+                        SELECT g.*, COALESCE(s.cum_vol, 0.0) AS vcum
                         FROM target_day_grid AS g
-                        ASOF LEFT JOIN sparse_cum AS sc
-                          ON g.composite_figi = sc.composite_figi
-                         AND g.td_offset = sc.td_offset
-                         AND g.target_bin >= sc.bin_idx
+                        ASOF LEFT JOIN sparse_cum AS s
+                          ON g.composite_figi = s.composite_figi
+                         AND g.td_offset = s.td_offset
+                         AND g.target_bin >= s.bin_idx
                     ),
-                    target_cum_r AS (
-                        SELECT
-                            a.composite_figi,
-                            a.td_offset,
-                            a.target_bin,
-                            a.rate_bin,
-                            a.m60_bin,
-                            a.m300_bin,
-                            a.vcum,
-                            COALESCE(sr_c.cum_vol, 0.0) AS rcum
-                        FROM target_cum_a AS a
-                        ASOF LEFT JOIN sparse_cum AS sr_c
-                          ON a.composite_figi = sr_c.composite_figi
-                         AND a.td_offset = sr_c.td_offset
-                         AND a.rate_bin >= sr_c.bin_idx
+                    t_o60 AS (
+                        SELECT a.*, GREATEST(0.0, a.vcum - COALESCE(s.cum_vol, 0.0)) AS v60s_open
+                        FROM t_o0 AS a
+                        ASOF LEFT JOIN sparse_cum AS s
+                          ON a.composite_figi = s.composite_figi
+                         AND a.td_offset = s.td_offset
+                         AND a.o60_bin >= s.bin_idx
                     ),
-                    target_cum_b AS (
-                        SELECT
-                            r.composite_figi,
-                            r.td_offset,
-                            r.target_bin,
-                            r.rate_bin,
-                            r.m300_bin,
-                            r.vcum,
-                            r.rcum,
-                            GREATEST(0.0, r.rcum - COALESCE(s60.cum_vol, 0.0)) AS v60s
-                        FROM target_cum_r AS r
-                        ASOF LEFT JOIN sparse_cum AS s60
-                          ON r.composite_figi = s60.composite_figi
-                         AND r.td_offset = s60.td_offset
-                         AND r.m60_bin >= s60.bin_idx
+                    t_o300 AS (
+                        SELECT a.*, GREATEST(0.0, a.vcum - COALESCE(s.cum_vol, 0.0)) AS v300s_open
+                        FROM t_o60 AS a
+                        ASOF LEFT JOIN sparse_cum AS s
+                          ON a.composite_figi = s.composite_figi
+                         AND a.td_offset = s.td_offset
+                         AND a.o300_bin >= s.bin_idx
+                    ),
+                    t_c0 AS (
+                        SELECT a.*, COALESCE(s.cum_vol, 0.0) AS ccum
+                        FROM t_o300 AS a
+                        ASOF LEFT JOIN sparse_cum AS s
+                          ON a.composite_figi = s.composite_figi
+                         AND a.td_offset = s.td_offset
+                         AND a.close_bin >= s.bin_idx
+                    ),
+                    t_c60 AS (
+                        SELECT a.*, GREATEST(0.0, a.ccum - COALESCE(s.cum_vol, 0.0)) AS v60s_close
+                        FROM t_c0 AS a
+                        ASOF LEFT JOIN sparse_cum AS s
+                          ON a.composite_figi = s.composite_figi
+                         AND a.td_offset = s.td_offset
+                         AND a.c60_bin >= s.bin_idx
                     ),
                     target_vals AS (
                         SELECT
                             b.composite_figi,
                             b.td_offset,
                             b.target_bin,
-                            COALESCE(sb0.adj_vol, 0.0) AS v10s,
-                            b.v60s,
-                            ln(1.0 + b.v60s) AS lv60s,
-                            GREATEST(0.0, b.rcum - COALESCE(s300.cum_vol, 0.0)) AS v300s,
-                            ln(1.0 + GREATEST(0.0, b.rcum - COALESCE(s300.cum_vol, 0.0)))
-                                AS lv300s,
+                            (
+                                (1.0 - b.close_weight) * COALESCE(sb_o.adj_vol, 0.0)
+                                + b.close_weight * COALESCE(sb_c.adj_vol, 0.0)
+                            ) AS v10s,
+                            (
+                                (1.0 - b.close_weight) * b.v60s_open
+                                + b.close_weight * b.v60s_close
+                            ) AS v60s,
+                            ln(
+                                1.0
+                                + (1.0 - b.close_weight) * b.v60s_open
+                                + b.close_weight * b.v60s_close
+                            ) AS lv60s,
+                            (
+                                (1.0 - b.close_weight) * b.v300s_open
+                                + b.close_weight
+                                  * GREATEST(0.0, b.ccum - COALESCE(s300.cum_vol, 0.0))
+                            ) AS v300s,
+                            ln(
+                                1.0
+                                + (1.0 - b.close_weight) * b.v300s_open
+                                + b.close_weight
+                                  * GREATEST(0.0, b.ccum - COALESCE(s300.cum_vol, 0.0))
+                            ) AS lv300s,
                             b.vcum,
                             ln(1.0 + b.vcum) AS lvcum
-                        FROM target_cum_b AS b
+                        FROM t_c60 AS b
                         ASOF LEFT JOIN sparse_cum AS s300
                           ON b.composite_figi = s300.composite_figi
                          AND b.td_offset = s300.td_offset
-                         AND b.m300_bin >= s300.bin_idx
-                        LEFT JOIN sparse_ranked AS sb0
-                          ON b.composite_figi = sb0.composite_figi
-                         AND b.td_offset = sb0.td_offset
-                         AND b.rate_bin = sb0.bin_idx
+                         AND b.c300_bin >= s300.bin_idx
+                        LEFT JOIN sparse_ranked AS sb_o
+                          ON b.composite_figi = sb_o.composite_figi
+                         AND b.td_offset = sb_o.td_offset
+                         AND b.target_bin = sb_o.bin_idx
+                        LEFT JOIN sparse_ranked AS sb_c
+                          ON b.composite_figi = sb_c.composite_figi
+                         AND b.td_offset = sb_c.td_offset
+                         AND b.close_bin = sb_c.bin_idx
                     ),
                     direct_agg AS (
                         SELECT
@@ -611,15 +679,29 @@ def compute_tod_baselines_for_points(
                             nb.composite_figi,
                             nb.target_bin,
                             fd.td_offset,
-                            COALESCE(sr.adj_vol, 0.0) AS v10s,
-                            ln(1.0 + COALESCE(sr.adj_vol, 0.0)) AS lv10s
+                            (
+                                (1.0 - pm.close_weight) * COALESCE(sr_o.adj_vol, 0.0)
+                                + pm.close_weight * COALESCE(sr_c.adj_vol, 0.0)
+                            ) AS v10s,
+                            ln(
+                                1.0
+                                + (1.0 - pm.close_weight) * COALESCE(sr_o.adj_vol, 0.0)
+                                + pm.close_weight * COALESCE(sr_c.adj_vol, 0.0)
+                            ) AS lv10s
                         FROM needed_bins AS nb
-                        INNER JOIN v10s_pool_map AS pm ON nb.rate_bin = pm.target_bin
+                        INNER JOIN v10s_pool_map AS pm
+                          ON nb.target_bin = pm.target_bin
+                         AND nb.close_bin = pm.close_bin
+                         AND nb.close_weight = pm.close_weight
                         INNER JOIN figi_days AS fd ON nb.composite_figi = fd.composite_figi
-                        LEFT JOIN sparse_ranked AS sr
-                          ON nb.composite_figi = sr.composite_figi
-                         AND fd.td_offset = sr.td_offset
-                         AND pm.src_bin = sr.bin_idx
+                        LEFT JOIN sparse_ranked AS sr_o
+                          ON nb.composite_figi = sr_o.composite_figi
+                         AND fd.td_offset = sr_o.td_offset
+                         AND pm.open_src = sr_o.bin_idx
+                        LEFT JOIN sparse_ranked AS sr_c
+                          ON nb.composite_figi = sr_c.composite_figi
+                         AND fd.td_offset = sr_c.td_offset
+                         AND pm.close_src = sr_c.bin_idx
                     ),
                     pooled_v10s AS (
                         SELECT

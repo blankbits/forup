@@ -102,15 +102,19 @@ PRICE_EXCLUDED_TRADE_CONDITIONS: tuple[str, ...] = (
 )
 
 # Excluded from live/timely `volume` (prevents late/stale/contingent FINRA TRF prints
-# from creating fake 10s/60s volume bursts; odd lots '37' and ISOs '14' remain included).
+# and non-regular settlement prints from creating fake 10s/60s volume bursts; odd lots '37'
+# and ISOs '14' remain included).
 # Note: '12' (Form T) is excluded during RTH (`is_rth=true`) and kept during extended hours.
 STALE_VOLUME_EXCLUDED_CONDITIONS_ALWAYS: tuple[str, ...] = (
     "2",   # Average Price Trade
     "5",   # Bunched Sold Trade
+    "7",   # Cash Sale (non-regular settlement)
     "10",  # Derivatively Priced
     "13",  # Extended Hours Sold Out of Sequence
+    "20",  # Next Day settlement
     "21",  # Price Variation Trade
     "22",  # Prior Reference Price
+    "29",  # Seller's Option
     "30",  # Sold Last
     "32",  # Sold Out of Sequence
     "33",  # Sold Out of Sequence & Stopped Stock
@@ -198,7 +202,7 @@ def _build_trades_1s_sql(
     cond_expr = "t.conditions" if has_cond else "NULL::VARCHAR"
     id_expr = "t.id" if has_id else "NULL::VARCHAR"
     seq_expr = "COALESCE(t.sequence_number, -1::BIGINT)" if has_seq else "-1::BIGINT"
-    close_auction_end_ns = rth_close_ts_ns + 60 * NS_PER_SECOND
+    close_auction_end_ns = rth_close_ts_ns + 300 * NS_PER_SECOND
 
     # Dual live + settled streams:
     # - Live stream keeps correction IN (0, 1, 7, 8) (drops late admin 10, 11, 12).
@@ -669,7 +673,7 @@ def _emit_daily_rollups(
         SELECT
             DATE '{trading_date.isoformat()}' AS trading_date,
             composite_figi,
-            arg_max(ticker, bucket_end_ts) AS ticker,
+            arg_max(ticker, bucket_end_ts) FILTER (WHERE is_rth) AS ticker,
             {str(is_early_close).upper()} AS is_early_close,
             max({sh_expr}) FILTER (WHERE is_rth) AS settled_high,
             min({sl_expr}) FILTER (WHERE is_rth) AS settled_low,
