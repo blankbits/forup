@@ -377,9 +377,7 @@ export class LadderCanvasRenderer {
       const vapSell = rows[base + 7];
       const vapBase = rows[base + 8];
       const totalVap = vapBuy + vapSell + vapBase;
-      const tradeFlash = rows[base + 9];
       const flags = rows[base + 10];
-      const quoteFlash = rows[base + 11];
 
       const isBestBid = (flags & ROW_FLAG_BEST_BID) !== 0;
       const isBestAsk = (flags & ROW_FLAG_BEST_ASK) !== 0;
@@ -401,30 +399,6 @@ export class LadderCanvasRenderer {
       if (askSize > 0) {
         ctx.fillStyle = isBestAsk ? COLORS.askBestBg : COLORS.askZoneBg;
         ctx.fillRect(l.askSizeX, y, l.askSizeW, rowH);
-      }
-
-      // Quote update flash glow on the updated quote's own side
-      if (Math.abs(quoteFlash) > 0.06) {
-        const alpha = Math.min(0.22, Math.abs(quoteFlash) * 0.2);
-        ctx.fillStyle =
-          quoteFlash > 0 ? `rgba(56, 189, 248, ${alpha})` : `rgba(248, 113, 113, ${alpha})`;
-        if (quoteFlash > 0) {
-          ctx.fillRect(l.bidSizeX, y, l.bidSizeW, rowH);
-        } else {
-          ctx.fillRect(l.askSizeX, y, l.askSizeW, rowH);
-        }
-      }
-
-      // Directional trade flash: buy aggressor lifting ask flashes ASK (green); sell hitting bid flashes BID (red)
-      if (Math.abs(tradeFlash) > 0.06) {
-        const alpha = Math.min(0.36, Math.abs(tradeFlash) * 0.32);
-        if (tradeFlash > 0) {
-          ctx.fillStyle = `rgba(34, 197, 94, ${alpha})`;
-          ctx.fillRect(l.askSizeX, y, l.askSizeW, rowH);
-        } else {
-          ctx.fillStyle = `rgba(239, 68, 68, ${alpha})`;
-          ctx.fillRect(l.bidSizeX, y, l.bidSizeW, rowH);
-        }
       }
 
       // Proportional Depth Bars anchored to center Price column (TT style)

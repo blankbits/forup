@@ -961,7 +961,7 @@ describe('Wave 3 trading-domain fixes', () => {
     expect(engine.lastSide).toBe(1);
   });
 
-  it('stores directional tradeFlash separately from quoteFlash', () => {
+  it('emits zero for removed quote and trade flash slots', () => {
     const spec = inferInstrumentSpec('SPY', 'stocks');
     const engine = new OrderBookEngine(spec);
     const now = Date.now();
@@ -990,18 +990,11 @@ describe('Wave 3 trading-domain fixes', () => {
       receivedAtMs: now + 5,
     });
     const frame = engine.packFrame('spy', priceToTick(100.01, 0.01), 5, now + 10, 1, 1);
-    const askTick = priceToTick(100.01, 0.01);
-    let tradeFlash = 0;
-    let quoteFlash = 0;
     for (let i = 0; i < frame.header.rowCount; i++) {
       const base = i * ROW_STRIDE;
-      if (frame.rows[base] === askTick) {
-        tradeFlash = frame.rows[base + 9];
-        quoteFlash = frame.rows[base + 11];
-      }
+      expect(frame.rows[base + 9]).toBe(0);
+      expect(frame.rows[base + 11]).toBe(0);
     }
-    expect(tradeFlash).toBeGreaterThan(0.5);
-    expect(quoteFlash).toBeLessThan(-0.1);
   });
 });
 

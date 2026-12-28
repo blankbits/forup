@@ -29,13 +29,6 @@ interface VapEntry {
   baseVol: number;
 }
 
-interface FlashEntry {
-  /** Signed intensity in [-1, 1]: positive = bid/buy flash, negative = ask/sell flash */
-  value: number;
-  updatedMs: number;
-}
-
-const FLASH_HALF_LIFE_MS = 260;
 const MAX_PRINTS = 100;
 
 /**
@@ -48,8 +41,6 @@ export class OrderBookEngine {
   private bids = new Map<number, DepthEntry>();
   private asks = new Map<number, DepthEntry>();
   private vap = new Map<number, VapEntry>();
-  private flashes = new Map<number, FlashEntry>();
-  private tradeFlashes = new Map<number, FlashEntry>();
 
   bestBidTick = -1;
   bestAskTick = -1;
@@ -87,8 +78,6 @@ export class OrderBookEngine {
   resetBook(): void {
     this.bids.clear();
     this.asks.clear();
-    this.flashes.clear();
-    this.tradeFlashes.clear();
     this.bestBidTick = -1;
     this.bestAskTick = -1;
   }
@@ -352,9 +341,6 @@ export class OrderBookEngine {
       if (prevBestBid >= 0 && prevBestBid !== bTick) {
         this.bids.delete(prevBestBid);
       }
-      const existing = this.bids.get(bTick);
-      const prevSize = existing ? existing.size : 0;
-      const diff = q.bidSize - prevSize;
       this.bids.set(bTick, {
         size: q.bidSize,
         orderCount: 1,
@@ -363,9 +349,6 @@ export class OrderBookEngine {
       });
       this.bestBidTick = bTick;
       this.bestBidExchange = q.bidExchange;
-      if (bTick !== prevBestBid || diff !== 0) {
-        this.flashes.set(bTick, { value: diff >= 0 ? 0.65 : 0.35, updatedMs: now });
-      }
     }
 
     if (q.askPrice !== null && q.askPrice > 0 && q.askSize > 0) {
@@ -373,9 +356,6 @@ export class OrderBookEngine {
       if (prevBestAsk >= 0 && prevBestAsk !== aTick) {
         this.asks.delete(prevBestAsk);
       }
-      const existing = this.asks.get(aTick);
-      const prevSize = existing ? existing.size : 0;
-      const diff = q.askSize - prevSize;
       this.asks.set(aTick, {
         size: q.askSize,
         orderCount: 1,
@@ -384,14 +364,6 @@ export class OrderBookEngine {
       });
       this.bestAskTick = aTick;
       this.bestAskExchange = q.askExchange;
-      if (aTick !== prevBestAsk || diff !== 0) {
-        this.flashes.set(aTick, { value: diff >= 0 ? -0.65 : -0.35, updatedMs: now });
-      }
-    }
-
-    // Prune expired flashes periodically
-    if ((this.seq & 31) === 0) {
-      this.pruneFlashes(now);
     }
   }
 
@@ -408,17 +380,12 @@ export class OrderBookEngine {
         const lvl = update.bids[i];
         if (lvl.size <= 0) continue;
         const tick = priceToTick(lvl.price, this.spec.tickSize);
-        const prev = this.bids.get(tick);
-        const diff = prev ? lvl.size - prev.size : 0;
         nextBids.set(tick, {
           size: lvl.size,
           orderCount: lvl.orderCount ?? 1,
           exchange: 0,
           updatedMs: now,
         });
-        if (diff !== 0) {
-          this.flashes.set(tick, { value: diff > 0 ? 0.55 : 0.25, updatedMs: now });
-        }
       }
       this.bids = nextBids;
 
@@ -427,17 +394,12 @@ export class OrderBookEngine {
         const lvl = update.asks[i];
         if (lvl.size <= 0) continue;
         const tick = priceToTick(lvl.price, this.spec.tickSize);
-        const prev = this.asks.get(tick);
-        const diff = prev ? lvl.size - prev.size : 0;
         nextAsks.set(tick, {
           size: lvl.size,
           orderCount: lvl.orderCount ?? 1,
           exchange: 0,
           updatedMs: now,
         });
-        if (diff !== 0) {
-          this.flashes.set(tick, { value: diff > 0 ? -0.55 : -0.25, updatedMs: now });
-        }
       }
       this.asks = nextAsks;
     } else {
@@ -448,16 +410,12 @@ export class OrderBookEngine {
           this.bids.delete(tick);
         } else {
           const prev = this.bids.get(tick);
-          const diff = prev ? lvl.size - prev.size : lvl.size;
           this.bids.set(tick, {
             size: lvl.size,
             orderCount: lvl.orderCount ?? prev?.orderCount ?? 1,
             exchange: 0,
             updatedMs: now,
           });
-          if (diff !== 0) {
-            this.flashes.set(tick, { value: diff > 0 ? 0.55 : 0.25, updatedMs: now });
-          }
         }
       }
       for (let i = 0; i < update.asks.length; i++) {
@@ -467,16 +425,12 @@ export class OrderBookEngine {
           this.asks.delete(tick);
         } else {
           const prev = this.asks.get(tick);
-          const diff = prev ? lvl.size - prev.size : lvl.size;
           this.asks.set(tick, {
             size: lvl.size,
             orderCount: lvl.orderCount ?? prev?.orderCount ?? 1,
             exchange: 0,
             updatedMs: now,
           });
-          if (diff !== 0) {
-            this.flashes.set(tick, { value: diff > 0 ? -0.55 : -0.25, updatedMs: now });
-          }
         }
       }
     }
@@ -487,7 +441,6 @@ export class OrderBookEngine {
   /** Apply an executed trade tick, updating VAP, VWAP, POC, session H/L, and Time & Sales. */
   applyTrade(tr: NormalizedTrade): void {
     this.seq++;
-    const now = tr.receivedAtMs;
     this.lastEventTimestampMs = tr.timestampMs;
 
     const tick = priceToTick(tr.price, this.spec.tickSize);
@@ -551,11 +504,6 @@ export class OrderBookEngine {
       this.pocTick = tick;
     }
 
-    // Directional flash on classified trade prints (stored separately from quote flashes)
-    if (side !== 0) {
-      this.tradeFlashes.set(tick, { value: side > 0 ? 1.0 : -1.0, updatedMs: now });
-    }
-
     // Append to recent Time & Sales ring
     this.prints.unshift({
       id: ++this.printId,
@@ -611,19 +559,6 @@ export class OrderBookEngine {
     this.bestAskTick = bestAsk === Number.MAX_SAFE_INTEGER ? -1 : bestAsk;
   }
 
-  private pruneFlashes(now: number): void {
-    for (const [tick, fl] of this.flashes) {
-      if (now - fl.updatedMs > 1200) {
-        this.flashes.delete(tick);
-      }
-    }
-    for (const [tick, fl] of this.tradeFlashes) {
-      if (now - fl.updatedMs > 1200) {
-        this.tradeFlashes.delete(tick);
-      }
-    }
-  }
-
   /**
    * Pack the visible 1x price ladder window into a contiguous Float64Array
    * ready for zero-copy transfer to the main-thread Canvas renderer.
@@ -673,24 +608,6 @@ export class OrderBookEngine {
       const vapSell = v ? v.sellVol : 0;
       const vapBase = v ? v.baseVol : 0;
 
-      let flashVal = 0;
-      const fl = this.flashes.get(rowTick);
-      if (fl) {
-        const dt = nowMs - fl.updatedMs;
-        if (dt < 1000) {
-          flashVal = fl.value * Math.exp(-dt / FLASH_HALF_LIFE_MS);
-        }
-      }
-
-      let tradeFlashVal = 0;
-      const tfl = this.tradeFlashes.get(rowTick);
-      if (tfl) {
-        const dt = nowMs - tfl.updatedMs;
-        if (dt < 1000) {
-          tradeFlashVal = tfl.value * Math.exp(-dt / FLASH_HALF_LIFE_MS);
-        }
-      }
-
       let flags = 0;
       if (rowTick === bestBidTick) flags |= ROW_FLAG_BEST_BID;
       if (rowTick === bestAskTick) flags |= ROW_FLAG_BEST_ASK;
@@ -713,9 +630,9 @@ export class OrderBookEngine {
       rows[base + 6] = vapBuy;
       rows[base + 7] = vapSell;
       rows[base + 8] = vapBase;
-      rows[base + 9] = tradeFlashVal;
+      rows[base + 9] = 0;
       rows[base + 10] = flags;
-      rows[base + 11] = flashVal;
+      rows[base + 11] = 0;
     }
 
     const bestBidEntry = this.bestBidTick >= 0 ? this.bids.get(this.bestBidTick) : undefined;
