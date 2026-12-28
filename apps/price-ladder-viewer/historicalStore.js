@@ -259,7 +259,8 @@ export function createHistoricalStore(options = {}) {
         COALESCE(sequence_number, 0) AS seq,
         price,
         size,
-        COALESCE(exchange, 0) AS exchange
+        COALESCE(exchange, 0) AS exchange,
+        COALESCE(CAST(conditions AS VARCHAR), '') AS conditions
       FROM read_parquet(${sqlString(tradesUri)})
       WHERE ticker = ${sqlString(thisSymbolHolder.symbol)}
         AND sip_timestamp >= ${fromNs.toString()}::BIGINT
@@ -314,16 +315,17 @@ export function createHistoricalStore(options = {}) {
         const r = tRows[ti++];
         const ns = toBigIntOrNull(r.ts_ns);
         if (ns === null) continue;
-        merged.push({
-          ns,
-          ev: {
-            k: 't',
-            t: nsToMs(ns),
-            p: toNum(r.price),
-            s: toNum(r.size),
-            x: toNum(r.exchange),
-          },
-        });
+        const condStr = typeof r.conditions === 'string' ? r.conditions.trim() : '';
+        /** @type {Record<string, number | string>} */
+        const ev = {
+          k: 't',
+          t: nsToMs(ns),
+          p: toNum(r.price),
+          s: toNum(r.size),
+          x: toNum(r.exchange),
+        };
+        if (condStr) ev.c = condStr;
+        merged.push({ ns, ev });
       }
     }
 
@@ -705,14 +707,15 @@ export function createHistoricalStore(options = {}) {
           }
         : null;
 
-      // Last 40 trades strictly before startTsNs (reversed into ascending chronological order)
+      // Last 100 trades strictly before startTsNs (reversed into ascending chronological order)
       const tReader = await conn.runAndReadAll(
         `
         SELECT
           sip_timestamp AS ts_ns,
           price,
           size,
-          COALESCE(exchange, 0) AS exchange
+          COALESCE(exchange, 0) AS exchange,
+          COALESCE(CAST(conditions AS VARCHAR), '') AS conditions
         FROM read_parquet(${sqlString(tradesUri)})
         WHERE ticker = ${sqlString(cleanSym)}
           AND sip_timestamp < ${startTsNs.toString()}::BIGINT
@@ -726,12 +729,17 @@ export function createHistoricalStore(options = {}) {
       const trades = tReader
         .getRowObjects()
         .reverse()
-        .map((r) => ({
-          price: toNum(r.price),
-          size: toNum(r.size),
-          exchange: toNum(r.exchange),
-          timestampMs: nsToMs(toBigIntOrNull(r.ts_ns) ?? startTsNs),
-        }));
+        .map((r) => {
+          const condStr = typeof r.conditions === 'string' ? r.conditions.trim() : '';
+          const tr = {
+            price: toNum(r.price),
+            size: toNum(r.size),
+            exchange: toNum(r.exchange),
+            timestampMs: nsToMs(toBigIntOrNull(r.ts_ns) ?? startTsNs),
+          };
+          if (condStr) tr.conditions = condStr;
+          return tr;
+        });
 
       const firstChunk = await queryChunkWithSymbol(
         conn,

@@ -986,13 +986,13 @@ select {
 .tape-header {
   height: 24px;
   display: grid;
-  grid-template-columns: minmax(70px, auto) minmax(0, 1fr) minmax(38px, auto) minmax(44px, auto) minmax(34px, auto);
+  grid-template-columns: minmax(64px, auto) minmax(42px, 1fr) minmax(30px, auto) minmax(36px, auto) minmax(28px, auto) minmax(26px, auto);
   align-items: center;
-  gap: 6px;
-  padding: 0 7px;
+  gap: 4px;
+  padding: 0 6px;
   background: #101620;
   border-bottom: 1px solid #243042;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 600;
   color: #8ea1bc;
   font-variant-numeric: tabular-nums;
@@ -1004,17 +1004,17 @@ select {
   overflow-y: auto;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
+  font-size: 10px;
 }
 
 .tape-row {
   height: 18px;
   line-height: 18px;
   display: grid;
-  grid-template-columns: minmax(70px, auto) minmax(0, 1fr) minmax(38px, auto) minmax(44px, auto) minmax(34px, auto);
+  grid-template-columns: minmax(64px, auto) minmax(42px, 1fr) minmax(30px, auto) minmax(36px, auto) minmax(28px, auto) minmax(26px, auto);
   align-items: center;
-  gap: 6px;
-  padding: 0 7px;
+  gap: 4px;
+  padding: 0 6px;
   border-bottom: 1px solid #121822;
 }
 
@@ -1038,9 +1038,31 @@ select {
   color: #fca5a5;
 }
 
+.tape-row.neutral {
+  color: #e2e8f0;
+}
+
+.tape-row.tape-row-block {
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.tape-row.tape-row-offtape {
+  color: #94a3b8;
+  opacity: 0.68;
+}
+
+.tape-row.tape-row-auction {
+  color: #a5b4fc;
+  opacity: 0.82;
+}
+
+.tape-row.tape-row-dark {
+  opacity: 0.86;
+}
+
 .tape-row .tape-time {
   color: #8ea1bc;
-  font-size: 9.5px;
+  font-size: 9px;
 }
 
 .tape-row .tape-vap {
@@ -1049,7 +1071,52 @@ select {
 
 .tape-row .tape-venue {
   color: var(--text-muted);
+  font-size: 8.5px;
+}
+
+.tape-row .tape-cond {
   font-size: 9px;
+  letter-spacing: 0.01em;
+}
+
+.tape-row .tape-cond-sweep {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.tape-row .tape-cond-block {
+  color: #fbbf24;
+  font-weight: 700;
+}
+
+.tape-row .tape-cond-offtape {
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.tape-row .tape-cond-extended {
+  color: #c4b5fd;
+  font-weight: 600;
+}
+
+.tape-row .tape-cond-auction {
+  color: #818cf8;
+  font-weight: 700;
+}
+
+.tape-row .tape-cond-odd {
+  color: #64748b;
+  font-weight: 500;
+}
+
+.tape-row .tape-cond-dark {
+  color: #64748b;
+  font-weight: 500;
+}
+
+.tape-row .tape-cond-implied {
+  color: #67e8f9;
+  font-weight: 600;
 }
 
 /* Empty Workspace State */

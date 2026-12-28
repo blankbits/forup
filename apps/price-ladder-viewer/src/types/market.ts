@@ -66,6 +66,19 @@ export interface NormalizedQuote {
   receivedAtMs: number;
 }
 
+export type RawTradeCondition = number | string;
+
+export type TradeConditionTone =
+  | 'regular'
+  | 'sweep'
+  | 'odd'
+  | 'extended'
+  | 'dark'
+  | 'block'
+  | 'auction'
+  | 'implied'
+  | 'offtape';
+
 export interface NormalizedTrade {
   kind: 'trade';
   symbol: string;
@@ -74,6 +87,7 @@ export interface NormalizedTrade {
   exchange: number;
   /** 1 = buy aggressor, -1 = sell aggressor, 0 = unknown (inferred via Lee-Ready quote rule) */
   sideHint: -1 | 0 | 1;
+  conditions?: RawTradeCondition[];
   timestampMs: number;
   exchangeTimestampMs: number;
   receivedAtMs: number;
@@ -113,6 +127,7 @@ export interface TimeSalesPrint {
   size: number;
   cumAtPrice: number;
   side: -1 | 0 | 1;
+  conditions?: RawTradeCondition[];
   timestampMs: number;
   exchange: number;
 }
@@ -218,6 +233,7 @@ export interface HistoricalTradeEvent {
   p: number;
   s: number;
   x: number;
+  c?: string | RawTradeCondition[];
 }
 
 export type HistoricalEvent = HistoricalQuoteEvent | HistoricalTradeEvent;

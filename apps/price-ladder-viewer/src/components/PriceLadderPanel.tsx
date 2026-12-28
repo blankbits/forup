@@ -12,6 +12,7 @@ import {
   inferInstrumentSpec,
   priceToTick,
 } from '../engine/priceUtils';
+import { parseConditionList, resolveTradeCondition } from '../engine/tradeConditions';
 import type {
   AppMode,
   AssetClass,
@@ -316,18 +317,23 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                   price: number;
                   size: number;
                   exchange?: number;
+                  conditions?: unknown;
                   timestampMs?: number;
-                }) => ({
-                  kind: 'trade' as const,
-                  symbol: spec.symbol,
-                  price: t.price,
-                  size: t.size,
-                  exchange: t.exchange ?? 0,
-                  sideHint: 0 as const,
-                  timestampMs: t.timestampMs ?? now,
-                  exchangeTimestampMs: t.timestampMs ?? now,
-                  receivedAtMs: now,
-                })
+                }) => {
+                  const conditions = parseConditionList(t.conditions);
+                  return {
+                    kind: 'trade' as const,
+                    symbol: spec.symbol,
+                    price: t.price,
+                    size: t.size,
+                    exchange: t.exchange ?? 0,
+                    sideHint: 0 as const,
+                    ...(conditions ? { conditions } : {}),
+                    timestampMs: t.timestampMs ?? now,
+                    exchangeTimestampMs: t.timestampMs ?? now,
+                    receivedAtMs: now,
+                  };
+                }
               )
             : [],
         });
@@ -541,18 +547,23 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                     price: number;
                     size: number;
                     exchange?: number;
+                    conditions?: unknown;
                     timestampMs?: number;
-                  }) => ({
-                    kind: 'trade' as const,
-                    symbol: data.symbol,
-                    price: t.price,
-                    size: t.size,
-                    exchange: t.exchange ?? 0,
-                    sideHint: 0 as const,
-                    timestampMs: t.timestampMs ?? data.startTimeMs,
-                    exchangeTimestampMs: t.timestampMs ?? data.startTimeMs,
-                    receivedAtMs: now,
-                  })
+                  }) => {
+                    const conditions = parseConditionList(t.conditions);
+                    return {
+                      kind: 'trade' as const,
+                      symbol: data.symbol,
+                      price: t.price,
+                      size: t.size,
+                      exchange: t.exchange ?? 0,
+                      sideHint: 0 as const,
+                      ...(conditions ? { conditions } : {}),
+                      timestampMs: t.timestampMs ?? data.startTimeMs,
+                      exchangeTimestampMs: t.timestampMs ?? data.startTimeMs,
+                      receivedAtMs: now,
+                    };
+                  }
                 )
               : [],
           },
@@ -1250,16 +1261,39 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                   VAP
                 </span>
                 <span className="tape-col-right">VENUE</span>
+                <span
+                  className="tape-col-right"
+                  title="Trade execution condition (blank = regular lit trade; hover any tag for details)"
+                >
+                  COND
+                </span>
               </div>
               <div className="tape-list">
                 {prints.map((p) => {
                   const timeLabel = formatTimestampMs(p.timestampMs, timeZone);
                   const priceLabel = formatPrice(p.price, spec.decimals, spec.priceFormat);
                   const venueLabel = getExchangeLabel(p.exchange, spec.assetClass);
+                  const cond = resolveTradeCondition(
+                    spec.assetClass,
+                    p.conditions,
+                    p.exchange,
+                    p.size
+                  );
+                  const sideClass = p.side > 0 ? 'buy' : p.side < 0 ? 'sell' : 'neutral';
+                  const rowToneClass =
+                    cond.tone === 'block'
+                      ? ' tape-row-block'
+                      : cond.tone === 'offtape'
+                        ? ' tape-row-offtape'
+                        : cond.tone === 'auction'
+                          ? ' tape-row-auction'
+                          : cond.tone === 'dark'
+                            ? ' tape-row-dark'
+                            : '';
                   return (
                     <div
                       key={p.id}
-                      className={`tape-row ${p.side >= 0 ? 'buy' : 'sell'}`}
+                      className={`tape-row ${sideClass}${rowToneClass}`}
                     >
                       <span className="tape-time" title={timeLabel}>
                         {timeLabel}
@@ -1274,6 +1308,12 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                       </span>
                       <span className="tape-venue tape-col-right" title={venueLabel}>
                         {venueLabel}
+                      </span>
+                      <span
+                        className={`tape-cond tape-col-right${cond.label ? ` tape-cond-${cond.tone}` : ''}`}
+                        title={cond.tooltip}
+                      >
+                        {cond.label}
                       </span>
                     </div>
                   );

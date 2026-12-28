@@ -584,6 +584,7 @@ export class OrderBookEngine {
       size: tr.size,
       cumAtPrice: totalAtTick,
       side,
+      ...(tr.conditions && tr.conditions.length > 0 ? { conditions: tr.conditions } : {}),
       timestampMs: tr.timestampMs,
       exchange: tr.exchange,
     });

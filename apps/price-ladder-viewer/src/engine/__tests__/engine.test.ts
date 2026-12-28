@@ -39,6 +39,7 @@ import {
   ROW_FLAG_VWAP,
   ROW_STRIDE,
 } from '../../types/market';
+import { parseConditionList, resolveTradeCondition } from '../tradeConditions';
 
 describe('priceUtils cross-asset tick math & formatting', () => {
   it('avoids floating point drift for futures and equities ticks', () => {
@@ -146,6 +147,7 @@ describe('massiveProvider adapter normalizer', () => {
         sym: 'ESH7',
         p: 6042.5,
         s: 12,
+        c: [14, 37],
         t: 1734103628362,
       },
       {
@@ -171,7 +173,7 @@ describe('massiveProvider adapter normalizer', () => {
     expect(events).toHaveLength(5);
     expect(events[0].kind).toBe('quote');
     expect(events[1].kind).toBe('quote');
-    expect(events[2].kind).toBe('trade');
+    expect(events[2]).toMatchObject({ kind: 'trade', symbol: 'ESH7', conditions: [14, 37] });
     expect(events[3]).toMatchObject({ kind: 'trade', symbol: 'BTC-USD', sideHint: 1 });
     expect(events[4]).toMatchObject({ kind: 'depth', symbol: 'ESH7', snapshot: true });
   });
@@ -714,5 +716,141 @@ describe('historical playback helpers & resetAll', () => {
     expect(legacyFrame.rows[row585 + 7]).toBe(50);
     expect(legacyFrame.rows[row585 + 8]).toBe(300);
     expect(legacyFrame.recentPrints[0].cumAtPrice).toBe(400);
+  });
+});
+
+describe('tradeConditions parser & cross-asset COND resolver', () => {
+  it('normalizes array and comma-separated condition strings without empty allocations', () => {
+    expect(parseConditionList(undefined)).toBeUndefined();
+    expect(parseConditionList('')).toBeUndefined();
+    expect(parseConditionList('   ')).toBeUndefined();
+    expect(parseConditionList([])).toBeUndefined();
+    expect(parseConditionList('14,37')).toEqual([14, 37]);
+    expect(parseConditionList([12, ' 37 ', 'blk'])).toEqual([12, 37, 'BLK']);
+    expect(parseConditionList('EFRP, tas')).toEqual(['EFRP', 'TAS']);
+  });
+
+  it('classifies equity SIP condition precedence, TRF dark/block heuristics, and ignores SSR state codes', () => {
+    // Regular lit round-lot stays blank
+    expect(resolveTradeCondition('stocks', undefined, 12, 100)).toMatchObject({
+      label: '',
+      tone: 'regular',
+      isNonNbbo: false,
+    });
+
+    // SSR / financial status codes are ignored
+    expect(resolveTradeCondition('stocks', [60], 12, 100)).toMatchObject({
+      label: '',
+      tone: 'regular',
+      isNonNbbo: false,
+    });
+
+    // ISO + ODD prioritizes ISO and keeps both descriptions in tooltip
+    const isoOdd = resolveTradeCondition('stocks', [14, 37], 12, 50);
+    expect(isoOdd).toMatchObject({ label: 'ISO', tone: 'sweep', isNonNbbo: false });
+    expect(isoOdd.tooltip).toContain('Intermarket Sweep');
+    expect(isoOdd.tooltip).toContain('Odd Lot');
+
+    // Non-NBBO precedence
+    expect(resolveTradeCondition('stocks', [22, 37], 12, 100)).toMatchObject({
+      label: 'PRP',
+      tone: 'offtape',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('stocks', [2, 12], 12, 500)).toMatchObject({
+      label: 'AVG',
+      tone: 'offtape',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('stocks', [53, 37], 4, 250)).toMatchObject({
+      label: 'QCT',
+      tone: 'block',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('stocks', [16], 10, 50_000)).toMatchObject({
+      label: 'OPEN',
+      tone: 'auction',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('stocks', [15], 12, 80_000)).toMatchObject({
+      label: 'CLS',
+      tone: 'auction',
+      isNonNbbo: true,
+    });
+
+    // TRF heuristics
+    expect(resolveTradeCondition('stocks', undefined, 4, 15_000)).toMatchObject({
+      label: 'BLK',
+      tone: 'block',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('stocks', undefined, 4, 200)).toMatchObject({
+      label: 'DRK',
+      tone: 'dark',
+      isNonNbbo: true,
+    });
+    const trfOdd = resolveTradeCondition('stocks', [37], 4, 25);
+    expect(trfOdd).toMatchObject({ label: 'ODD', tone: 'odd', isNonNbbo: false });
+    expect(trfOdd.tooltip).toContain('Off-Exchange / TRF');
+  });
+
+  it('supports futures and options canonical tags while ignoring raw crypto side flags', () => {
+    expect(resolveTradeCondition('futures', undefined, 0, 5)).toMatchObject({
+      label: '',
+      tone: 'regular',
+      isNonNbbo: false,
+      tooltip: 'Regular electronic trade',
+    });
+    expect(resolveTradeCondition('futures', ['BLK'], 0, 100)).toMatchObject({
+      label: 'BLK',
+      tone: 'block',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('futures', ['EFRP'], 0, 50)).toMatchObject({
+      label: 'EFRP',
+      tone: 'block',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('futures', ['TAS'], 0, 20)).toMatchObject({
+      label: 'TAS',
+      tone: 'offtape',
+      isNonNbbo: true,
+    });
+    expect(resolveTradeCondition('futures', ['IMP'], 0, 2)).toMatchObject({
+      label: 'IMP',
+      tone: 'implied',
+      isNonNbbo: false,
+    });
+    expect(resolveTradeCondition('options', [219], 0, 10)).toMatchObject({
+      label: 'ISO',
+      tone: 'sweep',
+      isNonNbbo: false,
+    });
+    // Raw crypto numeric flags (1=sell, 2=buy) must not map to equity Average Price / Acquisition
+    expect(resolveTradeCondition('crypto', [2], 1, 0.5)).toMatchObject({
+      label: '',
+      tone: 'regular',
+      isNonNbbo: false,
+    });
+  });
+
+  it('preserves trade conditions on OrderBookEngine recentPrints', () => {
+    const spec = inferInstrumentSpec('SPY', 'stocks');
+    const engine = new OrderBookEngine(spec);
+    const now = Date.now();
+    engine.applyTrade({
+      kind: 'trade',
+      symbol: 'SPY',
+      price: 600.01,
+      size: 100,
+      exchange: 12,
+      sideHint: 1,
+      conditions: [14, 37],
+      timestampMs: now,
+      exchangeTimestampMs: now,
+      receivedAtMs: now,
+    });
+    const frame = engine.packFrame('spy', priceToTick(600.01, 0.01), 5, 1, false, now + 5, 1, 1);
+    expect(frame.recentPrints[0].conditions).toEqual([14, 37]);
   });
 });

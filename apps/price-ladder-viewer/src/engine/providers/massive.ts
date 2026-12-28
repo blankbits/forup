@@ -4,6 +4,7 @@ import type {
   NormalizedDepthLevel,
   NormalizedMarketEvent,
 } from '../../types/market';
+import { parseConditionList } from '../tradeConditions';
 
 export function getMassiveWsUrl(
   assetClass: AssetClass,
@@ -199,6 +200,7 @@ export function parseMassivePayload(
       if (!sym || price === null || size === null || price <= 0 || size <= 0) continue;
       const t = toFiniteNumber(msg.t) ?? receivedAtMs;
       const pt = toFiniteNumber(msg.pt) ?? t;
+      const conditions = parseConditionList(msg.c);
       out.push({
         kind: 'trade',
         symbol: sym,
@@ -206,6 +208,7 @@ export function parseMassivePayload(
         size,
         exchange: toFiniteNumber(msg.x) ?? 0,
         sideHint: 0,
+        ...(conditions ? { conditions } : {}),
         timestampMs: t,
         exchangeTimestampMs: pt,
         receivedAtMs,

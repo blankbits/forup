@@ -1,4 +1,5 @@
 import { OrderBookEngine } from '../engine/OrderBookEngine';
+import { parseConditionList } from '../engine/tradeConditions';
 import {
   buildMassiveSubscribeParams,
   getMassiveWsUrl,
@@ -595,6 +596,7 @@ function applyHistoricalEvent(vp: LadderViewport, ev: HistoricalEvent, nowMs: nu
       receivedAtMs: nowMs,
     });
   } else {
+    const conditions = parseConditionList(ev.c);
     vp.engine.applyTrade({
       kind: 'trade',
       symbol: vp.spec.symbol,
@@ -602,6 +604,7 @@ function applyHistoricalEvent(vp: LadderViewport, ev: HistoricalEvent, nowMs: nu
       size: ev.s,
       exchange: ev.x,
       sideHint: 0,
+      ...(conditions ? { conditions } : {}),
       timestampMs: ev.t,
       exchangeTimestampMs: ev.t,
       receivedAtMs: nowMs,

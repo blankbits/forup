@@ -515,9 +515,30 @@ async function handleBootstrap(req, res, url) {
         };
       }
 
+      const normalizeConditions = (raw) => {
+        if (!Array.isArray(raw) || raw.length === 0) return undefined;
+        const clean = [];
+        for (let j = 0; j < raw.length; j++) {
+          const item = raw[j];
+          if (typeof item === 'number' && Number.isFinite(item)) {
+            clean.push(item);
+          } else if (typeof item === 'string' && item.trim()) {
+            const s = item.trim();
+            if (/^-?\d+$/.test(s)) clean.push(Number(s));
+            else clean.push(s.toUpperCase());
+          }
+        }
+        return clean.length > 0 ? clean : undefined;
+      };
+
+      const toBootstrapTrade = ({ price, size, exchange, timestampMs, conditions }) =>
+        conditions
+          ? { price, size, exchange, timestampMs, conditions }
+          : { price, size, exchange, timestampMs };
+
       const rawResults =
         tradeRes.ok && Array.isArray(tradeRes.body?.results) ? tradeRes.body.results : [];
-      /** @type {Array<{ price: number; size: number; exchange: number; timestampMs: number; tsNs: bigint }>} */
+      /** @type {Array<{ price: number; size: number; exchange: number; timestampMs: number; tsNs: bigint; conditions?: Array<number | string> }>} */
       const parsedTrades = [];
       let latestRawTsNs = null;
       for (let i = 0; i < rawResults.length; i++) {
@@ -531,12 +552,14 @@ async function handleBootstrap(req, res, url) {
         const price = Number(t.price) || 0;
         const size = Number(t.size) || 0;
         if (price <= 0 || size <= 0 || tsNs === null) continue;
+        const conditions = normalizeConditions(t.conditions);
         parsedTrades.push({
           price,
           size,
           exchange: Number(t.exchange) || 0,
           timestampMs: Number(tsNs / 1_000_000n),
           tsNs,
+          ...(conditions ? { conditions } : {}),
         });
       }
 
@@ -574,42 +597,27 @@ async function handleBootstrap(req, res, url) {
             while (trimIdx < sessionTrades.length && sessionTrades[trimIdx].tsNs === firstTradeNs) {
               trimIdx++;
             }
-            trades = sessionTrades
-              .slice(trimIdx)
-              .map(({ price, size, exchange, timestampMs }) => ({
-                price,
-                size,
-                exchange,
-                timestampMs,
-              }));
+            trades = sessionTrades.slice(trimIdx).map(toBootstrapTrade);
           } else {
             // All 100 trades share the exact same nanosecond; backfill strictly before it
             vapUntilNs = firstTradeNs.toString();
-            trades = sessionTrades.map(({ price, size, exchange, timestampMs }) => ({
-              price,
-              size,
-              exchange,
-              timestampMs,
-            }));
+            trades = sessionTrades.map(toBootstrapTrade);
           }
         } else {
-          trades = sessionTrades.map(({ price, size, exchange, timestampMs }) => ({
-            price,
-            size,
-            exchange,
-            timestampMs,
-          }));
+          trades = sessionTrades.map(toBootstrapTrade);
         }
       } else if (ticker?.lastTrade && ticker.lastTrade.p > 0 && ticker.lastTrade.s > 0) {
         const ltNs = toEpochNs(ticker.lastTrade.t);
         if (ltNs === null || ltNs >= sessionStartNs) {
+          const conditions = normalizeConditions(ticker.lastTrade.c);
           trades = [
-            {
+            toBootstrapTrade({
               price: Number(ticker.lastTrade.p),
               size: Number(ticker.lastTrade.s),
               exchange: Number(ticker.lastTrade.x) || 0,
               timestampMs: toEpochMs(ticker.lastTrade.t),
-            },
+              conditions,
+            }),
           ];
         }
       }
@@ -689,12 +697,22 @@ async function handleBootstrap(req, res, url) {
       const trades =
         tradeRes.ok && Array.isArray(tradeRes.body?.results)
           ? tradeRes.body.results
-              .map((t) => ({
-                price: Number(t.price) || 0,
-                size: Number(t.size) || 0,
-                exchange: 0,
-                timestampMs: toEpochMs(t.timestamp || t.sip_timestamp),
-              }))
+              .map((t) => {
+                const rawCond = t.conditions ?? t.condition;
+                const conditions = Array.isArray(rawCond)
+                  ? rawCond.filter((v) => v !== null && v !== undefined && String(v).trim() !== '')
+                  : typeof rawCond === 'string' && rawCond.trim()
+                    ? [rawCond.trim()]
+                    : undefined;
+                const tr = {
+                  price: Number(t.price) || 0,
+                  size: Number(t.size) || 0,
+                  exchange: 0,
+                  timestampMs: toEpochMs(t.timestamp || t.sip_timestamp),
+                };
+                if (conditions && conditions.length > 0) tr.conditions = conditions;
+                return tr;
+              })
               .filter((t) => t.price > 0 && t.size > 0)
               .reverse()
           : [];

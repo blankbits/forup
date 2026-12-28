@@ -21,7 +21,13 @@ const COLUMN_DEFS = [
     badge: 'Tape',
     title: 'Time & Sales',
     description:
-      'Collapsible bottom panel retaining the 100 most recent prints with TIME, PRICE, QTY, VAP (running total volume traded at that price), aggressor color (green buy / red sell), and VENUE code (e.g. XNAS, ARCA, NYSE, TRF). Drag the top handle to resize (double-click to reset). Shown by default; click Reset to restore defaults.',
+      'Collapsible bottom panel retaining the 100 most recent prints with TIME, PRICE, QTY, VAP (running total volume traded at that price), aggressor color (green buy / red sell / neutral white), VENUE code (e.g. XNAS, ARCA, NYSE, TRF), and COND execution flag. Drag the top handle to resize (double-click to reset). Shown by default; click Reset to restore defaults.',
+  },
+  {
+    badge: 'COND',
+    title: 'Trade Execution Condition Flags',
+    description:
+      'Blank = regular lit round-lot / electronic trade. ISO (cyan) = intermarket sweep hitting NBBO. BLK / QCT / CRS (amber, tinted row) = institutional block, contingent, or cross trade. PRP / AVG / DER / VAR / LATE / SETT (dimmed gray) = off-NBBO, delayed, benchmark, or non-standard settlement print. EXT (violet) = extended hours (Form T). OPEN / CLS / REOP (indigo) = auction print. ODD / DRK (muted) = odd lot or off-exchange TRF print. Also ready for futures tags (EFRP, TAS, IMP, SPRD, FLR). Hover any tag for full SIP/exchange details.',
   },
   {
     badge: 'M',

@@ -52,15 +52,15 @@ async function writeFixtures(rootDir: string): Promise<void> {
     const tradesSql = `
       COPY (
         SELECT * FROM (VALUES
-          ('SPY', ${t0Ns - 20n * NS_PER_SEC}::BIGINT, 1::BIGINT, 584.90::DOUBLE, 100::UINTEGER, 12::SMALLINT, 0::SMALLINT),
-          ('SPY', ${t0Ns - 10n * NS_PER_SEC}::BIGINT, 2::BIGINT, 585.10::DOUBLE, 200::UINTEGER, 11::SMALLINT, 0::SMALLINT),
-          ('SPY', ${t0Ns - 1n * NS_PER_SEC}::BIGINT, 3::BIGINT, 585.00::DOUBLE, 100::UINTEGER, 12::SMALLINT, 0::SMALLINT),
-          ('SPY', ${t0Ns - 500n * NS_PER_MS}::BIGINT, 4::BIGINT, 580.00::DOUBLE, 9999::UINTEGER, 12::SMALLINT, 8::SMALLINT),
-          ('SPY', ${t0Ns}::BIGINT, 5::BIGINT, 585.02::DOUBLE, 50::UINTEGER, 11::SMALLINT, 0::SMALLINT),
-          ('SPY', ${t0Ns + 500n * NS_PER_MS}::BIGINT, 6::BIGINT, 585.02::DOUBLE, 150::UINTEGER, 12::SMALLINT, 0::SMALLINT),
-          ('SPY', ${t0Ns + 12n * NS_PER_SEC}::BIGINT, 7::BIGINT, 585.05::DOUBLE, 80::UINTEGER, 10::SMALLINT, 0::SMALLINT),
-          ('SPY', ${t0Ns + 70n * NS_PER_SEC}::BIGINT, 8::BIGINT, 585.11::DOUBLE, 120::UINTEGER, 12::SMALLINT, 0::SMALLINT)
-        ) AS t(ticker, sip_timestamp, sequence_number, price, size, exchange, correction)
+          ('SPY', ${t0Ns - 20n * NS_PER_SEC}::BIGINT, 1::BIGINT, 584.90::DOUBLE, 100::UINTEGER, 12::SMALLINT, 0::SMALLINT, NULL::VARCHAR),
+          ('SPY', ${t0Ns - 10n * NS_PER_SEC}::BIGINT, 2::BIGINT, 585.10::DOUBLE, 200::UINTEGER, 11::SMALLINT, 0::SMALLINT, '14'::VARCHAR),
+          ('SPY', ${t0Ns - 1n * NS_PER_SEC}::BIGINT, 3::BIGINT, 585.00::DOUBLE, 100::UINTEGER, 12::SMALLINT, 0::SMALLINT, '37'::VARCHAR),
+          ('SPY', ${t0Ns - 500n * NS_PER_MS}::BIGINT, 4::BIGINT, 580.00::DOUBLE, 9999::UINTEGER, 12::SMALLINT, 8::SMALLINT, NULL::VARCHAR),
+          ('SPY', ${t0Ns}::BIGINT, 5::BIGINT, 585.02::DOUBLE, 50::UINTEGER, 11::SMALLINT, 0::SMALLINT, '12,37'::VARCHAR),
+          ('SPY', ${t0Ns + 500n * NS_PER_MS}::BIGINT, 6::BIGINT, 585.02::DOUBLE, 150::UINTEGER, 12::SMALLINT, 0::SMALLINT, '53'::VARCHAR),
+          ('SPY', ${t0Ns + 12n * NS_PER_SEC}::BIGINT, 7::BIGINT, 585.05::DOUBLE, 80::UINTEGER, 10::SMALLINT, 0::SMALLINT, '22'::VARCHAR),
+          ('SPY', ${t0Ns + 70n * NS_PER_SEC}::BIGINT, 8::BIGINT, 585.11::DOUBLE, 120::UINTEGER, 12::SMALLINT, 0::SMALLINT, NULL::VARCHAR)
+        ) AS t(ticker, sip_timestamp, sequence_number, price, size, exchange, correction, conditions)
         ORDER BY ticker, sip_timestamp, sequence_number
       ) TO '${path.join(tradesDir, 'data.parquet')}'
       (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
@@ -71,7 +71,8 @@ async function writeFixtures(rootDir: string): Promise<void> {
     await conn.run(`
       COPY (
         SELECT 'SPY' AS ticker, ${t0Ns}::BIGINT AS sip_timestamp, 1::BIGINT AS sequence_number,
-               586.00::DOUBLE AS price, 100::UINTEGER AS size, 12::SMALLINT AS exchange, 0::SMALLINT AS correction
+               586.00::DOUBLE AS price, 100::UINTEGER AS size, 12::SMALLINT AS exchange,
+               0::SMALLINT AS correction, NULL::VARCHAR AS conditions
       ) TO '${path.join(tradesOnlyDir, 'data.parquet')}'
       (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
     `);
@@ -255,6 +256,11 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
     ]);
     expect(session.bootstrap.quote.bidPrice).toBeCloseTo(585.01, 2);
     expect(session.bootstrap.trades).toHaveLength(3);
+    expect(session.bootstrap.trades.map((t: { conditions?: string }) => t.conditions ?? null)).toEqual([
+      null,
+      '14',
+      '37',
+    ]);
 
     // First 60s window events: tie at t0 has quote before trade
     expect(session.chunk.events.map((e: { k: string; t: number }) => `${e.k}@${e.t - START_MS}`)).toEqual([
@@ -265,6 +271,11 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
       't@12000',
       'q@15000',
     ]);
+    expect(
+      session.chunk.events
+        .filter((e: { k: string }) => e.k === 't')
+        .map((e: { c?: string }) => e.c ?? null)
+    ).toEqual(['12,37', '53', '22']);
     expect(session.chunk.hasMore).toBe(true);
 
     // Second chunk covers [60s, 120s)
@@ -279,6 +290,7 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
       't@70000',
       'q@75000',
     ]);
+    expect(next.events[0].c).toBeUndefined();
     expect(next.hasMore).toBe(false);
   });
 
