@@ -1,3 +1,7 @@
+import { getNyDateString } from 'forup-node-lake/browser';
+
+export { getNyDateString };
+
 export const DEFAULT_PRESET = '60td';
 
 export const PERIOD_PRESETS = Object.freeze([
@@ -84,13 +88,6 @@ const NY_TZ = 'America/New_York';
 const RTH_START_MIN = 9 * 60 + 30; // 09:30 ET
 const RTH_END_MIN = 16 * 60; // 16:00 ET
 
-const nyDateFormatter = new Intl.DateTimeFormat('en-US', {
-  timeZone: NY_TZ,
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-});
-
 const nyDateTimeFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: NY_TZ,
   year: 'numeric',
@@ -122,20 +119,45 @@ export function isValidDateString(value) {
   return new Date(parsed).toISOString().slice(0, 10) === value;
 }
 
-/**
- * Format an epoch millisecond timestamp as YYYY-MM-DD in America/New_York.
- */
-export function getNyDateString(epochMs) {
-  const parts = nyDateFormatter.formatToParts(new Date(epochMs));
-  let y = '1970';
-  let m = '01';
-  let d = '01';
+function getNyWallClockAsUtcMs(epochMs) {
+  const parts = nyDateTimeFormatter.formatToParts(new Date(epochMs));
+  let y = 1970;
+  let m = 1;
+  let d = 1;
+  let hour = 0;
+  let minute = 0;
   for (const part of parts) {
-    if (part.type === 'year') y = part.value;
-    else if (part.type === 'month') m = part.value;
-    else if (part.type === 'day') d = part.value;
+    if (part.type === 'year') y = Number(part.value);
+    else if (part.type === 'month') m = Number(part.value);
+    else if (part.type === 'day') d = Number(part.value);
+    else if (part.type === 'hour') hour = part.value === '24' ? 0 : Number(part.value);
+    else if (part.type === 'minute') minute = Number(part.value);
   }
-  return `${y}-${m}-${d}`;
+  return Date.UTC(y, m - 1, d, hour, minute);
+}
+
+function nyWallClockToUtcMs(dateStr, hour, minute) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const targetLocalMs = Date.UTC(y, m - 1, d, hour, minute);
+  let guessUtcMs = targetLocalMs;
+  for (let i = 0; i < 2; i++) {
+    const offsetMs = getNyWallClockAsUtcMs(guessUtcMs) - guessUtcMs;
+    guessUtcMs = targetLocalMs - offsetMs;
+  }
+  return guessUtcMs;
+}
+
+/**
+ * Compute DST-safe UTC nanosecond bounds [startNs, endNs) for US equity Regular Trading Hours
+ * (09:30 <= HH:MM < 16:00 America/New_York) on a YYYY-MM-DD trading date.
+ */
+export function getNyRthBoundsNs(dateStr) {
+  const startMs = nyWallClockToUtcMs(dateStr, 9, 30);
+  const endMs = nyWallClockToUtcMs(dateStr, 16, 0);
+  return {
+    startNs: BigInt(startMs) * 1_000_000n,
+    endNs: BigInt(endMs) * 1_000_000n,
+  };
 }
 
 /**

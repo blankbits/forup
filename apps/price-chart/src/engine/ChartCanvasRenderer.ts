@@ -492,20 +492,6 @@ export class ChartCanvasRenderer {
       ctx.closePath();
       ctx.fillStyle = grad;
       ctx.fill();
-
-      // Live pulsing-style dot at latest bar when Live WS is active
-      if (state.isLiveActive && viewRange.endIndex === bars.length - 1) {
-        const lx = indexToX(viewRange.endIndex);
-        const ly = priceToY(bars[viewRange.endIndex].c);
-        ctx.beginPath();
-        ctx.arc(lx, ly, 5, 0, Math.PI * 2);
-        ctx.fillStyle = COLORS.lineGlow;
-        ctx.fill();
-        ctx.beginPath();
-        ctx.arc(lx, ly, 2.5, 0, Math.PI * 2);
-        ctx.fillStyle = COLORS.lineStroke;
-        ctx.fill();
-      }
     } else {
       const bodyW = Math.max(1, Math.min(18, Math.floor(g.stepX * 0.68)));
       const halfW = bodyW / 2;
@@ -538,6 +524,20 @@ export class ChartCanvasRenderer {
           ctx.fillRect(Math.round(x - halfW), bodyTop, bodyW, bodyH);
         }
       }
+    }
+
+    // Live pulsing-style dot at latest bar when Live WS is active (both line and candlestick)
+    if (state.isLiveActive && viewRange.endIndex === bars.length - 1) {
+      const lx = indexToX(viewRange.endIndex);
+      const ly = priceToY(bars[viewRange.endIndex].c);
+      ctx.beginPath();
+      ctx.arc(lx, ly, 5, 0, Math.PI * 2);
+      ctx.fillStyle = COLORS.lineGlow;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(lx, ly, 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = COLORS.lineStroke;
+      ctx.fill();
     }
 
     // Subtle extremum rings on the high and low bars

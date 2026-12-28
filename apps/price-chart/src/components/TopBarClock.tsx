@@ -95,6 +95,7 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({ timeZone, onChangeTime
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopPropagation();
         setOpen(false);
         btnRef.current?.focus();
       }
@@ -102,11 +103,11 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({ timeZone, onChangeTime
     const onResize = () => setOpen(false);
     computePos();
     document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('resize', onResize);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', onResize);
     };
   }, [open]);

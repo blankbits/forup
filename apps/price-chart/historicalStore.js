@@ -6,8 +6,10 @@ import {
   DEFAULT_LAKE_URI,
   createDuckDbLakeClient,
   encodeObjectPath,
+  formatLakeObjectUri,
   nsToMs,
   parseGsUri,
+  resolveEnvDuckDbOptions,
   resolveLakeDomainUri,
   scanLocalParquetDates,
   sqlString,
@@ -21,7 +23,7 @@ import {
   DEFAULT_PRESET,
   getMaxTradingDaysForBarSize,
   getNyDateString,
-  isNyRthBar,
+  getNyRthBoundsNs,
   isValidBarSize,
   isValidDateString,
   isValidPreset,
@@ -81,7 +83,7 @@ export function createHistoricalStore(options = {}) {
     options.storageUri ??
       resolveLakeDomainUri(
         'massive',
-        process.env.FORUP_HISTORICAL_STORAGE_URI,
+        process.env.FORUP_MASSIVE_URI ?? process.env.FORUP_HISTORICAL_STORAGE_URI,
         DEFAULT_HISTORICAL_STORAGE_URI
       )
   ).trim();
@@ -90,7 +92,7 @@ export function createHistoricalStore(options = {}) {
     options.refdataUri ??
       resolveLakeDomainUri(
         'refdata',
-        process.env.FORUP_REFDATA_STORAGE_URI ?? process.env.FORUP_REFDATA_URI,
+        process.env.FORUP_REFDATA_URI ?? process.env.FORUP_REFDATA_STORAGE_URI,
         DEFAULT_REFDATA_STORAGE_URI
       )
   ).trim();
@@ -101,8 +103,10 @@ export function createHistoricalStore(options = {}) {
   const isRemoteHttp = Boolean(options.httpBaseUrl) || isGcs;
   const localRoot = isGcs ? '' : path.resolve(rawUri);
   const localRefRoot = refGsInfo ? '' : path.resolve(rawRefUri);
-  const memoryLimit = options.memoryLimit || '384MB';
-  const threads = Number.isInteger(options.threads) && options.threads > 0 ? options.threads : 6;
+  const envDuckDb = resolveEnvDuckDbOptions('384MB', 6);
+  const memoryLimit = options.memoryLimit || envDuckDb.memoryLimit;
+  const threads =
+    Number.isInteger(options.threads) && options.threads > 0 ? options.threads : envDuckDb.threads;
   const availabilityCacheMs =
     typeof options.availabilityCacheMs === 'number'
       ? options.availabilityCacheMs
@@ -129,15 +133,7 @@ export function createHistoricalStore(options = {}) {
   const queryCache = new Map();
 
   function formatObjectUri(bucketInfo, rawPath, localBase) {
-    if (options.httpBaseUrl) {
-      const base = options.httpBaseUrl.replace(/\/+$/, '');
-      const rel = path.isAbsolute(rawPath) ? path.relative(localBase, rawPath) : rawPath;
-      return `${base}/${encodeObjectPath(rel.split(path.sep).join('/'))}`;
-    }
-    if (bucketInfo) {
-      return `https://storage.googleapis.com/${bucketInfo.bucket}/${encodeObjectPath(rawPath)}`;
-    }
-    return rawPath;
+    return formatLakeObjectUri(bucketInfo, rawPath, localBase, options.httpBaseUrl);
   }
 
   function resolveSplitsUri() {
@@ -545,6 +541,16 @@ export function createHistoricalStore(options = {}) {
       });
     } else {
       const bucketNs = BigInt(barSpec.bucketSec) * 1_000_000_000n;
+      let rthFilterSql = '';
+      if (!extendedHours) {
+        const boundsClauses = targetDates
+          .filter((d) => avail.minutes.has(d))
+          .map((d) => {
+            const { startNs, endNs } = getNyRthBoundsNs(d);
+            return `(window_start >= ${startNs.toString()}::BIGINT AND window_start < ${endNs.toString()}::BIGINT)`;
+          });
+        rthFilterSql = boundsClauses.length > 0 ? `AND (${boundsClauses.join(' OR ')})` : 'AND FALSE';
+      }
       bars = await withDuckDb(async (conn) => {
         const reader = await conn.runAndReadAll(
           `
@@ -563,6 +569,7 @@ export function createHistoricalStore(options = {}) {
             AND high IS NOT NULL
             AND low IS NOT NULL
             AND close IS NOT NULL
+            ${rthFilterSql}
           GROUP BY bucket_ns
           ORDER BY bucket_ns ASC
           `
@@ -586,11 +593,6 @@ export function createHistoricalStore(options = {}) {
           })
           .filter(Boolean);
       });
-
-      if (!extendedHours && bars.length > 0) {
-        const rthBars = bars.filter((b) => isNyRthBar(b.t, barSpec.bucketSec));
-        bars = rthBars;
-      }
     }
 
     if (adjusted && bars.length > 0) {

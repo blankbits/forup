@@ -197,6 +197,88 @@ describe('applyLiveEventToBars', () => {
     expect(updated[0].h).toBe(593);
     expect(updated[0].v).toBe(1250);
   });
+
+  it('ignores pre/post-market trades on 1D/1W when extendedHours is false and rolls over 1W on Mondays', () => {
+    const dailyBase: OhlcvBar[] = [
+      {
+        t: Date.UTC(2024, 11, 30),
+        tradingDate: '2024-12-30',
+        o: 590,
+        h: 592,
+        l: 589,
+        c: 591,
+        v: 10000,
+        n: 100,
+      },
+    ];
+    const dailyOpts = {
+      symbol: 'SPY',
+      timespan: 'day' as const,
+      bucketSec: 86400,
+      extendedHours: false,
+    };
+
+    // Pre-market 08:30 ET (13:30Z) and after-hours 17:00 ET (22:00Z) ignored
+    expect(
+      applyLiveEventToBars(
+        dailyBase,
+        { ev: 'T', sym: 'SPY', p: 600, s: 500, t: Date.parse('2024-12-30T13:30:00Z') },
+        dailyOpts
+      )
+    ).toBe(dailyBase);
+    expect(
+      applyLiveEventToBars(
+        dailyBase,
+        { ev: 'T', sym: 'SPY', p: 580, s: 500, t: Date.parse('2024-12-30T22:00:00Z') },
+        dailyOpts
+      )
+    ).toBe(dailyBase);
+
+    // Allowed when extendedHours is true
+    const extDaily = applyLiveEventToBars(
+      dailyBase,
+      { ev: 'T', sym: 'SPY', p: 600, s: 500, t: Date.parse('2024-12-30T22:00:00Z') },
+      { ...dailyOpts, extendedHours: true }
+    );
+    expect(extDaily[0].h).toBe(600);
+    expect(extDaily[0].v).toBe(10500);
+
+    // Weekly (1W): 2024-12-30 (Mon) updated by 2025-01-03 (Fri), rolled over by 2025-01-06 (Mon)
+    const weeklyOpts = {
+      symbol: 'SPY',
+      timespan: 'week' as const,
+      bucketSec: 604800,
+      extendedHours: false,
+    };
+    const sameWeek = applyLiveEventToBars(
+      dailyBase,
+      { ev: 'T', sym: 'SPY', p: 596, s: 250, t: Date.parse('2025-01-03T15:00:00Z') },
+      weeklyOpts
+    );
+    expect(sameWeek).toHaveLength(1);
+    expect(sameWeek[0].h).toBe(596);
+    expect(sameWeek[0].v).toBe(10250);
+
+    // Pre-market on Monday ignored when extendedHours=false
+    expect(
+      applyLiveEventToBars(
+        sameWeek,
+        { ev: 'T', sym: 'SPY', p: 599, s: 100, t: Date.parse('2025-01-06T13:30:00Z') },
+        weeklyOpts
+      )
+    ).toBe(sameWeek);
+
+    // RTH trade on Monday rolls over to a new weekly bar
+    const nextWeek = applyLiveEventToBars(
+      sameWeek,
+      { ev: 'T', sym: 'SPY', p: 598, s: 300, t: Date.parse('2025-01-06T15:00:00Z') },
+      weeklyOpts
+    );
+    expect(nextWeek).toHaveLength(2);
+    expect(nextWeek[1].tradingDate).toBe('2025-01-06');
+    expect(nextWeek[1].o).toBe(598);
+    expect(nextWeek[1].v).toBe(300);
+  });
 });
 
 describe('computeVolumeProfile', () => {

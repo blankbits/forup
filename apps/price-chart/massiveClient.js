@@ -16,7 +16,7 @@ import {
 
 const SYMBOL_RE = /^[A-Z0-9.:/_-]{1,20}$/;
 const MAX_PAGES = 5;
-const MASSIVE_API_ORIGIN = 'https://api.massive.com';
+const DEFAULT_MASSIVE_API_ORIGIN = 'https://api.massive.com';
 
 const LOOKBACK_CAL_DAYS = {
   today: 0,
@@ -93,11 +93,11 @@ function sliceLastTradingDays(bars, count) {
   return bars.filter((b) => keepSet.has(b.tradingDate));
 }
 
-function buildValidatedNextUrl(rawNextUrl) {
+function buildValidatedNextUrl(rawNextUrl, allowedOrigin) {
   if (typeof rawNextUrl !== 'string' || !rawNextUrl.trim()) return null;
   try {
     const parsed = new URL(rawNextUrl);
-    if (parsed.origin !== MASSIVE_API_ORIGIN) return null;
+    if (parsed.origin !== allowedOrigin) return null;
     parsed.searchParams.delete('apiKey');
     return parsed.toString();
   } catch {
@@ -110,6 +110,7 @@ function buildValidatedNextUrl(rawNextUrl) {
  *
  * @param {{
  *   apiKey?: string;
+ *   baseUrl?: string;
  *   fetchImpl?: typeof fetch;
  *   nowImpl?: () => number;
  *   timeoutMs?: number;
@@ -117,6 +118,11 @@ function buildValidatedNextUrl(rawNextUrl) {
  */
 export function createMassiveClient(options = {}) {
   const defaultApiKey = String(options.apiKey ?? process.env.MASSIVE_API_KEY ?? '').trim();
+  const apiOrigin = String(
+    options.baseUrl ?? process.env.MASSIVE_API_BASE_URL ?? DEFAULT_MASSIVE_API_ORIGIN
+  )
+    .trim()
+    .replace(/\/+$/, '');
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const nowImpl = options.nowImpl ?? (() => Date.now());
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 10_000;
@@ -218,7 +224,8 @@ export function createMassiveClient(options = {}) {
     const encSym = encodeURIComponent(cleanSym);
     const adjustedStr = adjusted ? 'true' : 'false';
 
-    let nextUrl = `${MASSIVE_API_ORIGIN}/v2/aggs/ticker/${encSym}/range/${barSpec.multiplier}/${barSpec.timespan}/${queryFrom}/${queryTo}?adjusted=${adjustedStr}&sort=asc&limit=50000`;
+    let nextUrl = `${apiOrigin}/v2/aggs/ticker/${encSym}/range/${barSpec.multiplier}/${barSpec.timespan}/${queryFrom}/${queryTo}?adjusted=${adjustedStr}&sort=asc&limit=50000`;
+    const allowedOrigin = new URL(apiOrigin).origin;
     const rawResults = [];
     let pages = 0;
 
@@ -263,7 +270,7 @@ export function createMassiveClient(options = {}) {
             rawResults.push(body.results[i]);
           }
         }
-        nextUrl = buildValidatedNextUrl(body?.next_url);
+        nextUrl = buildValidatedNextUrl(body?.next_url, allowedOrigin);
       }
     } catch (err) {
       return {

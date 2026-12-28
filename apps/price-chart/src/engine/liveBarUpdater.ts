@@ -6,11 +6,11 @@ export interface MassiveLiveEvent {
   sym?: string;
   /** Trade price */
   p?: number;
-  /** Trade size */
+  /** Trade size (T) or agg start timestamp in ms (AM) */
   s?: number;
-  /** Trade timestamp (ms) or agg end timestamp (ms) */
+  /** Trade timestamp in ms (T) or agg end/fallback timestamp in ms (AM) */
   t?: number;
-  /** Agg start timestamp (ms) */
+  /** Agg end timestamp in ms (AM) */
   e?: number;
   /** Agg OHLCV fields */
   o?: number;
@@ -38,6 +38,15 @@ function isNyRth(epochMs: number, bucketSec = 60): boolean {
   const barStartMin = hour * 60 + minute;
   const durationMin = Math.max(1, Math.round(bucketSec / 60));
   return barStartMin < 16 * 60 && barStartMin + durationMin > 9 * 60 + 30;
+}
+
+function getMondayWeekStart(tradingDate: string): string {
+  const [y, m, d] = tradingDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay(); // 0=Sun, 1=Mon, ...
+  const diffToMon = dow === 0 ? -6 : 1 - dow;
+  dt.setUTCDate(dt.getUTCDate() + diffToMon);
+  return dt.toISOString().slice(0, 10);
 }
 
 /**
@@ -68,7 +77,7 @@ export function applyLiveEventToBars(
     if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(ts) || ts <= 0) {
       return bars as OhlcvBar[];
     }
-    if (!isDailyOrWeekly && !options.extendedHours && !isNyRth(ts, 60)) {
+    if (!options.extendedHours && !isNyRth(ts, 60)) {
       return bars as OhlcvBar[];
     }
 
@@ -77,9 +86,8 @@ export function applyLiveEventToBars(
 
     if (isDailyOrWeekly) {
       const last = next[next.length - 1];
-      if (last && (last.tradingDate === tradingDate || options.timespan === 'week')) {
-        // For daily, update only matching tradingDate; for weekly, update active last bar if >= tradingDate
-        if (options.timespan === 'day' && last.tradingDate === tradingDate) {
+      if (options.timespan === 'day') {
+        if (last && last.tradingDate === tradingDate) {
           next[next.length - 1] = {
             ...last,
             h: Math.max(last.h, price),
@@ -90,19 +98,38 @@ export function applyLiveEventToBars(
           };
           return next;
         }
-        if (options.timespan === 'week' && tradingDate >= last.tradingDate) {
-          next[next.length - 1] = {
-            ...last,
-            h: Math.max(last.h, price),
-            l: Math.min(last.l, price),
+        if (!last || tradingDate > last.tradingDate) {
+          const [y, m, d] = tradingDate.split('-').map(Number);
+          next.push({
+            t: Date.UTC(y, m - 1, d),
+            tradingDate,
+            o: price,
+            h: price,
+            l: price,
             c: price,
-            v: last.v + (Number.isFinite(size) ? size : 0),
-            n: last.n + 1,
-          };
+            v: Number.isFinite(size) ? size : 0,
+            n: 1,
+          });
           return next;
         }
+        return bars as OhlcvBar[];
       }
-      if (options.timespan === 'day' && (!last || tradingDate > last.tradingDate)) {
+
+      // Weekly (1W): roll over cleanly on Monday week-start
+      const tradeWeekStart = getMondayWeekStart(tradingDate);
+      const lastWeekStart = last ? getMondayWeekStart(last.tradingDate) : '';
+      if (last && tradeWeekStart === lastWeekStart && tradingDate >= last.tradingDate) {
+        next[next.length - 1] = {
+          ...last,
+          h: Math.max(last.h, price),
+          l: Math.min(last.l, price),
+          c: price,
+          v: last.v + (Number.isFinite(size) ? size : 0),
+          n: last.n + 1,
+        };
+        return next;
+      }
+      if (!last || tradeWeekStart > lastWeekStart) {
         const [y, m, d] = tradingDate.split('-').map(Number);
         next.push({
           t: Date.UTC(y, m - 1, d),

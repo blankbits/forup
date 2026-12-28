@@ -274,7 +274,7 @@ describe('historicalStore (Parquet V2 + HTTP Range + splits + fallback)', () => 
     expect(fallback.barSize).toBe('1D');
     expect(fallback.bars).toHaveLength(1);
 
-    // Explicit 1h bucketing preserves 09:00 ET opening-overlap bar and excludes 08:00 ET
+    // Explicit 1h bucketing preserves 09:00 ET opening-overlap bar and excludes pre-market 09:29 ET (v=100, o=488, l=487.5)
     const hourly = await store.getBars({
       symbol: 'NVDA',
       preset: 'custom',
@@ -288,7 +288,9 @@ describe('historicalStore (Parquet V2 + HTTP Range + splits + fallback)', () => 
     expect(hourly.barSize).toBe('1h');
     expect(hourly.timespan).toBe('hour');
     expect(hourly.bars).toHaveLength(1);
-    expect(hourly.bars[0].v).toBe(1150);
+    expect(hourly.bars[0].o).toBe(490);
+    expect(hourly.bars[0].l).toBe(489);
+    expect(hourly.bars[0].v).toBe(1050);
 
     // Invalid barSize returns HTTP 400
     const badBar = await store.getBars({

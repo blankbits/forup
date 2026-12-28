@@ -1,10 +1,13 @@
 /**
  * Shared scale-to-zero idle and tab-visibility policy matching apps/price-ladder-viewer.
  */
+import {
+  HIDDEN_TAB_GRACE_MS,
+  IDLE_CHECK_INTERVAL_MS,
+  IDLE_SLEEP_AFTER_MS,
+} from 'forup-node-lake/browser';
 
-export const IDLE_SLEEP_AFTER_MS = 10 * 60 * 1000;
-export const HIDDEN_PAUSE_MS = 30_000;
-export const IDLE_CHECK_INTERVAL_MS = 15_000;
+export { HIDDEN_TAB_GRACE_MS as HIDDEN_PAUSE_MS, IDLE_CHECK_INTERVAL_MS, IDLE_SLEEP_AFTER_MS };
 export const ACTIVITY_THROTTLE_MS = 5_000;
 
 export type FeedPauseReason = 'idle' | 'hidden';

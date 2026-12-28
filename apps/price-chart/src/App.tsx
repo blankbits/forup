@@ -3,6 +3,7 @@ import { HelpModal } from './components/HelpModal';
 import { PriceChartCanvas } from './components/PriceChartCanvas';
 import { TopBarClock } from './components/TopBarClock';
 import {
+  computeNiceTicks,
   computeVisibleExtents,
   computeVolumeProfile,
   DEFAULT_TIME_ZONE,
@@ -12,7 +13,6 @@ import {
   formatBarCrosshairLabel,
   formatCompactVolume,
   formatPrice,
-  formatPricePreservePrecision,
   formatSignedChange,
   getNyDateString,
   inferPriceDecimals,
@@ -162,6 +162,7 @@ export const App: React.FC = () => {
   const [bars, setBars] = useState<OhlcvBar[]>([]);
   const [viewRange, setViewRange] = useState<ViewRange>({ startIndex: 0, endIndex: 0 });
   const [hoverBar, setHoverBar] = useState<OhlcvBar | null>(null);
+  const [hoverBarIndex, setHoverBarIndex] = useState<number | null>(null);
   const [liveSocketState, setLiveSocketState] = useState<LiveSocketState>('idle');
 
   // Scale-to-zero idle / visibility pause
@@ -325,6 +326,7 @@ export const App: React.FC = () => {
     resumeFeed();
     setErrorMsg(null);
     setHoverBar(null);
+    setHoverBarIndex(null);
     setMode(nextMode);
     let nextTo = customTo;
     let nextFrom = customFrom;
@@ -359,7 +361,17 @@ export const App: React.FC = () => {
     if (mode === 'historical' && !histAvailability && !histAvailError) {
       return;
     }
-    if (preset === 'custom' && (!customFrom || !customTo || customFrom > customTo)) {
+    if (preset === 'custom' && (!customFrom || !customTo)) {
+      return;
+    }
+    if (preset === 'custom' && customFrom > customTo) {
+      setLoading(false);
+      setBars([]);
+      setResponseMeta(null);
+      setHoverBar(null);
+      setHoverBarIndex(null);
+      metaRef.current = null;
+      setErrorMsg('Start date must be on or before end date.');
       return;
     }
 
@@ -367,6 +379,7 @@ export const App: React.FC = () => {
     setLoading(true);
     setErrorMsg(null);
     setHoverBar(null);
+    setHoverBarIndex(null);
 
     const params = new URLSearchParams({
       symbol,
@@ -504,16 +517,7 @@ export const App: React.FC = () => {
         const target = metaRef.current;
         if (!target) continue;
         if (msg.ev === 'T' || msg.ev === 'AM') {
-          setBars((prevBars) => {
-            const updated = applyLiveEventToBars(prevBars, msg, target);
-            if (updated !== prevBars && updated.length !== prevBars.length && followTailRef.current) {
-              setViewRange({
-                startIndex: 0,
-                endIndex: Math.max(0, updated.length - 1),
-              });
-            }
-            return updated;
-          });
+          setBars((prevBars) => applyLiveEventToBars(prevBars, msg, target));
         }
       }
     };
@@ -545,6 +549,16 @@ export const App: React.FC = () => {
     };
   }, [shouldStreamLive, symbol, preset, extendedHours, pauseReason, mode, responseMeta?.barSize]);
 
+  // Keep view range anchored to latest bar when follow-tail is active
+  useEffect(() => {
+    if (!followTailRef.current || bars.length === 0) return;
+    setViewRange((prev) => {
+      const nextEnd = bars.length - 1;
+      if (prev.startIndex === 0 && prev.endIndex === nextEnd) return prev;
+      return { startIndex: 0, endIndex: nextEnd };
+    });
+  }, [bars.length]);
+
   const handleSymbolSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = symbolInput.trim().toUpperCase();
@@ -567,8 +581,9 @@ export const App: React.FC = () => {
     });
   }, [bars.length]);
 
-  const handleHoverBarChange = useCallback((bar: OhlcvBar | null) => {
+  const handleHoverBarChange = useCallback((bar: OhlcvBar | null, index: number | null) => {
     setHoverBar(bar);
+    setHoverBarIndex(index);
   }, []);
 
   const isZoomed =
@@ -584,31 +599,58 @@ export const App: React.FC = () => {
     [bars, viewRange]
   );
 
-  const priceDecimals = useMemo(
-    () => inferPriceDecimals(bars, viewRange),
-    [bars, viewRange]
+  const priceTicks = useMemo(
+    () =>
+      visibleExtents ? computeNiceTicks(visibleExtents.priceMin, visibleExtents.priceMax, 5) : undefined,
+    [visibleExtents]
   );
 
-  const formatRibbonReadoutPrice = (value: number) =>
-    mode === 'live'
-      ? formatPricePreservePrecision(value, priceDecimals)
-      : formatPrice(value, priceDecimals);
+  const priceDecimals = useMemo(
+    () => inferPriceDecimals(bars, viewRange, priceTicks),
+    [bars, viewRange, priceTicks]
+  );
+
+  const formatRibbonReadoutPrice = (value: number) => formatPrice(value, priceDecimals);
 
   const firstVisibleBar = bars[viewRange.startIndex] ?? null;
   const lastVisibleBar = bars[viewRange.endIndex] ?? null;
   const displayBar = hoverBar ?? lastVisibleBar;
+  const changeBasePrice =
+    hoverBar !== null && hoverBarIndex !== null
+      ? hoverBarIndex > 0
+        ? bars[hoverBarIndex - 1].c
+        : hoverBar.o
+      : firstVisibleBar
+        ? viewRange.startIndex > 0
+          ? bars[viewRange.startIndex - 1].c
+          : firstVisibleBar.o
+        : null;
   const periodDelta =
-    firstVisibleBar && lastVisibleBar ? lastVisibleBar.c - firstVisibleBar.o : 0;
+    displayBar && changeBasePrice !== null ? displayBar.c - changeBasePrice : 0;
   const periodPct =
-    firstVisibleBar && firstVisibleBar.o > 0
-      ? (periodDelta / firstVisibleBar.o) * 100
+    displayBar && changeBasePrice !== null && changeBasePrice > 0
+      ? (periodDelta / changeBasePrice) * 100
       : 0;
+
+  const isCustomDateInvalid =
+    preset === 'custom' && Boolean(customFrom && customTo && customFrom > customTo);
 
   const activeTradingDays = estimatePeriodTradingDays(preset, customFrom, customTo);
   const showExtendedToggle =
     isIntradayBarSize(barSize) ||
     responseMeta?.timespan === 'minute' ||
     responseMeta?.timespan === 'hour';
+
+  const showWsStatusPill =
+    mode === 'live' &&
+    pauseReason === null &&
+    (liveSocketState === 'live' || liveSocketState === 'connecting' || liveSocketState === 'error');
+  const wsStatusLabel =
+    liveSocketState === 'live'
+      ? 'LIVE'
+      : liveSocketState === 'connecting'
+        ? 'CONNECTING'
+        : 'WS ERROR';
 
   return (
     <div className="app-shell">
@@ -637,8 +679,18 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          {mode === 'live' && (
-            <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+          <TopBarClock timeZone={timeZone} onChangeTimeZone={setTimeZone} />
+
+          {showWsStatusPill && (
+            <span
+              className={`ws-status-pill ${liveSocketState}`}
+              role="status"
+              aria-live="polite"
+              title={`Live WebSocket status: ${wsStatusLabel}`}
+            >
+              <span className="ws-status-dot" aria-hidden="true" />
+              <span>{wsStatusLabel}</span>
+            </span>
           )}
         </div>
 
@@ -710,11 +762,16 @@ export const App: React.FC = () => {
           </select>
 
           {preset === 'custom' && (
-            <div className="date-range-group" role="group" aria-label="Custom date range">
+            <div
+              className={`date-range-group ${isCustomDateInvalid ? 'invalid' : ''}`}
+              role="group"
+              aria-label="Custom date range"
+            >
               <input
                 type="date"
                 className="toolbar-date"
                 aria-label="Start date"
+                aria-invalid={isCustomDateInvalid}
                 value={customFrom}
                 min={mode === 'historical' ? histAvailability?.minDate ?? undefined : undefined}
                 max={customTo || (mode === 'historical' ? histAvailability?.maxDate ?? undefined : todayEt)}
@@ -722,7 +779,10 @@ export const App: React.FC = () => {
                   const nextFrom = e.target.value;
                   setCustomFrom(nextFrom);
                   if (nextFrom && customTo && nextFrom <= customTo) {
-                    setBarSize(defaultBarSizeForPeriod('custom', nextFrom, customTo));
+                    const nextDays = estimatePeriodTradingDays('custom', nextFrom, customTo);
+                    if (!isBarSizeAllowed(barSize, mode, nextDays)) {
+                      setBarSize(defaultBarSizeForPeriod('custom', nextFrom, customTo));
+                    }
                   }
                 }}
               />
@@ -731,6 +791,7 @@ export const App: React.FC = () => {
                 type="date"
                 className="toolbar-date"
                 aria-label="End date"
+                aria-invalid={isCustomDateInvalid}
                 value={customTo}
                 min={customFrom || (mode === 'historical' ? histAvailability?.minDate ?? undefined : undefined)}
                 max={mode === 'historical' ? histAvailability?.maxDate ?? undefined : todayEt}
@@ -738,7 +799,10 @@ export const App: React.FC = () => {
                   const nextTo = e.target.value;
                   setCustomTo(nextTo);
                   if (customFrom && nextTo && customFrom <= nextTo) {
-                    setBarSize(defaultBarSizeForPeriod('custom', customFrom, nextTo));
+                    const nextDays = estimatePeriodTradingDays('custom', customFrom, nextTo);
+                    if (!isBarSizeAllowed(barSize, mode, nextDays)) {
+                      setBarSize(defaultBarSizeForPeriod('custom', customFrom, nextTo));
+                    }
                   }
                 }}
               />
@@ -859,13 +923,29 @@ export const App: React.FC = () => {
           {displayBar && (
             <span className="info-price">{formatPrice(displayBar.c, priceDecimals)}</span>
           )}
-          {firstVisibleBar && lastVisibleBar && (
+          {displayBar && changeBasePrice !== null && (
             <span
               className={`info-change ${
                 periodDelta > 0 ? 'up' : periodDelta < 0 ? 'down' : 'flat'
               }`}
             >
               {formatSignedChange(periodDelta, periodPct, priceDecimals)}
+            </span>
+          )}
+          {responseMeta?.fallbackToDaily && (
+            <span
+              className="status-pill status-pill-warn"
+              title="Minute bars are unavailable for this date range; showing daily bars"
+            >
+              1D fallback
+            </span>
+          )}
+          {responseMeta?.extendedFallback && (
+            <span
+              className="status-pill status-pill-info"
+              title="No Regular Trading Hours bars yet today; showing pre-market bars"
+            >
+              Pre-market
             </span>
           )}
         </div>
