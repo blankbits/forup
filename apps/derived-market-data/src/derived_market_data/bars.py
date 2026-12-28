@@ -1,4 +1,4 @@
-"""Build cleaned, causal right-closed 1-second sparse trade bars and daily settled rollups.
+"""Build cleaned, causal left-closed `[end-1s, end)` 1-second sparse trade bars and daily rollups.
 
 Outputs:
 - `derived/bars/trades_1s/v=3/`
@@ -7,8 +7,8 @@ Outputs:
 
 Reads raw `massive/silver/us_stocks_sip/trades_v1/` (read-only) scoped to PIT universe
 constituents plus warm-up symbols (`composite_figi`-keyed), applies CTA/UTP SIP condition
-filtering, and writes hybrid live-tape + settled 1s bars aligned on `bucket_end_ts` with
-`quotes_v1`:
+filtering, and writes hybrid live-tape + settled 1s bars aligned on `bucket_end_ts`
+(`sip_timestamp < bucket_end_ts`) with `quotes_v1`:
 
 - **Primary OHLCV (`open`, `high`, `low`, `close`, `volume`, `dollar_volume`,
   `trade_count`)**: True real-time tape replay. Keeps `correction IN (0, 7, 8)`, restores
@@ -17,9 +17,10 @@ filtering, and writes hybrid live-tape + settled 1s bars aligned on `bucket_end_
   drops late administrative messages `correction IN (10, 11, 12)`.
 - **Settled override columns (`settled_high_override`, `settled_low_override`,
   `settled_close_override`, `settled_volume_override`)**: Populated strictly when
-  `has_later_corrected_trade = true` using `correction IS NULL OR correction = 0` so
-  prior-day baselines (`session_levels`, `rth_daily_summary`, `tod_10s_daily`) stay free of
-  cancelled fat-finger prints while current-session triggers remain 100% live-tape realistic.
+  `has_later_corrected_trade = true` using `correction IN (0, 1)` (with `corr = 1`'s final
+  corrected `(price, size, conditions)` and excluding cancelled `corr IN (7, 8)`) so
+  prior-day baselines (`session_levels`, `rth_daily_summary`, `tod_10s_daily`) reflect final
+  settled prints while current-session triggers remain 100% live-tape realistic.
 - **`has_later_corrected_trade`**: Flags buckets containing any `correction IN (1, 7, 8)`
   print for backtest sensitivity auditing.
 """
@@ -35,7 +36,6 @@ from pathlib import Path
 import duckdb
 from forup_lake.calendar import (
     NS_PER_SECOND,
-    STANDARD_RTH_DURATION_S,
     future_trading_days,
     session_info,
 )
@@ -198,11 +198,14 @@ def _build_trades_1s_sql(
     cond_expr = "t.conditions" if has_cond else "NULL::VARCHAR"
     id_expr = "t.id" if has_id else "NULL::VARCHAR"
     seq_expr = "COALESCE(t.sequence_number, -1::BIGINT)" if has_seq else "-1::BIGINT"
+    close_auction_end_ns = rth_close_ts_ns + 60 * NS_PER_SECOND
 
-    # Reconstruct live-tape stream:
-    # - Keep correction IN (0, 1, 7, 8) (drop late admin records 10, 11, 12).
-    # - For correction=1 (later corrected), swap in original real-time
-    #   (price, size, conditions) from matching correction=12 row on (ticker, id, seq).
+    # Dual live + settled streams:
+    # - Live stream keeps correction IN (0, 1, 7, 8) (drops late admin 10, 11, 12).
+    #   For correction=1 (later corrected), replays original real-time (price, size, conditions)
+    #   from matching correction=12 row on (ticker, id, sequence_number).
+    # - Settled stream keeps correction IN (0, 1) ONLY (excludes cancelled 7, 8) and uses
+    #   correction=1's final corrected (raw_price, raw_size, raw_conditions).
     if has_corr and has_id:
         corr12_cte = f"""
             corr12 AS (
@@ -248,12 +251,21 @@ def _build_trades_1s_sql(
             "CASE WHEN r.corr = 1 AND c12.id IS NOT NULL "
             "THEN c12.orig_conditions ELSE r.raw_conditions END"
         )
+        unmatched_corr1_expr = "(r.corr = 1 AND c12.id IS NULL)"
     else:
         corr12_cte = ""
         corr12_join = ""
         live_price_expr = "r.raw_price"
         live_size_expr = "r.raw_size"
         live_cond_expr = "r.raw_conditions"
+        unmatched_corr1_expr = "false"
+
+    def _parse_conds_sql(col_sql: str) -> str:
+        return (
+            f"CASE WHEN {col_sql} IS NULL OR trim({col_sql}) = '' THEN []::VARCHAR[] "
+            f"ELSE list_transform(string_split(trim({col_sql}), ','), "
+            f"lambda c: trim(c, ' []')) END"
+        )
 
     return f"""
         WITH {corr12_cte}
@@ -279,11 +291,15 @@ def _build_trades_1s_sql(
                 r.ticker,
                 r.sip_timestamp,
                 r.seq_key,
-                (r.corr = 0) AS is_settled,
+                (r.corr IN (0, 1)) AS is_settled,
                 (r.corr IN (1, 7, 8)) AS is_later_corrected,
+                {unmatched_corr1_expr} AS is_unmatched_corr1,
                 ({live_price_expr})::DOUBLE AS price,
                 ({live_size_expr})::BIGINT AS size,
                 {live_cond_expr} AS conditions,
+                r.raw_price::DOUBLE AS settled_price,
+                r.raw_size::BIGINT AS settled_size,
+                r.raw_conditions AS settled_conditions,
                 ((r.sip_timestamp // {NS_PER_SECOND}) + 1) * {NS_PER_SECOND}
                     AS bucket_end_ts
             FROM raw_scoped AS r
@@ -297,8 +313,11 @@ def _build_trades_1s_sql(
                 seq_key,
                 is_settled,
                 is_later_corrected,
+                is_unmatched_corr1,
                 price,
                 size,
+                settled_price,
+                settled_size,
                 bucket_end_ts,
                 CAST(
                     (bucket_end_ts - {rth_open_ts_ns}) // {NS_PER_SECOND}
@@ -308,15 +327,11 @@ def _build_trades_1s_sql(
                     bucket_end_ts > {rth_open_ts_ns}
                     AND bucket_end_ts <= {rth_close_ts_ns}
                 ) AS is_rth,
-                CASE
-                    WHEN conditions IS NULL OR trim(conditions) = '' THEN []::VARCHAR[]
-                    ELSE list_transform(
-                        string_split(trim(conditions), ','),
-                        lambda c: trim(c, ' []')
-                    )
-                END AS cond_list
+                {_parse_conds_sql('conditions')} AS cond_list,
+                {_parse_conds_sql('settled_conditions')} AS settled_cond_list
             FROM replayed
-            WHERE price > 0 AND size > 0
+            WHERE (price > 0 AND size > 0)
+               OR (is_settled AND settled_price > 0 AND settled_size > 0)
         ),
         classified AS (
             SELECT
@@ -326,15 +341,21 @@ def _build_trades_1s_sql(
                 seq_key,
                 is_settled,
                 is_later_corrected,
+                is_unmatched_corr1,
                 price,
                 size,
+                settled_price,
+                settled_size,
                 bucket_end_ts,
                 sec_since_open,
                 is_rth,
                 (
-                    len(cond_list) = 0
-                    OR NOT list_bool_or(
-                        list_transform(cond_list, lambda c: c IN ({base_excl}))
+                    price > 0 AND size > 0
+                    AND (
+                        len(cond_list) = 0
+                        OR NOT list_bool_or(
+                            list_transform(cond_list, lambda c: c IN ({base_excl}))
+                        )
                     )
                 ) AS pass_base,
                 (
@@ -359,7 +380,33 @@ def _build_trades_1s_sql(
                 (
                     list_contains(cond_list, '8')
                     OR list_contains(cond_list, '19')
-                ) AS has_close_cond
+                ) AS has_close_cond,
+                (
+                    is_settled AND settled_price > 0 AND settled_size > 0
+                    AND (
+                        len(settled_cond_list) = 0
+                        OR NOT list_bool_or(
+                            list_transform(settled_cond_list, lambda c: c IN ({base_excl}))
+                        )
+                    )
+                ) AS settled_pass_base,
+                (
+                    len(settled_cond_list) = 0
+                    OR NOT list_bool_or(
+                        list_transform(settled_cond_list, lambda c: c IN ({price_excl}))
+                    )
+                ) AS settled_pass_price_cond,
+                (
+                    len(settled_cond_list) = 0
+                    OR NOT list_bool_or(
+                        list_transform(settled_cond_list, lambda c: c IN ({stale_vol_excl}))
+                    )
+                ) AS settled_pass_stale_vol_cond,
+                list_contains(settled_cond_list, '12') AS settled_has_form_t,
+                (
+                    list_contains(settled_cond_list, '8')
+                    OR list_contains(settled_cond_list, '19')
+                ) AS settled_has_close_cond
             FROM tagged
         ),
         eligible AS (
@@ -370,23 +417,40 @@ def _build_trades_1s_sql(
                 seq_key,
                 is_settled,
                 is_later_corrected,
+                is_unmatched_corr1,
                 price,
                 size,
+                settled_price,
+                settled_size,
                 bucket_end_ts,
                 sec_since_open,
                 is_rth,
+                pass_base,
                 (pass_base AND pass_price_cond) AS is_price_eligible,
                 (
                     pass_base
                     AND pass_stale_vol_cond
                     AND (NOT is_rth OR NOT has_form_t)
                 ) AS is_live_vol_eligible,
+                (settled_pass_base AND settled_pass_price_cond) AS is_settled_price_eligible,
+                (
+                    settled_pass_base
+                    AND settled_pass_stale_vol_cond
+                    AND (NOT is_rth OR NOT settled_has_form_t)
+                ) AS is_settled_vol_eligible,
+                (
+                    settled_pass_base
+                    AND settled_pass_price_cond
+                    AND settled_has_close_cond
+                    AND sip_timestamp >= {rth_open_ts_ns}
+                    AND sip_timestamp <= {close_auction_end_ns}
+                ) AS is_settled_closing_auction,
                 has_odd_lot,
                 has_iso,
                 has_open_cond,
                 has_close_cond
             FROM classified
-            WHERE pass_base
+            WHERE pass_base OR settled_pass_base
         ),
         agg AS (
             SELECT
@@ -413,7 +477,7 @@ def _build_trades_1s_sql(
                 COALESCE(
                     SUM(price * size) FILTER (WHERE is_live_vol_eligible), 0.0
                 )::DOUBLE AS dollar_volume,
-                COALESCE(SUM(size), 0)::BIGINT AS total_volume,
+                COALESCE(SUM(size) FILTER (WHERE pass_base), 0)::BIGINT AS total_volume,
                 (COUNT(*) FILTER (WHERE is_live_vol_eligible))::UINTEGER AS trade_count,
                 (COUNT(*) FILTER (WHERE is_price_eligible))::UINTEGER
                     AS price_eligible_count,
@@ -429,22 +493,35 @@ def _build_trades_1s_sql(
                 COALESCE(
                     bool_or(is_price_eligible AND has_close_cond), false
                 ) AS has_closing_print,
-                max(price) FILTER (
-                    WHERE is_settled AND is_price_eligible
+                max(settled_price) FILTER (
+                    WHERE is_settled_price_eligible
                 ) AS settled_high,
-                min(price) FILTER (
-                    WHERE is_settled AND is_price_eligible
+                min(settled_price) FILTER (
+                    WHERE is_settled_price_eligible
                 ) AS settled_low,
                 arg_max(
-                    price,
+                    settled_price,
                     struct_pack(ts := sip_timestamp, seq := seq_key)
                 ) FILTER (
-                    WHERE is_settled AND is_price_eligible
+                    WHERE is_settled_price_eligible
                 ) AS settled_close,
                 COALESCE(
-                    SUM(size) FILTER (WHERE is_settled AND is_live_vol_eligible), 0
+                    SUM(settled_size) FILTER (WHERE is_settled_vol_eligible), 0
                 )::BIGINT AS settled_volume,
-                COALESCE(bool_or(is_later_corrected), false) AS has_later_corrected_trade
+                COALESCE(
+                    SUM(settled_price * settled_size) FILTER (WHERE is_settled_vol_eligible), 0.0
+                )::DOUBLE AS settled_dollar_volume,
+                arg_max(
+                    settled_price,
+                    struct_pack(ts := sip_timestamp, seq := seq_key)
+                ) FILTER (
+                    WHERE is_settled_closing_auction
+                ) AS settled_closing_auction_price,
+                max(sip_timestamp) FILTER (
+                    WHERE is_settled_closing_auction
+                ) AS settled_closing_auction_ts,
+                COALESCE(bool_or(is_later_corrected), false) AS has_later_corrected_trade,
+                (COUNT(*) FILTER (WHERE is_unmatched_corr1))::BIGINT AS unmatched_corr1_count
             FROM eligible
             GROUP BY composite_figi, ticker, bucket_end_ts, sec_since_open, is_rth
         )
@@ -481,7 +558,11 @@ def _build_trades_1s_sql(
                 AS settled_close_override,
             CASE WHEN has_later_corrected_trade THEN settled_volume END
                 AS settled_volume_override,
-            has_later_corrected_trade
+            has_later_corrected_trade,
+            settled_dollar_volume,
+            settled_closing_auction_price,
+            settled_closing_auction_ts,
+            unmatched_corr1_count
         FROM agg
         ORDER BY composite_figi, bucket_end_ts
     """
@@ -496,8 +577,8 @@ def _build_trades_1s_sql_and_write(
     rth_open_ts_ns: int,
     rth_close_ts_ns: int,
     copy_opts: str,
-) -> tuple[int, int]:
-    """Write `trades_1s.parquet`, verify integrity, and return `(row_count, distinct_inst)`."""
+) -> tuple[int, int, int]:
+    """Materialize `bars_agg`, write canonical `trades_1s.parquet`, and return audit counts."""
     con.execute("CREATE TEMP TABLE scope_members (composite_figi VARCHAR, ticker VARCHAR)")
     con.executemany(
         "INSERT INTO scope_members VALUES (?, ?)",
@@ -508,19 +589,59 @@ def _build_trades_1s_sql_and_write(
     col_names = {str(r[0]) for r in cols_info}
 
     select_sql = _build_trades_1s_sql(raw_sql, col_names, rth_open_ts_ns, rth_close_ts_ns)
-    con.execute(f"COPY ({select_sql}) TO {_quote_sql_str(str(out_local))} ({copy_opts})")
+    con.execute(f"CREATE OR REPLACE TEMP TABLE bars_agg AS {select_sql}")
+
+    con.execute(
+        f"""
+        COPY (
+            SELECT
+                composite_figi,
+                ticker,
+                bucket_end_ts,
+                sec_since_open,
+                is_rth,
+                first_sip_offset_ns,
+                last_sip_offset_ns,
+                open,
+                high,
+                low,
+                close,
+                volume,
+                dollar_volume,
+                stale_volume,
+                trade_count,
+                price_eligible_count,
+                odd_lot_volume,
+                iso_volume,
+                has_opening_print,
+                has_closing_print,
+                settled_high_override,
+                settled_low_override,
+                settled_close_override,
+                settled_volume_override,
+                has_later_corrected_trade
+            FROM bars_agg
+            ORDER BY composite_figi, bucket_end_ts
+        ) TO {_quote_sql_str(str(out_local))} ({copy_opts})
+        """
+    )
 
     ok, reason = verify_local_parquet(out_local)
     if not ok:
         raise OSError(f"Generated trades_1s failed verification ({reason}): {out_local}")
 
-    out_sql = _quote_sql_str(str(out_local))
     row = con.execute(
-        f"SELECT COUNT(*), COUNT(DISTINCT composite_figi) FROM read_parquet({out_sql})"
+        """
+        SELECT
+            COUNT(*),
+            COUNT(DISTINCT composite_figi),
+            COALESCE(SUM(unmatched_corr1_count), 0)
+        FROM bars_agg
+        """
     ).fetchone()
     assert row is not None
-    row_count, distinct_inst = row
-    return int(row_count), int(distinct_inst)
+    row_count, distinct_inst, unmatched_corr1 = row
+    return int(row_count), int(distinct_inst), int(unmatched_corr1)
 
 
 def _emit_daily_rollups(
@@ -528,12 +649,11 @@ def _emit_daily_rollups(
     *,
     trading_date: dt.date,
     is_early_close: bool,
-    out_local: Path,
+    session_duration_s: int,
     tmp: Path,
     copy_opts: str,
 ) -> tuple[Path, Path]:
-    """Build and verify settled `rth_daily_summary` and `tod_10s_daily` rollups."""
-    out_sql = _quote_sql_str(str(out_local))
+    """Build and verify settled `rth_daily_summary` and `tod_10s_daily` rollups from `bars_agg`."""
     rth_summary_local = tmp / "rth_daily_summary.parquet"
     tod_10s_local = tmp / "tod_10s_daily.parquet"
 
@@ -551,26 +671,23 @@ def _emit_daily_rollups(
             composite_figi,
             arg_max(ticker, bucket_end_ts) AS ticker,
             {str(is_early_close).upper()} AS is_early_close,
-            max({sh_expr}) AS settled_high,
-            min({sl_expr}) AS settled_low,
-            arg_max({sc_expr}, bucket_end_ts) FILTER (
-                WHERE ({sc_expr}) IS NOT NULL
-            ) AS settled_close,
-            COALESCE(SUM({sv_expr}), 0)::BIGINT AS settled_rth_volume,
+            max({sh_expr}) FILTER (WHERE is_rth) AS settled_high,
+            min({sl_expr}) FILTER (WHERE is_rth) AS settled_low,
             COALESCE(
-                SUM(
-                    CASE
-                        WHEN volume > 0
-                        THEN dollar_volume * (({sv_expr})::DOUBLE / volume)
-                        ELSE 0.0
-                    END
+                arg_max(settled_closing_auction_price, settled_closing_auction_ts) FILTER (
+                    WHERE settled_closing_auction_price IS NOT NULL
                 ),
-                0.0
-            )::DOUBLE AS settled_rth_dollar_volume
-        FROM read_parquet({out_sql})
-        WHERE is_rth
+                arg_max({sc_expr}, bucket_end_ts) FILTER (
+                    WHERE is_rth AND ({sc_expr}) IS NOT NULL
+                )
+            ) AS settled_close,
+            COALESCE(SUM({sv_expr}) FILTER (WHERE is_rth), 0)::BIGINT AS settled_rth_volume,
+            COALESCE(SUM(settled_dollar_volume) FILTER (WHERE is_rth), 0.0)::DOUBLE
+                AS settled_rth_dollar_volume
+        FROM bars_agg
         GROUP BY composite_figi
-        HAVING max({sh_expr}) IS NOT NULL AND min({sl_expr}) IS NOT NULL
+        HAVING max({sh_expr}) FILTER (WHERE is_rth) IS NOT NULL
+           AND min({sl_expr}) FILTER (WHERE is_rth) IS NOT NULL
         ORDER BY composite_figi
     """
     con.execute(
@@ -588,10 +705,10 @@ def _emit_daily_rollups(
             composite_figi,
             CAST((sec_since_open - 1) // {TOD_10S_ROLLUP_BIN_WIDTH_S} AS SMALLINT) AS bin_idx,
             COALESCE(SUM({sv_expr}), 0)::BIGINT AS settled_volume
-        FROM read_parquet({out_sql})
+        FROM bars_agg
         WHERE is_rth
           AND sec_since_open >= 1
-          AND sec_since_open <= {STANDARD_RTH_DURATION_S}
+          AND sec_since_open <= {session_duration_s}
         GROUP BY composite_figi, bin_idx
         ORDER BY composite_figi, bin_idx
     """
@@ -663,7 +780,7 @@ def build_trades_1s_for_date(
         con = duckdb.connect(database=":memory:")
         try:
             _configure_duckdb(con, config, duck_tmp)
-            row_count, distinct_inst = _build_trades_1s_sql_and_write(
+            row_count, distinct_inst, unmatched_corr1 = _build_trades_1s_sql_and_write(
                 con,
                 raw_local=raw_local,
                 out_local=out_local,
@@ -676,7 +793,7 @@ def build_trades_1s_for_date(
                 con,
                 trading_date=trading_date,
                 is_early_close=sess.is_early_close,
-                out_local=out_local,
+                session_duration_s=sess.session_duration_s,
                 tmp=tmp,
                 copy_opts=copy_opts,
             )
@@ -710,6 +827,7 @@ def build_trades_1s_for_date(
             "session_duration_s": sess.session_duration_s,
             "rth_daily_summary_size_bytes": rth_summary_size,
             "tod_10s_daily_size_bytes": tod_10s_size,
+            "unmatched_corr1_trades": unmatched_corr1,
         },
     )
     return Trades1sBuildResult(

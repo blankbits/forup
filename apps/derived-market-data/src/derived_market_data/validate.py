@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import duckdb
-from forup_lake.calendar import STANDARD_RTH_DURATION_S, session_info
+from forup_lake.calendar import min_effective_days, session_info
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import (
@@ -33,7 +33,6 @@ _SESSION_LEVEL_DATE_COLS: tuple[str, ...] = (
     "high_60td_date",
     "low_60td_date",
 )
-_MAX_TOD_10S_BINS = STANDARD_RTH_DURATION_S // TOD_10S_ROLLUP_BIN_WIDTH_S
 
 
 @dataclass(frozen=True)
@@ -85,6 +84,7 @@ def validate_derived_dates(
     *,
     config: DerivedMarketDataConfig,
     derived_storage: StorageBackend,
+    require_all: bool = False,
 ) -> ValidationReport:
     """Run catalog, uniqueness, causality, and monotonicity invariants across all 5 tables."""
     issues: list[ValidationIssue] = []
@@ -97,6 +97,9 @@ def validate_derived_dates(
         try:
             for day in unique_dates:
                 day_iso = day.isoformat()
+                sess = session_info(day)
+                sum_sql_valid: str | None = None
+                tod_sql_valid: str | None = None
 
                 # 1. trades_1s checks
                 bars_rel = trades_1s_rel_path(day)
@@ -152,6 +155,12 @@ def validate_derived_dates(
                                     f"Found {bad_bars} rows violating OHLCV bounds.",
                                 )
                             )
+                elif require_all:
+                    issues.append(
+                        ValidationIssue(
+                            "trades_1s", day_iso, "missing_table", f"Missing {bars_rel}"
+                        )
+                    )
 
                 # 2. rth_daily_summary checks
                 sum_rel = rth_daily_summary_rel_path(day)
@@ -172,6 +181,7 @@ def validate_derived_dates(
                             )
                         )
                     else:
+                        sum_sql_valid = sum_sql
                         (dup_sum,) = _fetchone(
                             con,
                             f"SELECT COUNT(*) - COUNT(DISTINCT composite_figi) "
@@ -205,6 +215,12 @@ def validate_derived_dates(
                                     f"Found {bad_sum} rows violating settled daily OHLCV bounds.",
                                 )
                             )
+                elif require_all:
+                    issues.append(
+                        ValidationIssue(
+                            "rth_daily_summary", day_iso, "missing_table", f"Missing {sum_rel}"
+                        )
+                    )
 
                 # 3. tod_10s_daily checks
                 tod_rel = tod_10s_daily_rel_path(day)
@@ -223,6 +239,8 @@ def validate_derived_dates(
                             )
                         )
                     else:
+                        tod_sql_valid = tod_sql
+                        max_bins = sess.session_duration_s // TOD_10S_ROLLUP_BIN_WIDTH_S
                         (dup_tod,) = _fetchone(
                             con,
                             f"""
@@ -245,7 +263,7 @@ def validate_derived_dates(
                             SELECT COUNT(*)
                             FROM read_parquet({tod_sql})
                             WHERE bin_idx < 0
-                               OR bin_idx >= {_MAX_TOD_10S_BINS}
+                               OR bin_idx >= {max_bins}
                                OR settled_volume < 0
                             """,
                         )
@@ -258,6 +276,39 @@ def validate_derived_dates(
                                     f"Found {bad_tod} rows violating bin_idx or volume bounds.",
                                 )
                             )
+                elif require_all:
+                    issues.append(
+                        ValidationIssue(
+                            "tod_10s_daily", day_iso, "missing_table", f"Missing {tod_rel}"
+                        )
+                    )
+
+                if sum_sql_valid is not None and tod_sql_valid is not None:
+                    (vol_mismatch,) = _fetchone(
+                        con,
+                        f"""
+                        WITH tod_tot AS (
+                            SELECT composite_figi, SUM(settled_volume)::BIGINT AS tod_vol
+                            FROM read_parquet({tod_sql_valid})
+                            GROUP BY composite_figi
+                        )
+                        SELECT COUNT(*)
+                        FROM read_parquet({sum_sql_valid}) AS r
+                        LEFT JOIN tod_tot AS t
+                          ON r.composite_figi = t.composite_figi
+                        WHERE r.settled_rth_volume != COALESCE(t.tod_vol, 0)
+                        """,
+                    )
+                    if vol_mismatch > 0:
+                        issues.append(
+                            ValidationIssue(
+                                "tod_10s_daily",
+                                day_iso,
+                                "tod_volume_reconciliation",
+                                f"Found {vol_mismatch} symbols where SUM(tod_10s_daily) != "
+                                "rth_daily_summary.settled_rth_volume.",
+                            )
+                        )
 
                 # 4. ew_sp500_1s benchmark checks
                 bench_rel = ew_benchmark_rel_path(day, universe_id=config.universe.universe_id)
@@ -345,6 +396,12 @@ def validate_derived_dates(
                                     f"Found {bad_idx} non-finite or non-positive ew_index rows.",
                                 )
                             )
+                elif require_all:
+                    issues.append(
+                        ValidationIssue(
+                            "ew_sp500_1s", day_iso, "missing_table", f"Missing {bench_rel}"
+                        )
+                    )
 
                 # 5. session_levels checks
                 lv_rel = session_levels_rel_path(day)
@@ -435,6 +492,34 @@ def validate_derived_dates(
                                     "monotonicity.",
                                 )
                             )
+
+                        if "history_td_count" in lv_cols and "avg_rth_vol_60td" in lv_cols:
+                            max_hist, non_null_v60 = _fetchone(
+                                con,
+                                f"""
+                                SELECT
+                                    COALESCE(MAX(history_td_count), 0),
+                                    COUNT(*) FILTER (WHERE avg_rth_vol_60td IS NOT NULL)
+                                FROM read_parquet({lv_sql})
+                                """,
+                            )
+                            min_60 = min_effective_days(60)
+                            if int(max_hist) >= min_60 and int(non_null_v60) == 0:
+                                issues.append(
+                                    ValidationIssue(
+                                        "session_levels",
+                                        day_iso,
+                                        "no_early_close_60td_collapse",
+                                        f"max history_td_count={max_hist} (>= {min_60}) but all "
+                                        "avg_rth_vol_60td values are NULL.",
+                                    )
+                                )
+                elif require_all:
+                    issues.append(
+                        ValidationIssue(
+                            "session_levels", day_iso, "missing_table", f"Missing {lv_rel}"
+                        )
+                    )
         finally:
             con.close()
 

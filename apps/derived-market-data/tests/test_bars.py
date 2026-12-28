@@ -154,12 +154,12 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     assert b2["settled_volume_override"] == 100
     assert b2["has_later_corrected_trade"] is True
 
-    # Second 3 checks (hybrid correction=1 restored from correction=12):
+    # Second 3 checks (live replays corr=12 original; settled uses corr=1 corrected print):
     b3 = by_sec[3]
     assert b3["high"] == pytest.approx(202.0)
     assert b3["volume"] == 150
-    assert b3["settled_high_override"] is None
-    assert b3["settled_volume_override"] == 0
+    assert b3["settled_high_override"] == pytest.approx(210.0)
+    assert b3["settled_volume_override"] == 900
     assert b3["has_later_corrected_trade"] is True
 
     # Companion settled daily rollups:
@@ -176,7 +176,7 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     try:
         s_row = con.execute(
             f"SELECT composite_figi, settled_high, settled_low, settled_close, "
-            f"settled_rth_volume FROM read_parquet('{sum_path}')"
+            f"settled_rth_volume, settled_rth_dollar_volume FROM read_parquet('{sum_path}')"
         ).fetchone()
         t_rows = con.execute(
             f"SELECT composite_figi, bin_idx, settled_volume FROM read_parquet('{tod_path}')"
@@ -184,9 +184,77 @@ def test_trades_1s_sip_conditions_and_hybrid_correction_replay(tmp_path: Path) -
     finally:
         con.close()
 
+    assert s_row is not None
     assert s_row[0] == "BBG_AAPL"
-    assert s_row[1] == pytest.approx(201.0)
+    assert s_row[1] == pytest.approx(210.0)
     assert s_row[2] == pytest.approx(200.0)
-    assert s_row[3] == pytest.approx(201.0)
-    assert s_row[4] == 625
-    assert t_rows == [("BBG_AAPL", 0, 625)]
+    assert s_row[3] == pytest.approx(210.0)
+    assert s_row[4] == 1525
+    # Exact settled dollar volume:
+    # sec1: 100*200 + 300*201 + 25*205 + 100*200.5 = 105475
+    # sec2: 100*201 = 20100
+    # sec3: 900*210 = 189000
+    assert s_row[5] == pytest.approx(105475.0 + 20100.0 + 189000.0)
+    assert t_rows == [("BBG_AAPL", 0, 1525)]
+
+
+def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: Path) -> None:
+    day = dt.date(2024, 11, 29)  # Black Friday early close (12,600s)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    t_close = sess.rth_close_ts_ns
+
+    massive_storage = LocalStorage(tmp_path / "massive")
+    derived_storage = LocalStorage(tmp_path / "derived")
+
+    rows = [
+        # Fat-finger cancelled print in same second as legitimate trade -> exact settled dvol
+        ("AAPL", t0 + 100, 1, "legit", 0, 100.0, 100, ""),
+        ("AAPL", t0 + 200, 2, "fat", 8, 999.0, 10, ""),
+        # Unmatched corr=1 (no corr=12 row)
+        ("AAPL", t0 + 5 * NS_PER_SECOND + 100, 3, "unm", 1, 101.0, 50, ""),
+        # Last RTH print before close
+        ("AAPL", t_close - 100, 4, "last_rth", 0, 102.0, 200, ""),
+        # Official closing auction print arriving 2s after early close (cond='8', is_rth=False)
+        ("AAPL", t_close + 2 * NS_PER_SECOND, 5, "cls_auc", 0, 103.5, 500, "8"),
+        # Late print after close + 60s must NOT override official closing auction
+        ("AAPL", t_close + 90 * NS_PER_SECOND, 6, "late_cls", 0, 120.0, 50, "8"),
+    ]
+    _write_raw_trades(massive_storage, day, rows)
+
+    refdata = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[MembershipInterval("SP500", "AAPL", dt.date(2015, 1, 1), None, "BBG_AAPL")],
+        splits=[],
+        memberships_sha256="msha",
+        splits_sha256="ssha",
+    )
+
+    res = build_trades_1s_for_date(
+        day,
+        config=DerivedMarketDataConfig(),
+        massive_storage=massive_storage,
+        derived_storage=derived_storage,
+        refdata=refdata,
+    )
+    assert res.receipt.extra["unmatched_corr1_trades"] == 1
+
+    sum_path = Path(derived_storage.uri_for(rth_daily_summary_rel_path(day)))
+    tod_path = Path(derived_storage.uri_for(tod_10s_daily_rel_path(day)))
+    con = duckdb.connect(":memory:")
+    try:
+        s_row = con.execute(
+            f"SELECT settled_close, settled_rth_volume, settled_rth_dollar_volume "
+            f"FROM read_parquet('{sum_path}')"
+        ).fetchone()
+        max_bin = con.execute(f"SELECT MAX(bin_idx) FROM read_parquet('{tod_path}')").fetchone()
+    finally:
+        con.close()
+
+    assert s_row is not None
+    assert s_row[0] == pytest.approx(103.5)
+    assert s_row[1] == 350  # 100 + 50 + 200 (excludes cancelled fat=10 and post-close prints)
+    assert s_row[2] == pytest.approx(100 * 100.0 + 50 * 101.0 + 200 * 102.0)
+    assert max_bin is not None
+    assert max_bin[0] < sess.session_duration_s // 10
+

@@ -139,7 +139,12 @@ def _cmd_status(args: argparse.Namespace, config: DerivedMarketDataConfig) -> in
 def _cmd_validate(args: argparse.Namespace, config: DerivedMarketDataConfig) -> int:
     dates = parse_trading_dates(dates=args.dates, start=args.start, end=args.end)
     derived_storage = create_storage_backend(config.storage.resolved_derived_uri())
-    report = validate_derived_dates(dates, config=config, derived_storage=derived_storage)
+    report = validate_derived_dates(
+        dates,
+        config=config,
+        derived_storage=derived_storage,
+        require_all=bool(args.require_all),
+    )
     if args.format == "json":
         print(json.dumps(report.to_dict(), indent=2))
     else:
@@ -272,6 +277,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--start", type=_parse_date, default=None)
     p_val.add_argument("--end", type=_parse_date, default=None)
     p_val.add_argument("--format", choices=("text", "json"), default="text")
+    p_val.add_argument(
+        "--require-all",
+        action="store_true",
+        help="Fail if any of the 5 foundational tables is missing on a checked date.",
+    )
 
     return parser
 

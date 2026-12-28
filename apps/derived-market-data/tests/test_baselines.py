@@ -310,18 +310,43 @@ def test_baselines_from_daily_rollups_match_fallback_losslessly(tmp_path: Path) 
         con.close()
 
 
-def test_session_levels_60td_vol_non_null_with_early_close(tmp_path: Path) -> None:
+def test_session_levels_strict_td_censoring_and_early_close(tmp_path: Path) -> None:
+    import math
+
     derived = LocalStorage(tmp_path / "derived")
-    target_day = dt.date(2024, 7, 5)  # 2024-07-03 is an early-close session in the prior 60td
-    full_60 = prior_trading_days(target_day, 60, exclude_early_close=True)
-    # Write trades_1s for full_60 plus the early close day 2024-07-03.
-    all_days = sorted(set(full_60) | {dt.date(2024, 7, 3)})
-    for d in all_days:
-        _write_trades_1s(
-            derived,
-            d,
-            [_bar_row("BBG_AAPL", "AAPL", d, sec=5, price=200.0, vol=1000)],
-        )
+    target_day = dt.date(2024, 7, 5)  # 2024-07-03 (T-1) is an early-close session (12,600s)
+    prior_61 = prior_trading_days(target_day, 61, exclude_early_close=False)
+    poison_day = prior_61[0]  # T-61: must NEVER be included in 60td stats!
+    early_day = dt.date(2024, 7, 3)
+    assert early_day in prior_61[1:]
+
+    for d in prior_61:
+        if d == poison_day:
+            _write_trades_1s(
+                derived,
+                d,
+                [_bar_row("BBG_AAPL", "AAPL", d, sec=5, price=200.0, vol=9_999_999, high=9999.0)],
+            )
+        elif d == early_day:
+            _write_trades_1s(
+                derived,
+                d,
+                [
+                    _bar_row(
+                        "BBG_AAPL", "AAPL", d, sec=5, price=200.0, vol=500, high=202.0, low=198.0
+                    )
+                ],
+            )
+        else:
+            _write_trades_1s(
+                derived,
+                d,
+                [
+                    _bar_row(
+                        "BBG_AAPL", "AAPL", d, sec=5, price=200.0, vol=1000, high=202.0, low=198.0
+                    )
+                ],
+            )
 
     refdata = RefdataSnapshot(
         universe_id="SP500",
@@ -341,10 +366,79 @@ def test_session_levels_60td_vol_non_null_with_early_close(tmp_path: Path) -> No
     con = duckdb.connect(":memory:")
     try:
         row = con.execute(
-            f"SELECT history_td_count, avg_rth_vol_60td FROM read_parquet('{lv_path}')"
+            f"""
+            SELECT history_td_count, calendar_td_available,
+                   high_60td, avg_rth_vol_60td, vol_sample_days_60td,
+                   avg_rth_vol_5td, vol_sample_days_5td,
+                   avg_range_pct_20td
+            FROM read_parquet('{lv_path}')
+            """
         ).fetchone()
     finally:
         con.close()
     assert row is not None
     assert row[0] == 60
-    assert row[1] == pytest.approx(1000.0)
+    assert row[1] == 60
+    assert row[2] == pytest.approx(202.0)  # poison T-61 high=9999 excluded
+    assert row[3] == pytest.approx(1000.0)  # early close censored inside [T-60, T-1]; no T-61!
+    assert row[4] == 59
+    assert row[5] == pytest.approx(1000.0)
+    assert row[6] == 4  # early close censored inside [T-5, T-1]; 4 >= min_effective_days(5)
+    # 19 full days at (4/200)=0.02 + 1 early close at 0.02 * sqrt(23400/12600)
+    expected_range = (19 * 0.02 + 0.02 * math.sqrt(23400.0 / 12600.0)) / 20.0
+    assert row[7] == pytest.approx(expected_range)
+
+
+def test_session_levels_missing_t1_and_halt_inside_5td(tmp_path: Path) -> None:
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 6, 14)
+    prior_6 = prior_trading_days(target_day, 6, exclude_early_close=False)
+    # prior_6[-1] = T-1 (missing), prior_6[-2] = T-2, ..., prior_6[0] = T-6 (poison)
+    for idx, d in enumerate(prior_6):
+        if idx == 5:  # T-1 missing/halted
+            continue
+        if idx == 0:  # T-6 poison
+            _write_trades_1s(
+                derived,
+                d,
+                [_bar_row("BBG_TST", "TST", d, sec=5, price=100.0, vol=5000, high=999.0, low=1.0)],
+            )
+        else:
+            _write_trades_1s(
+                derived,
+                d,
+                [_bar_row("BBG_TST", "TST", d, sec=5, price=100.0, vol=1000, high=105.0, low=95.0)],
+            )
+
+    refdata = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[MembershipInterval("SP500", "TST", dt.date(2015, 1, 1), None, "BBG_TST")],
+        splits=[],
+        memberships_sha256="m1",
+        splits_sha256="s1",
+    )
+    build_session_levels_for_date(
+        target_day,
+        config=DerivedMarketDataConfig(),
+        derived_storage=derived,
+        refdata=refdata,
+    )
+    lv_path = derived.uri_for(session_levels_rel_path(target_day))
+    con = duckdb.connect(":memory:")
+    try:
+        row = con.execute(
+            f"""
+            SELECT prev_close, high_1td, low_1td, high_5td, low_5td, vol_sample_days_5td
+            FROM read_parquet('{lv_path}')
+            """
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None
+    assert row[0] is None  # T-1 missing -> never shift T-2 into prev_close
+    assert row[1] is None  # high_1td NULL
+    assert row[2] is None  # low_1td NULL
+    assert row[3] == pytest.approx(105.0)  # 4/5 valid days >= 4; poison T-6 excluded
+    assert row[4] == pytest.approx(95.0)
+    assert row[5] == 4
+

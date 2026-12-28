@@ -27,19 +27,21 @@ def test_stage_config_hashes_are_stable() -> None:
     assert cfg.stage_config_hash("trades_1s") == _expected_hash(
         {
             "universe": asdict(cfg.universe),
-            "correction_mode": "hybrid_live_and_settled",
+            "correction_mode": "hybrid_live_and_settled_v2",
         }
     )
     assert cfg.stage_config_hash("ew_sp500_1s") == _expected_hash(
         {
             "universe_id": cfg.universe.universe_id,
             "schema_version": 1,
+            "audit_schema": "corrected_constituents_v1",
         }
     )
     assert cfg.stage_config_hash("session_levels") == _expected_hash(
         {
             "universe": asdict(cfg.universe),
             "baselines": asdict(cfg.baselines),
+            "td_window_policy": "strict_calendar_td_v2",
         }
     )
 
@@ -55,12 +57,19 @@ def test_mini_lake_pipeline_validate_and_cli(tmp_path: Path, capsys) -> None:
     assert all(s.built == 2 and s.failed == 0 for s in summaries)
 
     derived = LocalStorage(lake / "derived")
-    report = validate_derived_dates(dates, config=cfg, derived_storage=derived)
+    report = validate_derived_dates(dates, config=cfg, derived_storage=derived, require_all=True)
     assert report.ok, report.issues
     assert report.dates_checked == 2
     assert report.tables_checked == 10  # 5 foundational tables x 2 dates
 
-    # CLI smoke checks: status, validate --format json, run --dry-run
+    # Missing table fails when require_all=True.
+    missing_report = validate_derived_dates(
+        [dt.date(2024, 6, 3)], config=cfg, derived_storage=derived, require_all=True
+    )
+    assert not missing_report.ok
+    assert any(i.rule == "missing_table" for i in missing_report.issues)
+
+    # CLI smoke checks: status, validate --require-all --format json, run --dry-run
     assert cli_main(["--storage-uri", str(lake), "status"]) == 0
     status_out = capsys.readouterr().out
     assert "ew_sp500_1s" in status_out
@@ -76,6 +85,7 @@ def test_mini_lake_pipeline_validate_and_cli(tmp_path: Path, capsys) -> None:
                 "2024-06-13",
                 "--end",
                 "2024-06-14",
+                "--require-all",
                 "--format",
                 "json",
             ]
@@ -109,3 +119,39 @@ def test_mini_lake_pipeline_validate_and_cli(tmp_path: Path, capsys) -> None:
     assert "[trades_1s]" in dry_out
     assert "[ew_sp500_1s]" in dry_out
     assert "[session_levels]" in dry_out
+
+
+def test_validate_detects_tod_mismatch_and_60td_collapse(tmp_path: Path) -> None:
+    import duckdb
+    from forup_lake.paths import session_levels_rel_path, tod_10s_daily_rel_path
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
+    derived = LocalStorage(lake / "derived")
+    day = dt.date(2024, 6, 14)
+
+    # Corrupt tod_10s_daily volume so reconciliation catches it.
+    tod_path = Path(derived.uri_for(tod_10s_daily_rel_path(day)))
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"COPY (SELECT trading_date, composite_figi, bin_idx, 1::BIGINT AS settled_volume "
+            f"FROM read_parquet('{tod_path}')) TO '{tod_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{tod_path}.tmp").replace(tod_path)
+
+        # Corrupt session_levels so max history_td_count=60 with all-NULL avg_rth_vol_60td.
+        lv_path = Path(derived.uri_for(session_levels_rel_path(day)))
+        con.execute(
+            f"COPY (SELECT * REPLACE (60::SMALLINT AS history_td_count, "
+            f"NULL::DOUBLE AS avg_rth_vol_60td) FROM read_parquet('{lv_path}')) "
+            f"TO '{lv_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{lv_path}.tmp").replace(lv_path)
+    finally:
+        con.close()
+
+    report = validate_derived_dates([day], config=cfg, derived_storage=derived)
+    rules = {i.rule for i in report.issues}
+    assert "tod_volume_reconciliation" in rules
+    assert "no_early_close_60td_collapse" in rules

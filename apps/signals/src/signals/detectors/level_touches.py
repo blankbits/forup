@@ -13,8 +13,8 @@ Key guarantees:
 - **Strictly causal (`<= signal_ts_ns`)**: zero forward returns or future data.
 - **No materialized `tod_volume_profiles`**: computes lossless `DOUBLE` TOD baselines on demand
   via `signals.tod.compute_tod_baselines_for_points` only for touched `(figi, bin_end_s)` points.
-- **Exact receipt compatibility**: preserves the canonical `config_hash` and `input_fingerprints`
-  contract so existing `2021–2024` GCS partitions verify as `up_to_date`.
+- **Receipt invalidation**: bumped `config_hash` (`strict_calendar_td_v2` +
+  `early_close_close_anchor_s`) so stale `2021–2024` partitions rebuild cleanly on backfill.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from forup_lake.calendar import trading_days_between
+from forup_lake.calendar import session_info, trading_days_between
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
 from forup_lake.duckdb_utils import (
@@ -187,7 +187,7 @@ def _classify_touch(
 
 
 def level_touches_config_hash(config: SignalsConfig) -> str:
-    """Canonical SHA-256 config digest matching legacy `level_touches` GCS receipts."""
+    """Canonical SHA-256 config digest for `level_touches` receipts."""
     payload = {
         "universe": {
             "universe_id": config.universe.universe_id,
@@ -198,6 +198,8 @@ def level_touches_config_hash(config: SignalsConfig) -> str:
             "tod_windows_td": list(config.tod.tod_windows_td),
             "tod_bin_width_s": config.tod.tod_bin_width_s,
             "tod_v10s_pool_radius_bins": config.tod.tod_v10s_pool_radius_bins,
+            "early_close_close_anchor_s": config.tod.early_close_close_anchor_s,
+            "tod_window_policy": "strict_calendar_td_v2",
         },
         "candidates": {
             "version": config.level_touches.version,
@@ -236,7 +238,7 @@ def level_touches_input_fingerprints(
         trading_date,
         max(config.tod.tod_windows_td),
         derived_storage,
-        exclude_early_close=True,
+        exclude_early_close=False,
         preferred_rel_fn=tod_10s_daily_rel_path if use_10s else None,
         known_file_sizes=known_bars_sizes,
     )
@@ -959,13 +961,14 @@ def _enrich_events_with_tod_baselines(
     z_eps: float,
 ) -> None:
     """Compute lossless on-demand TOD volume baselines and attach z/rz/rvol features."""
+    sess_duration_s = session_info(trading_date).session_duration_s
     # On-demand lossless TOD baselines computed ONLY for touched (figi, bin_end_s) points.
     needed_tod_bins: set[tuple[str, int]] = set()
     for cand in raw_candidates:
         f_id = str(cand["composite_figi"])
         sec = int(cand["sec_since_open"])
         bin_lo = ((sec - 1) // bin_width_s) * bin_width_s
-        bin_hi = min(23_400, bin_lo + bin_width_s)
+        bin_hi = min(sess_duration_s, bin_lo + bin_width_s)
         if bin_hi >= bin_width_s:
             needed_tod_bins.add((f_id, bin_hi))
         if bin_lo >= bin_width_s:
@@ -985,7 +988,7 @@ def _enrich_events_with_tod_baselines(
         figi = cand["composite_figi"]
         sec = int(cand["sec_since_open"])
         bin_lo = ((sec - 1) // bin_width_s) * bin_width_s
-        bin_hi = min(23_400, bin_lo + bin_width_s)
+        bin_hi = min(sess_duration_s, bin_lo + bin_width_s)
         alpha = (sec - bin_lo) / float(bin_width_s) if bin_width_s > 0 else 1.0
 
         tod_hi = tod_lookup.get((figi, bin_hi)) or {}

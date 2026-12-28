@@ -126,7 +126,8 @@ def build_ew_benchmark_1s_for_date(
                         b.composite_figi,
                         CAST(b.sec_since_open AS INTEGER) AS sec_since_open,
                         b.close::DOUBLE AS close,
-                        COALESCE(b.dollar_volume, 0.0)::DOUBLE AS dollar_volume
+                        COALESCE(b.dollar_volume, 0.0)::DOUBLE AS dollar_volume,
+                        COALESCE(b.has_later_corrected_trade, false) AS has_later_corrected_trade
                     FROM read_parquet({bars_sql}) AS b
                     SEMI JOIN active_members AS m
                       ON b.composite_figi = m.composite_figi
@@ -141,6 +142,7 @@ def build_ew_benchmark_1s_for_date(
                         composite_figi,
                         sec_since_open,
                         dollar_volume,
+                        has_later_corrected_trade,
                         LAG(close) OVER (
                             PARTITION BY composite_figi
                             ORDER BY sec_since_open
@@ -154,6 +156,9 @@ def build_ew_benchmark_1s_for_date(
                         SUM(CASE WHEN prev_close IS NULL THEN 1 ELSE 0 END)::BIGINT
                             AS new_entrants,
                         COUNT(DISTINCT composite_figi)::UINTEGER AS traded_constituents,
+                        COUNT(DISTINCT composite_figi) FILTER (
+                            WHERE has_later_corrected_trade
+                        )::UINTEGER AS corrected_constituents,
                         SUM(
                             CASE
                                 WHEN prev_close IS NOT NULL AND prev_close > 0
@@ -175,6 +180,7 @@ def build_ew_benchmark_1s_for_date(
                         g.sec_since_open,
                         COALESCE(p.new_entrants, 0) AS new_entrants,
                         COALESCE(p.traded_constituents, 0)::UINTEGER AS traded_constituents,
+                        COALESCE(p.corrected_constituents, 0)::UINTEGER AS corrected_constituents,
                         COALESCE(p.sum_step_ret, 0.0)::DOUBLE AS sum_step_ret,
                         COALESCE(p.ew_dollar_volume_1s, 0.0)::DOUBLE AS ew_dollar_volume_1s
                     FROM grid AS g
@@ -189,6 +195,7 @@ def build_ew_benchmark_1s_for_date(
                             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                         )::UINTEGER AS active_constituents,
                         traded_constituents,
+                        corrected_constituents,
                         sum_step_ret,
                         ew_dollar_volume_1s
                     FROM dense
@@ -198,6 +205,7 @@ def build_ew_benchmark_1s_for_date(
                         sec_since_open,
                         active_constituents,
                         traded_constituents,
+                        corrected_constituents,
                         CASE
                             WHEN active_constituents > 0
                             THEN GREATEST(
@@ -217,6 +225,7 @@ def build_ew_benchmark_1s_for_date(
                     {universe_count}::UINTEGER AS universe_constituents,
                     active_constituents,
                     traded_constituents,
+                    corrected_constituents,
                     ew_ret_1s,
                     EXP(
                         SUM(LN(1.0 + ew_ret_1s)) OVER (

@@ -205,6 +205,11 @@ class RefdataSnapshot:
         """Return `(composite_figi, ticker)` including optional forward warm-up constituents."""
         by_ticker: dict[str, str] = {}
         for figi, ticker in self.active_members(trading_date):
+            if ticker in by_ticker and by_ticker[ticker] != figi:
+                raise ValueError(
+                    f"Duplicate active ticker {ticker!r} on {trading_date.isoformat()}: "
+                    f"{by_ticker[ticker]!r} and {figi!r}"
+                )
             by_ticker[ticker] = figi
         active_figis = set(by_ticker.values())
 
@@ -217,6 +222,15 @@ class RefdataSnapshot:
                     and iv.ticker not in by_ticker
                     and iv.composite_figi not in active_figis
                 ):
+                    reused = any(
+                        other.composite_figi != iv.composite_figi
+                        and other.ticker == iv.ticker
+                        and other.valid_from < iv.valid_from
+                        and (other.valid_to is None or other.valid_to > trading_date)
+                        for other in self.memberships
+                    )
+                    if reused:
+                        continue
                     by_ticker[iv.ticker] = iv.composite_figi
 
         return sorted(((figi, tkr) for tkr, figi in by_ticker.items()), key=lambda x: (x[1], x[0]))

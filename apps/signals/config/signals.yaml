@@ -28,12 +28,14 @@ parquet:
 tod:
   # Trading-day session lookback windows (strictly < trading_date).
   level_windows_td: [1, 5, 20, 60]
-  # Time-of-day volume baseline lookback windows (strictly < trading_date, excluding early closes).
+  # Time-of-day volume baseline lookback windows (strictly within [T - W, T - 1], censoring early closes inside window).
   tod_windows_td: [5, 20, 60]
   # Uniform 10-second TOD bin width across the full RTH session (bin_end_s = 10, 20, ..., 23400).
   tod_bin_width_s: 10
-  # Local neighborhood radius (in 10s bins) pooled for v10s dispersion (clipped at open auction bin_end_s=10).
+  # Local neighborhood radius (in 10s bins) pooled for v10s dispersion (open/close auction bins isolated).
   tod_v10s_pool_radius_bins: 2
+  # Final window (seconds) on early-close sessions where rate metrics align to sec_to_close on full sessions.
+  early_close_close_anchor_s: 1800
 
 level_touches:
   # Schema/version partition for level_touches output (signals/level_touches/v=1/).

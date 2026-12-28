@@ -8,7 +8,7 @@ Owns the 5 strategy-agnostic foundational derived datasets under `derived/`:
 - `baselines/session_levels/v=1/` (`derived.baselines.session_levels`)
 
 - **Module map:** `bars.py` (`trades_1s` + daily rollups), `benchmarks.py` (`ew_sp500_1s`), `baselines.py` (`session_levels`), `config.py`, `pipeline.py` (orchestrator/sharding), `validate.py` (5-table QA), `cli.py`. (Calendar lives in `forup_lake.calendar`; on-demand TOD scoring lives in `apps/signals`.)
-- **Invariants:** Reuse `packages/forup-lake` directly (no local `storage.py`/`manifest.py`/`universe.py` wrappers); strictly causal (`<= bucket_end_ts`, prior `d < trading_date`); read `massive/` and `refdata/` read-only; keep stage names and `stage_config_hash()` compatible with existing `_meta/{stage}/days/*.json` receipts; TOD baselines are scored on demand; research/validation uses `2021–2024` only (never touch `2025` Parquet).
+- **Invariants:** Reuse `packages/forup-lake` directly (no local `storage.py`/`manifest.py`/`universe.py` wrappers); strictly causal (`<= bucket_end_ts`, prior `d < trading_date`); strict NYSE `td_offset <= W` windows with `min_effective_days(W)` (never stretch past `T - W` on early closes or halts); read `massive/` and `refdata/` read-only; TOD baselines are scored on demand in `apps/signals`; research/validation uses `2021–2024` only (never touch `2025` Parquet).
 - **Verify:**
   ```bash
   uv sync --frozen --package forup-derived-market-data --extra dev

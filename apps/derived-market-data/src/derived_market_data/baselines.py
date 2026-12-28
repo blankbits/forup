@@ -25,7 +25,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
-from forup_lake.calendar import session_info
+from forup_lake.calendar import (
+    STANDARD_RTH_DURATION_S,
+    min_effective_days,
+    prior_trading_days,
+    session_info,
+)
 from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
 from forup_lake.duckdb_utils import (
@@ -106,21 +111,20 @@ def discover_prior_baseline_inputs(
     derived_storage: StorageBackend,
     *,
     exclude_early_close: bool = False,
-    require_full_days: int | None = None,
     preferred_rel_fn: Callable[[dt.date], str] | None = None,
     known_file_sizes: dict[str, int] | None = None,
 ) -> list[tuple[dt.date, str, int, bool]]:
     """Return `(hist_date, rel_path, size_bytes, is_rollup)` strictly `< trading_date`.
 
-    Prefers the lightweight daily rollup (`rth_daily_summary` or `tod_10s_daily`) when present
-    and falls back cleanly to `trades_1s` if a date was built without rollups.
+    Prefers the lightweight daily rollup (`rth_daily_summary`) when present and falls back
+    cleanly to `trades_1s`. Strict rolling `td` windows pass `exclude_early_close=False` and
+    censor early closes inside the fixed `[T - max_window_td, T - 1]` span.
     """
     return discover_prior_date_inputs(
         trading_date,
         max_window_td,
         derived_storage,
         exclude_early_close=exclude_early_close,
-        require_full_days=require_full_days,
         preferred_rel_fn=preferred_rel_fn,
         fallback_rel_fn=trades_1s_rel_path,
         known_file_sizes=known_file_sizes,
@@ -142,6 +146,60 @@ def _build_split_factors_rows(
     return rows
 
 
+def _level_window_exprs(level_windows: tuple[int, ...]) -> tuple[str, str]:
+    agg_parts: list[str] = []
+    sel_parts: list[str] = []
+    for w in level_windows:
+        min_days = min_effective_days(w)
+        agg_parts.extend(
+            [
+                f"CASE WHEN COUNT(*) FILTER (WHERE td_offset <= {w}) >= {min_days} "
+                f"THEN max(adj_high) FILTER (WHERE td_offset <= {w}) END AS high_{w}td",
+                f"CASE WHEN COUNT(*) FILTER (WHERE td_offset <= {w}) >= {min_days} "
+                f"THEN min(adj_low) FILTER (WHERE td_offset <= {w}) END AS low_{w}td",
+                f"CASE WHEN COUNT(*) FILTER (WHERE td_offset <= {w}) >= {min_days} "
+                f"THEN arg_max(hist_date, struct_pack(p := adj_high, d := hist_date)) "
+                f"FILTER (WHERE td_offset <= {w}) END AS high_{w}td_date",
+                f"CASE WHEN COUNT(*) FILTER (WHERE td_offset <= {w}) >= {min_days} "
+                f"THEN arg_min(hist_date, struct_pack(p := adj_low, nd := -epoch(hist_date))) "
+                f"FILTER (WHERE td_offset <= {w}) END AS low_{w}td_date",
+            ]
+        )
+        sel_parts.append(f"p.high_{w}td, p.low_{w}td, p.high_{w}td_date, p.low_{w}td_date")
+    return ",\n                        ".join(agg_parts), ",\n                    ".join(sel_parts)
+
+
+def _vol_window_exprs(tod_windows: tuple[int, ...]) -> tuple[str, str]:
+    agg_parts: list[str] = []
+    sel_parts: list[str] = []
+    for w in tod_windows:
+        min_days = min_effective_days(w)
+        flt = f"td_offset <= {w} AND NOT is_early_close"
+        agg_parts.extend(
+            [
+                f"COUNT(*) FILTER (WHERE {flt})::SMALLINT AS vol_sample_days_{w}td",
+                f"CASE WHEN COUNT(*) FILTER (WHERE {flt}) >= {min_days} "
+                f"THEN avg(adj_vol) FILTER (WHERE {flt}) END AS avg_rth_vol_{w}td",
+                f"CASE WHEN COUNT(*) FILTER (WHERE {flt}) >= {min_days} "
+                f"THEN stddev_samp(adj_vol) FILTER (WHERE {flt}) END AS std_rth_vol_{w}td",
+                f"CASE WHEN COUNT(*) FILTER (WHERE {flt}) >= {min_days} "
+                f"THEN avg(ln(1.0 + adj_vol)) FILTER (WHERE {flt}) END AS avg_log_rth_vol_{w}td",
+                f"CASE WHEN COUNT(*) FILTER (WHERE {flt}) >= {min_days} "
+                f"THEN stddev_samp(ln(1.0 + adj_vol)) FILTER (WHERE {flt}) "
+                f"END AS std_log_rth_vol_{w}td",
+                f"CASE WHEN COUNT(*) FILTER (WHERE {flt}) >= {min_days} "
+                f"THEN avg(dollar_vol) FILTER (WHERE {flt}) END AS avg_rth_dollar_vol_{w}td",
+            ]
+        )
+        sel_parts.append(
+            f"p.avg_rth_vol_{w}td, p.std_rth_vol_{w}td, "
+            f"p.avg_log_rth_vol_{w}td, p.std_log_rth_vol_{w}td, "
+            f"p.avg_rth_dollar_vol_{w}td, "
+            f"COALESCE(p.vol_sample_days_{w}td, 0::SMALLINT) AS vol_sample_days_{w}td"
+        )
+    return ",\n                        ".join(agg_parts), ",\n                    ".join(sel_parts)
+
+
 def build_session_levels_for_date(
     trading_date: dt.date,
     *,
@@ -152,7 +210,13 @@ def build_session_levels_for_date(
     rollup_cache_dir: Path | None = None,
     scratch_root: Path | None = None,
 ) -> BaselineBuildResult:
-    """Build strictly-causal `derived/baselines/session_levels/v=1/` for `trading_date`."""
+    """Build strictly-causal `derived/baselines/session_levels/v=1/` for `trading_date`.
+
+    All rolling `W td` metrics strictly use calendar offsets `td_offset <= W` over NYSE
+    sessions in `[T - max_window, T - 1]`. Early-close sessions are included for price
+    highs/lows, diffusively scaled for `avg_range_pct_20td`, and censored inside the fixed
+    `[T - W, T - 1]` window for full-session volume statistics (never stretching past `T - W`).
+    """
     sess = session_info(trading_date)
     active_members = refdata.active_members(trading_date)
     if not active_members:
@@ -160,13 +224,21 @@ def build_session_levels_for_date(
             f"Universe {refdata.universe_id} has zero active members on {trading_date.isoformat()}"
         )
 
-    max_window = max(config.baselines.level_windows_td)
+    level_windows = tuple(sorted(set(int(w) for w in config.baselines.level_windows_td)))
+    tod_windows = tuple(sorted(set(int(w) for w in config.baselines.tod_windows_td)))
+    max_window = max(*level_windows, *tod_windows)
+    calendar_days = prior_trading_days(trading_date, max_window, exclude_early_close=False)
+    calendar_rows: list[tuple[dt.date, int, bool, int]] = []
+    n_cal = len(calendar_days)
+    for idx, d in enumerate(calendar_days):
+        d_sess = session_info(d)
+        calendar_rows.append((d, n_cal - idx, d_sess.is_early_close, d_sess.session_duration_s))
+
     prior_available = discover_prior_baseline_inputs(
         trading_date,
         max_window,
         derived_storage,
         exclude_early_close=False,
-        require_full_days=max_window,
         preferred_rel_fn=rth_daily_summary_rel_path,
         known_file_sizes=known_file_sizes,
     )
@@ -183,6 +255,10 @@ def build_session_levels_for_date(
     inputs_hash = hash_input_fingerprints(input_fps)
     config_hash = config.stage_config_hash(SESSION_LEVELS_STAGE)
     out_rel = session_levels_rel_path(trading_date)
+
+    level_agg_sql, level_sel_sql = _level_window_exprs(level_windows)
+    vol_agg_sql, vol_sel_sql = _vol_window_exprs(tod_windows)
+    range_min_days = min_effective_days(20)
 
     base_scratch = scratch_root or (
         Path(config.storage.scratch_dir) if config.storage.scratch_dir else None
@@ -205,13 +281,28 @@ def build_session_levels_for_date(
                 ("VARCHAR", "VARCHAR"),
                 [(figi, sym) for figi, sym in active_members],
             )
+            con.execute(
+                """
+                CREATE TEMP TABLE calendar_window (
+                    hist_date DATE,
+                    td_offset SMALLINT,
+                    is_early_close BOOLEAN,
+                    session_duration_s INTEGER
+                )
+                """
+            )
+            _bulk_insert_unnest(
+                con,
+                "calendar_window",
+                ("DATE", "SMALLINT", "BOOLEAN", "INTEGER"),
+                calendar_rows,
+            )
 
             con.execute(
                 """
                 CREATE TEMP TABLE daily_rth (
                     composite_figi VARCHAR,
                     hist_date DATE,
-                    is_early_close BOOLEAN,
                     adj_high DOUBLE,
                     adj_low DOUBLE,
                     adj_close DOUBLE,
@@ -277,7 +368,6 @@ def build_session_levels_for_date(
                         SELECT
                             r.composite_figi,
                             CAST(r.trading_date AS DATE) AS hist_date,
-                            r.is_early_close,
                             r.settled_high * COALESCE(sf.price_adj, 1.0) AS adj_high,
                             r.settled_low * COALESCE(sf.price_adj, 1.0) AS adj_low,
                             r.settled_close * COALESCE(sf.price_adj, 1.0) AS adj_close,
@@ -301,7 +391,6 @@ def build_session_levels_for_date(
 
                 # Fallback for any prior date built without rth_daily_summary rollups.
                 for h_day, local_bar in fallback_entries:
-                    h_sess = session_info(h_day)
                     bar_sql = _quote_sql_str(str(local_bar))
                     sh_expr, sl_expr, sc_expr, sv_expr = _settled_bar_exprs(con, bar_sql)
                     con.execute(
@@ -310,7 +399,6 @@ def build_session_levels_for_date(
                         SELECT
                             b.composite_figi,
                             DATE '{h_day.isoformat()}' AS hist_date,
-                            {str(h_sess.is_early_close).upper()} AS is_early_close,
                             max({sh_expr}) * COALESCE(sf.price_adj, 1.0) AS adj_high,
                             min({sl_expr}) * COALESCE(sf.price_adj, 1.0) AS adj_low,
                             arg_max({sc_expr}, b.bucket_end_ts) FILTER (
@@ -342,147 +430,43 @@ def build_session_levels_for_date(
                     )
 
             select_sql = f"""
-                WITH ranked AS (
+                WITH windowed AS (
                     SELECT
-                        composite_figi,
-                        hist_date,
-                        is_early_close,
-                        adj_high,
-                        adj_low,
-                        adj_close,
-                        adj_vol,
-                        dollar_vol,
-                        split_adjusted,
-                        row_number() OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY hist_date DESC
-                        ) AS td_rank,
-                        CASE
-                            WHEN NOT is_early_close THEN
-                                row_number() OVER (
-                                    PARTITION BY composite_figi, is_early_close
-                                    ORDER BY hist_date DESC
-                                )
-                            ELSE NULL
-                        END AS full_td_rank
-                    FROM daily_rth
+                        d.composite_figi,
+                        d.hist_date,
+                        cw.td_offset,
+                        cw.is_early_close,
+                        cw.session_duration_s,
+                        d.adj_high,
+                        d.adj_low,
+                        d.adj_close,
+                        d.adj_vol,
+                        d.dollar_vol,
+                        d.split_adjusted
+                    FROM daily_rth AS d
+                    INNER JOIN calendar_window AS cw
+                      ON d.hist_date = cw.hist_date
                 ),
                 per_figi AS (
                     SELECT
                         composite_figi,
-                        COUNT(*) FILTER (WHERE td_rank <= 60)::SMALLINT AS history_td_count,
-                        COALESCE(
-                            bool_or(split_adjusted)
-                            FILTER (WHERE td_rank <= 60 OR full_td_rank <= 60),
-                            false
-                        ) AS split_adjusted_any,
-                        max(adj_close) FILTER (WHERE td_rank = 1) AS prev_close,
-                        max(adj_vol) FILTER (WHERE td_rank = 1) AS prev_rth_vol_1td,
-                        max(dollar_vol) FILTER (WHERE td_rank = 1) AS prev_rth_dollar_vol_1td,
-
-                        -- 1td / 5td / 20td / 60td price levels & dates set
-                        CASE WHEN COUNT(*) >= 1
-                            THEN max(adj_high) FILTER (WHERE td_rank <= 1) END AS high_1td,
-                        CASE WHEN COUNT(*) >= 1
-                            THEN min(adj_low) FILTER (WHERE td_rank <= 1) END AS low_1td,
-                        CASE WHEN COUNT(*) >= 1
-                            THEN arg_max(hist_date, struct_pack(p := adj_high, d := hist_date))
-                                FILTER (WHERE td_rank <= 1) END AS high_1td_date,
-                        CASE WHEN COUNT(*) >= 1
-                            THEN arg_min(
-                                hist_date, struct_pack(p := adj_low, nd := -epoch(hist_date))
-                            ) FILTER (WHERE td_rank <= 1) END AS low_1td_date,
-
-                        CASE WHEN COUNT(*) >= 5
-                            THEN max(adj_high) FILTER (WHERE td_rank <= 5) END AS high_5td,
-                        CASE WHEN COUNT(*) >= 5
-                            THEN min(adj_low) FILTER (WHERE td_rank <= 5) END AS low_5td,
-                        CASE WHEN COUNT(*) >= 5
-                            THEN arg_max(hist_date, struct_pack(p := adj_high, d := hist_date))
-                                FILTER (WHERE td_rank <= 5) END AS high_5td_date,
-                        CASE WHEN COUNT(*) >= 5
-                            THEN arg_min(
-                                hist_date, struct_pack(p := adj_low, nd := -epoch(hist_date))
-                            ) FILTER (WHERE td_rank <= 5) END AS low_5td_date,
-
-                        CASE WHEN COUNT(*) >= 20
-                            THEN max(adj_high) FILTER (WHERE td_rank <= 20) END AS high_20td,
-                        CASE WHEN COUNT(*) >= 20
-                            THEN min(adj_low) FILTER (WHERE td_rank <= 20) END AS low_20td,
-                        CASE WHEN COUNT(*) >= 20
-                            THEN arg_max(hist_date, struct_pack(p := adj_high, d := hist_date))
-                                FILTER (WHERE td_rank <= 20) END AS high_20td_date,
-                        CASE WHEN COUNT(*) >= 20
-                            THEN arg_min(
-                                hist_date, struct_pack(p := adj_low, nd := -epoch(hist_date))
-                            ) FILTER (WHERE td_rank <= 20) END AS low_20td_date,
-
-                        CASE WHEN COUNT(*) >= 60
-                            THEN max(adj_high) FILTER (WHERE td_rank <= 60) END AS high_60td,
-                        CASE WHEN COUNT(*) >= 60
-                            THEN min(adj_low) FILTER (WHERE td_rank <= 60) END AS low_60td,
-                        CASE WHEN COUNT(*) >= 60
-                            THEN arg_max(hist_date, struct_pack(p := adj_high, d := hist_date))
-                                FILTER (WHERE td_rank <= 60) END AS high_60td_date,
-                        CASE WHEN COUNT(*) >= 60
-                            THEN arg_min(
-                                hist_date, struct_pack(p := adj_low, nd := -epoch(hist_date))
-                            ) FILTER (WHERE td_rank <= 60) END AS low_60td_date,
-
-                        -- Full-session RTH volume baselines (linear + log1p + dollar volume)
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 5
-                            THEN avg(adj_vol) FILTER (WHERE full_td_rank <= 5)
-                            END AS avg_rth_vol_5td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 5
-                            THEN stddev_samp(adj_vol) FILTER (WHERE full_td_rank <= 5)
-                            END AS std_rth_vol_5td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 5
-                            THEN avg(ln(1.0 + adj_vol)) FILTER (WHERE full_td_rank <= 5)
-                            END AS avg_log_rth_vol_5td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 5
-                            THEN stddev_samp(ln(1.0 + adj_vol)) FILTER (WHERE full_td_rank <= 5)
-                            END AS std_log_rth_vol_5td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 5
-                            THEN avg(dollar_vol) FILTER (WHERE full_td_rank <= 5)
-                            END AS avg_rth_dollar_vol_5td,
-
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 20
-                            THEN avg(adj_vol) FILTER (WHERE full_td_rank <= 20)
-                            END AS avg_rth_vol_20td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 20
-                            THEN stddev_samp(adj_vol) FILTER (WHERE full_td_rank <= 20)
-                            END AS std_rth_vol_20td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 20
-                            THEN avg(ln(1.0 + adj_vol)) FILTER (WHERE full_td_rank <= 20)
-                            END AS avg_log_rth_vol_20td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 20
-                            THEN stddev_samp(ln(1.0 + adj_vol)) FILTER (WHERE full_td_rank <= 20)
-                            END AS std_log_rth_vol_20td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 20
-                            THEN avg(dollar_vol) FILTER (WHERE full_td_rank <= 20)
-                            END AS avg_rth_dollar_vol_20td,
-
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 60
-                            THEN avg(adj_vol) FILTER (WHERE full_td_rank <= 60)
-                            END AS avg_rth_vol_60td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 60
-                            THEN stddev_samp(adj_vol) FILTER (WHERE full_td_rank <= 60)
-                            END AS std_rth_vol_60td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 60
-                            THEN avg(ln(1.0 + adj_vol)) FILTER (WHERE full_td_rank <= 60)
-                            END AS avg_log_rth_vol_60td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 60
-                            THEN stddev_samp(ln(1.0 + adj_vol)) FILTER (WHERE full_td_rank <= 60)
-                            END AS std_log_rth_vol_60td,
-                        CASE WHEN COUNT(*) FILTER (WHERE NOT is_early_close) >= 60
-                            THEN avg(dollar_vol) FILTER (WHERE full_td_rank <= 60)
-                            END AS avg_rth_dollar_vol_60td,
-
-                        -- 20td volatility normalizer
-                        CASE WHEN COUNT(*) >= 20
-                            THEN avg((adj_high - adj_low) / NULLIF(adj_close, 0.0))
-                                FILTER (WHERE td_rank <= 20) END AS avg_range_pct_20td
-                    FROM ranked
+                        COUNT(*)::SMALLINT AS history_td_count,
+                        COALESCE(bool_or(split_adjusted), false) AS split_adjusted_any,
+                        max(adj_close) FILTER (WHERE td_offset = 1) AS prev_close,
+                        max(adj_vol) FILTER (WHERE td_offset = 1) AS prev_rth_vol_1td,
+                        max(dollar_vol) FILTER (WHERE td_offset = 1) AS prev_rth_dollar_vol_1td,
+                        {level_agg_sql},
+                        {vol_agg_sql},
+                        CASE WHEN COUNT(*) FILTER (WHERE td_offset <= 20) >= {range_min_days}
+                            THEN avg(
+                                ((adj_high - adj_low) / NULLIF(adj_close, 0.0))
+                                * SQRT(
+                                    {STANDARD_RTH_DURATION_S}::DOUBLE
+                                    / session_duration_s::DOUBLE
+                                )
+                            ) FILTER (WHERE td_offset <= 20)
+                        END AS avg_range_pct_20td
+                    FROM windowed
                     GROUP BY composite_figi
                 )
                 SELECT
@@ -494,19 +478,12 @@ def build_session_levels_for_date(
                     {sess.session_duration_s}::INTEGER AS session_duration_s,
                     {str(sess.is_early_close).upper()} AS is_early_close,
                     COALESCE(p.history_td_count, 0::SMALLINT) AS history_td_count,
+                    {len(prior_available)}::SMALLINT AS calendar_td_available,
                     p.prev_close,
                     p.prev_rth_vol_1td,
                     p.prev_rth_dollar_vol_1td,
-                    p.high_1td, p.low_1td, p.high_1td_date, p.low_1td_date,
-                    p.high_5td, p.low_5td, p.high_5td_date, p.low_5td_date,
-                    p.high_20td, p.low_20td, p.high_20td_date, p.low_20td_date,
-                    p.high_60td, p.low_60td, p.high_60td_date, p.low_60td_date,
-                    p.avg_rth_vol_5td, p.std_rth_vol_5td,
-                    p.avg_log_rth_vol_5td, p.std_log_rth_vol_5td, p.avg_rth_dollar_vol_5td,
-                    p.avg_rth_vol_20td, p.std_rth_vol_20td,
-                    p.avg_log_rth_vol_20td, p.std_log_rth_vol_20td, p.avg_rth_dollar_vol_20td,
-                    p.avg_rth_vol_60td, p.std_rth_vol_60td,
-                    p.avg_log_rth_vol_60td, p.std_log_rth_vol_60td, p.avg_rth_dollar_vol_60td,
+                    {level_sel_sql},
+                    {vol_sel_sql},
                     p.avg_range_pct_20td,
                     COALESCE(p.split_adjusted_any, false) AS split_adjusted_any
                 FROM active_members AS m

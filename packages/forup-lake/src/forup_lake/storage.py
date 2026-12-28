@@ -581,7 +581,6 @@ def discover_prior_date_inputs(
     storage: StorageBackend,
     *,
     exclude_early_close: bool = False,
-    require_full_days: int | None = None,
     preferred_rel_fn: Callable[[dt.date], str] | None = None,
     fallback_rel_fn: Callable[[dt.date], str] | None = None,
     known_file_sizes: dict[str, int] | None = None,
@@ -589,11 +588,11 @@ def discover_prior_date_inputs(
     """Return `(hist_date, rel_path, size_bytes, is_rollup)` strictly `< trading_date`.
 
     Prefers `preferred_rel_fn(day)` when present and falls back to `fallback_rel_fn(day)`
-    (defaulting to `trades_1s_rel_path`). When `require_full_days` is provided (with
-    `exclude_early_close=False`), expands the candidate span back far enough to include
-    at least `require_full_days` full-session (non-early-close) trading days as well.
+    (defaulting to `trades_1s_rel_path`). Callers enforcing strict rolling `td` windows
+    must pass `exclude_early_close=False` and censor early-close sessions inside the fixed
+    `[T - max_window_td, T - 1]` span.
     """
-    from forup_lake.calendar import prior_trading_days, trading_days_in_range
+    from forup_lake.calendar import prior_trading_days
     from forup_lake.paths import trades_1s_rel_path
 
     fb_fn = fallback_rel_fn if fallback_rel_fn is not None else trades_1s_rel_path
@@ -602,14 +601,6 @@ def discover_prior_date_inputs(
         max_window_td,
         exclude_early_close=exclude_early_close,
     )
-    if require_full_days is not None and not exclude_early_close and candidates:
-        full_days = prior_trading_days(
-            trading_date,
-            max(1, int(require_full_days)),
-            exclude_early_close=True,
-        )
-        if full_days and full_days[0] < candidates[0]:
-            candidates = trading_days_in_range(full_days[0], candidates[-1])
     available: list[tuple[dt.date, str, int, bool]] = []
     for day in candidates:
         if preferred_rel_fn is not None:

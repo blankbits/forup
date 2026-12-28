@@ -7,6 +7,7 @@ never pay the import cost of pandas/exchange-calendars.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from zoneinfo import ZoneInfo
@@ -15,6 +16,21 @@ ET = ZoneInfo("America/New_York")
 STANDARD_RTH_DURATION_S = 23_400  # 09:30:00 -> 16:00:00 ET (6.5 hours)
 NS_PER_SECOND = 1_000_000_000
 DEFAULT_EOD_BUFFER_S = 300  # 5m before close (15:55 ET regular, 12:55 ET early close)
+
+
+def min_effective_days(window_td: int) -> int:
+    """Return minimum valid trading-day observations required for a strict `window_td` window.
+
+    Rule:
+    - `window_td <= 1`: `1`
+    - `window_td <= 5`: `window_td - 1` (e.g. `5 -> 4`)
+    - `window_td > 5`: `ceil(0.9 * window_td)` (e.g. `20 -> 18`, `60 -> 54`)
+    """
+    if window_td <= 1:
+        return 1
+    if window_td <= 5:
+        return window_td - 1
+    return math.ceil(0.9 * window_td)
 
 
 @dataclass(frozen=True)
@@ -89,7 +105,12 @@ def prior_trading_days(
     *,
     exclude_early_close: bool = False,
 ) -> list[dt.date]:
-    """Return up to `count` NYSE trading dates strictly `< trading_date` (oldest -> newest)."""
+    """Return up to `count` NYSE trading dates strictly `< trading_date` (oldest -> newest).
+
+    Callers enforcing strict rolling `td` windows must pass `exclude_early_close=False` and
+    censor early-close sessions inside the fixed `[T - count, T - 1]` span rather than
+    stretching past `T - count`.
+    """
     if count <= 0:
         return []
     cal = _xnys()

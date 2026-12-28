@@ -171,13 +171,15 @@ def test_ew_benchmark_staggered_entry_carry_forward_and_warmup_exclusion(tmp_pat
     rows = con.execute(
         f"""
         SELECT sec_since_open, universe_constituents, active_constituents,
-               traded_constituents, ew_ret_1s, ew_index, ew_cum_log_ret, ew_dollar_volume_1s
+               traded_constituents, ew_ret_1s, ew_index, ew_cum_log_ret,
+               ew_dollar_volume_1s, corrected_constituents
         FROM read_parquet('{out_path}')
         WHERE sec_since_open <= 5
         ORDER BY sec_since_open
         """
     ).fetchall()
     con.close()
+    assert all(r[8] == 0 for r in rows)
 
     assert len(rows) == 5
     assert rows[0][1:4] == (2, 1, 1)

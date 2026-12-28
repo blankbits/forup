@@ -378,7 +378,7 @@ def test_stage_local_input_reuse_cached(tmp_path: Path) -> None:
     assert gcs.calls == 1
 
 
-def test_discover_prior_date_inputs_require_full_days(tmp_path: Path) -> None:
+def test_discover_prior_date_inputs_strict_td_window(tmp_path: Path) -> None:
     from forup_lake.calendar import prior_trading_days, session_info
     from forup_lake.storage import discover_prior_date_inputs
 
@@ -392,7 +392,69 @@ def test_discover_prior_date_inputs_require_full_days(tmp_path: Path) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(b"pq")
 
-    disc = discover_prior_date_inputs(target, 60, der, require_full_days=60)
-    full_count = sum(1 for d, *_ in disc if not session_info(d).is_early_close)
-    assert full_count >= 60
-    assert len(disc) >= 61
+    disc = discover_prior_date_inputs(target, 60, der, exclude_early_close=False)
+    disc_days = [d for d, *_ in disc]
+    expected_60 = prior_trading_days(target, 60, exclude_early_close=False)
+    assert disc_days == expected_60
+    assert len(disc_days) == 60
+    assert prior62[0] not in disc_days
+    assert prior62[1] not in disc_days
+    assert dt.date(2024, 7, 3) in disc_days
+    assert sum(1 for d in disc_days if not session_info(d).is_early_close) == 59
+
+
+def test_min_effective_days_policy() -> None:
+    from forup_lake.calendar import min_effective_days
+
+    assert min_effective_days(1) == 1
+    assert min_effective_days(5) == 4
+    assert min_effective_days(20) == 18
+    assert min_effective_days(60) == 54
+
+
+def test_bars_scope_members_rename_and_reuse_guards() -> None:
+    from forup_lake.calendar import future_trading_days
+    from forup_lake.refdata import MembershipInterval, RefdataSnapshot
+
+    day = dt.date(2024, 6, 3)
+
+    # Duplicate active ticker on trading_date must fail fast.
+    dup_ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "AAA", dt.date(2020, 1, 1), None, "F_ONE"),
+            MembershipInterval("SP500", "AAA", dt.date(2020, 1, 1), None, "F_TWO"),
+        ],
+        splits=[],
+        memberships_sha256="m",
+        splits_sha256="s",
+    )
+    with pytest.raises(ValueError, match="Duplicate active ticker"):
+        dup_ref.bars_scope_members(day, warmup_td=60, future_days_fn=future_trading_days)
+
+    # Future rename for active FIGI and ticker reused by another FIGI must be skipped.
+    ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "OLD", dt.date(2020, 1, 1), dt.date(2024, 6, 10), "F_REN"),
+            MembershipInterval("SP500", "NEW", dt.date(2024, 6, 10), None, "F_REN"),
+            MembershipInterval("SP500", "DEL", dt.date(2020, 1, 1), dt.date(2024, 6, 7), "F_DEL"),
+            MembershipInterval("SP500", "DEL", dt.date(2024, 6, 12), None, "F_NEW"),
+            MembershipInterval("SP500", "MID", dt.date(2024, 6, 5), dt.date(2024, 6, 8), "F_MID"),
+            MembershipInterval("SP500", "MID", dt.date(2024, 6, 12), None, "F_NEW2"),
+            MembershipInterval("SP500", "ADD", dt.date(2024, 6, 12), None, "F_ADD"),
+        ],
+        splits=[],
+        memberships_sha256="m",
+        splits_sha256="s",
+    )
+    scoped = ref.bars_scope_members(day, warmup_td=60, future_days_fn=future_trading_days)
+    scoped_set = set(scoped)
+    assert ("F_REN", "OLD") in scoped_set
+    assert ("F_REN", "NEW") not in scoped_set
+    assert ("F_DEL", "DEL") in scoped_set
+    assert ("F_NEW", "DEL") not in scoped_set
+    assert ("F_MID", "MID") in scoped_set
+    assert ("F_NEW2", "MID") not in scoped_set
+    assert ("F_ADD", "ADD") in scoped_set
+

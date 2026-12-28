@@ -185,8 +185,9 @@ def build_mini_lake(root_dir: Path | str) -> Path:
             tod_path = der_dir / tod_10s_daily_rel_path(day)
             tod_path.parent.mkdir(parents=True, exist_ok=True)
             tod_rows = [
-                f"(DATE '{day.isoformat()}', '{figi}', 0::SMALLINT, 200::BIGINT)"
+                f"(DATE '{day.isoformat()}', '{figi}', {bin_idx}::SMALLINT, {vol}::BIGINT)"
                 for figi, _ in MINI_LAKE_SYMBOLS
+                for bin_idx, vol in ((0, 200), (5, 100), (6, 100))
             ]
             con.execute(
                 f"""

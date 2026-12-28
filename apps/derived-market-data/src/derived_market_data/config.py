@@ -46,25 +46,24 @@ class DerivedMarketDataConfig:
     baselines: BaselinesConfig = field(default_factory=BaselinesConfig)
 
     def stage_config_hash(self, stage: str) -> str:
-        """Deterministic short SHA-256 fingerprint of stage-relevant configuration.
-
-        Kept byte-for-byte compatible with existing `_meta/{stage}/days/*.json` receipts.
-        """
+        """Deterministic short SHA-256 fingerprint of stage-relevant configuration."""
         payload: dict[str, Any]
         if stage == "trades_1s":
             payload = {
                 "universe": asdict(self.universe),
-                "correction_mode": "hybrid_live_and_settled",
+                "correction_mode": "hybrid_live_and_settled_v2",
             }
         elif stage == "session_levels":
             payload = {
                 "universe": asdict(self.universe),
                 "baselines": asdict(self.baselines),
+                "td_window_policy": "strict_calendar_td_v2",
             }
         elif stage == "ew_sp500_1s":
             payload = {
                 "universe_id": self.universe.universe_id,
                 "schema_version": 1,
+                "audit_schema": "corrected_constituents_v1",
             }
         else:
             payload = asdict(self)

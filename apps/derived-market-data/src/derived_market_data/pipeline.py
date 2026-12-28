@@ -118,7 +118,12 @@ class DerivedMarketDataPipeline:
         self._refdata_splits_loaded: bool = False
 
     def refdata(self, *, require_splits: bool = False) -> RefdataSnapshot:
-        if self._refdata_cache is None or (require_splits and not self._refdata_splits_loaded):
+        needs_splits = require_splits and (
+            not self._refdata_splits_loaded
+            and self._refdata_cache is not None
+            and self._refdata_cache.splits_sha256 == "none"
+        )
+        if self._refdata_cache is None or needs_splits:
             self._refdata_cache = RefdataSnapshot.load(
                 self.refdata_storage,
                 universe_id=self.config.universe.universe_id,
@@ -191,7 +196,6 @@ class DerivedMarketDataPipeline:
                 max_w,
                 self.derived_storage,
                 exclude_early_close=False,
-                require_full_days=max_w,
                 preferred_rel_fn=rth_daily_summary_rel_path,
                 known_file_sizes=bars_file_sizes,
             )

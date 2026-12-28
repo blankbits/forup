@@ -34,6 +34,7 @@ class TodConfig:
     tod_windows_td: tuple[int, ...] = (5, 20, 60)
     tod_bin_width_s: int = 10
     tod_v10s_pool_radius_bins: int = 2
+    early_close_close_anchor_s: int = 1800
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,7 @@ def load_config(config_path: Path | None = None) -> SignalsConfig:
         tod_windows_td=tuple(int(x) for x in (t_raw.get("tod_windows_td") or (5, 20, 60))),
         tod_bin_width_s=int(t_raw.get("tod_bin_width_s", 10)),
         tod_v10s_pool_radius_bins=int(t_raw.get("tod_v10s_pool_radius_bins", 2)),
+        early_close_close_anchor_s=int(t_raw.get("early_close_close_anchor_s", 1800)),
     )
     level_touches = LevelTouchesConfig(
         version=int(lt_raw.get("version", 1)),

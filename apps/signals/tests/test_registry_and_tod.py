@@ -194,9 +194,9 @@ def test_plugin_extensibility_via_runner_and_validator(tmp_path: Path) -> None:
     assert report.ok, f"Unexpected issues: {report.issues}"
 
 
-def test_default_config_hashes_match_existing_gcs_receipts() -> None:
+def test_default_config_hashes_are_stable() -> None:
     cfg = SignalsConfig()
-    assert LevelTouchesDetector().config_hash(cfg) == "fb5151ce8637c16e"
+    assert LevelTouchesDetector().config_hash(cfg) == "b11e040303d5cb5f"
     assert LevelTouchesNbboDetector().config_hash(cfg) == "55e26fd4788001eb"
 
 
@@ -314,3 +314,154 @@ def test_on_demand_tod_baselines_rollup_split_and_bars_fallback(tmp_path: Path) 
     assert stats["v10s_mean_5td"] == pytest.approx(500.0)
     assert stats["vcum_mean_5td"] == pytest.approx(500.0)
     assert stats["sample_days_5td"] == pytest.approx(5.0)
+
+
+def test_build_v10s_pool_pairs_symmetric_open_close_isolation() -> None:
+    from signals.tod import _build_v10s_pool_pairs
+
+    num_bins = 2340
+    pairs = _build_v10s_pool_pairs(num_bins, pool_radius=2)
+    by_target: dict[int, set[int]] = {}
+    for tb, sb in pairs:
+        by_target.setdefault(tb, set()).add(sb)
+
+    assert by_target[0] == {0}
+    assert by_target[num_bins - 1] == {num_bins - 1}
+    assert 0 not in by_target[1]
+    assert (num_bins - 1) not in by_target[num_bins - 2]
+    assert by_target[1] == {1, 2}
+    assert by_target[num_bins - 2] == {num_bins - 3, num_bins - 2}
+
+
+def test_tod_strict_td_censoring_and_mad_zero_fallback(tmp_path: Path) -> None:
+    import math
+
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 7, 5)  # 2024-07-03 (T-1) is an early-close session inside [T-5, T-1]
+    prior6 = prior_trading_days(target_day, 6, exclude_early_close=False)
+    poison_day = prior6[0]  # T-6: MUST be excluded from 5td stats!
+    early_day = dt.date(2024, 7, 3)
+    assert early_day in prior6[1:]
+    figi = "BBG000STRICT"
+
+    full_vols = [0, 0, 0, 100]
+    full_idx = 0
+    con = duckdb.connect(":memory:")
+    try:
+        for d in prior6:
+            if d == poison_day:
+                rows = [(0, 9_999_999)]
+            elif d == early_day:
+                rows = [(0, 777_777)]
+            else:
+                vol = full_vols[full_idx]
+                full_idx += 1
+                rows = [(0, vol)] if vol > 0 else [(10, 50)]
+            tod_path = Path(
+                derived.uri_for(
+                    f"rollups/tod_10s_daily/v=1/year={d:%Y}/month={d:%m}/"
+                    f"date={d:%Y-%m-%d}/data.parquet"
+                )
+            )
+            tod_path.parent.mkdir(parents=True, exist_ok=True)
+            vals = ", ".join(
+                f"(DATE '{d.isoformat()}', '{figi}'::VARCHAR, {b}::SMALLINT, {v}::BIGINT)"
+                for b, v in rows
+            )
+            con.execute(
+                f"""
+                COPY (
+                    SELECT * FROM (VALUES {vals})
+                    AS t(trading_date, composite_figi, bin_idx, settled_volume)
+                ) TO '{tod_path}' (FORMAT PARQUET)
+                """
+            )
+    finally:
+        con.close()
+
+    ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "STR", dt.date(2020, 1, 1), None, figi)
+        ],
+        splits=[],
+        memberships_sha256="m" * 64,
+        splits_sha256="s" * 64,
+    )
+    cfg = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    lookup, hist_days = compute_tod_baselines_for_points(
+        target_day,
+        {(figi, 10)},
+        config=cfg,
+        derived_storage=derived,
+        refdata=ref,
+    )
+    # max_window=60 discovers 5 full days (4 in [T-5, T-1] + T-6), while 5td MUST exclude T-6.
+    assert hist_days == 5
+    stats = lookup[(figi, 10)]
+    assert stats["sample_days_5td"] == pytest.approx(4.0)
+    assert stats["v10s_mean_5td"] == pytest.approx(25.0)
+    # 3 zeros + 1 value of ln(101) -> MAD is 0.0, must fall back to stddev_samp > 0.
+    lv = [0.0, 0.0, 0.0, math.log1p(100.0)]
+    mean_lv = sum(lv) / 4.0
+    expected_std = math.sqrt(sum((x - mean_lv) ** 2 for x in lv) / 3.0)
+    assert stats["v10s_log_mad_5td"] == pytest.approx(expected_std)
+    assert stats["v10s_log_mad_5td"] > 0.0
+
+
+def test_tod_dual_anchor_early_close_alignment(tmp_path: Path) -> None:
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 11, 29)  # Black Friday early close (12,600s -> 1,260 bins)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=False)
+    assert all(not session_info(d).is_early_close for d in prior5)
+    figi = "BBG000EARLYC"
+
+    con = duckdb.connect(":memory:")
+    try:
+        for d in prior5:
+            tod_path = Path(
+                derived.uri_for(
+                    f"rollups/tod_10s_daily/v=1/year={d:%Y}/month={d:%m}/"
+                    f"date={d:%Y-%m-%d}/data.parquet"
+                )
+            )
+            tod_path.parent.mkdir(parents=True, exist_ok=True)
+            # bin_idx=1259 (12,600s) has 100 shares -> cumulative at 12,600s = 100
+            # bin_idx=2339 (23,400s, closing bin) has 900 shares -> rate at close = 900
+            con.execute(
+                f"""
+                COPY (
+                    SELECT * FROM (VALUES
+                        (DATE '{d.isoformat()}', '{figi}'::VARCHAR, 1259::SMALLINT, 100::BIGINT),
+                        (DATE '{d.isoformat()}', '{figi}'::VARCHAR, 2339::SMALLINT, 900::BIGINT)
+                    ) AS t(trading_date, composite_figi, bin_idx, settled_volume)
+                ) TO '{tod_path}' (FORMAT PARQUET)
+                """
+            )
+    finally:
+        con.close()
+
+    ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "ERL", dt.date(2020, 1, 1), None, figi)
+        ],
+        splits=[],
+        memberships_sha256="m" * 64,
+        splits_sha256="s" * 64,
+    )
+    cfg = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    lookup, hist_days = compute_tod_baselines_for_points(
+        target_day,
+        {(figi, 12_600)},
+        config=cfg,
+        derived_storage=derived,
+        refdata=ref,
+    )
+    assert hist_days == 5
+    stats = lookup[(figi, 12_600)]
+    assert stats["v10s_mean_5td"] == pytest.approx(900.0)
+    assert stats["v60s_mean_5td"] == pytest.approx(900.0)
+    assert stats["v300s_mean_5td"] == pytest.approx(900.0)
+    assert stats["vcum_mean_5td"] == pytest.approx(100.0)
+

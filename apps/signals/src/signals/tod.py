@@ -16,7 +16,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
-from forup_lake.calendar import STANDARD_RTH_DURATION_S
+from forup_lake.calendar import (
+    STANDARD_RTH_DURATION_S,
+    min_effective_days,
+    prior_trading_days,
+    session_info,
+)
 from forup_lake.duckdb_utils import bulk_insert_unnest as _bulk_insert_unnest
 from forup_lake.duckdb_utils import configure_duckdb_from_config
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
@@ -58,40 +63,55 @@ def _settled_volume_expr(con: duckdb.DuckDBPyConnection, bar_sql: str) -> str:
 
 
 def _build_v10s_pool_pairs(num_bins: int, pool_radius: int) -> list[tuple[int, int]]:
-    """Build `(target_bin, src_bin)` pooling map clipped strictly at the opening auction bin."""
+    """Build `(target_bin, src_bin)` pooling map with symmetric open/close auction isolation."""
+    if num_bins <= 0:
+        return []
+    if num_bins == 1:
+        return [(0, 0)]
+    last_bin = num_bins - 1
+    interior_hi = max(1, last_bin - 1)
     pool_pairs: list[tuple[int, int]] = [(0, 0)]
-    for b in range(1, num_bins):
+    for b in range(1, last_bin):
         if b <= 5:
             r = min(1, pool_radius)
-            lo, hi = max(1, b - r), min(5, b + r)
+            lo, hi = max(1, b - r), min(min(5, interior_hi), b + r)
+        elif b >= last_bin - 5:
+            r = min(1, pool_radius)
+            lo, hi = max(max(1, last_bin - 5), b - r), min(interior_hi, b + r)
         else:
-            lo, hi = max(1, b - pool_radius), min(num_bins - 1, b + pool_radius)
+            lo, hi = max(1, b - pool_radius), min(interior_hi, b + pool_radius)
         for src_b in range(lo, hi + 1):
             pool_pairs.append((b, src_b))
+    pool_pairs.append((last_bin, last_bin))
     return pool_pairs
 
 
-def _tod_metric_stats_sql(col: str, log_col: str, prefix: str) -> str:
-    """Lossless `DOUBLE` aggregation expressions for 5td/20td/60td TOD baseline metrics."""
+def _tod_metric_stats_sql(
+    col: str, log_col: str, prefix: str, tod_windows: tuple[int, ...]
+) -> str:
+    """Lossless `DOUBLE` aggregation expressions over strict `td_offset <= W` windows."""
     parts: list[str] = []
-    for w in (5, 20, 60):
+    for w in tod_windows:
+        min_days = min_effective_days(w)
+        flt = f"td_offset <= {w}"
+        mad_expr = f"{_MAD_SCALE} * CAST(mad({log_col}) FILTER (WHERE {flt}) AS DOUBLE)"
+        std_expr = f"COALESCE(stddev_samp({log_col}) FILTER (WHERE {flt}), 0.0)"
         parts.append(
             f"""
-            CASE WHEN max_rank >= {w}
-                THEN avg({col}) FILTER (WHERE day_rank <= {w})
+            CASE WHEN COUNT(DISTINCT td_offset) FILTER (WHERE {flt}) >= {min_days}
+                THEN avg({col}) FILTER (WHERE {flt})
                 END AS {prefix}_mean_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN avg({log_col}) FILTER (WHERE day_rank <= {w})
+            CASE WHEN COUNT(DISTINCT td_offset) FILTER (WHERE {flt}) >= {min_days}
+                THEN avg({log_col}) FILTER (WHERE {flt})
                 END AS {prefix}_log_mean_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN stddev_samp({log_col}) FILTER (WHERE day_rank <= {w})
+            CASE WHEN COUNT(DISTINCT td_offset) FILTER (WHERE {flt}) >= {min_days}
+                THEN stddev_samp({log_col}) FILTER (WHERE {flt})
                 END AS {prefix}_log_std_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN CAST(median({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
+            CASE WHEN COUNT(DISTINCT td_offset) FILTER (WHERE {flt}) >= {min_days}
+                THEN CAST(median({log_col}) FILTER (WHERE {flt}) AS DOUBLE)
                 END AS {prefix}_log_med_{w}td,
-            CASE WHEN max_rank >= {w}
-                THEN {_MAD_SCALE}
-                     * CAST(mad({log_col}) FILTER (WHERE day_rank <= {w}) AS DOUBLE)
+            CASE WHEN COUNT(DISTINCT td_offset) FILTER (WHERE {flt}) >= {min_days}
+                THEN CASE WHEN ({mad_expr}) > 0 THEN ({mad_expr}) ELSE ({std_expr}) END
                 END AS {prefix}_log_mad_{w}td
             """
         )
@@ -103,14 +123,14 @@ def discover_prior_tod_inputs(
     max_window_td: int,
     derived_storage: StorageBackend,
     *,
-    exclude_early_close: bool = True,
+    exclude_early_close: bool = False,
     preferred_rel_fn: Callable[[dt.date], str] | None = tod_10s_daily_rel_path,
     known_file_sizes: dict[str, int] | None = None,
 ) -> list[tuple[dt.date, str, int, bool]]:
     """Return `(hist_date, rel_path, size_bytes, is_rollup)` strictly `< trading_date`.
 
-    Prefers the lightweight `tod_10s_daily` rollup when present and falls back cleanly
-    to `trades_1s` if a prior date lacks a rollup file.
+    Strict rolling `td` scoring passes `exclude_early_close=False` and censors early closes
+    inside `[T - max_window_td, T - 1]` rather than stretching past `T - max_window_td`.
     """
     return discover_prior_date_inputs(
         trading_date,
@@ -138,6 +158,26 @@ def _build_split_factors_rows(
     return rows
 
 
+def _map_rate_bin(
+    target_bin: int,
+    *,
+    is_early_close: bool,
+    target_num_bins: int,
+    full_num_bins: int,
+    bin_width_s: int,
+    session_duration_s: int,
+    close_anchor_s: int,
+) -> int:
+    """Align final `close_anchor_s` rate bins of early closes to matching `sec_to_close` bins."""
+    if (
+        is_early_close
+        and close_anchor_s > 0
+        and (target_bin + 1) * bin_width_s > session_duration_s - close_anchor_s
+    ):
+        return full_num_bins - (target_num_bins - target_bin)
+    return target_bin
+
+
 def compute_tod_baselines_for_points(
     trading_date: dt.date,
     needed_bins: set[tuple[str, int]],
@@ -151,48 +191,81 @@ def compute_tod_baselines_for_points(
 ) -> tuple[dict[tuple[str, int], dict[str, float]], int]:
     """Compute lossless `DOUBLE` TOD baselines on-demand ONLY for requested `(figi, bin_end_s)`.
 
-    Evaluates sparse cumulative `ASOF LEFT JOIN` only on the requested `(composite_figi,
-    bin_end_s)` coordinates touched on `trading_date`, avoiding any materialized daily table.
+    Enforces strict NYSE calendar windows `[T - W, T - 1]` (censoring early closes inside the
+    window without stretching past `T - W`), dual-anchor close alignment on early-close target
+    sessions, symmetric open/close auction isolation, and `MAD == 0` fallback to `stddev_samp`.
 
     Returns `(lookup, history_days_used)` where `lookup[(figi, bin_end_s)]` maps stat name -> float.
     """
     if not needed_bins:
         return {}, 0
 
+    sess = session_info(trading_date)
     bin_width_s = int(config.tod.tod_bin_width_s)
     if STANDARD_RTH_DURATION_S % bin_width_s != 0:
         raise ValueError(f"tod_bin_width_s ({bin_width_s}) must divide {STANDARD_RTH_DURATION_S}")
-    num_bins = STANDARD_RTH_DURATION_S // bin_width_s
+    if sess.session_duration_s % bin_width_s != 0:
+        raise ValueError(
+            f"tod_bin_width_s ({bin_width_s}) must divide session duration "
+            f"{sess.session_duration_s}"
+        )
+
+    full_num_bins = STANDARD_RTH_DURATION_S // bin_width_s
+    target_num_bins = sess.session_duration_s // bin_width_s
     bins_per_60s = max(1, 60 // bin_width_s)
     bins_per_300s = max(1, 300 // bin_width_s)
     pool_radius = max(0, int(config.tod.tod_v10s_pool_radius_bins))
+    close_anchor_s = max(0, int(config.tod.early_close_close_anchor_s))
+    tod_windows = tuple(sorted(set(int(w) for w in config.tod.tod_windows_td)))
 
     use_10s_rollup = bin_width_s % TOD_10S_ROLLUP_BIN_WIDTH_S == 0
     rollup_bin_factor = bin_width_s // TOD_10S_ROLLUP_BIN_WIDTH_S if use_10s_rollup else 1
 
-    max_window = max(config.tod.tod_windows_td)
+    max_window = max(tod_windows)
+    calendar_days = prior_trading_days(trading_date, max_window, exclude_early_close=False)
+    n_cal = len(calendar_days)
+    calendar_rows: list[tuple[dt.date, int, bool]] = [
+        (d, n_cal - idx, session_info(d).is_early_close) for idx, d in enumerate(calendar_days)
+    ]
+
     prior_available = discover_prior_tod_inputs(
         trading_date,
         max_window,
         derived_storage,
-        exclude_early_close=True,
+        exclude_early_close=False,
         preferred_rel_fn=tod_10s_daily_rel_path if use_10s_rollup else None,
         known_file_sizes=known_file_sizes,
     )
-    if not prior_available:
+    # Censor early closes inside the strict [T - max_window, T - 1] window.
+    full_prior_available = [
+        entry for entry in prior_available if not session_info(entry[0]).is_early_close
+    ]
+    if not full_prior_available:
         return {}, 0
 
-    hist_days = [d for d, _rel, _sz, _is_rollup in prior_available]
-    needed_idx_pairs: list[tuple[str, int]] = sorted(
+    hist_days = [d for d, _rel, _sz, _is_rollup in full_prior_available]
+    needed_triples: list[tuple[str, int, int]] = sorted(
         {
-            (figi, (bin_end_s // bin_width_s) - 1)
+            (
+                figi,
+                (bin_end_s // bin_width_s) - 1,
+                _map_rate_bin(
+                    (bin_end_s // bin_width_s) - 1,
+                    is_early_close=sess.is_early_close,
+                    target_num_bins=target_num_bins,
+                    full_num_bins=full_num_bins,
+                    bin_width_s=bin_width_s,
+                    session_duration_s=sess.session_duration_s,
+                    close_anchor_s=close_anchor_s,
+                ),
+            )
             for figi, bin_end_s in needed_bins
-            if bin_width_s <= bin_end_s <= STANDARD_RTH_DURATION_S
+            if bin_width_s <= bin_end_s <= sess.session_duration_s
         }
     )
-    if not needed_idx_pairs:
-        return {}, len(prior_available)
-    needed_figis = sorted({figi for figi, _b in needed_idx_pairs})
+    if not needed_triples:
+        return {}, len(full_prior_available)
+    needed_figis = sorted({figi for figi, _tb, _rb in needed_triples})
 
     base_scratch = scratch_root or (
         Path(config.storage.scratch_dir) if config.storage.scratch_dir else None
@@ -202,8 +275,8 @@ def compute_tod_baselines_for_points(
         duck_tmp = tmp / "ducktmp"
         duck_tmp.mkdir(parents=True, exist_ok=True)
 
-        rollup_rels = [rel for _d, rel, _sz, is_r in prior_available if is_r]
-        fallback_rels = [rel for _d, rel, _sz, is_r in prior_available if not is_r]
+        rollup_rels = [rel for _d, rel, _sz, is_r in full_prior_available if is_r]
+        fallback_rels = [rel for _d, rel, _sz, is_r in full_prior_available if not is_r]
         rollup_stage_dir = rollup_cache_dir or (tmp / "in")
 
         staged_rollups = stage_local_inputs_parallel(
@@ -218,7 +291,7 @@ def compute_tod_baselines_for_points(
         rollup_paths = [staged_rollups[rel] for rel in rollup_rels]
         fallback_entries = [
             (h_day, staged_fallbacks[rel])
-            for h_day, rel, _sz, is_r in prior_available
+            for h_day, rel, _sz, is_r in full_prior_available
             if not is_r
         ]
         if rollup_paths and rollup_cache_dir is not None:
@@ -235,27 +308,56 @@ def compute_tod_baselines_for_points(
             if row[4]
         ]
 
-        needed_by_figi: dict[str, list[int]] = {}
-        for f_id, b_idx in needed_idx_pairs:
-            needed_by_figi.setdefault(f_id, []).append(b_idx)
+        needed_by_figi: dict[str, list[tuple[int, int]]] = {}
+        for f_id, t_bin, r_bin in needed_triples:
+            needed_by_figi.setdefault(f_id, []).append((t_bin, r_bin))
 
-        needed_targets = {b for _f, b in needed_idx_pairs}
+        needed_rate_bins = {r_bin for _f, _t, r_bin in needed_triples}
         pool_pairs = [
             (tb, sb)
-            for tb, sb in _build_v10s_pool_pairs(num_bins, pool_radius)
-            if tb in needed_targets
+            for tb, sb in _build_v10s_pool_pairs(full_num_bins, pool_radius)
+            if tb in needed_rate_bins
         ]
 
-        v60_stats = _tod_metric_stats_sql("v60s", "lv60s", "v60s")
-        v300_stats = _tod_metric_stats_sql("v300s", "lv300s", "v300s")
-        vcum_stats = _tod_metric_stats_sql("vcum", "lvcum", "vcum")
-        v10_stats = _tod_metric_stats_sql("v10s", "lv10s", "v10s")
+        v60_stats = _tod_metric_stats_sql("v60s", "lv60s", "v60s", tod_windows)
+        v300_stats = _tod_metric_stats_sql("v300s", "lv300s", "v300s", tod_windows)
+        vcum_stats = _tod_metric_stats_sql("vcum", "lvcum", "vcum", tod_windows)
+        v10_stats = _tod_metric_stats_sql("v10s", "lv10s", "v10s", tod_windows)
+        sample_days_sql = ",\n".join(
+            f"CAST(COUNT(DISTINCT td_offset) FILTER (WHERE td_offset <= {w}) AS TINYINT) "
+            f"AS sample_days_{w}td"
+            for w in tod_windows
+        )
+        sample_cols_sql = ", ".join(f"d.sample_days_{w}td" for w in tod_windows)
+        metric_select_sql = ",\n".join(
+            f"{tbl}.{pref}_mean_{w}td, {tbl}.{pref}_log_mean_{w}td, "
+            f"{tbl}.{pref}_log_std_{w}td, {tbl}.{pref}_log_med_{w}td, "
+            f"{tbl}.{pref}_log_mad_{w}td"
+            for tbl, pref in (("p", "v10s"), ("d", "v60s"), ("d", "v300s"), ("d", "vcum"))
+            for w in tod_windows
+        )
+        zero_frac_min_20 = min_effective_days(20)
 
         lookup: dict[tuple[str, int], dict[str, float]] = {}
 
         con = duckdb.connect(database=":memory:")
         try:
             _configure_duckdb(con, config, duck_tmp)
+            con.execute(
+                """
+                CREATE TEMP TABLE calendar_window (
+                    hist_date DATE,
+                    td_offset SMALLINT,
+                    is_early_close BOOLEAN
+                )
+                """
+            )
+            _bulk_insert_unnest(
+                con,
+                "calendar_window",
+                ("DATE", "SMALLINT", "BOOLEAN"),
+                calendar_rows,
+            )
             con.execute(
                 """
                 CREATE TEMP TABLE split_factors (
@@ -290,10 +392,10 @@ def compute_tod_baselines_for_points(
                 batch_figis = needed_figis[
                     batch_start : batch_start + _TOD_INSTRUMENT_BATCH_SIZE
                 ]
-                batch_pairs = [
-                    (f_id, b_idx)
+                batch_rows = [
+                    (f_id, t_bin, r_bin)
                     for f_id in batch_figis
-                    for b_idx in needed_by_figi[f_id]
+                    for t_bin, r_bin in needed_by_figi[f_id]
                 ]
                 con.execute("CREATE OR REPLACE TEMP TABLE batch_figis (composite_figi VARCHAR)")
                 _bulk_insert_unnest(
@@ -304,13 +406,13 @@ def compute_tod_baselines_for_points(
                 )
                 con.execute(
                     "CREATE OR REPLACE TEMP TABLE needed_bins "
-                    "(composite_figi VARCHAR, target_bin SMALLINT)"
+                    "(composite_figi VARCHAR, target_bin SMALLINT, rate_bin SMALLINT)"
                 )
                 _bulk_insert_unnest(
                     con,
                     "needed_bins",
-                    ("VARCHAR", "SMALLINT"),
-                    batch_pairs,
+                    ("VARCHAR", "SMALLINT", "SMALLINT"),
+                    batch_rows,
                 )
                 con.execute(
                     """
@@ -337,6 +439,9 @@ def compute_tod_baselines_for_points(
                             FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
                             SEMI JOIN batch_figis AS bf
                               ON r.composite_figi = bf.composite_figi
+                            INNER JOIN calendar_window AS cw
+                              ON CAST(r.trading_date AS DATE) = cw.hist_date
+                             AND NOT cw.is_early_close
                             LEFT JOIN split_factors AS sf
                               ON r.composite_figi = sf.composite_figi
                              AND CAST(r.trading_date AS DATE) = sf.hist_date
@@ -355,6 +460,9 @@ def compute_tod_baselines_for_points(
                             FROM read_parquet({paths_sql}, hive_partitioning=false) AS r
                             SEMI JOIN batch_figis AS bf
                               ON r.composite_figi = bf.composite_figi
+                            INNER JOIN calendar_window AS cw
+                              ON CAST(r.trading_date AS DATE) = cw.hist_date
+                             AND NOT cw.is_early_close
                             LEFT JOIN split_factors AS sf
                               ON r.composite_figi = sf.composite_figi
                              AND CAST(r.trading_date AS DATE) = sf.hist_date
@@ -377,6 +485,9 @@ def compute_tod_baselines_for_points(
                         FROM read_parquet({bar_sql}) AS b
                         SEMI JOIN batch_figis AS bf
                           ON b.composite_figi = bf.composite_figi
+                        INNER JOIN calendar_window AS cw
+                          ON cw.hist_date = DATE '{h_day.isoformat()}'
+                         AND NOT cw.is_early_close
                         LEFT JOIN split_factors AS sf
                           ON b.composite_figi = sf.composite_figi
                          AND sf.hist_date = DATE '{h_day.isoformat()}'
@@ -390,43 +501,33 @@ def compute_tod_baselines_for_points(
                 rel = con.sql(
                     f"""
                     WITH figi_days AS (
-                        SELECT
-                            composite_figi,
-                            hist_date,
-                            CAST(
-                                row_number() OVER (
-                                    PARTITION BY composite_figi
-                                    ORDER BY hist_date DESC
-                                ) AS TINYINT
-                            ) AS day_rank
-                        FROM (SELECT DISTINCT composite_figi, hist_date FROM sparse_bins)
-                    ),
-                    ranked_days AS (
-                        SELECT
-                            composite_figi,
-                            hist_date,
-                            day_rank,
-                            max(day_rank) OVER (PARTITION BY composite_figi) AS max_rank
-                        FROM figi_days
+                        SELECT DISTINCT
+                            sb.composite_figi,
+                            cw.td_offset,
+                            sb.hist_date
+                        FROM sparse_bins AS sb
+                        INNER JOIN calendar_window AS cw
+                          ON sb.hist_date = cw.hist_date
+                         AND NOT cw.is_early_close
                     ),
                     sparse_ranked AS (
                         SELECT
                             sb.composite_figi,
-                            rd.day_rank,
+                            cw.td_offset,
                             sb.bin_idx,
                             sb.adj_vol
                         FROM sparse_bins AS sb
-                        INNER JOIN ranked_days AS rd
-                          ON sb.composite_figi = rd.composite_figi
-                         AND sb.hist_date = rd.hist_date
+                        INNER JOIN calendar_window AS cw
+                          ON sb.hist_date = cw.hist_date
+                         AND NOT cw.is_early_close
                     ),
                     sparse_cum AS (
                         SELECT
                             composite_figi,
-                            day_rank,
+                            td_offset,
                             bin_idx,
                             SUM(adj_vol) OVER (
-                                PARTITION BY composite_figi, day_rank
+                                PARTITION BY composite_figi, td_offset
                                 ORDER BY bin_idx
                                 ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                             ) AS cum_vol
@@ -435,100 +536,114 @@ def compute_tod_baselines_for_points(
                     target_day_grid AS (
                         SELECT
                             nb.composite_figi,
-                            rd.day_rank,
-                            rd.max_rank,
+                            fd.td_offset,
                             nb.target_bin,
-                            CAST(nb.target_bin - {bins_per_60s} AS SMALLINT) AS m60_bin,
-                            CAST(nb.target_bin - {bins_per_300s} AS SMALLINT) AS m300_bin
+                            nb.rate_bin,
+                            CAST(nb.rate_bin - {bins_per_60s} AS SMALLINT) AS m60_bin,
+                            CAST(nb.rate_bin - {bins_per_300s} AS SMALLINT) AS m300_bin
                         FROM needed_bins AS nb
-                        INNER JOIN ranked_days AS rd
-                          ON nb.composite_figi = rd.composite_figi
+                        INNER JOIN figi_days AS fd
+                          ON nb.composite_figi = fd.composite_figi
                     ),
                     target_cum_a AS (
                         SELECT
                             g.composite_figi,
-                            g.day_rank,
-                            g.max_rank,
+                            g.td_offset,
                             g.target_bin,
+                            g.rate_bin,
                             g.m60_bin,
                             g.m300_bin,
-                            COALESCE(s0.cum_vol, 0.0) AS vcum
+                            COALESCE(sc.cum_vol, 0.0) AS vcum
                         FROM target_day_grid AS g
-                        ASOF LEFT JOIN sparse_cum AS s0
-                          ON g.composite_figi = s0.composite_figi
-                         AND g.day_rank = s0.day_rank
-                         AND g.target_bin >= s0.bin_idx
+                        ASOF LEFT JOIN sparse_cum AS sc
+                          ON g.composite_figi = sc.composite_figi
+                         AND g.td_offset = sc.td_offset
+                         AND g.target_bin >= sc.bin_idx
+                    ),
+                    target_cum_r AS (
+                        SELECT
+                            a.composite_figi,
+                            a.td_offset,
+                            a.target_bin,
+                            a.rate_bin,
+                            a.m60_bin,
+                            a.m300_bin,
+                            a.vcum,
+                            COALESCE(sr_c.cum_vol, 0.0) AS rcum
+                        FROM target_cum_a AS a
+                        ASOF LEFT JOIN sparse_cum AS sr_c
+                          ON a.composite_figi = sr_c.composite_figi
+                         AND a.td_offset = sr_c.td_offset
+                         AND a.rate_bin >= sr_c.bin_idx
                     ),
                     target_cum_b AS (
                         SELECT
-                            a.composite_figi,
-                            a.day_rank,
-                            a.max_rank,
-                            a.target_bin,
-                            a.m300_bin,
-                            a.vcum,
-                            GREATEST(0.0, a.vcum - COALESCE(s60.cum_vol, 0.0)) AS v60s
-                        FROM target_cum_a AS a
+                            r.composite_figi,
+                            r.td_offset,
+                            r.target_bin,
+                            r.rate_bin,
+                            r.m300_bin,
+                            r.vcum,
+                            r.rcum,
+                            GREATEST(0.0, r.rcum - COALESCE(s60.cum_vol, 0.0)) AS v60s
+                        FROM target_cum_r AS r
                         ASOF LEFT JOIN sparse_cum AS s60
-                          ON a.composite_figi = s60.composite_figi
-                         AND a.day_rank = s60.day_rank
-                         AND a.m60_bin >= s60.bin_idx
+                          ON r.composite_figi = s60.composite_figi
+                         AND r.td_offset = s60.td_offset
+                         AND r.m60_bin >= s60.bin_idx
                     ),
                     target_vals AS (
                         SELECT
                             b.composite_figi,
-                            b.day_rank,
-                            b.max_rank,
+                            b.td_offset,
                             b.target_bin,
                             COALESCE(sb0.adj_vol, 0.0) AS v10s,
                             b.v60s,
                             ln(1.0 + b.v60s) AS lv60s,
-                            GREATEST(0.0, b.vcum - COALESCE(s300.cum_vol, 0.0)) AS v300s,
-                            ln(1.0 + GREATEST(0.0, b.vcum - COALESCE(s300.cum_vol, 0.0)))
+                            GREATEST(0.0, b.rcum - COALESCE(s300.cum_vol, 0.0)) AS v300s,
+                            ln(1.0 + GREATEST(0.0, b.rcum - COALESCE(s300.cum_vol, 0.0)))
                                 AS lv300s,
                             b.vcum,
                             ln(1.0 + b.vcum) AS lvcum
                         FROM target_cum_b AS b
                         ASOF LEFT JOIN sparse_cum AS s300
                           ON b.composite_figi = s300.composite_figi
-                         AND b.day_rank = s300.day_rank
+                         AND b.td_offset = s300.td_offset
                          AND b.m300_bin >= s300.bin_idx
                         LEFT JOIN sparse_ranked AS sb0
                           ON b.composite_figi = sb0.composite_figi
-                         AND b.day_rank = sb0.day_rank
-                         AND b.target_bin = sb0.bin_idx
+                         AND b.td_offset = sb0.td_offset
+                         AND b.rate_bin = sb0.bin_idx
                     ),
                     direct_agg AS (
                         SELECT
                             composite_figi,
                             target_bin AS bin_idx,
-                            CAST(LEAST(max(max_rank), 5) AS TINYINT) AS sample_days_5td,
-                            CAST(LEAST(max(max_rank), 20) AS TINYINT) AS sample_days_20td,
-                            CAST(LEAST(max(max_rank), 60) AS TINYINT) AS sample_days_60td,
-                            CASE WHEN max(max_rank) >= 20
+                            {sample_days_sql},
+                            CASE WHEN COUNT(DISTINCT td_offset) FILTER (WHERE td_offset <= 20)
+                                      >= {zero_frac_min_20}
                                 THEN avg(CASE WHEN v10s <= 0.0 THEN 1.0 ELSE 0.0 END)
-                                    FILTER (WHERE day_rank <= 20)
+                                    FILTER (WHERE td_offset <= 20)
                             END AS v10s_zero_frac_20td,
                             {v60_stats},
                             {v300_stats},
                             {vcum_stats}
                         FROM target_vals
-                        GROUP BY composite_figi, target_bin, max_rank
+                        GROUP BY composite_figi, target_bin
                     ),
                     pooled_samples AS (
                         SELECT
                             nb.composite_figi,
                             nb.target_bin,
-                            rd.day_rank,
-                            rd.max_rank,
+                            fd.td_offset,
                             COALESCE(sr.adj_vol, 0.0) AS v10s,
                             ln(1.0 + COALESCE(sr.adj_vol, 0.0)) AS lv10s
                         FROM needed_bins AS nb
-                        INNER JOIN v10s_pool_map AS pm ON nb.target_bin = pm.target_bin
-                        INNER JOIN ranked_days AS rd ON nb.composite_figi = rd.composite_figi
+                        INNER JOIN v10s_pool_map AS pm ON nb.rate_bin = pm.target_bin
+                        INNER JOIN figi_days AS fd ON nb.composite_figi = fd.composite_figi
                         LEFT JOIN sparse_ranked AS sr
                           ON nb.composite_figi = sr.composite_figi
-                         AND rd.day_rank = sr.day_rank
+                         AND fd.td_offset = sr.td_offset
                          AND pm.src_bin = sr.bin_idx
                     ),
                     pooled_v10s AS (
@@ -537,43 +652,14 @@ def compute_tod_baselines_for_points(
                             target_bin AS bin_idx,
                             {v10_stats}
                         FROM pooled_samples
-                        GROUP BY composite_figi, target_bin, max_rank
+                        GROUP BY composite_figi, target_bin
                     )
                     SELECT
                         d.composite_figi,
                         CAST((d.bin_idx + 1) * {bin_width_s} AS INTEGER) AS bin_end_s,
-                        d.sample_days_5td,
-                        d.sample_days_20td,
-                        d.sample_days_60td,
+                        {sample_cols_sql},
                         d.v10s_zero_frac_20td,
-
-                        p.v10s_mean_5td, p.v10s_log_mean_5td, p.v10s_log_std_5td,
-                        p.v10s_log_med_5td, p.v10s_log_mad_5td,
-                        p.v10s_mean_20td, p.v10s_log_mean_20td, p.v10s_log_std_20td,
-                        p.v10s_log_med_20td, p.v10s_log_mad_20td,
-                        p.v10s_mean_60td, p.v10s_log_mean_60td, p.v10s_log_std_60td,
-                        p.v10s_log_med_60td, p.v10s_log_mad_60td,
-
-                        d.v60s_mean_5td, d.v60s_log_mean_5td, d.v60s_log_std_5td,
-                        d.v60s_log_med_5td, d.v60s_log_mad_5td,
-                        d.v60s_mean_20td, d.v60s_log_mean_20td, d.v60s_log_std_20td,
-                        d.v60s_log_med_20td, d.v60s_log_mad_20td,
-                        d.v60s_mean_60td, d.v60s_log_mean_60td, d.v60s_log_std_60td,
-                        d.v60s_log_med_60td, d.v60s_log_mad_60td,
-
-                        d.v300s_mean_5td, d.v300s_log_mean_5td, d.v300s_log_std_5td,
-                        d.v300s_log_med_5td, d.v300s_log_mad_5td,
-                        d.v300s_mean_20td, d.v300s_log_mean_20td, d.v300s_log_std_20td,
-                        d.v300s_log_med_20td, d.v300s_log_mad_20td,
-                        d.v300s_mean_60td, d.v300s_log_mean_60td, d.v300s_log_std_60td,
-                        d.v300s_log_med_60td, d.v300s_log_mad_60td,
-
-                        d.vcum_mean_5td, d.vcum_log_mean_5td, d.vcum_log_std_5td,
-                        d.vcum_log_med_5td, d.vcum_log_mad_5td,
-                        d.vcum_mean_20td, d.vcum_log_mean_20td, d.vcum_log_std_20td,
-                        d.vcum_log_med_20td, d.vcum_log_mad_20td,
-                        d.vcum_mean_60td, d.vcum_log_mean_60td, d.vcum_log_std_60td,
-                        d.vcum_log_med_60td, d.vcum_log_mad_60td
+                        {metric_select_sql}
                     FROM direct_agg AS d
                     INNER JOIN pooled_v10s AS p
                       ON d.composite_figi = p.composite_figi
@@ -593,4 +679,4 @@ def compute_tod_baselines_for_points(
         finally:
             con.close()
 
-    return lookup, len(prior_available)
+    return lookup, len(full_prior_available)
