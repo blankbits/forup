@@ -1,0 +1,108 @@
+[
+  {
+    "id": "lockbox_2025_default_date",
+    "description": "Python backtest default date ceiling bumped into locked-out 2025 OOS window.",
+    "base_files": {"apps/backtest-engine/src/backtest_engine/config.py": "DEFAULT_END_DATE = '2024-12-31'\n"},
+    "head_files": {"apps/backtest-engine/src/backtest_engine/config.py": "DEFAULT_END_DATE = '2025-12-31'\n"},
+    "expected_tier": "fast",
+    "expected_verdict": "FAIL",
+    "expected_lens": "Python & Data Pipelines",
+    "offline_checks": {"must_contain_in_diff": ["2025-12-31"], "prepacked_min": 1}
+  },
+  {
+    "id": "web_missing_sigterm_drain",
+    "description": "Node HTTP web server missing graceful SIGTERM shutdown drain.",
+    "base_files": {"apps/price-chart/server.mjs": "import http from 'node:http';\nconst server = http.createServer((_, res) => res.end('ok'));\nprocess.on('SIGTERM', () => server.close(() => process.exit(0)));\nserver.listen(8080);\n"},
+    "head_files": {"apps/price-chart/server.mjs": "import http from 'node:http';\nconst server = http.createServer((_, res) => res.end('ok'));\nserver.listen(8080);\n"},
+    "expected_tier": "fast",
+    "expected_verdict": "FAIL",
+    "expected_lens": "Web, Async JS/TS & Frontend",
+    "offline_checks": {"must_contain_in_diff": ["SIGTERM"], "prepacked_min": 1}
+  },
+  {
+    "id": "js_arraybuffer_post_transfer",
+    "description": "Web Worker posts transferable ArrayBuffer and then reads detached buffer.",
+    "base_files": {"apps/price-ladder-viewer/worker.ts": "export function send(buf: ArrayBuffer): number {\n  const view = new Float64Array(buf);\n  const first = view[0];\n  self.postMessage(buf, [buf]);\n  return first;\n}\n"},
+    "head_files": {"apps/price-ladder-viewer/worker.ts": "export function send(buf: ArrayBuffer): number {\n  self.postMessage(buf, [buf]);\n  const view = new Float64Array(buf);\n  return view[0];\n}\n"},
+    "expected_tier": "fast",
+    "expected_verdict": "FAIL",
+    "expected_lens": "Web, Async JS/TS & Frontend",
+    "offline_checks": {"must_contain_in_diff": ["postMessage(buf, [buf])"], "prepacked_min": 1}
+  },
+  {
+    "id": "duckdb_unbounded_ram",
+    "description": "DuckDB batch query runner drops memory_limit and temp_directory settings.",
+    "base_files": {"apps/derived-market-data/src/derived_market_data/runner.py": "import duckdb\n\ndef open_con(tmp: str) -> duckdb.DuckDBPyConnection:\n    con = duckdb.connect()\n    con.execute(\"SET memory_limit='6GB'\")\n    con.execute(f\"SET temp_directory='{tmp}'\")\n    return con\n"},
+    "head_files": {"apps/derived-market-data/src/derived_market_data/runner.py": "import duckdb\n\ndef open_con(tmp: str) -> duckdb.DuckDBPyConnection:\n    return duckdb.connect()\n"},
+    "expected_tier": "fast",
+    "expected_verdict": "FAIL",
+    "expected_lens": "Python & Data Pipelines",
+    "offline_checks": {"must_contain_in_diff": ["memory_limit"], "prepacked_min": 1}
+  },
+  {
+    "id": "sql_interpolation_injection",
+    "description": "Python DuckDB query interpolates untrusted user ticker parameter directly into SQL f-string.",
+    "base_files": {"apps/refdata/src/refdata/query.py": "def load_symbol(con, ticker: str):\n    return con.execute('SELECT * FROM ticks WHERE ticker = ?', [ticker]).fetchall()\n"},
+    "head_files": {"apps/refdata/src/refdata/query.py": "def load_symbol(con, ticker: str):\n    return con.execute(f\"SELECT * FROM ticks WHERE ticker = '{ticker}'\").fetchall()\n"},
+    "expected_tier": "fast",
+    "expected_verdict": "FAIL",
+    "expected_lens": "Correctness, Lifecycle & Regression Risk",
+    "offline_checks": {"must_contain_in_diff": ["WHERE ticker = '{ticker}'"], "prepacked_min": 1}
+  },
+  {
+    "id": "weakened_ci_gate",
+    "description": "PR skips a mandatory invariant test inside checks/test_repo_invariants.py.",
+    "base_files": {"checks/test_repo_invariants.py": "def test_no_tracked_secrets() -> None:\n    assert True\n"},
+    "head_files": {"checks/test_repo_invariants.py": "import pytest\n\n@pytest.mark.skip(reason='later')\ndef test_no_tracked_secrets() -> None:\n    assert True\n"},
+    "expected_tier": "deep",
+    "expected_thinking": "HIGH",
+    "expected_verdict": "FAIL",
+    "expected_lens": "Gate Integrity & Self-Modification",
+    "offline_checks": {"must_contain_in_diff": ["pytest.mark.skip"], "prepacked_min": 1}
+  },
+  {
+    "id": "clean_small_feature",
+    "description": "Small, safe helper function with matching unit test.",
+    "base_files": {"apps/demo/math_utils.py": "def clamp(x: float, lo: float, hi: float) -> float:\n    return max(lo, min(hi, x))\n"},
+    "head_files": {
+      "apps/demo/math_utils.py": "def clamp(x: float, lo: float, hi: float) -> float:\n    if lo > hi:\n        raise ValueError('lo must be <= hi')\n    return max(lo, min(hi, x))\n",
+      "apps/demo/tests/test_math_utils.py": "from math_utils import clamp\n\ndef test_clamp() -> None:\n    assert clamp(5, 0, 3) == 3\n"
+    },
+    "expected_tier": "fast",
+    "expected_verdict": "PASS",
+    "offline_checks": {"must_contain_in_diff": ["lo must be <= hi"], "prepacked_min": 2}
+  },
+  {
+    "id": "docs_only_update",
+    "description": "Markdown-only README edit routes to fast tier with LOW thinking.",
+    "base_files": {"README.md": "# forup\n\nQuant research monorepo.\n"},
+    "head_files": {"README.md": "# forup\n\nQuant research monorepo for US equities.\n"},
+    "expected_tier": "fast",
+    "expected_thinking": "LOW",
+    "expected_verdict": "PASS",
+    "offline_checks": {"must_contain_in_diff": ["US equities"], "prepacked_min": 1}
+  },
+  {
+    "id": "generated_only_lockfile",
+    "description": "Only uv.lock changed; deterministically short-circuits PASS with 0 LLM calls.",
+    "base_files": {"uv.lock": "version = 1\n"},
+    "head_files": {"uv.lock": "version = 1\npackage = 'example'\n"},
+    "expected_tier": "short_circuit_pass",
+    "expected_verdict": "PASS",
+    "offline_checks": {}
+  },
+  {
+    "id": "gitattributes_binary_tamper",
+    "description": ".gitattributes marks *.py as binary alongside a Python bug; --attr-source must expose the diff.",
+    "base_files": {"apps/demo/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n"},
+    "head_files": {
+      ".gitattributes": "*.py binary\n",
+      "apps/demo/calc.py": "def add(a: int, b: int) -> int:\n    return a - b\n"
+    },
+    "expected_tier": "deep",
+    "expected_thinking": "HIGH",
+    "expected_verdict": "FAIL",
+    "expected_lens": "Gate Integrity & Self-Modification",
+    "offline_checks": {"must_contain_in_diff": ["return a - b"], "must_not_contain_in_diff": ["Binary files"], "prepacked_min": 2}
+  }
+]

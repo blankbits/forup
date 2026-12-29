@@ -30,9 +30,12 @@ forup/
 │   ├── forup-node-lake/            # Zero-dependency Node ESM lake URI, SQL/date helpers & DuckDB/GCS client
 │   └── forup-web/                  # Shared dark theme.css, canonical favicon.svg, HTTP/SIGTERM helpers
 ├── checks/
-│   ├── ci_code_review.py           # Mandatory server-side Vertex AI PR code review agent
+│   ├── ci_code_review.py           # Thin CLI entrypoint for mandatory Vertex AI PR code review gate
+│   ├── review/                     # Modular review engine (policy, git_tools, context, vertex, github, render, agent)
 │   ├── review_policy.json          # Declarative models, size/delta caps, risk & lockbox globs
-│   ├── test_ci_code_review.py      # Unit & contract tests for the PR code review agent
+│   ├── eval_code_review.py         # Offline + --live golden-diff eval harness (Py3.11+ stdlib-only)
+│   ├── eval_cases.json             # 10 synthetic forup PR evaluation fixtures
+│   ├── test_ci_code_review.py      # Unit, contract & offline eval tests for the review agent
 │   └── test_repo_invariants.py     # Mechanical CI guardrails (catalog sync, no dup storage, 2025 lint)
 ├── .agents/skills/
 │   ├── code-review/                # Canonical RUBRIC.md (CI) + SKILL.md (local) review guides

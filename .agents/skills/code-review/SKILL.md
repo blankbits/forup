@@ -10,7 +10,7 @@ description: >-
 
 Optional fresh-context pre-PR review locally (CI review is fast on most PRs; run locally for large or high-risk changes).
 
-> **Server-side enforcement:** [`.agents/skills/code-review/RUBRIC.md`](RUBRIC.md) and [`checks/review_policy.json`](../../../checks/review_policy.json) are loaded from `origin/main` and enforced on **every** PR targeting `main` by Cloud Build `forup-pr-code-review` (`checks/ci_code_review.py`). Only `[Blocker]` findings block merge.
+> **Server-side enforcement:** [`.agents/skills/code-review/RUBRIC.md`](RUBRIC.md) and [`checks/review_policy.json`](../../../checks/review_policy.json) are loaded from `origin/main` and enforced on **every** PR targeting `main` by Cloud Build `forup-pr-code-review` (`checks/ci_code_review.py` over `checks/review/`). Reviews use structured findings (`lens` enum + grounded `path:start_line`), best-effort inline PR comments, and `[Blocker]`-only merge gating.
 
 ## How to Invoke Locally
 
@@ -26,4 +26,4 @@ Start with a 3–5 line **Coverage Summary**, then return verified diff-introduc
 
 ## Maintenance: Graduate & Prune
 
-When a deterministic defect class shows up twice, encode it in `checks/test_repo_invariants.py`, Ruff/Biome, or a shared contract test—and prune the redundant prose from [`RUBRIC.md`](RUBRIC.md).
+When a deterministic defect class shows up twice, encode it in `checks/test_repo_invariants.py`, Ruff/Biome, or a shared contract test—and prune the redundant prose from [`RUBRIC.md`](RUBRIC.md). Add representative regression fixtures to [`checks/eval_cases.json`](../../../checks/eval_cases.json) and validate via `pytest checks/test_ci_code_review.py` (or `python3 checks/eval_code_review.py --live`).
