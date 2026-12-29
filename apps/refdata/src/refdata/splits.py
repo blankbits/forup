@@ -341,12 +341,18 @@ class _MembershipResolver:
                 return key
         return None
 
-    def is_in_scope(self, ticker: str, execution_date: dt.date) -> bool:
-        """True if `ticker` (or its unambiguous sibling FIGI) is active or in warm-up."""
+    def is_ticker_in_scope(self, ticker: str, execution_date: dt.date) -> bool:
+        """True if `ticker` itself is active or in warm-up (no sibling-FIGI expansion)."""
         for vf, vt, _key in self._by_symbol.get(ticker, ()):
             lo = vf - self.warmup_delta
             if lo <= execution_date and (vt is None or execution_date < vt):
                 return True
+        return False
+
+    def is_in_scope(self, ticker: str, execution_date: dt.date) -> bool:
+        """True if `ticker` (or its unambiguous sibling FIGI) is active or in warm-up."""
+        if self.is_ticker_in_scope(ticker, execution_date):
+            return True
         key = self._sibling_figi(ticker, execution_date)
         if key:
             for vf, vt in self._by_key.get(key, ()):
@@ -650,11 +656,75 @@ def validate_splits_against_day_aggs(
                 if prev_close > 0:
                     jump_ratio_map[(ticker, day)] = open_px / prev_close
 
+    log_tol = math.log(jump_tolerance)
+
+    # Demote speculative sibling-FIGI matches (e.g. recycled ticker FI 2021-10-04 vs FISV)
+    # when the active PIT ticker's unadjusted bar clearly contradicts the split ratio and
+    # neither adjacent trading day matches it either.
+    figi_date_counts: dict[tuple[str, dt.date], int] = defaultdict(int)
+    for sp in splits:
+        if sp.composite_figi is not None and sp.validation_status != "out_of_scope":
+            figi_date_counts[(sp.composite_figi, sp.execution_date)] += 1
+
+    demoted_splits: list[NormalizedSplit] = []
+    for sp in splits:
+        if (
+            sp.figi_resolution_source == "universe_memberships_figi"
+            and sp.composite_figi is not None
+            and figi_date_counts[(sp.composite_figi, sp.execution_date)] == 1
+        ):
+            active_tkr = resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
+            if active_tkr is not None and active_tkr != sp.ticker:
+                obs = jump_ratio_map.get((active_tkr, sp.execution_date))
+                if (
+                    obs is not None
+                    and obs > 0
+                    and abs(math.log(obs / sp.price_factor)) > log_tol
+                ):
+                    prev_d, next_d = date_neighbors.get(
+                        (active_tkr, sp.execution_date), (None, None)
+                    )
+                    adj_match = any(
+                        (adj_obs := jump_ratio_map.get((active_tkr, adj_day))) is not None
+                        and adj_obs > 0
+                        and abs(math.log(adj_obs / sp.price_factor)) <= log_tol
+                        for adj_day in (prev_d, next_d)
+                        if adj_day is not None
+                    )
+                    if not adj_match:
+                        LOGGER.warning(
+                            "Demoting recycled-ticker sibling-FIGI split %s (%s on %s, "
+                            "expected=%.6g) from %s/%s: observed=%.6g contradicts ratio",
+                            sp.split_id,
+                            sp.ticker,
+                            sp.execution_date.isoformat(),
+                            sp.price_factor,
+                            sp.composite_figi,
+                            active_tkr,
+                            obs,
+                        )
+                        demoted_splits.append(
+                            NormalizedSplit(
+                                **{
+                                    **asdict(sp),
+                                    "composite_figi": None,
+                                    "figi_resolution_source": "unresolved",
+                                    "validation_status": "out_of_scope",
+                                    "observed_price_jump_ratio": None,
+                                }
+                            )
+                        )
+                        continue
+        demoted_splits.append(sp)
+    splits = demoted_splits
+
     # Deduplicate vendor duplicate rows sharing (composite_figi, execution_date, adjustment_type)
     # with slightly different ratios (e.g., SLG 2020-12-14 stock_dividend 1.0343 vs 1.0279) so
     # split_factors() never double-multiplies them.
     dup_groups: dict[tuple[str, dt.date, str], list[NormalizedSplit]] = defaultdict(list)
     for sp in splits:
+        if sp.composite_figi is None and sp.validation_status == "out_of_scope":
+            continue
         if sp.composite_figi is not None and resolver.is_in_scope(sp.ticker, sp.execution_date):
             dup_groups[(sp.composite_figi, sp.execution_date, sp.adjustment_type)].append(sp)
     dropped_split_ids: set[str] = set()
@@ -663,7 +733,7 @@ def validate_splits_against_day_aggs(
             continue
         obs = None
         active_tkr = resolver.active_ticker_for_key(figi, exec_d)
-        probe_tkrs = [s.ticker for s in grp] + ([active_tkr] if active_tkr else [])
+        probe_tkrs = ([active_tkr] if active_tkr else []) + [s.ticker for s in grp]
         for probe_tkr in probe_tkrs:
             cand = jump_ratio_map.get((probe_tkr, exec_d))
             if cand is not None and cand > 0:
@@ -698,18 +768,20 @@ def validate_splits_against_day_aggs(
     if dropped_split_ids:
         splits = [sp for sp in splits if sp.split_id not in dropped_split_ids]
 
-    log_tol = math.log(jump_tolerance)
     splits_by_ticker_date: dict[tuple[str, dt.date], list[NormalizedSplit]] = defaultdict(list)
     combined_factor_by_td: dict[tuple[str, dt.date], float] = defaultdict(lambda: 1.0)
     for sp in splits:
+        if sp.composite_figi is None and sp.validation_status == "out_of_scope":
+            continue
         if resolver.is_in_scope(sp.ticker, sp.execution_date):
-            splits_by_ticker_date[(sp.ticker, sp.execution_date)].append(sp)
-            combined_factor_by_td[(sp.ticker, sp.execution_date)] *= sp.price_factor
-            if sp.composite_figi:
-                active_tkr = resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
-                if active_tkr and active_tkr != sp.ticker:
-                    splits_by_ticker_date[(active_tkr, sp.execution_date)].append(sp)
-                    combined_factor_by_td[(active_tkr, sp.execution_date)] *= sp.price_factor
+            active_tkr = (
+                resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
+                if sp.composite_figi
+                else None
+            )
+            bar_ticker = active_tkr or sp.ticker
+            splits_by_ticker_date[(bar_ticker, sp.execution_date)].append(sp)
+            combined_factor_by_td[(bar_ticker, sp.execution_date)] *= sp.price_factor
 
     updated_splits: list[NormalizedSplit] = []
     mismatches: list[SplitValidationFinding] = []
@@ -719,8 +791,9 @@ def validate_splits_against_day_aggs(
     splits_checked = 0
 
     for sp in splits:
-        in_scope = resolver.is_in_scope(sp.ticker, sp.execution_date)
-        if not in_scope:
+        if (
+            sp.composite_figi is None and sp.validation_status == "out_of_scope"
+        ) or not resolver.is_in_scope(sp.ticker, sp.execution_date):
             updated_splits.append(sp)
             continue
 
@@ -738,11 +811,13 @@ def validate_splits_against_day_aggs(
             continue
 
         splits_checked += 1
-        obs = jump_ratio_map.get((sp.ticker, sp.execution_date))
-        if (obs is None or obs <= 0) and sp.composite_figi:
-            active_tkr = resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
-            if active_tkr:
-                obs = jump_ratio_map.get((active_tkr, sp.execution_date))
+        active_tkr = (
+            resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
+            if sp.composite_figi
+            else None
+        )
+        bar_ticker = active_tkr or sp.ticker
+        obs = jump_ratio_map.get((bar_ticker, sp.execution_date))
         if obs is None or obs <= 0:
             unverified_no_bars_count += 1
             updated_splits.append(
@@ -756,7 +831,7 @@ def validate_splits_against_day_aggs(
             )
             continue
 
-        expected_factor = combined_factor_by_td[(sp.ticker, sp.execution_date)]
+        expected_factor = combined_factor_by_td[(bar_ticker, sp.execution_date)]
         is_small = DEFAULT_SMALL_RATIO_LO <= expected_factor <= DEFAULT_SMALL_RATIO_HI
         log_err = abs(math.log(obs / expected_factor))
         if log_err <= log_tol:
@@ -777,13 +852,13 @@ def validate_splits_against_day_aggs(
             continue
 
         # Probe adjacent trading days for off-by-1-day execution_date bugs.
-        prev_d, next_d = date_neighbors.get((sp.ticker, sp.execution_date), (None, None))
+        prev_d, next_d = date_neighbors.get((bar_ticker, sp.execution_date), (None, None))
         off_by_one_note = ""
         kind = "ratio_mismatch"
         for label, adj_day in (("prev_td", prev_d), ("next_td", next_d)):
             if adj_day is None:
                 continue
-            adj_obs = jump_ratio_map.get((sp.ticker, adj_day))
+            adj_obs = jump_ratio_map.get((bar_ticker, adj_day))
             if adj_obs and adj_obs > 0 and abs(math.log(adj_obs / expected_factor)) <= log_tol:
                 kind = "off_by_one_date"
                 off_by_one_note = f" (matches {label}={adj_day.isoformat()} ratio={adj_obs:.4f})"
@@ -819,10 +894,10 @@ def validate_splits_against_day_aggs(
     unexplained: list[SplitValidationFinding] = []
     allowlisted: list[SplitValidationFinding] = []
     for (ticker, day), obs in sorted(jump_ratio_map.items()):
-        if not resolver.is_in_scope(ticker, day):
+        if not resolver.is_ticker_in_scope(ticker, day):
             continue
         prev_day, _next_day = date_neighbors.get((ticker, day), (None, None))
-        if prev_day is None or not resolver.is_in_scope(ticker, prev_day):
+        if prev_day is None or not resolver.is_ticker_in_scope(ticker, prev_day):
             continue
         if obs > unexplained_drop_threshold and obs < unexplained_jump_threshold:
             continue
@@ -1056,7 +1131,12 @@ def sync_splits(
         )
 
     resolver = _MembershipResolver(membership_rows, universe_id=universe_id)
-    in_scope_count = sum(1 for r in records if resolver.is_in_scope(r.ticker, r.execution_date))
+    in_scope_count = sum(
+        1
+        for r in records
+        if r.validation_status != "out_of_scope"
+        and resolver.is_in_scope(r.ticker, r.execution_date)
+    )
 
     with tempfile.TemporaryDirectory(prefix="refdata_splits_out_") as tmpdir:
         local_parquet = Path(tmpdir) / "splits.parquet"

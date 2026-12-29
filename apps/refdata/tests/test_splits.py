@@ -372,9 +372,9 @@ def test_known_non_split_jumps_allowlist_marks_reviewed_events_ok(tmp_path: Path
         validate_splits_against_day_aggs,
     )
 
-    # Default reviewed allowlist contains all 6 pre-2025 entries and zero 2025+ entries.
+    # Default reviewed allowlist contains all 8 pre-2025 entries and zero 2025+ entries.
     default_entries = load_known_non_split_jumps()
-    assert len(default_entries) == 6
+    assert len(default_entries) == 8
     assert all(day.year <= 2024 for (_tkr, day) in default_entries)
 
     massive_dir = tmp_path / "massive"
@@ -586,3 +586,79 @@ def test_sibling_figi_multi_universe_and_conflicting_duplicate_dedup(
     assert "slg-dup-a" not in val_ids
     assert any("slg-dup-a" in m for m in caplog.messages)
 
+
+def test_sibling_figi_active_ticker_bar_lookup_and_recycled_demotion(tmp_path: Path) -> None:
+    from forup_lake.storage import LocalStorage
+
+    from refdata.splits import validate_splits_against_day_aggs
+
+    memberships = [
+        ("SP500", "FISV", dt.date(2015, 12, 29), dt.date(2023, 6, 7), "BBG_FISV", None),
+        ("SP500", "FI", dt.date(2023, 6, 7), None, "BBG_FISV", None),
+        ("SP500", "WLTW", dt.date(2016, 1, 5), dt.date(2022, 1, 10), "BBG_WTW", None),
+        ("SP500", "WTW", dt.date(2022, 1, 10), None, "BBG_WTW", None),
+    ]
+    raw = [
+        {
+            "id": "fi-recycled-2021",
+            "ticker": "FI",
+            "execution_date": "2021-10-04",
+            "split_from": 6.0,
+            "split_to": 1.0,
+            "adjustment_type": "reverse_split",
+        },
+        {
+            "id": "wtw-day1-2016",
+            "ticker": "WTW",
+            "execution_date": "2016-01-05",
+            "split_from": 2.649,
+            "split_to": 1.0,
+            "adjustment_type": "reverse_split",
+        },
+    ]
+    records, unresolved = normalize_and_resolve_splits(raw, memberships, universe_id="SP500")
+    assert not unresolved
+
+    massive_dir = tmp_path / "massive"
+    # Weight Watchers WTW bar on 2016-01-04..2016-01-05 must NOT be matched to WLTW day-1 split.
+    _write_day_agg(massive_dir, dt.date(2016, 1, 4), [("WTW", 21.34, 21.72)])
+    _write_day_agg(
+        massive_dir, dt.date(2016, 1, 5), [("WTW", 22.70, 21.05), ("WLTW", 123.43, 125.84)]
+    )
+    # Recycled FI crash on 2021-10-01 must NOT trigger reverse-check unexplained jump,
+    # and FISV flat move on 2021-10-04 contradicts FI 6->1 so FI split is demoted.
+    _write_day_agg(massive_dir, dt.date(2021, 9, 30), [("FI", 10.0, 10.0), ("FISV", 109.0, 109.0)])
+    _write_day_agg(
+        massive_dir, dt.date(2021, 10, 1), [("FI", 2.99, 3.15), ("FISV", 109.03, 109.78)]
+    )
+    _write_day_agg(massive_dir, dt.date(2021, 10, 4), [("FISV", 109.62, 108.26)])
+
+    validated, report = validate_splits_against_day_aggs(
+        records, memberships, LocalStorage(massive_dir), universe_id="SP500"
+    )
+    assert report.ok is True
+    assert report.mismatch_count == 0
+    assert report.unexplained_jumps == []
+
+    by_id = {s.split_id: s for s in validated}
+    fi = by_id["fi-recycled-2021"]
+    assert fi.composite_figi is None
+    assert fi.figi_resolution_source == "unresolved"
+    assert fi.validation_status == "out_of_scope"
+    assert fi.observed_price_jump_ratio is None
+
+    wtw = by_id["wtw-day1-2016"]
+    assert wtw.composite_figi == "BBG_WTW"
+    assert wtw.validation_status == "unverified_no_bars"
+    assert wtw.observed_price_jump_ratio is None
+
+    # Idempotency check: re-validating the updated splits gives the exact same clean outcome.
+    validated2, report2 = validate_splits_against_day_aggs(
+        validated, memberships, LocalStorage(massive_dir), universe_id="SP500"
+    )
+    assert report2.ok is True
+    assert report2.mismatch_count == 0
+    assert report2.unexplained_jumps == []
+    by_id2 = {s.split_id: s for s in validated2}
+    assert by_id2["fi-recycled-2021"].validation_status == "out_of_scope"
+    assert by_id2["fi-recycled-2021"].composite_figi is None

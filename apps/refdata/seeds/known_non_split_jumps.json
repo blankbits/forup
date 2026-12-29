@@ -8,6 +8,14 @@
     "reviewed_date": "2026-12-27"
   },
   {
+    "ticker": "EVHC",
+    "composite_figi": "BBG00D3CHRC0",
+    "date": "2016-12-02",
+    "category": "merger_exchange",
+    "reason": "AmSurg/Envision Healthcare all-stock merger (1 old EVHC = 0.334 new EVHC)",
+    "reviewed_date": "2026-12-29"
+  },
+  {
     "ticker": "FANG",
     "composite_figi": "BBG002PHSYX9",
     "date": "2020-03-09",
@@ -22,6 +30,14 @@
     "category": "distress",
     "reason": "First Republic Bank distress/collapse",
     "reviewed_date": "2026-12-27"
+  },
+  {
+    "ticker": "HPQ",
+    "composite_figi": "BBG000KHWT55",
+    "date": "2015-11-02",
+    "category": "spin_off",
+    "reason": "Hewlett Packard Enterprise (HPE) spin-off",
+    "reviewed_date": "2026-12-29"
   },
   {
     "ticker": "NLOK",
