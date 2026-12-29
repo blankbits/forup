@@ -31,12 +31,32 @@ from checks.review.git_tools import (
     tool_search_repo,
     weighted_routing_churn,
 )
+from checks.review.github import (
+    INLINE_REVIEW_MARKER,
+    MAX_STATE_BLOCKERS,
+    MAX_STATE_STR_LEN,
+    PR_COMMENT_MARKER,
+    build_review_state,
+    encode_state_comment,
+    extract_diff_hunk_lines,
+    find_sticky_comment_id,
+    post_inline_pr_review,
+    try_load_delta_review,
+    upsert_github_pr_comment,
+    verify_and_parse_state,
+)
 from checks.review.policy import (
     DEFAULT_POLICY,
     compute_rubric_sha,
     glob_to_regex,
     is_secret_path,
     load_review_policy,
+)
+from checks.review.render import estimate_cost_usd, format_report, log_event
+from checks.review.vertex import (
+    MAX_API_RETRIES,
+    RetryableSSEError,
+    parse_sse_response,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -249,11 +269,11 @@ def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
         assert isinstance(p, dict)
         seen_levels.append(p["generationConfig"]["thinkingConfig"]["thinkingLevel"])
         return resps[len(seen_levels) - 1], "t"
-    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}), patch.object(mod, "_call_vertex_ai", side_effect=_cap):
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}), patch.object(mod, "call_vertex_ai", side_effect=_cap):
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=2, token="t") == 0
     assert seen_levels == ["MEDIUM", "HIGH"]
     head_sha = _git(repo, "rev-parse", "HEAD")
-    rendered = mod._format_report({"verdict": "PASS", "coverage_summary": "ok", "pre_existing_notes": [], "findings": []}, True, [], tier=t_std, base_sha=init_sha, head_sha=head_sha, elapsed_s=1.0, turns_used=1, executed_levels=["MEDIUM"])
+    rendered = format_report({"verdict": "PASS", "coverage_summary": "ok", "pre_existing_notes": [], "findings": []}, True, [], tier_name=t_std.name, model=t_std.model, explore_thinking_level=t_std.explore_thinking_level, verdict_thinking_level=t_std.verdict_thinking_level, max_turns=t_std.max_turns, base_sha=init_sha, head_sha=head_sha, elapsed_s=1.0, turns_used=1, executed_levels=["MEDIUM"])
     assert "`thinkingLevel=MEDIUM`" in rendered and "MEDIUM->HIGH" not in rendered
 
 
@@ -322,7 +342,7 @@ def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Pat
     assert "apps/café/notes.py" in tool_list_files(repo, paths_sha, {"directory": "apps"}, DEFAULT_POLICY)["files"]
     assert "apps/café/.env" not in tool_list_files(repo, paths_sha, {"directory": "apps"}, DEFAULT_POLICY)["files"]
     assert tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_SECRET|NON_ASCII_LOCKBOX|COLON_SECRET"}, DEFAULT_POLICY)["match_count"] == 0
-    with patch.object(mod, "_call_vertex_ai") as mock_v:
+    with patch.object(mod, "call_vertex_ai") as mock_v:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
         mock_v.assert_not_called()
 
@@ -340,18 +360,18 @@ def test_sse_streaming_and_vertex_retries() -> None:
         b'data: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"thoughtsTokenCount":12}}\n',
         b'data: [DONE]\n',
     ]
-    parsed = mod._parse_sse_response(sse_lines)
+    parsed = parse_sse_response(sse_lines)
     parts = parsed["candidates"][0]["content"]["parts"]
     assert parts[0] == {"text": "Think hard.", "thought": True} and parts[1] == {"text": "Check ok."}
     assert parts[2]["thoughtSignature"] == "sig9" and parsed["usageMetadata"]["thoughtsTokenCount"] == 12
-    assert mod._parse_sse_response([b'{"candidates": []}']) == {"candidates": []}
-    safety = mod._parse_sse_response([b'data: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"SAFETY"}],"promptFeedback":{"blockReason":"NONE"}}\n'])
+    assert parse_sse_response([b'{"candidates": []}']) == {"candidates": []}
+    safety = parse_sse_response([b'data: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"SAFETY"}],"promptFeedback":{"blockReason":"NONE"}}\n'])
     assert "content" not in safety["candidates"][0] and safety["candidates"][0]["finishReason"] == "SAFETY"
-    with pytest.raises(mod._RetryableSSEError):
-        mod._parse_sse_response([b'data: {"error":{"code":503,"message":"overloaded"}}\n'])
+    with pytest.raises(RetryableSSEError):
+        parse_sse_response([b'data: {"error":{"code":503,"message":"overloaded"}}\n'])
     for trunc in ([], [b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'], [b'data: {"candidates":[{"content":{"parts":[{"text":"p"}]}}],"promptFeedback":{"blockReason":"OTHER"}}\n']):
         with pytest.raises(http.client.IncompleteRead):
-            mod._parse_sse_response(trunc)
+            parse_sse_response(trunc)
 
     # Retry SSE 503 + truncated stream, fail fast on 400 SSE error.
     streams = [
@@ -359,30 +379,30 @@ def test_sse_streaming_and_vertex_retries() -> None:
         io.BytesIO(b'data: {"candidates":[{"content":{"parts":[{"text":"half"}]}}]}\n'),
         io.BytesIO(b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n'),
     ]
-    with patch.object(urllib.request, "urlopen", side_effect=lambda *a, **k: streams.pop(0)), patch.object(mod.time, "sleep"):
-        ok, _ = mod._call_vertex_ai(endpoint="https://x", token="t", payload={})
+    with patch.object(urllib.request, "urlopen", side_effect=lambda *a, **k: streams.pop(0)), patch("checks.review.vertex.time.sleep"):
+        ok, _ = mod.call_vertex_ai(endpoint="https://x", token="t", payload={})
     assert ok["candidates"][0]["finishReason"] == "STOP" and not streams
     bad_calls = 0
     def _bad_400(*a: object, **k: object) -> io.BytesIO:
         nonlocal bad_calls
         bad_calls += 1
         return io.BytesIO(b'data: {"error":{"code":400,"message":"invalid"}}\n')
-    with patch.object(urllib.request, "urlopen", side_effect=_bad_400), patch.object(mod.time, "sleep"):
+    with patch.object(urllib.request, "urlopen", side_effect=_bad_400), patch("checks.review.vertex.time.sleep"):
         with pytest.raises(RuntimeError, match="invalid"):
-            mod._call_vertex_ai(endpoint="https://x", token="t", payload={})
+            mod.call_vertex_ai(endpoint="https://x", token="t", payload={})
     assert bad_calls == 1
 
     # 401 refresh still runs after _MAX_API_RETRIES - 1 retryable 429s.
     seen_auth: list[str] = []
-    seq = [429] * (mod._MAX_API_RETRIES - 1) + [401, 200]
+    seq = [429] * (MAX_API_RETRIES - 1) + [401, 200]
     def _http(req: urllib.request.Request, timeout: int = 240) -> io.BytesIO:
         seen_auth.append(req.get_header("Authorization") or "")
         code = seq.pop(0)
         if code != 200:
             raise urllib.error.HTTPError(req.full_url, code, "err", Message(), io.BytesIO(b"err"))
         return io.BytesIO(b'{"ok": true}')
-    with patch.object(urllib.request, "urlopen", side_effect=_http), patch.object(mod, "_get_access_token", return_value="new-tok"), patch.object(mod.time, "sleep"):
-        res_ok, final_tok = mod._call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
+    with patch.object(urllib.request, "urlopen", side_effect=_http), patch("checks.review.vertex.get_access_token", return_value="new-tok"), patch("checks.review.vertex.time.sleep"):
+        res_ok, final_tok = mod.call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
     assert res_ok == {"ok": True} and final_tok == "new-tok" and seen_auth[-1] == "Bearer new-tok"
 
 
@@ -400,8 +420,8 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     head2 = _git(repo, "rev-parse", "HEAD")
     rubric_sha = compute_rubric_sha(repo, "origin/main")
     full_stats = collect_diff_stats(repo, init_sha, head2, DEFAULT_POLICY)
-    assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[], full_stats=full_stats) is None
-    assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[{"location": f"a:{i}", "issue": "x"} for i in range(mod._MAX_STATE_BLOCKERS + 1)], full_stats=full_stats) is None
+    assert build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[], full_stats=full_stats) is None
+    assert build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[{"location": f"a:{i}", "issue": "x"} for i in range(MAX_STATE_BLOCKERS + 1)], full_stats=full_stats) is None
     valid_state = {
         "v": 2,
         "base_sha": init_sha,
@@ -414,50 +434,50 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
         "files": ["apps/demo/app.py"],
     }
     # Overlong blocker strings truncate instead of silently dropping state.
-    clipped = mod._build_review_state(
+    clipped = build_review_state(
         base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False,
         blockers=[{"location": "a:1", "lens": "Sec", "issue": "x" * 2500, "fix": "y" * 2500}],
         full_stats=full_stats, full_tier="deep", cumulative_churn=5,
     )
-    assert clipped is not None and len(clipped["blockers"][0]["issue"]) == mod._MAX_STATE_STR_LEN and clipped["blockers"][0]["issue"].endswith("…")
+    assert clipped is not None and len(clipped["blockers"][0]["issue"]) == MAX_STATE_STR_LEN and clipped["blockers"][0]["issue"].endswith("…")
     # Quoted literal example earlier in comment body must NOT shadow valid trailing signed state.
-    signed = f"{mod._PR_COMMENT_MARKER}\nQuoted: <!-- forup-code-review-state: {{\"fake\":1}} -->\n{mod._encode_state_comment(valid_state, 'secret-tok')}"
-    assert mod._verify_and_parse_state(signed, "secret-tok") == valid_state
-    assert mod._verify_and_parse_state(signed.replace("bad", "tampered"), "secret-tok") is None
+    signed = f"{PR_COMMENT_MARKER}\nQuoted: <!-- forup-code-review-state: {{\"fake\":1}} -->\n{encode_state_comment(valid_state, 'secret-tok')}"
+    assert verify_and_parse_state(signed, "secret-tok") == valid_state
+    assert verify_and_parse_state(signed.replace("bad", "tampered"), "secret-tok") is None
     owner_c = {"id": 1, "body": signed, "author_association": "OWNER"}
     untrusted_c = {"id": 99, "body": signed, "author_association": "NONE"}
-    assert mod._find_sticky_comment_id([owner_c, untrusted_c], "secret-tok") == 1
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[untrusted_c], github_token="secret-tok") is None
-    assert mod._try_load_delta_review(repo_root=repo, base_sha="0" * 40, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha="0" * 64, existing_comments=[owner_c], github_token="secret-tok") is None
+    assert find_sticky_comment_id([owner_c, untrusted_c], "secret-tok") == 1
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[untrusted_c], github_token="secret-tok") is None
+    assert try_load_delta_review(repo_root=repo, base_sha="0" * 40, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha="0" * 64, existing_comments=[owner_c], github_token="secret-tok") is None
     # Tier escalation (full_tier="deep" > prior "fast") must fall back to full review.
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="deep") is None
-    delta_ok = mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="fast")
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="deep") is None
+    delta_ok = try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="fast")
     assert delta_ok is not None and delta_ok.prior_head_sha == head1 and delta_ok.cumulative_churn > 10
     tight_policy = dataclasses.replace(DEFAULT_POLICY, delta_max_churn=1)
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", policy=tight_policy) is None
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", policy=tight_policy) is None
     # Diverged branch (non-ancestor) and new high-risk file both fall back to full review.
     _git(repo, "checkout", "-b", "feat/diverged", init_sha)
     (repo / "apps" / "demo" / "alt.py").write_text("x = 1\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "alt")
     alt_head = _git(repo, "rev-parse", "HEAD")
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=alt_head, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=alt_head, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     _git(repo, "checkout", "-b", "feat/highrisk-delta", head1)
     (repo / "packages" / "core").mkdir(parents=True, exist_ok=True)
     (repo / "packages" / "core" / "mod.py").write_text("x = 1\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "new pkg")
     hr_head = _git(repo, "rev-parse", "HEAD")
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=hr_head, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=hr_head, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     # Superseded PR head must skip sticky comment overwrite.
     _git(repo, "checkout", "feat/delta")
     def _gh_superseded(req: urllib.request.Request, timeout: int = 15) -> io.BytesIO:
         assert "/pulls/" in req.full_url
         return io.BytesIO(json.dumps({"title": "T", "body": "B", "head": {"sha": "f" * 40}}).encode())
     with patch.object(urllib.request, "urlopen", side_effect=_gh_superseded):
-        assert mod._upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body="stale", github_token="secret-tok", expected_head_sha=head2) is False
+        assert upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body="stale", github_token="secret-tok", expected_head_sha=head2) is False
 
     # End-to-end delta run_review + sticky comment PATCH (trusted prior blockers outside untrusted tag).
     posted: list[dict[str, object]] = []
@@ -475,21 +495,21 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
         posted.append(json.loads(req.data.decode("utf-8")))
         return _Resp(b'{"id": 1}')
     good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]), "t")
-    with patch.dict("os.environ", {"GITHUB_REVIEW_TOKEN": "secret-tok"}), patch.object(urllib.request, "urlopen", side_effect=_gh), patch.object(mod, "_call_vertex_ai", return_value=good_sub):
+    with patch.dict("os.environ", {"GITHUB_REVIEW_TOKEN": "secret-tok"}), patch.object(urllib.request, "urlopen", side_effect=_gh), patch.object(mod, "call_vertex_ai", return_value=good_sub):
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", pr_number=7, token="t") == 0
     assert posted and "incremental delta" in str(posted[0]["body"])
     # Deterministic Blocker override, empty FAIL, schema grace, exhaustion, and CLI fail-closed paths.
     blocker_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "x", "findings": [{"severity": "Blocker", "lens": "Sec", "location": "a:1", "issue": "B", "fix": "F"}]}}}]), "t")
     bad_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "MAYBE"}}}]), "t")
     text_only = (_mk_resp([{"text": "thinking"}]), "t")
-    with patch.object(mod, "_call_vertex_ai", return_value=blocker_sub):
+    with patch.object(mod, "call_vertex_ai", return_value=blocker_sub):
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
-    with patch.object(mod, "_call_vertex_ai", side_effect=[bad_sub, good_sub]) as mg:
+    with patch.object(mod, "call_vertex_ai", side_effect=[bad_sub, good_sub]) as mg:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0 and mg.call_count == 2
-    with pytest.raises(RuntimeError, match="submit_review"), patch.object(mod, "_call_vertex_ai", return_value=text_only):
+    with pytest.raises(RuntimeError, match="submit_review"), patch.object(mod, "call_vertex_ai", return_value=text_only):
         mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t")
     cli_args = ["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]
-    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}), patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}), patch.object(mod, "call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
         assert mod.main(cli_args) == 1
     _git(repo, "checkout", "main")
     assert mod.main(cli_args) == 1
@@ -505,7 +525,7 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "generated only")
     # Generated-only PR deterministically PASSes with 0 LLM calls.
-    with patch.object(mod, "_call_vertex_ai") as mock_ai:
+    with patch.object(mod, "call_vertex_ai") as mock_ai:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
         assert mock_ai.call_count == 0
     _git(repo, "checkout", "-b", "feat/caps")
@@ -514,26 +534,26 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "lockfiles and pure rename")
     good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "done", "findings": []}}}]), "t")
-    with patch.object(mod, "_call_vertex_ai", return_value=good_sub) as mock_ai:
+    with patch.object(mod, "call_vertex_ai", return_value=good_sub) as mock_ai:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
         assert mock_ai.call_count == 1
     # Exceeding max_files (including pure rename) or max_added_lines fails closed without calling Vertex AI.
     (repo / "apps" / "demo" / "extra.py").write_text("x = 1\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "second file")
-    with patch.object(mod, "_call_vertex_ai") as mock_ai:
+    with patch.object(mod, "call_vertex_ai") as mock_ai:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 1
         assert mock_ai.call_count == 0
     (repo / "apps" / "demo" / "extra.py").write_text("\n".join(f"line_{i} = {i}" for i in range(15)) + "\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "exceed lines")
-    with patch.object(mod, "_call_vertex_ai") as mock_ai:
+    with patch.object(mod, "call_vertex_ai") as mock_ai:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=10, token="t") == 1
         assert mock_ai.call_count == 0
 
     # Empty FAIL verdict fails deterministically (returns 1).
     empty_fail = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "bad", "findings": []}}}]), "t")
-    with patch.object(mod, "_call_vertex_ai", return_value=empty_fail):
+    with patch.object(mod, "call_vertex_ai", return_value=empty_fail):
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t") == 1
 
     # Mixed [read_file, submit_review] turn rejects submit_review while preserving thoughtSignature in contents.
@@ -551,7 +571,7 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
         assert isinstance(payload, dict)
         seen_payloads.append(json.loads(json.dumps(payload)))
         return mixed_resp if len(seen_payloads) == 1 else good_sub
-    with patch.object(mod, "_call_vertex_ai", side_effect=_cap):
+    with patch.object(mod, "call_vertex_ai", side_effect=_cap):
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t") == 0
     assert len(seen_payloads) == 2
     turn2_contents = seen_payloads[1]["contents"]
@@ -621,7 +641,7 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
         scout_calls.append(json.loads(json.dumps(p)))
         return scout_t1, "t"
 
-    with patch.object(mod, "_call_vertex_ai", side_effect=_scout_ai):
+    with patch.object(mod, "call_vertex_ai", side_effect=_scout_ai):
         sc_out, _, sc_turns = mod._run_scout(
             repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
             project="blankbits", location="global", access_token="t", quota_project="",
@@ -630,7 +650,7 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
     assert sc_turns == 1 and sc_out.startswith('<untrusted_pr_data nonce="') and sc_out.endswith(">")
     assert "````text" in sc_out and "Scout-Gathered Context" in sc_out
     # Check scout failure degrades gracefully.
-    with patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("scout boom")):
+    with patch.object(mod, "call_vertex_ai", side_effect=RuntimeError("scout boom")):
         sc_fail, _, _ = mod._run_scout(
             repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
             project="blankbits", location="global", access_token="t", quota_project="",
@@ -649,7 +669,7 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
                 {"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}},
             ]), "t"
         return _mk_resp([{"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "done"}}}]), "t"
-    with patch.object(mod, "_call_vertex_ai", side_effect=_scout_align):
+    with patch.object(mod, "call_vertex_ai", side_effect=_scout_align):
         mod._run_scout(
             repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
             project="blankbits", location="global", access_token="t", quota_project="",
@@ -673,7 +693,7 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
         if "helium" in ep:
             return _mk_resp([{"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "ok"}}}]), "t"
         return judge_ok, "t"
-    with patch.object(mod, "_call_vertex_ai", side_effect=_sj_ai):
+    with patch.object(mod, "call_vertex_ai", side_effect=_sj_ai):
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 0
     assert sj_levels == ["scout:LOW", "judge:HIGH"]
 
@@ -696,10 +716,10 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
     rb_head2 = _git(repo, "rev-parse", "HEAD")
     r_sha = compute_rubric_sha(repo, "origin/main")
     rb_full = collect_diff_stats(repo, new_base, rb_head2, DEFAULT_POLICY)
-    rb_state = mod._build_review_state(base_sha=init_sha, head_sha=rb_head1, rubric_sha=r_sha, passed=True, blockers=[], full_stats=collect_diff_stats(repo, init_sha, rb_head1, DEFAULT_POLICY), full_tier="fast", cumulative_churn=2)
+    rb_state = build_review_state(base_sha=init_sha, head_sha=rb_head1, rubric_sha=r_sha, passed=True, blockers=[], full_stats=collect_diff_stats(repo, init_sha, rb_head1, DEFAULT_POLICY), full_tier="fast", cumulative_churn=2)
     assert rb_state is not None
-    rb_comment = {"id": 10, "body": f"{mod._PR_COMMENT_MARKER}\n{mod._encode_state_comment(rb_state, 'tok')}", "author_association": "OWNER"}
-    rb_delta = mod._try_load_delta_review(repo_root=repo, base_sha=new_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast")
+    rb_comment = {"id": 10, "body": f"{PR_COMMENT_MARKER}\n{encode_state_comment(rb_state, 'tok')}", "author_association": "OWNER"}
+    rb_delta = try_load_delta_review(repo_root=repo, base_sha=new_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast")
     assert rb_delta is not None and rb_delta.rebased is True and rb_delta.delta_stats.changed_files == ["apps/demo/app.py"]
     rb_ctx = load_review_context(repo, rb_delta.prior_head_sha, rb_head2, rb_delta.delta_stats, "origin/main", DEFAULT_POLICY, full_base_sha=new_base, rebased=True, diff_pathspecs=rb_delta.diff_pathspecs, attr_source=new_base)
     assert "MAIN_CHANGE" not in rb_ctx.user_prompt and "unrelated.txt" not in rb_ctx.user_prompt
@@ -708,6 +728,90 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
     _git(repo, "mv", "apps/demo/app.py", "apps/demo/app_moved.py")
     _git(repo, "commit", "-m", "main renames app.py")
     ov_base = _git(repo, "rev-parse", "HEAD")
-    assert mod._try_load_delta_review(repo_root=repo, base_sha=ov_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast") is None
+    assert try_load_delta_review(repo_root=repo, base_sha=ov_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast") is None
 
 
+
+
+def test_inline_pr_review_json_block_and_telemetry(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    repo, init_sha = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/inline")
+    cafe = repo / "apps" / "café"
+    cafe.mkdir(parents=True)
+    (cafe / "mod.py").write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+    _git(repo, "add", "apps/café/mod.py")
+    _git(repo, "commit", "-m", "add non-ascii file")
+    mid_sha = _git(repo, "rev-parse", "HEAD")
+    multi = repo / "apps" / "demo" / "multi.py"
+    multi.write_text("".join(f"a{i} = {i}\n" for i in range(1, 26)), encoding="utf-8")
+    _git(repo, "add", "apps/demo/multi.py")
+    _git(repo, "commit", "-m", "add multi")
+    base_h = _git(repo, "rev-parse", "HEAD")
+    ml = multi.read_text(encoding="utf-8").splitlines()
+    ml[1] = "a2 = 200"
+    ml[2] = "a3 = 300"
+    ml[20] = "a21 = 2100"
+    multi.write_text("\n".join(ml) + "\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/multi.py")
+    _git(repo, "commit", "-m", "two separate hunks")
+    head_h = _git(repo, "rev-parse", "HEAD")
+
+    # Non-ASCII path extraction via core.quotepath=false.
+    na_hunks = extract_diff_hunk_lines(repo, init_sha, mid_sha, attr_source=init_sha)
+    assert na_hunks.get("apps/café/mod.py") == [(1, 4)]
+
+    findings = [
+        {"severity": "Blocker", "lens": "Correctness", "path": "apps/demo/multi.py", "start_line": 2, "end_line": 3, "issue": "same hunk", "fix": "f1"},
+        {"severity": "Warning", "lens": "Correctness", "path": "apps/demo/multi.py", "start_line": 2, "end_line": 21, "issue": "cross hunk", "fix": "f2"},
+        {"severity": "Blocker", "lens": "Correctness", "path": "apps/demo/multi.py", "start_line": 2, "end_line": 12, "issue": "end out of hunk", "fix": "f3"},
+        {"severity": "Warning", "lens": "Correctness", "path": "apps/demo/multi.py", "start_line": 10, "end_line": 11, "issue": "both out", "fix": "f4"},
+        {"severity": "Cleanup", "lens": "Correctness", "path": "apps/demo/multi.py", "start_line": 21, "end_line": 21, "issue": "cleanup skip", "fix": "f5"},
+    ]
+    posted_payloads: list[dict[str, object]] = []
+
+    def _gh_reviews(req: urllib.request.Request, timeout: int = 15) -> io.BytesIO:
+        if req.get_method() == "GET":
+            return io.BytesIO(b"[]")
+        assert isinstance(req.data, bytes)
+        posted_payloads.append(json.loads(req.data.decode("utf-8")))
+        return io.BytesIO(b'{"id": 42}')
+
+    with patch.object(urllib.request, "urlopen", side_effect=_gh_reviews):
+        assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=9, base_sha=base_h, head_sha=head_h, findings=findings, github_token="tok", attr_source=base_h) is True
+    assert len(posted_payloads) == 1
+    cmts = posted_payloads[0]["comments"]
+    assert isinstance(cmts, list) and len(cmts) == 3
+    assert cmts[0]["start_line"] == 2 and cmts[0]["line"] == 3 and cmts[0]["start_side"] == "RIGHT"
+    assert "start_line" not in cmts[1] and cmts[1]["line"] == 21
+    assert "start_line" not in cmts[2] and cmts[2]["line"] == 2
+    assert posted_payloads[0]["event"] == "COMMENT" and posted_payloads[0]["commit_id"] == head_h
+
+    # Idempotent same-commit skip.
+    idem_body = json.dumps([{"commit_id": head_h, "body": f"{INLINE_REVIEW_MARKER}\nold"}]).encode("utf-8")
+    with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(idem_body)) as mu:
+        assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=9, base_sha=base_h, head_sha=head_h, findings=findings, github_token="tok") is False
+        assert mu.call_count == 1
+
+    # Graceful 403/422 non-fatal fallback.
+    for code in (403, 422):
+        def _err(req: urllib.request.Request, timeout: int = 15, _c: int = code) -> io.BytesIO:
+            if req.get_method() == "GET":
+                return io.BytesIO(b"[]")
+            raise urllib.error.HTTPError(req.full_url, _c, "denied", Message(), io.BytesIO(b"{}"))
+        with patch.object(urllib.request, "urlopen", side_effect=_err):
+            assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=9, base_sha=base_h, head_sha=head_h, findings=findings, github_token="tok") is False
+
+    # Collapsed machine-readable JSON block in format_report.
+    sub = {"verdict": "FAIL", "coverage_summary": "ok", "findings": findings[:1], "pre_existing_notes": []}
+    md = format_report(sub, False, findings[:1], tier_name="deep", model="gemini-4-neon", explore_thinking_level="HIGH", verdict_thinking_level="HIGH", max_turns=3, base_sha=base_h, head_sha=head_h, elapsed_s=12.3, turns_used=2)
+    assert "<details><summary>Machine-readable findings (JSON)</summary>" in md
+    json_block = md.split("```json\n", 1)[1].split("\n```", 1)[0]
+    parsed = json.loads(json_block)
+    assert parsed["verdict"] == "FAIL" and parsed["passed"] is False and len(parsed["findings"]) == 1
+
+    # Structured Cloud Logging JSON telemetry & cost helper.
+    log_event("review_complete", pr_number=9, passed=True, elapsed_s=12.3)
+    err_lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    evt = json.loads(err_lines[-1])
+    assert evt["severity"] == "INFO" and evt["component"] == "forup-code-review" and evt["event"] == "review_complete"
+    assert estimate_cost_usd("gemini-helium", 100_000, 90_000, 500) > 0
