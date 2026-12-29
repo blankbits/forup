@@ -11,6 +11,8 @@ steps:
       - "COMMIT_SHA=$COMMIT_SHA"
       - "PR_NUMBER=$_PR_NUMBER"
       - "FORUP_REVIEW_LOCATION=global"
+    secretEnv:
+      - GITHUB_REVIEW_TOKEN
     args:
       - -ceu
       - |
@@ -28,6 +30,11 @@ steps:
           --rubric-ref origin/main \
           --pr-sha "$${target_sha}" \
           --pr-number "$${PR_NUMBER:-}"
+
+availableSecrets:
+  secretManager:
+    - versionName: projects/$PROJECT_ID/secrets/forup-code-review-github-token/versions/latest
+      env: GITHUB_REVIEW_TOKEN
 
 timeout: 600s
 options:
