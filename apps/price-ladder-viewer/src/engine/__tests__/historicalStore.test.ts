@@ -315,4 +315,59 @@ describe('historicalStore (Parquet V2 ZSTD + causal replay + HTTP Range)', () =>
     expect(session.chunk.events).toHaveLength(6);
     expect(rangeRequestsSeen).toBeGreaterThan(0);
   });
+
+  it('includes correction=1 trades and blocks quote carry-forward on v4 tombstones', async () => {
+    const dir = path.join(tmpDir, 'tombstone-lake');
+    const qDir = path.join(dir, 'silver/us_stocks_sip/quotes_v1/year=2024/month=06/date=2024-06-14');
+    const tDir = path.join(dir, 'silver/us_stocks_sip/trades_v1/year=2024/month=06/date=2024-06-14');
+    fs.mkdirSync(qDir, { recursive: true });
+    fs.mkdirSync(tDir, { recursive: true });
+    const baseMs = Date.parse('2024-06-14T14:00:00Z');
+    const baseNs = BigInt(baseMs) * 1_000_000n;
+    const inst = await DuckDBInstance.create(':memory:');
+    const conn = await inst.connect();
+    try {
+      await conn.run(`
+        COPY (
+          SELECT * FROM (VALUES
+            ('TST', ${(baseNs + 1_000_000_000n).toString()}::BIGINT, ${(baseNs + 900_000_000n).toString()}::BIGINT,
+             99.90::DOUBLE, 10::UINTEGER, 100.10::DOUBLE, 10::UINTEGER, 11::SMALLINT, 12::SMALLINT, 3::TINYINT, 1::UINTEGER, false, true),
+            ('TST', ${(baseNs + 5_000_000_000n).toString()}::BIGINT, ${(baseNs + 4_900_000_000n).toString()}::BIGINT,
+             NULL::DOUBLE, NULL::UINTEGER, NULL::DOUBLE, NULL::UINTEGER, NULL::SMALLINT, NULL::SMALLINT, 3::TINYINT, 0::UINTEGER, false, false)
+          ) AS t(ticker, bucket_end_ts, last_sip_timestamp, bid_price, bid_size, ask_price, ask_size, bid_exchange, ask_exchange, tape, quote_updates, is_locked, is_valid_nbbo)
+        ) TO '${path.join(qDir, 'data.parquet')}' (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+      `);
+      await conn.run(`
+        COPY (
+          SELECT * FROM (VALUES
+            ('TST', ${(baseNs + 2_000_000_000n).toString()}::BIGINT, 1::BIGINT, 100.10::DOUBLE, 50::UINTEGER, 11::SMALLINT, 1::SMALLINT, ''::VARCHAR),
+            ('TST', ${(baseNs + 6_000_000_000n).toString()}::BIGINT, 2::BIGINT, 100.10::DOUBLE, 80::UINTEGER, 11::SMALLINT, 0::SMALLINT, ''::VARCHAR),
+            ('TST', ${(baseNs + 7_000_000_000n).toString()}::BIGINT, 3::BIGINT, 999.00::DOUBLE, 999::UINTEGER, 11::SMALLINT, 8::SMALLINT, ''::VARCHAR),
+            ('TST', ${(baseNs + 8_000_000_000n).toString()}::BIGINT, 4::BIGINT, 100.10::DOUBLE, 10::UINTEGER, 11::SMALLINT, 0::SMALLINT, ''::VARCHAR)
+          ) AS t(ticker, sip_timestamp, sequence_number, price, size, exchange, correction, conditions)
+        ) TO '${path.join(tDir, 'data.parquet')}' (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+      `);
+    } finally {
+      conn.closeSync();
+      inst.closeSync();
+    }
+
+    const store = createHistoricalStore({ storageUri: dir });
+    // At +6.5s (inside [+2s, +7s] range), the latest quote row is the tombstone at +5s -> bootstrap quote MUST be null.
+    const session = await store.getSession({
+      symbol: 'TST',
+      date: '2024-06-14',
+      startTimeMs: baseMs + 6_500,
+      assetClass: 'stocks',
+      windowSec: 60,
+    });
+    expect(session.ok).toBe(true);
+    expect(session.valid).toBe(true);
+    expect(session.bootstrap.quote).toBeNull();
+    // correction=1 (50) and correction=0 (80) included; correction=8 (999) excluded => total volume 130
+    expect(session.bootstrap.session.volume).toBe(130);
+    // Trade at +2s hits ask (buy=50); trade at +6s is after tombstone (no quote, same price => inherits buy=80)
+    expect(session.bootstrap.sessionVap).toEqual([[100.1, 130, 0]]);
+  });
 });
+

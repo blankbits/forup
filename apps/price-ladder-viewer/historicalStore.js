@@ -188,6 +188,7 @@ export function createHistoricalStore(options = {}) {
           AND bucket_end_ts IS NOT NULL
           AND bid_price > 0
           AND ask_price > 0
+          AND bid_price <= ask_price
           AND bid_size > 0
           AND ask_size > 0
         `
@@ -205,7 +206,7 @@ export function createHistoricalStore(options = {}) {
           AND sip_timestamp IS NOT NULL
           AND price > 0
           AND size > 0
-          AND (correction IS NULL OR correction = 0)
+          AND (correction IS NULL OR correction IN (0, 1))
         `
       );
       const tRow = tReader.getRowObjects()[0] || {};
@@ -245,6 +246,7 @@ export function createHistoricalStore(options = {}) {
         AND bucket_end_ts < ${windowEndNs.toString()}::BIGINT
         AND bid_price > 0
         AND ask_price > 0
+        AND bid_price <= ask_price
         AND bid_size > 0
         AND ask_size > 0
       ORDER BY bucket_end_ts ASC
@@ -267,7 +269,7 @@ export function createHistoricalStore(options = {}) {
         AND sip_timestamp < ${windowEndNs.toString()}::BIGINT
         AND price > 0
         AND size > 0
-        AND (correction IS NULL OR correction = 0)
+        AND (correction IS NULL OR correction IN (0, 1))
       ORDER BY sip_timestamp ASC, sequence_number ASC
       LIMIT ${limitPlusOne}
       `
@@ -562,7 +564,7 @@ export function createHistoricalStore(options = {}) {
           AND sip_timestamp < ${startTsNs.toString()}::BIGINT
           AND price > 0
           AND size > 0
-          AND (correction IS NULL OR correction = 0)
+          AND (correction IS NULL OR correction IN (0, 1))
         `
       );
       const sRow = sReader.getRowObjects()[0] || {};
@@ -593,20 +595,26 @@ export function createHistoricalStore(options = {}) {
             AND sip_timestamp < ${startTsNs.toString()}::BIGINT
             AND price > 0
             AND size > 0
-            AND (correction IS NULL OR correction = 0)
+            AND (correction IS NULL OR correction IN (0, 1))
         ),
         causal_quotes AS (
           SELECT
             bucket_end_ts,
-            bid_price,
-            ask_price
+            CASE
+              WHEN bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
+               AND bid_size > 0 AND ask_size > 0
+              THEN bid_price
+              ELSE NULL
+            END AS bid_price,
+            CASE
+              WHEN bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
+               AND bid_size > 0 AND ask_size > 0
+              THEN ask_price
+              ELSE NULL
+            END AS ask_price
           FROM read_parquet(${sqlString(quotesUri)})
           WHERE ticker = ${sqlString(cleanSym)}
             AND bucket_end_ts <= ${startTsNs.toString()}::BIGINT
-            AND bid_price > 0
-            AND ask_price > 0
-            AND bid_size > 0
-            AND ask_size > 0
         ),
         joined AS (
           SELECT
@@ -664,7 +672,7 @@ export function createHistoricalStore(options = {}) {
         .map((r) => [toNum(r.price), toNum(r.buy_vol), toNum(r.sell_vol)])
         .filter(([p, b, s]) => p > 0 && b + s > 0);
 
-      // Latest 1s NBBO snapshot at or before startTsNs
+      // Latest 1s NBBO snapshot at or before startTsNs (do not skip tombstones so halts block carry-forward)
       const qReader = await conn.runAndReadAll(
         `
         SELECT
@@ -678,26 +686,32 @@ export function createHistoricalStore(options = {}) {
         FROM read_parquet(${sqlString(quotesUri)})
         WHERE ticker = ${sqlString(cleanSym)}
           AND bucket_end_ts <= ${startTsNs.toString()}::BIGINT
-          AND bid_price > 0
-          AND ask_price > 0
-          AND bid_size > 0
-          AND ask_size > 0
         ORDER BY bucket_end_ts DESC
         LIMIT 1
         `
       );
       const qRow = qReader.getRowObjects()[0];
-      const quote = qRow
-        ? {
-            bidPrice: toNum(qRow.bid_price),
-            bidSize: toNum(qRow.bid_size) * US_EQUITY_ROUND_LOT_SIZE,
-            askPrice: toNum(qRow.ask_price),
-            askSize: toNum(qRow.ask_size) * US_EQUITY_ROUND_LOT_SIZE,
-            bidExchange: toNum(qRow.bid_exchange),
-            askExchange: toNum(qRow.ask_exchange),
-            timestampMs: nsToMs(toBigIntOrNull(qRow.ts_ns) ?? startTsNs),
-          }
-        : null;
+      const qBidPrice = qRow ? toNum(qRow.bid_price, 0) : 0;
+      const qAskPrice = qRow ? toNum(qRow.ask_price, 0) : 0;
+      const qBidSize = qRow ? toNum(qRow.bid_size, 0) : 0;
+      const qAskSize = qRow ? toNum(qRow.ask_size, 0) : 0;
+      const quote =
+        qRow &&
+        qBidPrice > 0 &&
+        qAskPrice > 0 &&
+        qBidPrice <= qAskPrice &&
+        qBidSize > 0 &&
+        qAskSize > 0
+          ? {
+              bidPrice: qBidPrice,
+              bidSize: qBidSize * US_EQUITY_ROUND_LOT_SIZE,
+              askPrice: qAskPrice,
+              askSize: qAskSize * US_EQUITY_ROUND_LOT_SIZE,
+              bidExchange: toNum(qRow.bid_exchange),
+              askExchange: toNum(qRow.ask_exchange),
+              timestampMs: nsToMs(toBigIntOrNull(qRow.ts_ns) ?? startTsNs),
+            }
+          : null;
 
       // Last 100 trades strictly before startTsNs (reversed into ascending chronological order)
       const tReader = await conn.runAndReadAll(
@@ -713,7 +727,7 @@ export function createHistoricalStore(options = {}) {
           AND sip_timestamp < ${startTsNs.toString()}::BIGINT
           AND price > 0
           AND size > 0
-          AND (correction IS NULL OR correction = 0)
+          AND (correction IS NULL OR correction IN (0, 1))
         ORDER BY sip_timestamp DESC, sequence_number DESC
         LIMIT ${BOOTSTRAP_TRADES_LIMIT}
         `

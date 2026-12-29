@@ -38,6 +38,8 @@ export function getMaxTradingDaysForBarSize(
   mode?: 'live' | 'historical',
 ): number | null;
 export function isValidDateString(value: unknown): value is string;
+export function isNyseEarlyCloseDate(dateStr: string): boolean;
+export function getNyRthCloseMinute(dateStr: string): number;
 export function getNyRthBoundsNs(dateStr: string): { startNs: bigint; endNs: bigint };
 export function getDailyBarTradingDate(epochMs: number): string;
 export function isNyRthBar(epochMs: number, bucketSec?: number): boolean;
