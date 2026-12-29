@@ -167,25 +167,35 @@ def extract_hunk_ranges(
             continue
         start = int(m.group(1))
         count = int(m.group(2)) if m.group(2) is not None else 1
-        ranges.append((max(1, start - 60), start + max(count, 1) + 60))
+        ranges.append((max(1, start), start + max(count, 1) - 1))
     return ranges
 
 
-def format_windowed_lines(lines: list[str], hunk_ranges: list[tuple[int, int]]) -> tuple[str, int]:
-    total = len(lines)
-    raw_windows = [(1, min(40, total)), *((lo, min(hi, total)) for lo, hi in hunk_ranges)]
-    raw_windows.sort()
+def _merge_windows(windows: list[tuple[int, int]], total: int) -> list[list[int]]:
+    clamped = sorted((max(1, lo), min(hi, total)) for lo, hi in windows if min(hi, total) >= max(1, lo))
     merged: list[list[int]] = []
-    for lo, hi in raw_windows:
-        if hi < lo:
-            continue
+    for lo, hi in clamped:
         if merged and lo <= merged[-1][1] + 2:
             merged[-1][1] = max(merged[-1][1], hi)
         else:
             merged.append([lo, hi])
+    return merged
+
+
+def format_windowed_lines(lines: list[str], hunk_ranges: list[tuple[int, int]]) -> tuple[str, int]:
+    total = len(lines)
+    # Two-pass budget: reserve header + core ±5 lines for every hunk before expanding padding up to ±60.
+    chosen: list[tuple[int, int]] = [(1, min(40, total)), *((max(1, lo - 5), min(total, hi + 5)) for lo, hi in hunk_ranges)]
+    best = _merge_windows(chosen, total)
+    for pad in (15, 30, 60):
+        cand = _merge_windows([(1, min(40, total)), *((max(1, lo - pad), min(total, hi + pad)) for lo, hi in hunk_ranges)], total)
+        if sum(hi - lo + 1 for lo, hi in cand) <= MAX_HUNK_PREPACK_LINES:
+            best = cand
+        else:
+            break
     out_parts: list[str] = []
     emitted = prev_end = 0
-    for lo, hi in merged:
+    for lo, hi in best:
         if emitted >= MAX_HUNK_PREPACK_LINES:
             break
         take_hi = min(hi, lo + (MAX_HUNK_PREPACK_LINES - emitted) - 1)
@@ -339,13 +349,14 @@ def load_review_context(
     else:
         task_line = f"Review pull request changes from `{base_sha}` to `{head_sha}`."
     trusted_prefix = (task_line + delta_trusted_block + ("\n\n" + "\n\n".join(agents_sections) if agents_sections else "")).strip()
+    sf = fence_for_content(stats.stat_text)
     user_prompt = (
         f"{trusted_prefix}\n\n"
         f'<untrusted_pr_data nonce="{nonce}">\n'
         + f"### Changed Files ({len(changed_files)})\n"
         + "\n".join(f"- `{p}`" for p in changed_files)
         + pr_meta_section + commit_section
-        + "\n\n### Diff Stat\n```text\n" + stats.stat_text + "\n```"
+        + f"\n\n### Diff Stat\n{sf}text\n" + stats.stat_text + f"\n{sf}"
         + "\n\n### Unified Diff\n" + diff_body + prepacked_section
         + f'\n</untrusted_pr_data nonce="{nonce}">\n\n'
         "Target 1–3 turns when pre-packed files and diffs provide sufficient evidence; batch "

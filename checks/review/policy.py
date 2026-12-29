@@ -143,7 +143,7 @@ DEFAULT_POLICY = compile_policy({
     "diff_limits": {"max_diff_bytes": 250_000, "max_prepack_file_bytes": 200_000, "max_prepack_file_lines": 600},
     "delta_limits": {"max_churn": 250, "max_files": 10},
     "gate_globs": ["checks/**", ".agents/skills/code-review/**", "AGENTS.md", "**/AGENTS.md", ".gitattributes", "biome.json", "pyproject.toml", "apps/*/pyproject.toml", "apps/*/package.json", "**/cloudbuild*.yaml"],
-    "high_risk_globs": ["packages/**", ".agents/**", "deploy/**", "**/deploy/**", "**/Dockerfile", "**/catalog/datasets.yaml"],
+    "high_risk_globs": ["packages/**", ".agents/**", "deploy/**", "**/deploy/**", "**/Dockerfile", "**/Dockerfile.*", "**/catalog/datasets.yaml"],
     "generated_globs": ["**/uv.lock", "**/bun.lock", "docs/data-catalog.md"],
     "secret_globs": ["**/.env", "**/.env.*", "**/.npmrc", "**/.envrc", "**/*.secrets.yaml", "**/*.secrets.yml", "**/*.pem", "**/*.key", "**/*.p12", "**/service-account*.json", "**/*credentials*.json"],
     "secret_allow_globs": ["**/.env.example"],
@@ -197,9 +197,13 @@ def load_review_policy(repo_root: Path, rubric_ref: str) -> ReviewPolicy:
 
 def is_lockbox_data_path(rel_posix: str, policy: ReviewPolicy) -> bool:
     norm = rel_posix.replace("\\", "/")
-    if policy.lockbox_path_re.search(norm):
-        return True
-    return norm.lower().endswith(policy.data_extensions) and bool(policy.lockbox_year_file_re.search(norm))
+    candidates = (norm, norm.replace("\r", "").replace("\n", "")) if ("\r" in norm or "\n" in norm) else (norm,)
+    for cand in candidates:
+        if policy.lockbox_path_re.search(cand):
+            return True
+        if cand.lower().endswith(policy.data_extensions) and bool(policy.lockbox_year_file_re.search(cand)):
+            return True
+    return False
 
 
 def is_secret_path(rel_posix: str, policy: ReviewPolicy) -> bool:
@@ -232,7 +236,7 @@ def is_high_risk_path(rel_posix: str, policy: ReviewPolicy) -> bool:
 
 def compute_rubric_sha(repo_root: Path, rubric_ref: str) -> str:
     h = hashlib.sha256()
-    for rel_path in (".agents/skills/code-review/RUBRIC.md", "AGENTS.md", "checks/ci_code_review.py", "checks/review", POLICY_REL_PATH):
+    for rel_path in (".agents/skills/code-review/RUBRIC.md", "checks/ci_code_review.py", "checks/review", POLICY_REL_PATH):
         if rubric_ref:
             rc, blob_sha, _ = _git_text(repo_root, ["rev-parse", f"{rubric_ref}:{rel_path}"])
             digest = blob_sha.strip() if rc == 0 and blob_sha.strip() else "MISSING"
@@ -249,4 +253,30 @@ def compute_rubric_sha(repo_root: Path, rubric_ref: str) -> str:
             full = repo_root / rel_path
             digest = hashlib.sha256(full.read_bytes()).hexdigest() if full.is_file() else "MISSING"
         h.update(f"{rel_path}:{digest}\n".encode())
+    # Hash root and all nested AGENTS.md files so app guideline edits invalidate delta reviews.
+    agents_sub = hashlib.sha256()
+    if rubric_ref:
+        rc, tree_out, _ = _git_text(repo_root, ["-c", "core.quotepath=false", "ls-tree", "-r", "-z", rubric_ref])
+        if rc == 0 and tree_out:
+            rows: list[tuple[str, str]] = []
+            for entry in tree_out.split("\x00"):
+                if "\t" not in entry:
+                    continue
+                meta_s, p = entry.split("\t", 1)
+                if p == "AGENTS.md" or p.endswith("/AGENTS.md"):
+                    parts = meta_s.split()
+                    if len(parts) >= 3:
+                        rows.append((p, parts[2]))
+            for p, oid in sorted(rows):
+                agents_sub.update(f"{p}:{oid}\n".encode())
+    else:
+        skip = {".git", ".venv", "node_modules"}
+        found: list[tuple[str, Path]] = []
+        for f in repo_root.rglob("AGENTS.md"):
+            rel = f.relative_to(repo_root)
+            if not (set(rel.parts) & skip) and f.is_file() and not f.is_symlink():
+                found.append((rel.as_posix(), f))
+        for rel_p, f in sorted(found):
+            agents_sub.update(f"{rel_p}:{hashlib.sha256(f.read_bytes()).hexdigest()}\n".encode())
+    h.update(f"AGENTS.md*:{agents_sub.hexdigest()}\n".encode())
     return h.hexdigest()[:16]

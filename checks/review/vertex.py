@@ -57,7 +57,7 @@ def vertex_endpoint(project: str, location: str, model: str) -> str:
     )
 
 
-def parse_sse_response(raw_stream: Any) -> dict[str, Any]:
+def parse_sse_response(raw_stream: Any, *, deadline: float | None = None) -> dict[str, Any]:
     merged_parts: list[dict[str, Any]] = []
     finish_reason: Any = None
     usage_metadata: dict[str, Any] | None = None
@@ -67,6 +67,8 @@ def parse_sse_response(raw_stream: Any) -> dict[str, Any]:
     saw_chunk = False
 
     for raw_line in raw_stream:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Wall-clock deadline reached while reading Vertex AI SSE stream.")
         line_bytes = raw_line if isinstance(raw_line, bytes) else bytes(raw_line) if isinstance(raw_line, bytearray) else str(raw_line).encode("utf-8")
         stripped = line_bytes.strip()
         if not stripped:
@@ -184,7 +186,7 @@ def call_vertex_ai(
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                return parse_sse_response(resp), current_token
+                return parse_sse_response(resp, deadline=deadline), current_token
         except urllib.error.HTTPError as exc:
             err_detail = exc.read().decode("utf-8", errors="replace")[:500]
             if exc.code == 401 and allow_token_refresh and not refreshed:

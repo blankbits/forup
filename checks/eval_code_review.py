@@ -83,12 +83,14 @@ def evaluate_case_offline(case: dict[str, Any], tmp_root: Path) -> list[str]:
     exp_lens = case.get("expected_lens")
     if exp_lens is not None and (not isinstance(exp_lens, str) or exp_lens not in VALID_LENSES):
         failures.append(f"{cid}: invalid expected_lens {exp_lens!r}")
+    if case.get("expected_verdict") not in {"PASS", "FAIL"}:
+        failures.append(f"{cid}: invalid expected_verdict {case.get('expected_verdict')!r}")
     repo = _materialize_case_repo(tmp_root, case)
     policy = load_review_policy(repo, "origin/main")
     base_sha, head_sha = resolve_shas(repo, "origin/main", "HEAD")
     stats = collect_diff_stats(repo, base_sha, head_sha, policy)
     blocked = sorted({p for p in [*stats.changed_files, *stats.rename_sources.values()] if is_redacted_path(p, policy)})
-    if blocked:
+    if blocked or stats.added_lines > policy.max_added_lines or len(stats.non_generated_files) > policy.max_files:
         actual_tier = "short_circuit_fail"
     elif not stats.non_generated_files:
         actual_tier = "short_circuit_pass"

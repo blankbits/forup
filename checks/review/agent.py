@@ -18,11 +18,13 @@ from checks.review.context import (
     load_review_context,
 )
 from checks.review.git_tools import (
+    REGULAR_BLOB_MODES,
     DiffStatSummary,
     collect_diff_stats,
     execute_read_tools_parallel,
     resolve_shas,
     run_git,
+    run_git_bytes,
     tool_list_files,
     tool_read_file,
     tool_search_repo,
@@ -219,7 +221,19 @@ def select_delta_tier(delta_stats: DiffStatSummary, policy: ReviewPolicy = DEFAU
 
 def _path_exists_at_head(repo_root: Path, head_sha: str, rel_path: str) -> bool:
     rc, out, _ = run_git(repo_root, ["--literal-pathspecs", "ls-tree", "-z", head_sha, "--", rel_path])
-    return rc == 0 and bool(out) and " blob " in out.split("\t", 1)[0]
+    if rc != 0 or not out:
+        return False
+    meta = out.split("\x00", 1)[0].split("\t", 1)[0].split()
+    return len(meta) >= 3 and meta[1] == "blob" and meta[0] in REGULAR_BLOB_MODES
+
+
+def _blob_line_count(repo_root: Path, head_sha: str, rel_path: str) -> int | None:
+    if not _path_exists_at_head(repo_root, head_sha, rel_path):
+        return None
+    rc, data, _ = run_git_bytes(repo_root, ["show", f"{head_sha}:{rel_path}"])
+    if rc != 0 or b"\x00" in data[:4096]:
+        return None
+    return max(1, len(data.decode("utf-8", errors="replace").splitlines()))
 
 
 def validate_submission(
@@ -279,6 +293,10 @@ def validate_submission(
                 return None, f"findings[{idx}].end_line must be an integer >= start_line ({start_line})."
             else:
                 end_line = end_raw
+            if repo_root is not None and head_sha:
+                total_lines = _blob_line_count(repo_root, head_sha, norm_path)
+                if total_lines is not None and (start_line > total_lines or end_line > total_lines):
+                    return None, f"findings[{idx}] line range {start_line}-{end_line} exceeds {norm_path} length ({total_lines} lines)."
         normalized: dict[str, Any] = {
             "severity": str(severity),
             "lens": lens.strip(),
@@ -609,7 +627,13 @@ def run_review(
         if not isinstance(first, dict):
             raise TypeError("Vertex AI candidate must be an object.")
         finish_reason, content = first.get("finishReason"), first.get("content")
-        if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
+        if not isinstance(content, dict) or not isinstance(content.get("parts"), list) or not content["parts"]:
+            if finish_reason == "MALFORMED_FUNCTION_CALL" and (turn < tier.max_turns - 1 or not schema_grace_used):
+                log_event("malformed_function_call", severity="WARNING", turn=turns_used)
+                if turn == tier.max_turns - 1 and not schema_grace_used:
+                    schema_grace_used = True
+                _append_user_nudge(contents, "Your previous tool call was malformed. Retry with valid JSON arguments.")
+                continue
             raise TypeError(f"Vertex AI candidate missing content/parts (finishReason={finish_reason!r}).")
         parts = content["parts"]
         contents.append(content)
@@ -628,11 +652,16 @@ def run_review(
         )
         if not function_calls:
             text_only_count += 1
-            if text_only_count == 1 and turn < tier.max_turns - 1:
+            if text_only_count == 1 and not force_submit and turn < tier.max_turns - 1:
                 contents.append({"role": "user", "parts": [{"text": "Use your read-only tools to finish inspecting the diff, or call `submit_review` when ready."}]})
                 continue
-            if not force_submit and turn < tier.max_turns - 1:
+            if turn < tier.max_turns - 1:
                 force_submit = True
+                contents.append({"role": "user", "parts": [{"text": "Call `submit_review` now with your complete `coverage_summary` and `findings`."}]})
+                final_nudge_sent = True
+                continue
+            if turn == tier.max_turns - 1 and not schema_grace_used:
+                schema_grace_used = True
                 contents.append({"role": "user", "parts": [{"text": "Call `submit_review` now with your complete `coverage_summary` and `findings`."}]})
                 final_nudge_sent = True
                 continue
@@ -640,6 +669,13 @@ def run_review(
         has_submit = any(fc.get("name") == "submit_review" for fc in function_calls)
         read_calls = [(str(fc.get("name") or ""), fc.get("args") if isinstance(fc.get("args"), dict) else {}) for fc in function_calls if fc.get("name") != "submit_review"]
         if has_submit and read_calls:
+            if force_submit:
+                if turn == tier.max_turns - 1 and not schema_grace_used:
+                    schema_grace_used = True
+                read_err = {"error": "Final turn budget reached; read tools are disabled. Call `submit_review` now."}
+                mixed_err = {"error": "Cannot call `submit_review` in the same turn as read tools. Call `submit_review` alone now."}
+                contents.append({"role": "user", "parts": [_fn_part(fc, mixed_err if fc.get("name") == "submit_review" else read_err) for fc in function_calls]})
+                continue
             read_iter = iter(execute_read_batch(repo_root, head_sha, read_calls, read_cache, policy))
             mixed_err = {"error": "Cannot call `submit_review` in the same turn as read tools. Inspect the returned tool outputs first, then call `submit_review`."}
             contents.append({"role": "user", "parts": [_fn_part(fc, mixed_err if fc.get("name") == "submit_review" else next(read_iter)) for fc in function_calls]})
@@ -647,6 +683,8 @@ def run_review(
         if has_submit:
             submit_calls = [fc for fc in function_calls if fc.get("name") == "submit_review"]
             if len(submit_calls) > 1:
+                if turn == tier.max_turns - 1 and not schema_grace_used:
+                    schema_grace_used = True
                 contents.append({"role": "user", "parts": [_fn_part(fc, {"error": "Call `submit_review` only once per turn."}) for fc in submit_calls]})
                 continue
             fc = submit_calls[0]
