@@ -663,3 +663,61 @@ def test_stage_local_input_reuse_cached_checks_expected_size(tmp_path: Path) -> 
     assert fake.downloads == 1
 
 
+def test_calendar_prior_and_future_clamp_to_xnys_bounds() -> None:
+    from forup_lake.calendar import _xnys, future_trading_days, prior_trading_days
+
+    cal = _xnys()
+    first_day = cal.first_session.date()
+    last_day = cal.last_session.date()
+
+    # Near upper bound: must not raise DateOutOfBounds.
+    fut = future_trading_days(last_day - dt.timedelta(days=5), 60)
+    assert all(last_day - dt.timedelta(days=5) < d <= last_day for d in fut)
+    assert future_trading_days(last_day, 10) == []
+
+    # Near lower bound: must not raise DateOutOfBounds.
+    prv = prior_trading_days(first_day + dt.timedelta(days=5), 60)
+    assert all(first_day <= d < first_day + dt.timedelta(days=5) for d in prv)
+    assert prior_trading_days(first_day, 10) == []
+
+
+def test_bars_scope_members_picks_earliest_warmup_interval_chronologically() -> None:
+    from forup_lake.calendar import future_trading_days
+    from forup_lake.refdata import MembershipInterval, RefdataSnapshot
+
+    # Deliberately store intervals alphabetically (AAA before ZZZ) even though
+    # ZZZ is valid earlier than AAA.
+    ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval(
+                universe_id="SP500",
+                composite_figi="BBG_INCOMING",
+                ticker="AAA",
+                valid_from=dt.date(2024, 6, 20),
+                valid_to=None,
+            ),
+            MembershipInterval(
+                universe_id="SP500",
+                composite_figi="BBG_BASE",
+                ticker="MSFT",
+                valid_from=dt.date(2020, 1, 1),
+                valid_to=None,
+            ),
+            MembershipInterval(
+                universe_id="SP500",
+                composite_figi="BBG_INCOMING",
+                ticker="ZZZ",
+                valid_from=dt.date(2024, 6, 10),
+                valid_to=dt.date(2024, 6, 20),
+            ),
+        ],
+        splits=[],
+        memberships_sha256="sha",
+        splits_sha256="sha",
+    )
+    scoped = ref.bars_scope_members(
+        dt.date(2024, 6, 3), warmup_td=60, future_days_fn=future_trading_days
+    )
+    assert ("BBG_INCOMING", "ZZZ") in scoped
+    assert ("BBG_INCOMING", "AAA") not in scoped

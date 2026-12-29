@@ -248,7 +248,8 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
     try:
         s_row = con.execute(
             f"SELECT settled_high, settled_low, settled_close, "
-            f"settled_rth_volume, settled_rth_dollar_volume "
+            f"settled_rth_volume, settled_rth_dollar_volume, "
+            f"settled_closing_auction_volume, settled_closing_auction_dollar_volume "
             f"FROM read_parquet('{sum_path}')"
         ).fetchone()
         bars_cols = {
@@ -256,6 +257,9 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
             for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{bars_path}')").fetchall()
         }
         max_bin = con.execute(f"SELECT MAX(bin_idx) FROM read_parquet('{tod_path}')").fetchone()
+        tod_sum = con.execute(
+            f"SELECT SUM(settled_volume) FROM read_parquet('{tod_path}')"
+        ).fetchone()
     finally:
         con.close()
 
@@ -264,8 +268,12 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
     assert s_row[0] == pytest.approx(103.5)  # Clamped to include official closing auction!
     assert s_row[1] == pytest.approx(100.0)
     assert s_row[2] == pytest.approx(103.5)
-    assert s_row[3] == 350  # 100 + 50 + 200 (excludes cancelled fat=10 and post-close prints)
-    assert s_row[4] == pytest.approx(100 * 100.0 + 50 * 101.0 + 200 * 102.0)
+    # B3: folded closing auction (500) + continuous RTH (100 + 50 + 200 = 350) = 850
+    assert s_row[3] == 850
+    assert s_row[4] == pytest.approx(100 * 100.0 + 50 * 101.0 + 200 * 102.0 + 500 * 103.5)
+    assert s_row[5] == 500
+    assert s_row[6] == pytest.approx(500 * 103.5)
+    assert tod_sum is not None and tod_sum[0] == s_row[3] - s_row[5] == 350
     assert max_bin is not None
     assert max_bin[0] < sess.session_duration_s // 10
 
@@ -325,4 +333,156 @@ def test_trades_1s_blocks_non_finite_mismatched_correction_pairs(tmp_path: Path)
     # sec=2: live finite 100.0, settled price overrides NULL & dvol 0.0 (Inf filtered out)
     assert by_sec[2][0] == pytest.approx(100.0)
     assert by_sec[2][5:] == (None, None, None, 0.0)
+
+
+def test_trades_1s_b2_b4_b5_and_corr12_null_guard(tmp_path: Path) -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    t_close = sess.rth_close_ts_ns
+
+    massive_storage = LocalStorage(tmp_path / "massive")
+    derived_storage = LocalStorage(tmp_path / "derived")
+    rel = massive_dataset_rel_path(RAW_TRADES_DATASET, day)
+    dest = Path(massive_storage.uri_for(rel))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    rows = [
+        # (ticker, sip_ts, participant_ts, exchange, seq, id, corr, price, size, conds)
+        # sec 1: clean lit print + TRF stale >2s print (must go to stale_volume) + cond '35' leg
+        ("AAPL", t0 + 100, t0 + 90, 11, 1, "lit_ok", 0, 100.0, 100, ""),
+        ("AAPL", t0 + 200, t0 - 3 * NS_PER_SECOND, 4, 2, "trf_stale", 0, 120.0, 200, ""),
+        ("AAPL", t0 + 300, t0 + 200, 4, 3, "trf_fresh", 0, 100.5, 50, ""),
+        ("AAPL", t0 + 400, t0 - 5 * NS_PER_SECOND, 11, 4, "lit_lag", 0, 101.0, 25, ""),
+        ("AAPL", t0 + 500, t0 + 450, 11, 5, "opt_leg", 0, 95.0, 300, "35"),
+        # sec 2: corr=1 matched with corr=12 whose orig_price is NULL (#15: no lookahead leak!)
+        (
+            "AAPL",
+            t0 + NS_PER_SECOND + 100,
+            t0 + NS_PER_SECOND + 90,
+            11,
+            10,
+            "c_null",
+            1,
+            105.0,
+            80,
+            "",
+        ),
+        (
+            "AAPL",
+            t0 + 60 * NS_PER_SECOND,
+            t0 + NS_PER_SECOND + 90,
+            11,
+            10,
+            "c_null",
+            12,
+            None,
+            80,
+            "",
+        ),
+        # Post-close B2: primary closing cross (size 5000 @ 102.0) vs later smaller cond='8' print
+        (
+            "AAPL",
+            t_close + 120 * NS_PER_SECOND,
+            t_close + 120 * NS_PER_SECOND,
+            11,
+            20,
+            "ca_big",
+            0,
+            102.0,
+            5000,
+            "8",
+        ),
+        (
+            "AAPL",
+            t_close + 150 * NS_PER_SECOND,
+            t_close + 150 * NS_PER_SECOND,
+            12,
+            21,
+            "ca_sml",
+            0,
+            109.0,
+            100,
+            "8",
+        ),
+    ]
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE t (
+                ticker VARCHAR,
+                sip_timestamp BIGINT,
+                participant_timestamp BIGINT,
+                exchange SMALLINT,
+                sequence_number BIGINT,
+                id VARCHAR,
+                correction SMALLINT,
+                price DOUBLE,
+                size UINTEGER,
+                conditions VARCHAR
+            )
+            """
+        )
+        con.executemany("INSERT INTO t VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        con.execute(f"COPY t TO '{dest}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    refdata = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[MembershipInterval("SP500", "AAPL", dt.date(2015, 1, 1), None, "BBG_AAPL")],
+        splits=[],
+        memberships_sha256="msha",
+        splits_sha256="ssha",
+    )
+    build_trades_1s_for_date(
+        day,
+        config=DerivedMarketDataConfig(),
+        massive_storage=massive_storage,
+        derived_storage=derived_storage,
+        refdata=refdata,
+    )
+
+    bars_path = derived_storage.uri_for(trades_1s_rel_path(day))
+    sum_path = derived_storage.uri_for(rth_daily_summary_rel_path(day))
+    con = duckdb.connect(":memory:")
+    try:
+        b1, b2 = con.execute(
+            f"""
+            SELECT sec_since_open, high, low, close, volume, stale_volume,
+                   settled_high_override, settled_volume_override
+            FROM read_parquet('{bars_path}')
+            WHERE sec_since_open IN (1, 2)
+            ORDER BY sec_since_open
+            """
+        ).fetchall()
+        s_row = con.execute(
+            f"SELECT settled_close, settled_rth_volume, settled_closing_auction_volume "
+            f"FROM read_parquet('{sum_path}')"
+        ).fetchone()
+    finally:
+        con.close()
+
+    # sec 1: excludes trf_stale (120.0, 200) and cond='35' (95.0, 300);
+    # keeps lit_ok, trf_fresh, lit_lag.
+    assert b1[1] == pytest.approx(101.0)
+    assert b1[2] == pytest.approx(100.0)
+    assert b1[3] == pytest.approx(101.0)
+    assert b1[4] == 175  # 100 + 50 + 25
+    assert b1[5] == 500  # 200 (TRF stale) + 300 (cond '35')
+
+    # sec 2: #15 guard prevents leaking corr=1 settled price (105.0) when corr=12 orig_price is NULL
+    assert b2[1] is None
+    assert b2[2] is None
+    assert b2[3] is None
+    assert b2[6] == pytest.approx(105.0)
+    assert b2[7] == 80
+
+    # B2 & B3: largest closing auction (5000 @ 102.0) wins over later smaller print (100 @ 109.0)
+    assert s_row is not None
+    assert s_row[0] == pytest.approx(102.0)
+    assert s_row[1] == 175 + 80 + 5100
+    assert s_row[2] == 5100
+
 

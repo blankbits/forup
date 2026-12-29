@@ -166,7 +166,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                 f"{base_px + sym_idx * 10.0 + 1.0}::DOUBLE, "
                 f"{base_px + sym_idx * 10.0 - 1.0}::DOUBLE, "
                 f"{base_px + sym_idx * 10.0}::DOUBLE, 400::BIGINT, "
-                f"{(base_px + sym_idx * 10.0) * 400.0}::DOUBLE)"
+                f"{(base_px + sym_idx * 10.0) * 400.0}::DOUBLE, 0::BIGINT, 0.0::DOUBLE)"
                 for sym_idx, (figi, sym) in enumerate(MINI_LAKE_SYMBOLS)
             ]
             con.execute(
@@ -176,7 +176,8 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                     AS t(
                         trading_date, composite_figi, ticker, is_early_close,
                         settled_high, settled_low, settled_close,
-                        settled_rth_volume, settled_rth_dollar_volume
+                        settled_rth_volume, settled_rth_dollar_volume,
+                        settled_closing_auction_volume, settled_closing_auction_dollar_volume
                     )
                 ) TO {quote_sql_str(str(sum_path))} ({copy_opts})
                 """

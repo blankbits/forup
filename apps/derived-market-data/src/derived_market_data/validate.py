@@ -260,6 +260,24 @@ def validate_derived_dates(
                                     f"Found {dup_sum} duplicate composite_figi rows.",
                                 )
                             )
+                        sum_cols = {
+                            str(r[0])
+                            for r in con.execute(
+                                f"DESCRIBE SELECT * FROM read_parquet({sum_sql}) LIMIT 0"
+                            ).fetchall()
+                        }
+                        has_ca_vol = "settled_closing_auction_volume" in sum_cols
+                        ca_check = (
+                            "OR settled_closing_auction_volume < 0 "
+                            "OR settled_closing_auction_volume > settled_rth_volume "
+                            "OR settled_closing_auction_dollar_volume IS NULL "
+                            "OR NOT isfinite(settled_closing_auction_dollar_volume) "
+                            "OR settled_closing_auction_dollar_volume < 0 "
+                            "OR settled_closing_auction_dollar_volume "
+                            "> settled_rth_dollar_volume + 1e-6 "
+                            if has_ca_vol
+                            else ""
+                        )
                         (bad_sum,) = _fetchone(
                             con,
                             f"""
@@ -277,6 +295,7 @@ def validate_derived_dates(
                                )
                                OR settled_rth_volume < 0
                                OR settled_rth_dollar_volume < 0
+                               {ca_check}
                             """,
                         )
                         if bad_sum > 0:
@@ -357,6 +376,18 @@ def validate_derived_dates(
                     )
 
                 if sum_sql_valid is not None and tod_sql_valid is not None:
+                    rth_sum_cols = {
+                        str(r[0])
+                        for r in con.execute(
+                            f"DESCRIBE SELECT * FROM read_parquet({sum_sql_valid}) LIMIT 0"
+                        ).fetchall()
+                    }
+                    cont_vol_expr = (
+                        "COALESCE(r.settled_rth_volume, 0) "
+                        "- COALESCE(r.settled_closing_auction_volume, 0)"
+                        if "settled_closing_auction_volume" in rth_sum_cols
+                        else "COALESCE(r.settled_rth_volume, 0)"
+                    )
                     (vol_mismatch,) = _fetchone(
                         con,
                         f"""
@@ -369,7 +400,7 @@ def validate_derived_dates(
                         FROM read_parquet({sum_sql_valid}) AS r
                         FULL OUTER JOIN tod_tot AS t
                           ON r.composite_figi = t.composite_figi
-                        WHERE COALESCE(r.settled_rth_volume, 0) != COALESCE(t.tod_vol, 0)
+                        WHERE ({cont_vol_expr}) != COALESCE(t.tod_vol, 0)
                         """,
                     )
                     if vol_mismatch > 0:
@@ -379,7 +410,7 @@ def validate_derived_dates(
                                 day_iso,
                                 "tod_volume_reconciliation",
                                 f"Found {vol_mismatch} symbols where SUM(tod_10s_daily) != "
-                                "rth_daily_summary.settled_rth_volume.",
+                                "continuous RTH settled volume.",
                             )
                         )
 

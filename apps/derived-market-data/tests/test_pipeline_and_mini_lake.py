@@ -27,14 +27,14 @@ def test_stage_config_hashes_are_stable() -> None:
     assert cfg.stage_config_hash("trades_1s") == _expected_hash(
         {
             "universe": asdict(cfg.universe),
-            "correction_mode": "hybrid_live_and_settled_v4",
+            "correction_mode": "hybrid_live_and_settled_v5",
         }
     )
     assert cfg.stage_config_hash("ew_sp500_1s") == _expected_hash(
         {
             "universe_id": cfg.universe.universe_id,
             "schema_version": 1,
-            "audit_schema": "geometric_symmetric_clip_v4",
+            "audit_schema": "intraday_buy_and_hold_v5",
         }
     )
     assert cfg.stage_config_hash("session_levels") == _expected_hash(

@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from forup_lake.manifest import receipt_rel_path as _forup_receipt_rel_path
 from forup_lake.storage import StorageBackend
 
+LOGGER = logging.getLogger(__name__)
 MANIFEST_FORMAT_VERSION = 3
 
 
@@ -168,16 +170,25 @@ def _fingerprint_from_blob_metadata(meta: dict[str, str]) -> ManifestFingerprint
     trading_date = meta.get("trading_date", "").strip()
     if not trading_date or "source_etag" not in meta or "schema_version" not in meta:
         return None
+    try:
+        schema_version = int(meta["schema_version"])
+        row_count = int(meta.get("row_count", 0) or 0)
+        silver_size_bytes = int(meta.get("silver_size_bytes", 0) or 0)
+        source_size_bytes = int(meta.get("source_size_bytes", 0) or 0)
+        distinct_tickers = _parse_int_or_none(meta.get("distinct_tickers"))
+    except (ValueError, TypeError):
+        LOGGER.warning("Ignoring malformed receipt blob metadata for %s", trading_date)
+        return None
     return ManifestFingerprint(
         trading_date=trading_date,
         source_etag=str(meta["source_etag"]),
-        schema_version=int(meta["schema_version"]),
-        row_count=int(meta.get("row_count", 0) or 0),
-        silver_size_bytes=int(meta.get("silver_size_bytes", 0) or 0),
-        distinct_tickers=_parse_int_or_none(meta.get("distinct_tickers")),
+        schema_version=schema_version,
+        row_count=row_count,
+        silver_size_bytes=silver_size_bytes,
+        distinct_tickers=distinct_tickers,
         ingested_at_utc=str(meta.get("ingested_at_utc", "")),
         full_market=_parse_legacy_full_market(meta),
-        source_size_bytes=int(meta.get("source_size_bytes", 0) or 0),
+        source_size_bytes=source_size_bytes,
     )
 
 
@@ -226,19 +237,41 @@ class DatasetManifest:
             raw_text = storage.read_text(rel_path)
             if not raw_text:
                 continue
-            payload = json.loads(raw_text)
-            entry = ManifestEntry.from_dict(payload)
+            try:
+                payload = json.loads(raw_text)
+                entry = ManifestEntry.from_dict(payload)
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                LOGGER.warning("Skipping corrupt receipt %s: %s", rel_path, exc)
+                continue
             manifest.entries[entry.trading_date] = entry
             manifest.fingerprints[entry.trading_date] = entry.to_fingerprint()
 
         # 2. Merge legacy single-file manifest entries not already superseded by per-day receipts.
         legacy_raw = storage.read_text(manifest.legacy_relative_path)
         if legacy_raw:
-            payload = json.loads(legacy_raw)
-            for date_str, entry_dict in (payload.get("entries", {}) or {}).items():
+            try:
+                payload = json.loads(legacy_raw)
+                raw_entries = payload.get("entries", {}) or {}
+            except (json.JSONDecodeError, AttributeError, TypeError) as exc:
+                LOGGER.warning(
+                    "Skipping corrupt legacy manifest %s: %s",
+                    manifest.legacy_relative_path,
+                    exc,
+                )
+                raw_entries = {}
+            for date_str, entry_dict in raw_entries.items():
                 if date_str in manifest.fingerprints:
                     continue
-                entry = ManifestEntry.from_dict(entry_dict)
+                try:
+                    entry = ManifestEntry.from_dict(entry_dict)
+                except (KeyError, TypeError, ValueError) as exc:
+                    LOGGER.warning(
+                        "Skipping corrupt legacy manifest entry %s in %s: %s",
+                        date_str,
+                        manifest.legacy_relative_path,
+                        exc,
+                    )
+                    continue
                 manifest.entries[date_str] = entry
                 manifest.fingerprints[date_str] = entry.to_fingerprint()
 
