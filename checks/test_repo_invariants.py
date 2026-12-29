@@ -423,13 +423,14 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
         t_deep_big = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(21)], 100))
         t_deep_ren = mod._select_review_tier(mk_stats(["apps/demo/foo.py"], 1, 0, {"apps/demo/foo.py": "checks/foo.py"}))
         t_hooks = mod._select_review_tier(mk_stats([".agents/hooks.json"], 5))
+        t_hr_to_md = mod._select_review_tier(mk_stats(["docs/storage.md"], 200, 0, {"docs/storage.md": "packages/forup-lake/storage.py"}))
     assert (t_docs.name, t_docs.model, t_docs.explore_thinking_level, t_docs.verdict_thinking_level, t_docs.max_turns) == ("fast", mod._FAST_MODEL, "LOW", "LOW", 4)
     assert (t_small.name, t_small.explore_thinking_level, t_small.verdict_thinking_level, t_small.max_turns) == ("fast", "MEDIUM", "MEDIUM", 4)
     assert (t_std.name, t_std.model, t_std.explore_thinking_level, t_std.verdict_thinking_level, t_std.max_turns) == ("standard", mod._FAST_MODEL, "MEDIUM", "HIGH", 6)
     assert (t_small_hr.name, t_small_hr.model, t_small_hr.max_turns) == ("standard", mod._FAST_MODEL, 6)
     assert (t_small_gate.name, t_small_gate.model, t_small_gate.explore_thinking_level, t_small_gate.verdict_thinking_level, t_small_gate.max_turns) == ("deep", mod._DEEP_MODEL, "MEDIUM", "HIGH", 5)
     assert (t_deep_risk.name, t_deep_risk.model, t_deep_risk.explore_thinking_level, t_deep_risk.verdict_thinking_level, t_deep_risk.max_turns) == ("deep", mod._DEEP_MODEL, "MEDIUM", "HIGH", 8)
-    assert (t_deep_big.name, t_deep_ren.name, t_hooks.name) == ("deep", "deep", "deep")
+    assert (t_deep_big.name, t_deep_ren.name, t_hooks.name, t_hr_to_md.name) == ("deep", "deep", "deep", "deep")
 
     # Tampered PR HEAD RUBRIC.md/AGENTS.md must be ignored when rubric_ref="origin/main".
     _git("checkout", "-b", "feat/change")
@@ -631,9 +632,11 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
         res_ok, final_tok = mod._call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
     assert res_ok == {"ok": True} and final_tok == "new-tok" and seen_auth[-1] == "Bearer new-tok"
 
-    # SSE streaming parser: merges text/thought, preserves functionCall+thoughtSignature, captures usage, JSON fallback, error chunk, IncompleteRead.
+    # SSE streaming parser: merges text/thought, preserves functionCall+thoughtSignature, captures usage, JSON fallback, retryable error, EOF, empty-parts candidate.
     import http.client
     sse_lines = [
+        b'data: {"candidates":[{"content":{"parts":[{"text":"Think ","thought":true}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":"hard.","thought":true}]}}]}\n',
         b'data: {"candidates":[{"content":{"parts":[{"text":"Checking "}]}}]}\n',
         b'data: {"candidates":[{"content":{"parts":[{"text":"diff."}]}}]}\n',
         b'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"submit_review","id":"c9","args":{"verdict":"PASS","coverage_summary":"ok","findings":[]}},"thoughtSignature":"sig9"}]}}]}\n',
@@ -642,21 +645,34 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     ]
     parsed_sse = mod._parse_sse_response(sse_lines)
     sse_parts = parsed_sse["candidates"][0]["content"]["parts"]
-    assert sse_parts[0] == {"text": "Checking diff."}
-    assert sse_parts[1]["thoughtSignature"] == "sig9" and sse_parts[1]["functionCall"]["id"] == "c9"
+    assert sse_parts[0] == {"text": "Think hard.", "thought": True}
+    assert sse_parts[1] == {"text": "Checking diff."}
+    assert sse_parts[2]["thoughtSignature"] == "sig9" and sse_parts[2]["functionCall"]["id"] == "c9"
     assert parsed_sse["candidates"][0]["finishReason"] == "STOP"
     assert parsed_sse["usageMetadata"]["thoughtsTokenCount"] == 12
     assert mod._parse_sse_response([b'{"candidates": []}']) == {"candidates": []}
+    safety_empty = mod._parse_sse_response([b'data: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"SAFETY"}]}\n'])
+    assert "content" not in safety_empty["candidates"][0] and safety_empty["candidates"][0]["finishReason"] == "SAFETY"
     try:
-        mod._parse_sse_response([b'data: {"error":{"code":500,"message":"boom"}}\n'])
-        raise AssertionError("Expected RuntimeError for SSE error chunk")
+        mod._parse_sse_response([b'data: {"error":{"code":503,"message":"overloaded"}}\n'])
+        raise AssertionError("Expected _RetryableSSEError for 503 SSE error chunk")
+    except mod._RetryableSSEError as exc:
+        assert "overloaded" in str(exc)
+    try:
+        mod._parse_sse_response([b'data: {"error":{"code":400,"message":"bad"}}\n'])
+        raise AssertionError("Expected RuntimeError for 400 SSE error chunk")
     except RuntimeError as exc:
-        assert "boom" in str(exc)
-    try:
-        mod._parse_sse_response([b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'])
-        raise AssertionError("Expected IncompleteRead for truncated SSE")
-    except http.client.IncompleteRead:
-        pass
+        assert not isinstance(exc, mod._RetryableSSEError) and "bad" in str(exc)
+    for trunc_lines in (
+        [],
+        [b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'],
+        [b'data: {"candidates":[{"content":{"parts":[{"text":"partial"}]}}],"promptFeedback":{"blockReason":"OTHER"}}\n'],
+    ):
+        try:
+            mod._parse_sse_response(trunc_lines)
+            raise AssertionError(f"Expected IncompleteRead for {trunc_lines!r}")
+        except http.client.IncompleteRead:
+            pass
 
     # Dynamic per-turn thinkingLevel (MEDIUM explore -> HIGH forced verdict).
     _git("checkout", "feat/change")

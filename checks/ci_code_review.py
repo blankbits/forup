@@ -63,8 +63,7 @@ _SECRET_SUFFIXES = (".secrets.yaml", ".secrets.yml", ".pem", ".key", ".p12")
 _SECRET_EXACT_NAMES = frozenset({".env", ".npmrc", ".envrc"})
 _GATE_PREFIXES = ("checks/", ".agents/skills/code-review/")
 _GATE_EXACT = frozenset({"biome.json", "pyproject.toml", ".agents/hooks.json"})
-_HIGH_RISK_PREFIXES = ("packages/", "checks/", ".agents/", "deploy/")
-_HIGH_RISK_EXACT = frozenset({"biome.json", "pyproject.toml"})
+_HIGH_RISK_PREFIXES = ("packages/", ".agents/", "deploy/")
 _METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 )
@@ -283,7 +282,7 @@ def _is_high_risk_path(rel_posix: str) -> bool:
         return True
     if "/deploy/" in f"/{norm}":
         return True
-    if norm in _HIGH_RISK_EXACT or norm.endswith("catalog/datasets.yaml"):
+    if norm.endswith("catalog/datasets.yaml"):
         return True
     name = norm.rsplit("/", 1)[-1]
     return name == "Dockerfile"
@@ -603,7 +602,7 @@ def _select_review_tier(stats: DiffStatSummary) -> ReviewTier:
     risk_paths = [*non_gen, *(stats.rename_sources[p] for p in non_gen if p in stats.rename_sources)]
     has_gate_change = any(_is_gate_path(p) for p in risk_paths)
     has_high_risk = any(_is_high_risk_path(p) for p in risk_paths)
-    docs_only = bool(non_gen) and not has_gate_change and all(p.lower().endswith(".md") for p in non_gen)
+    docs_only = bool(non_gen) and not has_high_risk and all(p.lower().endswith(".md") for p in risk_paths)
 
     if docs_only:
         tier = ReviewTier("fast", _FAST_MODEL, "LOW", "LOW", 4)
@@ -799,6 +798,10 @@ def _vertex_endpoint(project: str, location: str, model: str) -> str:
     return f"https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse"
 
 
+class _RetryableSSEError(RuntimeError):
+    pass
+
+
 def _parse_sse_response(raw_stream: Any) -> dict[str, Any]:
     merged_parts: list[dict[str, Any]] = []
     finish_reason: Any = None
@@ -827,7 +830,12 @@ def _parse_sse_response(raw_stream: Any) -> dict[str, Any]:
         if not isinstance(chunk, dict):
             raise TypeError("Vertex AI SSE chunk must be a JSON object.")
         if chunk.get("error"):
-            raise RuntimeError(f"Vertex AI SSE error: {chunk['error']!r}")
+            err_obj = chunk["error"]
+            err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            msg = f"Vertex AI SSE error: {err_obj!r}"
+            if isinstance(err_code, int) and err_code in _RETRYABLE_HTTP_STATUS:
+                raise _RetryableSSEError(msg)
+            raise RuntimeError(msg)
         saw_chunk = True
         if "promptFeedback" in chunk and chunk["promptFeedback"] is not None:
             prompt_feedback = chunk["promptFeedback"]
@@ -865,6 +873,7 @@ def _parse_sse_response(raw_stream: Any) -> dict[str, Any]:
                 if (
                     merged_parts
                     and set(merged_parts[-1].keys()) == {"text", "thought"}
+                    and isinstance(merged_parts[-1]["text"], str)
                     and merged_parts[-1]["thought"] == part["thought"]
                 ):
                     merged_parts[-1]["text"] += text_val
@@ -876,14 +885,15 @@ def _parse_sse_response(raw_stream: Any) -> dict[str, Any]:
     if is_sse is False:
         return json.loads(b"".join(raw_lines).decode("utf-8"))
     if not saw_chunk:
-        raise RuntimeError("Empty SSE response from Vertex AI.")
+        raise http.client.IncompleteRead(b"")
     if not merged_parts and prompt_feedback is not None:
         return {"candidates": [], "promptFeedback": prompt_feedback}
-    if finish_reason is None and prompt_feedback is None:
+    if finish_reason is None:
         raise http.client.IncompleteRead(b"")
-    candidate: dict[str, Any] = {"content": {"role": "model", "parts": merged_parts}}
-    if finish_reason is not None:
-        candidate["finishReason"] = finish_reason
+    candidate: dict[str, Any] = {}
+    if merged_parts:
+        candidate["content"] = {"role": "model", "parts": merged_parts}
+    candidate["finishReason"] = finish_reason
     result: dict[str, Any] = {"candidates": [candidate]}
     if usage_metadata is not None:
         result["usageMetadata"] = usage_metadata
@@ -929,7 +939,7 @@ def _call_vertex_ai(
                 time.sleep(delay)
                 continue
             raise RuntimeError(f"Vertex AI HTTP {exc.code}: {err_detail}") from exc
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, _RetryableSSEError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             if attempt < _MAX_API_RETRIES:
                 delay = _retry_sleep_seconds(attempt, None)
                 sys.stderr.write(f"[ci-review] transient API error (attempt {attempt}): {exc}, sleeping {delay:.1f}s\n")
