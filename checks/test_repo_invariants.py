@@ -114,8 +114,31 @@ def test_backtest_engine_2025_lockbox_literal_guard() -> None:
                     continue
                 if guard_re.search(line):
                     violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
+    for yaml_file in sorted((APPS_DIR / "backtest-engine" / "config").glob("*.yaml")):
+        for lineno, line in enumerate(yaml_file.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if guard_re.search(line):
+                violations.append(f"{yaml_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
     assert not violations, (
         f"Unguarded 2025 literal found in lockbox-protected apps: {violations}"
+    )
+
+    import datetime as dt
+
+    lockbox_text = (APPS_DIR / "backtest-engine" / "src" / "backtest_engine" / "lockbox.py").read_text(
+        encoding="utf-8"
+    )
+    m = re.search(
+        r"^DEFAULT_RESEARCH_END_DATE\s*=\s*(?:dt\.)?date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})\s*\)",
+        lockbox_text,
+        re.MULTILINE,
+    )
+    assert m is not None, "DEFAULT_RESEARCH_END_DATE literal not found in lockbox.py"
+    ceiling = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    assert ceiling <= dt.date(2024, 12, 31), (
+        f"DEFAULT_RESEARCH_END_DATE must stay <= 2024-12-31, got {ceiling.isoformat()}"
     )
 
 
@@ -221,12 +244,15 @@ def test_forup_hub_apps_json_valid() -> None:
     assert isinstance(entries, list) and len(entries) > 0
     seen_names: set[str] = set()
     seen_urls: set[str] = set()
+    domain_re = re.compile(r"^https://[a-z0-9][a-z0-9-]{4,61}[a-z0-9]\.cloud\.run$")
+    arch_doc = (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
     for item in entries:
         assert isinstance(item, dict)
         name = str(item.get("name") or "").strip()
         url = str(item.get("url") or "").strip()
         desc = str(item.get("description") or "").strip()
-        assert name and desc and url.startswith("https://"), f"Invalid apps.json entry: {item}"
+        assert name and desc and domain_re.match(url), f"Invalid apps.json entry: {item}"
+        assert url in arch_doc, f"apps.json URL {url} missing from docs/architecture.md"
         assert name not in seen_names, f"Duplicate app name in apps.json: {name}"
         assert url not in seen_urls, f"Duplicate app URL in apps.json: {url}"
         seen_names.add(name)
@@ -748,3 +774,107 @@ def test_mini_lake_matches_strict_catalog_schema(tmp_path: Path) -> None:
         if errs:
             failures[ds_id] = errs
     assert not failures, f"build_mini_lake() drifted from datasets.yaml: {failures}"
+
+
+def test_python_dockerfiles_copy_uv_workspace_and_non_root() -> None:
+    user_re = re.compile(r"^\s*USER\s+(?!root\b|0\b)\S+", re.MULTILINE)
+    pip_re = re.compile(r"\bpip3?\s+install\b")
+    for app_dir in _app_dirs():
+        if not (app_dir / "pyproject.toml").is_file():
+            continue
+        dockerfile = app_dir / "Dockerfile"
+        assert dockerfile.is_file(), f"Missing {dockerfile.relative_to(REPO_ROOT)}"
+        text = dockerfile.read_text(encoding="utf-8")
+        assert "pyproject.toml" in text and "uv.lock" in text, (
+            f"{dockerfile.relative_to(REPO_ROOT)} must COPY root pyproject.toml and uv.lock"
+        )
+        assert "uv sync --frozen" in text, (
+            f"{dockerfile.relative_to(REPO_ROOT)} must run `uv sync --frozen`"
+        )
+        assert user_re.search(text), (
+            f"{dockerfile.relative_to(REPO_ROOT)} must run as a non-root USER"
+        )
+        assert not pip_re.search(text), (
+            f"{dockerfile.relative_to(REPO_ROOT)} must not use unpinned `pip install`"
+        )
+
+
+def test_gcp_boundaries_and_no_github_actions() -> None:
+    assert not (REPO_ROOT / ".github" / "workflows").exists(), (
+        "GitHub Actions workflows are disallowed (`blankbits` uses Cloud Build only)"
+    )
+    forbidden_re = re.compile(r"\b(?:vibe-card|us-west1)\b")
+    targets: list[Path] = []
+    targets.extend(sorted(REPO_ROOT.glob("cloudbuild*.yaml")))
+    targets.extend(sorted(APPS_DIR.glob("*/cloudbuild*.yaml")))
+    targets.extend(sorted((REPO_ROOT / "packages").glob("*/cloudbuild*.yaml")))
+    targets.extend(sorted(APPS_DIR.glob("*/Dockerfile")))
+    targets.extend(sorted(p for p in APPS_DIR.glob("*/deploy/**/*") if p.is_file()))
+    targets.extend(sorted(p for p in APPS_DIR.glob("*/src/**/*") if p.is_file() and p.suffix in {".py", ".js", ".ts", ".tsx", ".yaml", ".yml"}))
+    violations: list[str] = []
+    for path in targets:
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
+            if forbidden_re.search(line):
+                violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
+    assert not violations, f"Forbidden GCP boundary references found: {violations}"
+
+
+def test_no_tracked_secrets_or_2025_data_files() -> None:
+    import fnmatch
+    import subprocess
+
+    out = subprocess.check_output(["git", "ls-files", "-z"], cwd=str(REPO_ROOT))
+    tracked = [p for p in out.decode("utf-8", errors="replace").split("\x00") if p]
+    lock_re = re.compile(r"(?:^|/)(?:year=2025|date=2025-\d{2}-\d{2}|lockbox_2025)(?:/|\.|$)", re.IGNORECASE)
+    yr_re = re.compile(r"(?:^|[/_-])2025(?:[-_/.]|$)")
+    data_exts = (".parquet", ".csv", ".csv.gz", ".tsv", ".tsv.gz", ".jsonl", ".jsonl.gz", ".feather", ".arrow", ".duckdb", ".duckdb.wal")
+    secret_suffixes = (".secrets.yaml", ".secrets.yml", ".pem", ".key", ".p12")
+    secret_names = {".env", ".npmrc", ".envrc"}
+    violations: list[str] = []
+    for rel in tracked:
+        name = rel.rsplit("/", 1)[-1].lower()
+        is_secret = (
+            name in secret_names
+            or (name.startswith(".env.") and name != ".env.example")
+            or name.endswith(secret_suffixes)
+            or fnmatch.fnmatch(name, "service-account*.json")
+            or fnmatch.fnmatch(name, "*credentials*.json")
+        )
+        is_lockbox = bool(lock_re.search(rel)) or (rel.lower().endswith(data_exts) and bool(yr_re.search(rel)))
+        if is_secret or is_lockbox:
+            violations.append(rel)
+    assert not violations, f"Tracked secret or 2025 lockbox data files found: {violations}"
+
+
+def test_massive_api_isolation() -> None:
+    forbidden_re = re.compile(r"api\.massive\.com|api\.polygon\.io|files\.massive\.com|MASSIVE_API_KEY|MASSIVE_S3_")
+    targets: list[Path] = []
+    for app_name in ("refdata", "derived-market-data", "signals", "backtest-engine", "forup-hub"):
+        targets.extend(sorted(p for p in (APPS_DIR / app_name / "src").rglob("*.py") if p.is_file()))
+    for app_name in ("price-chart", "price-ladder-viewer"):
+        hist = APPS_DIR / app_name / "historicalStore.js"
+        if hist.is_file():
+            targets.append(hist)
+    violations: list[str] = []
+    for path in targets:
+        comment_prefixes = ("#",) if path.suffix == ".py" else ("//", "/*", "*")
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith(comment_prefixes):
+                continue
+            if forbidden_re.search(line):
+                violations.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
+    assert not violations, f"Massive API/credential leak outside allowed boundary: {violations}"
+
+
+def test_parquet_writers_use_validate_parquet_schema() -> None:
+    writer_re = re.compile(r"\bparquet_copy_options\b|\bFORMAT PARQUET\b")
+    missing: list[str] = []
+    for app_dir in _app_dirs():
+        if not (app_dir / "pyproject.toml").is_file():
+            continue
+        py_files = sorted((app_dir / "src").rglob("*.py"))
+        texts = [p.read_text(encoding="utf-8") for p in py_files]
+        if any(writer_re.search(t) for t in texts) and not any("validate_parquet_schema(" in t for t in texts):
+            missing.append(app_dir.name)
+    assert not missing, f"Python apps writing Parquet without validate_parquet_schema(): {missing}"

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import parquet_copy_options_from_config
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import ledger_lockbox_rel_path, ledger_run_rel_path, run_artifact_rel_path
@@ -211,6 +212,7 @@ def _write_rows_parquet(
     out_path: Path,
     parquet_cfg: ParquetConfig,
     columns: Sequence[tuple[str, str]],
+    dataset_id: str,
 ) -> None:
     """Write typed dict rows to a ZSTD Parquet V2 file via DuckDB."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -236,6 +238,11 @@ def _write_rows_parquet(
     ok, reason = verify_local_parquet(out_path)
     if not ok:
         raise OSError(f"Generated Parquet failed verification ({reason}): {out_path}")
+    schema_errs = validate_parquet_schema(out_path, dataset_id)
+    if schema_errs:
+        raise OSError(
+            f"Generated Parquet failed schema validation ({dataset_id}): {'; '.join(schema_errs)}"
+        )
 
 
 TRADE_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -514,9 +521,13 @@ class ExperimentLedger:
                 tmp = Path(tmpdir)
                 trades_local = tmp / "trades.parquet"
                 daily_local = tmp / "daily_returns.parquet"
-                _write_rows_parquet(trade_rows, trades_local, self.parquet_config, TRADE_COLUMNS)
                 _write_rows_parquet(
-                    daily_return_rows, daily_local, self.parquet_config, DAILY_RETURN_COLUMNS
+                    trade_rows, trades_local, self.parquet_config, TRADE_COLUMNS,
+                    "experiments.run_trades",
+                )
+                _write_rows_parquet(
+                    daily_return_rows, daily_local, self.parquet_config, DAILY_RETURN_COLUMNS,
+                    "experiments.run_daily_returns",
                 )
                 self.storage.upload_file(trades_local, trades_rel)
                 uploaded_rels.append(trades_rel)
@@ -526,7 +537,8 @@ class ExperimentLedger:
                 if cv_path_rows and cv_rel is not None:
                     cv_local = tmp / "cv_paths.parquet"
                     _write_rows_parquet(
-                        cv_path_rows, cv_local, self.parquet_config, CV_PATH_COLUMNS
+                        cv_path_rows, cv_local, self.parquet_config, CV_PATH_COLUMNS,
+                        "experiments.run_cv_paths",
                     )
                     self.storage.upload_file(cv_local, cv_rel)
                     uploaded_rels.append(cv_rel)

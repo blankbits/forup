@@ -32,6 +32,9 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `experiments.ledger_runs` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/runs/{year}/{month}/{run_id}.json` | `(run_id)` | append_only_immutable |
 | `experiments.lockbox_2025` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/lockbox_2025/{run_id}.json` | `(run_id)` | append_only_immutable |
 | `experiments.run_artifacts` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/{filename}` | `(run_id, filename)` | append_only_immutable |
+| `experiments.run_trades` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/trades.parquet` | `(run_id, event_id, exit_label)` | append_only_immutable |
+| `experiments.run_daily_returns` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/daily_returns.parquet` | `(run_id, trading_date)` | append_only_immutable |
+| `experiments.run_cv_paths` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/cv_paths.parquet` | `(run_id, path_id, trading_date)` | append_only_immutable |
 
 ## Dataset Details
 
@@ -529,4 +532,96 @@ Per-run backtest report JSON and ZSTD Parquet artifacts (trades, daily_returns, 
 - **Partitioning:** `run_id` | **Grain:** `(run_id, filename)`
 - **Causality:** append_only_immutable
 - **Upstream:** none
+
+### `experiments.run_trades`
+
+Per-run simulated trade log (ZSTD Parquet V2).
+
+- **Path:** `experiments/runs/{run_id}/trades.parquet`
+- **Owner:** `apps/backtest-engine`
+- **Tier:** `experiments` | **Format:** `parquet` | **Version:** `v=1`
+- **Partitioning:** `run_id` | **Grain:** `(run_id, event_id, exit_label)`
+- **Causality:** append_only_immutable
+- **Upstream:** none
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `event_id` | `VARCHAR` | Unique candidate/event identifier |
+| `trading_date` | `DATE` | Session date |
+| `composite_figi` | `VARCHAR` | Canonical OpenFIGI composite identifier |
+| `ticker` | `VARCHAR` | Active ticker symbol |
+| `side` | `TINYINT` | Trade direction (+1 long, -1 short) |
+| `exit_label` | `VARCHAR` | Exit rule/horizon label |
+| `signal_ts_ns` | `BIGINT` | Signal UTC timestamp (ns) |
+| `entry_ts_ns` | `BIGINT` | Entry execution UTC timestamp (ns) |
+| `exit_ts_ns` | `BIGINT` | Exit execution UTC timestamp (ns) |
+| `entry_sec_since_open` | `INTEGER` | Entry seconds since RTH open |
+| `exit_sec_since_open` | `INTEGER` | Exit seconds since RTH open |
+| `holding_s` | `DOUBLE` | Holding duration (seconds) |
+| `entry_price` | `DOUBLE` | Simulated entry execution price |
+| `exit_price` | `DOUBLE` | Simulated exit execution price |
+| `entry_spread_bps` | `DOUBLE` | Entry NBBO spread (bps, nullable) |
+| `entry_quote_age_s` | `DOUBLE` | Entry NBBO quote age (s, nullable) |
+| `exit_spread_bps` | `DOUBLE` | Exit NBBO spread (bps, nullable) |
+| `exit_quote_age_s` | `DOUBLE` | Exit NBBO quote age (s, nullable) |
+| `weight` | `DOUBLE` | Trade weight |
+| `has_later_corrected_trade` | `BOOLEAN` | Later corrected trade flag |
+| `exit_anomalies` | `VARCHAR` | Exit anomaly tags |
+| `fee_bps` | `DOUBLE` | Applied fee assumption (bps) |
+| `borrow_bps` | `DOUBLE` | Applied borrow assumption (bps) |
+| `raw_ret` | `DOUBLE` | Raw net trade return |
+| `ebta_drift_ret` | `DOUBLE` | Time-matched market drift return |
+| `ebta_ret` | `DOUBLE` | Detrended EBTA trade return |
+| `bench_interval_ret` | `DOUBLE` | EW benchmark interval return |
+| `residual_ret` | `DOUBLE` | Benchmark-residual trade return |
+| `path_id` | `INTEGER` | Optional CPCV path id (nullable) |
+| `split_id` | `INTEGER` | Optional CV split id (nullable) |
+
+### `experiments.run_daily_returns`
+
+Per-run daily aggregated return series (ZSTD Parquet V2).
+
+- **Path:** `experiments/runs/{run_id}/daily_returns.parquet`
+- **Owner:** `apps/backtest-engine`
+- **Tier:** `experiments` | **Format:** `parquet` | **Version:** `v=1`
+- **Partitioning:** `run_id` | **Grain:** `(run_id, trading_date)`
+- **Causality:** append_only_immutable
+- **Upstream:** none
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `trading_date` | `DATE` | Session date |
+| `raw_tw` | `DOUBLE` | Trade-weighted raw daily return |
+| `ebta_tw` | `DOUBLE` | Trade-weighted EBTA daily return |
+| `residual_tw` | `DOUBLE` | Trade-weighted residual daily return |
+| `raw_ew` | `DOUBLE` | Equal-weighted raw daily return |
+| `ebta_ew` | `DOUBLE` | Equal-weighted EBTA daily return |
+| `residual_ew` | `DOUBLE` | Equal-weighted residual daily return |
+| `n_trades` | `INTEGER` | Trade count on session date |
+
+### `experiments.run_cv_paths`
+
+Optional per-run purged CV path daily returns (ZSTD Parquet V2).
+
+- **Path:** `experiments/runs/{run_id}/cv_paths.parquet`
+- **Owner:** `apps/backtest-engine`
+- **Tier:** `experiments` | **Format:** `parquet` | **Version:** `v=1`
+- **Partitioning:** `run_id` | **Grain:** `(run_id, path_id, trading_date)`
+- **Causality:** append_only_immutable
+- **Upstream:** none
+
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `path_id` | `INTEGER` | CV path identifier |
+| `strategy_id` | `VARCHAR` | Strategy identifier |
+| `trading_date` | `DATE` | Session date |
+| `block_idx` | `INTEGER` | CV block index |
+| `split_id` | `INTEGER` | CV split identifier |
+| `raw_ret` | `DOUBLE` | Trade-weighted raw return |
+| `ebta_ret` | `DOUBLE` | Trade-weighted EBTA return |
+| `residual_ret` | `DOUBLE` | Trade-weighted residual return |
+| `raw_ew` | `DOUBLE` | Equal-weighted raw return |
+| `ebta_ew` | `DOUBLE` | Equal-weighted EBTA return |
+| `residual_ew` | `DOUBLE` | Equal-weighted residual return |
+| `n_trades` | `INTEGER` | Trade count on session date |
 
