@@ -27,14 +27,14 @@ def test_stage_config_hashes_are_stable() -> None:
     assert cfg.stage_config_hash("trades_1s") == _expected_hash(
         {
             "universe": asdict(cfg.universe),
-            "correction_mode": "hybrid_live_and_settled_v3",
+            "correction_mode": "hybrid_live_and_settled_v4",
         }
     )
     assert cfg.stage_config_hash("ew_sp500_1s") == _expected_hash(
         {
             "universe_id": cfg.universe.universe_id,
             "schema_version": 1,
-            "audit_schema": "corrected_and_step_guard_v2",
+            "audit_schema": "geometric_symmetric_clip_v4",
         }
     )
     assert cfg.stage_config_hash("session_levels") == _expected_hash(
@@ -173,3 +173,140 @@ def test_validate_derived_dates_missing_outputs_unless_allow_empty(tmp_path: Pat
     )
     assert report_ok.ok is True
     assert report_ok.tables_checked == 0
+
+
+def test_run_stages_rejects_sharded_trades_1s_with_downstream(tmp_path: Path) -> None:
+    import pytest
+
+    from derived_market_data.pipeline import DerivedMarketDataPipeline
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
+    pipe = DerivedMarketDataPipeline(cfg)
+    with pytest.raises(ValueError, match="Cannot combine sharded trades_1s"):
+        pipe.run_stages(["trades_1s", "ew_sp500_1s"], [dt.date(2024, 6, 14)], shard_count=2)
+
+
+def test_trades_1s_receipt_skip_rebuilds_when_companion_rollup_missing(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from forup_lake.manifest import StageManifest, StageReceipt, hash_input_fingerprints
+    from forup_lake.paths import (
+        massive_dataset_rel_path,
+        rth_daily_summary_rel_path,
+        tod_10s_daily_rel_path,
+        trades_1s_rel_path,
+    )
+
+    from derived_market_data.bars import (
+        RAW_TRADES_DATASET,
+        TRADES_1S_SCHEMA_VERSION,
+        TRADES_1S_STAGE,
+    )
+    from derived_market_data.pipeline import DerivedMarketDataPipeline
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
+    day = dt.date(2024, 6, 14)
+
+    # Create a matching massive trades_v1 dummy file and receipt for trades_1s.
+    raw_rel = massive_dataset_rel_path(RAW_TRADES_DATASET, day)
+    raw_path = lake / "massive" / raw_rel
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(b"raw")
+
+    derived = LocalStorage(lake / "derived")
+    pipe = DerivedMarketDataPipeline(
+        cfg,
+        massive_storage=LocalStorage(lake / "massive"),
+        refdata_storage=LocalStorage(lake / "refdata"),
+        derived_storage=derived,
+    )
+    out_rel = trades_1s_rel_path(day)
+    out_size = derived.file_size(out_rel) or 0
+    inputs_hash = hash_input_fingerprints(
+        {
+            "trades_v1_size": str(raw_path.stat().st_size),
+            "memberships_sha256": pipe.refdata(require_splits=False).memberships_sha256[:16],
+        }
+    )
+    manifest = StageManifest.load(TRADES_1S_STAGE, derived)
+    manifest.save_receipt(
+        StageReceipt(
+            stage=TRADES_1S_STAGE,
+            trading_date=day.isoformat(),
+            schema_version=TRADES_1S_SCHEMA_VERSION,
+            config_hash=cfg.stage_config_hash(TRADES_1S_STAGE),
+            inputs_hash=inputs_hash,
+            input_fingerprints={},
+            output_uri=derived.uri_for(out_rel),
+            output_size_bytes=out_size,
+            row_count=12,
+            distinct_instruments=3,
+            built_at_utc="2024-06-14T20:00:00+00:00",
+        )
+    )
+
+    # With both companion rollups present, dry_run skips.
+    s_skip = pipe.run_stage(TRADES_1S_STAGE, [day], dry_run=True)
+    assert s_skip.skipped == 1
+    assert s_skip.built == 0
+
+    # Delete tod_10s_daily companion rollup -> must NOT skip.
+    tod_path = Path(derived.uri_for(tod_10s_daily_rel_path(day)))
+    rth_path = Path(derived.uri_for(rth_daily_summary_rel_path(day)))
+    assert rth_path.is_file()
+    tod_path.unlink()
+    with patch("derived_market_data.pipeline.LOGGER.info"):
+        s_rebuild = pipe.run_stage(TRADES_1S_STAGE, [day], dry_run=True)
+    assert s_rebuild.skipped == 0
+    assert s_rebuild.built == 1
+
+
+def test_validate_catches_nan_inverted_levels_and_bad_is_rth(tmp_path: Path) -> None:
+    import duckdb
+    from forup_lake.paths import (
+        ew_benchmark_rel_path,
+        session_levels_rel_path,
+        trades_1s_rel_path,
+    )
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
+    derived = LocalStorage(lake / "derived")
+    day = dt.date(2024, 6, 14)
+
+    con = duckdb.connect(":memory:")
+    try:
+        t1s_path = Path(derived.uri_for(trades_1s_rel_path(day)))
+        con.execute(
+            f"COPY (SELECT * REPLACE (false AS is_rth, CAST('NaN' AS DOUBLE) AS dollar_volume) "
+            f"FROM read_parquet('{t1s_path}', hive_partitioning=false)) "
+            f"TO '{t1s_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{t1s_path}.tmp").replace(t1s_path)
+
+        bm_path = Path(derived.uri_for(ew_benchmark_rel_path(day)))
+        con.execute(
+            f"COPY (SELECT * REPLACE (CAST('NaN' AS DOUBLE) AS ew_ret_1s) "
+            f"FROM read_parquet('{bm_path}', hive_partitioning=false)) "
+            f"TO '{bm_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{bm_path}.tmp").replace(bm_path)
+
+        lv_path = Path(derived.uri_for(session_levels_rel_path(day)))
+        con.execute(
+            f"COPY (SELECT * REPLACE (999.0::DOUBLE AS low_1td, 1.0::DOUBLE AS high_1td) "
+            f"FROM read_parquet('{lv_path}', hive_partitioning=false)) "
+            f"TO '{lv_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{lv_path}.tmp").replace(lv_path)
+    finally:
+        con.close()
+
+    report = validate_derived_dates([day], config=cfg, derived_storage=derived)
+    rules = {(i.stage, i.rule) for i in report.issues}
+    assert ("trades_1s", "ohlcv_invariants") in rules
+    assert ("ew_sp500_1s", "benchmark_value_invariants") in rules
+    assert ("session_levels", "level_value_bounds") in rules
+

@@ -474,13 +474,16 @@ def create_storage_backend(root_uri: str | Path) -> StorageBackend:
     return LocalStorage(raw)
 
 
-def _is_usable_cached_file(path: Path) -> bool:
+def _is_usable_cached_file(path: Path, *, expected_size: int | None = None) -> bool:
     if not path.is_file():
         return False
     try:
-        if path.stat().st_size <= 0:
-            return False
+        actual_size = path.stat().st_size
     except OSError:
+        return False
+    if actual_size <= 0:
+        return False
+    if expected_size is not None and actual_size != expected_size:
         return False
     if path.suffix.lower() == ".parquet":
         ok, _reason = verify_local_parquet(path)
@@ -494,8 +497,9 @@ def _download_to_target(
     target: Path,
     *,
     reuse_cached: bool,
+    expected_size: int | None = None,
 ) -> Path:
-    if reuse_cached and _is_usable_cached_file(target):
+    if reuse_cached and _is_usable_cached_file(target, expected_size=expected_size):
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
     if not reuse_cached:
@@ -517,12 +521,19 @@ def stage_local_input(
     *,
     filename: str | None = None,
     reuse_cached: bool = False,
+    expected_size: int | None = None,
 ) -> Path:
     """Return a local path directly for `LocalStorage`, or download from GCS into `local_dir`."""
     if not storage.root_uri.startswith("gs://"):
         return Path(storage.uri_for(relative_path))
     target = local_dir / (filename or relative_path.replace("/", "__"))
-    return _download_to_target(storage, relative_path, target, reuse_cached=reuse_cached)
+    return _download_to_target(
+        storage,
+        relative_path,
+        target,
+        reuse_cached=reuse_cached,
+        expected_size=expected_size,
+    )
 
 
 def stage_local_inputs_parallel(
@@ -532,6 +543,7 @@ def stage_local_inputs_parallel(
     *,
     max_workers: int = 8,
     reuse_cached: bool = False,
+    expected_sizes: dict[str, int] | None = None,
 ) -> dict[str, Path]:
     """Stage multiple inputs in parallel when reading from GCS."""
     unique_paths = list(dict.fromkeys(relative_paths))
@@ -545,13 +557,21 @@ def stage_local_inputs_parallel(
                 local_dir,
                 filename=rel.replace("/", "__"),
                 reuse_cached=reuse_cached,
+                expected_size=expected_sizes.get(rel) if expected_sizes is not None else None,
             )
             for rel in unique_paths
         }
 
     def _fetch(rel: str) -> tuple[str, Path]:
         target = local_dir / rel.replace("/", "__")
-        return rel, _download_to_target(storage, rel, target, reuse_cached=reuse_cached)
+        exp_sz = expected_sizes.get(rel) if expected_sizes is not None else None
+        return rel, _download_to_target(
+            storage,
+            rel,
+            target,
+            reuse_cached=reuse_cached,
+            expected_size=exp_sz,
+        )
 
     out: dict[str, Path] = {}
     with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_paths))) as pool:

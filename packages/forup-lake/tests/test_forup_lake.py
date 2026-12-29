@@ -484,6 +484,7 @@ def test_bars_scope_members_rename_and_reuse_guards() -> None:
             MembershipInterval("SP500", "MID", dt.date(2024, 6, 5), dt.date(2024, 6, 8), "F_MID"),
             MembershipInterval("SP500", "MID", dt.date(2024, 6, 12), None, "F_NEW2"),
             MembershipInterval("SP500", "ADD", dt.date(2024, 6, 12), None, "F_ADD"),
+            MembershipInterval("SP500", "ADD2", dt.date(2024, 6, 20), None, "F_ADD"),
         ],
         splits=[],
         memberships_sha256="m",
@@ -498,6 +499,7 @@ def test_bars_scope_members_rename_and_reuse_guards() -> None:
     assert ("F_MID", "MID") in scoped_set
     assert ("F_NEW2", "MID") not in scoped_set
     assert ("F_ADD", "ADD") in scoped_set
+    assert ("F_ADD", "ADD2") not in scoped_set
 
 
 def test_local_storage_resolve_rejects_traversal(tmp_path: Path) -> None:
@@ -616,4 +618,48 @@ def test_settled_bar_exprs_and_slice_contiguous_shard(tmp_path: Path) -> None:
         assert row_ov == (pytest.approx(9500.0),)
     finally:
         con.close()
+
+
+def test_stage_local_input_reuse_cached_checks_expected_size(tmp_path: Path) -> None:
+    from forup_lake.storage import _download_to_target, _is_usable_cached_file
+
+    class _FakeGCS:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.downloads = 0
+            self.root_uri = "gs://fake-bucket"
+
+        def download_file(self, _rel: str, dest: Path) -> Path:
+            self.downloads += 1
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(self.payload)
+            return dest
+
+    target = tmp_path / "cached.bin"
+    target.write_bytes(b"12345")
+    assert _is_usable_cached_file(target, expected_size=5) is True
+    assert _is_usable_cached_file(target, expected_size=6) is False
+
+    fake = _FakeGCS(b"123456")
+    out = _download_to_target(
+        fake,  # type: ignore[arg-type]
+        "foo/bar.bin",
+        target,
+        reuse_cached=True,
+        expected_size=6,
+    )
+    assert out == target
+    assert fake.downloads == 1
+    assert target.read_bytes() == b"123456"
+
+    # Second call with matching expected_size must reuse cache without re-downloading.
+    _download_to_target(
+        fake,  # type: ignore[arg-type]
+        "foo/bar.bin",
+        target,
+        reuse_cached=True,
+        expected_size=6,
+    )
+    assert fake.downloads == 1
+
 

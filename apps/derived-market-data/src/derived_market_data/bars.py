@@ -16,7 +16,8 @@ filtering, and writes hybrid live-tape + settled 1s bars aligned on `bucket_end_
   `correction = 12` row (`ticker, id, sequence_number`) at the original `sip_timestamp`, and
   drops late administrative messages `correction IN (10, 11, 12)`.
 - **Settled override columns (`settled_high_override`, `settled_low_override`,
-  `settled_close_override`, `settled_volume_override`)**: Populated strictly when
+  `settled_close_override`, `settled_volume_override`,
+  `settled_dollar_volume_override`)**: Populated strictly when
   `has_later_corrected_trade = true` using `correction IN (0, 1)` (with `corr = 1`'s final
   corrected `(price, size, conditions)` and excluding cancelled `corr IN (7, 8)`) so
   prior-day baselines (`session_levels`, `rth_daily_summary`, `tod_10s_daily`) reflect final
@@ -334,8 +335,13 @@ def _build_trades_1s_sql(
                 {_parse_conds_sql('conditions')} AS cond_list,
                 {_parse_conds_sql('settled_conditions')} AS settled_cond_list
             FROM replayed
-            WHERE (price > 0 AND size > 0)
-               OR (is_settled AND settled_price > 0 AND settled_size > 0)
+            WHERE (isfinite(price) AND price > 0 AND size > 0)
+               OR (
+                   is_settled
+                   AND isfinite(settled_price)
+                   AND settled_price > 0
+                   AND settled_size > 0
+               )
         ),
         classified AS (
             SELECT
@@ -354,7 +360,7 @@ def _build_trades_1s_sql(
                 sec_since_open,
                 is_rth,
                 (
-                    price > 0 AND size > 0
+                    isfinite(price) AND price > 0 AND size > 0
                     AND (
                         len(cond_list) = 0
                         OR NOT list_bool_or(
@@ -386,7 +392,8 @@ def _build_trades_1s_sql(
                     OR list_contains(cond_list, '19')
                 ) AS has_close_cond,
                 (
-                    is_settled AND settled_price > 0 AND settled_size > 0
+                    is_settled
+                    AND isfinite(settled_price) AND settled_price > 0 AND settled_size > 0
                     AND (
                         len(settled_cond_list) = 0
                         OR NOT list_bool_or(
@@ -562,6 +569,8 @@ def _build_trades_1s_sql(
                 AS settled_close_override,
             CASE WHEN has_later_corrected_trade THEN settled_volume END
                 AS settled_volume_override,
+            CASE WHEN has_later_corrected_trade THEN settled_dollar_volume END
+                AS settled_dollar_volume_override,
             has_later_corrected_trade,
             settled_dollar_volume,
             settled_closing_auction_price,
@@ -623,6 +632,7 @@ def _build_trades_1s_sql_and_write(
                 settled_low_override,
                 settled_close_override,
                 settled_volume_override,
+                settled_dollar_volume_override,
                 has_later_corrected_trade
             FROM bars_agg
             ORDER BY composite_figi, bucket_end_ts
@@ -670,28 +680,43 @@ def _emit_daily_rollups(
     )
 
     rth_summary_sql = f"""
+        WITH per_figi AS (
+            SELECT
+                composite_figi,
+                arg_max(ticker, bucket_end_ts) FILTER (WHERE is_rth) AS ticker,
+                max({sh_expr}) FILTER (WHERE is_rth) AS raw_settled_high,
+                min({sl_expr}) FILTER (WHERE is_rth) AS raw_settled_low,
+                COALESCE(
+                    arg_max(settled_closing_auction_price, settled_closing_auction_ts) FILTER (
+                        WHERE settled_closing_auction_price IS NOT NULL
+                    ),
+                    arg_max({sc_expr}, bucket_end_ts) FILTER (
+                        WHERE is_rth AND ({sc_expr}) IS NOT NULL
+                    )
+                ) AS settled_close,
+                COALESCE(SUM({sv_expr}) FILTER (WHERE is_rth), 0)::BIGINT AS settled_rth_volume,
+                COALESCE(SUM(settled_dollar_volume) FILTER (WHERE is_rth), 0.0)::DOUBLE
+                    AS settled_rth_dollar_volume
+            FROM bars_agg
+            GROUP BY composite_figi
+            HAVING max({sh_expr}) FILTER (WHERE is_rth) IS NOT NULL
+               AND min({sl_expr}) FILTER (WHERE is_rth) IS NOT NULL
+        )
         SELECT
             DATE '{trading_date.isoformat()}' AS trading_date,
             composite_figi,
-            arg_max(ticker, bucket_end_ts) FILTER (WHERE is_rth) AS ticker,
+            ticker,
             {str(is_early_close).upper()} AS is_early_close,
-            max({sh_expr}) FILTER (WHERE is_rth) AS settled_high,
-            min({sl_expr}) FILTER (WHERE is_rth) AS settled_low,
-            COALESCE(
-                arg_max(settled_closing_auction_price, settled_closing_auction_ts) FILTER (
-                    WHERE settled_closing_auction_price IS NOT NULL
-                ),
-                arg_max({sc_expr}, bucket_end_ts) FILTER (
-                    WHERE is_rth AND ({sc_expr}) IS NOT NULL
-                )
-            ) AS settled_close,
-            COALESCE(SUM({sv_expr}) FILTER (WHERE is_rth), 0)::BIGINT AS settled_rth_volume,
-            COALESCE(SUM(settled_dollar_volume) FILTER (WHERE is_rth), 0.0)::DOUBLE
-                AS settled_rth_dollar_volume
-        FROM bars_agg
-        GROUP BY composite_figi
-        HAVING max({sh_expr}) FILTER (WHERE is_rth) IS NOT NULL
-           AND min({sl_expr}) FILTER (WHERE is_rth) IS NOT NULL
+            GREATEST(
+                raw_settled_high, COALESCE(settled_close, raw_settled_high)
+            ) AS settled_high,
+            LEAST(
+                raw_settled_low, COALESCE(settled_close, raw_settled_low)
+            ) AS settled_low,
+            settled_close,
+            settled_rth_volume,
+            settled_rth_dollar_volume
+        FROM per_figi
         ORDER BY composite_figi
     """
     con.execute(
@@ -703,18 +728,24 @@ def _emit_daily_rollups(
             f"Generated rth_daily_summary failed verification ({reason_sum}): {rth_summary_local}"
         )
 
+    rth_sum_sql = _quote_sql_str(str(rth_summary_local))
     tod_10s_sql = f"""
         SELECT
             DATE '{trading_date.isoformat()}' AS trading_date,
-            composite_figi,
-            CAST((sec_since_open - 1) // {TOD_10S_ROLLUP_BIN_WIDTH_S} AS SMALLINT) AS bin_idx,
-            COALESCE(SUM({sv_expr}), 0)::BIGINT AS settled_volume
-        FROM bars_agg
-        WHERE is_rth
-          AND sec_since_open >= 1
-          AND sec_since_open <= {session_duration_s}
-        GROUP BY composite_figi, bin_idx
-        ORDER BY composite_figi, bin_idx
+            b.composite_figi,
+            CAST((b.sec_since_open - 1) // {TOD_10S_ROLLUP_BIN_WIDTH_S} AS SMALLINT) AS bin_idx,
+            COALESCE(SUM(
+                CASE WHEN b.has_later_corrected_trade
+                    THEN COALESCE(b.settled_volume_override, 0) ELSE b.volume END
+            ), 0)::BIGINT AS settled_volume
+        FROM bars_agg AS b
+        SEMI JOIN read_parquet({rth_sum_sql}) AS rs
+          ON b.composite_figi = rs.composite_figi
+        WHERE b.is_rth
+          AND b.sec_since_open >= 1
+          AND b.sec_since_open <= {session_duration_s}
+        GROUP BY b.composite_figi, bin_idx
+        ORDER BY b.composite_figi, bin_idx
     """
     con.execute(f"COPY ({tod_10s_sql}) TO {_quote_sql_str(str(tod_10s_local))} ({copy_opts})")
     ok_tod, reason_tod = verify_local_parquet(tod_10s_local)

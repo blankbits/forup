@@ -244,28 +244,41 @@ def test_convert_quotes_1s_nbbo_cleaning_causality_and_tiebreak(tmp_path: Path) 
             assert rec["bucket_end_ts"] > rec["last_sip_timestamp"]
 
         aapl_s0, aapl_s1, brka, jpm, spy = records
-        assert aapl_s0["bid_price"] == 250.42
-        assert aapl_s0["bid_size"] == 9
-        assert aapl_s0["ask_price"] == 250.62
-        assert aapl_s0["ask_size"] == 8
+        # Invalid quotes (NonFirm/Closed/LULD/crossed/zero/stub) arrive AFTER valid quotes in sec 0,
+        # so v4 MUST emit a tombstone row to block carry-forward of the superseded pre-halt quote.
+        assert aapl_s0["is_valid_nbbo"] is False
+        assert aapl_s0["bid_price"] is None
+        assert aapl_s0["bid_size"] is None
+        assert aapl_s0["ask_price"] is None
+        assert aapl_s0["ask_size"] is None
+        assert aapl_s0["bid_exchange"] is None
+        assert aapl_s0["ask_exchange"] is None
         assert aapl_s0["quote_updates"] == 2
         assert aapl_s0["is_locked"] is False
 
+        assert aapl_s1["is_valid_nbbo"] is True
         assert aapl_s1["bid_price"] == 250.50
         assert aapl_s1["ask_price"] == 250.50
         assert aapl_s1["quote_updates"] == 1
         assert aapl_s1["is_locked"] is True
 
+        assert brka["is_valid_nbbo"] is True
         assert brka["bid_price"] == 700000.0
         assert brka["ask_price"] == 700500.0
         assert brka["quote_updates"] == 1
 
+        assert jpm["is_valid_nbbo"] is True
         assert jpm["bid_price"] == 240.10
         assert jpm["ask_price"] == 240.20
         assert jpm["tape"] == 1
+        assert spy["is_valid_nbbo"] is True
         assert spy["bid_price"] == 600.00
         assert spy["ask_price"] == 600.05
         assert spy["tape"] == 2
+
+        from forup_lake.catalog import validate_parquet_schema
+
+        assert validate_parquet_schema(parquet_out, "massive.silver.quotes_v1") == []
 
         meta_rows = con.execute(
             f"SELECT path_in_schema, encodings, compression "
@@ -274,6 +287,52 @@ def test_convert_quotes_1s_nbbo_cleaning_causality_and_tiebreak(tmp_path: Path) 
         assert {row[2] for row in meta_rows} == {"ZSTD"}
         by_col = {row[0]: row[1] for row in meta_rows}
         assert "DELTA_BINARY_PACKED" in by_col["bucket_end_ts"]
+    finally:
+        con.close()
+
+
+def test_convert_quotes_1s_valid_tiebreak_and_recovery_from_invalid(tmp_path: Path) -> None:
+    csv_text = (
+        "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,"
+        "conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,"
+        "tape,trf_timestamp\n"
+        # Sec 0: same-ns valid tie-break (seq=2 wins)
+        "AAPL,12,250.60,5,11,250.40,7,1,,1766068200000000050,1,1766068200000000100,3,\n"
+        'AAPL,12,250.62,8,11,250.42,9,"1,88",,1766068200000000060,2,1766068200000000100,3,\n'
+        # Sec 1: halt (43) followed by valid quote recovery -> is_valid_nbbo=True
+        "AAPL,12,251.00,1,11,249.00,1,43,,1766068201100000000,3,1766068201100000000,3,\n"
+        "AAPL,12,250.70,6,11,250.50,4,1,,1766068201500000000,4,1766068201500000000,3,\n"
+        # Sec 2: valid quote followed by crossed quote -> tombstone
+        "AAPL,12,250.80,3,11,250.60,3,1,,1766068202100000000,5,1766068202100000000,3,\n"
+        "AAPL,12,250.50,1,11,250.90,1,1,,1766068202400000000,6,1766068202400000000,3,\n"
+    )
+    csv_gz = tmp_path / "quotes_recover.csv.gz"
+    parquet_out = tmp_path / "quotes_recover.parquet"
+    _write_gz(csv_gz, csv_text)
+
+    stats = convert_csv_gz_to_parquet(
+        csv_gz_path=csv_gz,
+        parquet_path=parquet_out,
+        spec=get_dataset_spec("us_stocks_sip/quotes_v1"),
+        parquet_config=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+        temp_dir=tmp_path / "tmp",
+    )
+    assert stats.row_count == 3
+
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            f"""
+            SELECT bid_price, bid_size, ask_price, ask_size, quote_updates, is_locked, is_valid_nbbo
+            FROM read_parquet('{parquet_out}')
+            ORDER BY bucket_end_ts
+            """
+        ).fetchall()
+        assert rows == [
+            (250.42, 9, 250.62, 8, 2, False, True),
+            (250.50, 4, 250.70, 6, 1, False, True),
+            (None, None, None, None, 1, False, False),
+        ]
     finally:
         con.close()
 
@@ -299,3 +358,34 @@ def test_convert_preserves_existing_parquet_on_failure(tmp_path: Path) -> None:
         )
     assert parquet_out.exists()
     assert parquet_out.read_bytes() == sentinel
+
+
+def test_convert_quotes_1s_filters_non_finite_prices(tmp_path: Path) -> None:
+    csv_text = (
+        "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,"
+        "conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,"
+        "tape,trf_timestamp\n"
+        "AAPL,12,NaN,1,11,100.00,1,1,,1766068200100000000,1,1766068200100000000,3,\n"
+        "AAPL,12,100.10,1,11,inf,1,1,,1766068200200000000,2,1766068200200000000,3,\n"
+        "AAPL,12,100.10,5,11,100.00,4,1,,1766068200300000000,3,1766068200300000000,3,\n"
+    )
+    csv_gz = tmp_path / "quotes_nonfinite.csv.gz"
+    parquet_out = tmp_path / "quotes_nonfinite.parquet"
+    _write_gz(csv_gz, csv_text)
+
+    stats = convert_csv_gz_to_parquet(
+        csv_gz_path=csv_gz,
+        parquet_path=parquet_out,
+        spec=get_dataset_spec("us_stocks_sip/quotes_v1"),
+        parquet_config=ParquetConfig(duckdb_memory_limit="256MB", duckdb_threads=1),
+        temp_dir=tmp_path / "tmp",
+    )
+    assert stats.row_count == 1
+    con = duckdb.connect(":memory:")
+    try:
+        row = con.execute(
+            f"SELECT bid_price, ask_price, quote_updates FROM read_parquet('{parquet_out}')"
+        ).fetchone()
+        assert row == (100.00, 100.10, 1)
+    finally:
+        con.close()
