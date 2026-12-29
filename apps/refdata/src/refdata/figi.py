@@ -391,9 +391,24 @@ def match_bronze_ticker(
     best_cik = str(best.get("cik") or "").strip()
     if not (best_figi or best_cik):
         return None
-    if len(ranked) > 1:
-        second_rank = _rank(ranked[1])
-        if not company_name.strip():
+    if company_name.strip():
+        if top_rank[1] < 0.45:
+            return None
+        if len(ranked) > 1:
+            second_rank = _rank(ranked[1])
+            distinct_ids = {
+                (str(r.get("composite_figi") or "").strip(), str(r.get("cik") or "").strip())
+                for r in ranked
+            }
+            if len(distinct_ids) > 1 and top_rank[0] == second_rank[0]:
+                if (top_rank[1] - second_rank[1]) < 0.12:
+                    return None
+    else:
+        best_list_date = str(best.get("list_date") or "").strip()
+        best_delisted = str(best.get("delisted_utc") or "").strip()
+        if bool(best.get("active", False)) and not best_list_date and not best_delisted:
+            return None
+        if len(ranked) > 1:
             alive_ids = {
                 (str(r.get("composite_figi") or "").strip(), str(r.get("cik") or "").strip())
                 for r in ranked
@@ -402,14 +417,6 @@ def match_bronze_ticker(
             }
             if len(alive_ids) > 1:
                 return None
-        else:
-            distinct_ids = {
-                (str(r.get("composite_figi") or "").strip(), str(r.get("cik") or "").strip())
-                for r in ranked
-            }
-            if len(distinct_ids) > 1 and top_rank[0] == second_rank[0]:
-                if top_rank[1] < 0.45 or (top_rank[1] - second_rank[1]) < 0.12:
-                    return None
 
     return {
         "composite_figi": best_figi,

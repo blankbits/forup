@@ -300,6 +300,7 @@ def test_sync_splits_offline_bronze_tickers_fallback_and_missing_error(tmp_path:
                 "composite_figi": "BBG000MYCO01",
                 "cik": "0000123456",
                 "active": True,
+                "list_date": "2020-01-01",
             }
         ]
     }
@@ -371,9 +372,9 @@ def test_known_non_split_jumps_allowlist_marks_reviewed_events_ok(tmp_path: Path
         validate_splits_against_day_aggs,
     )
 
-    # Default reviewed allowlist contains all 7 pre-2025 entries and zero 2025+ entries.
+    # Default reviewed allowlist contains all 6 pre-2025 entries and zero 2025+ entries.
     default_entries = load_known_non_split_jumps()
-    assert len(default_entries) == 7
+    assert len(default_entries) == 6
     assert all(day.year <= 2024 for (_tkr, day) in default_entries)
 
     massive_dir = tmp_path / "massive"
@@ -510,3 +511,78 @@ def test_splits_warmup_ambiguous_guard_and_figi_date_dedup(
     assert "aapl-dup-1" in by_id
     assert "aapl-dup-2" not in by_id
     assert any("aapl-dup-2" in m for m in caplog.messages)
+
+
+def test_sibling_figi_multi_universe_and_conflicting_duplicate_dedup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from forup_lake.storage import LocalStorage
+
+    from refdata.splits import validate_splits_against_day_aggs
+
+    # WLTW renamed to WTW on 2022-01-10; a 2016 split filed under post-rename WTW must resolve
+    # to BBG_WTW via sibling FIGI lookup. Non-SP500 NDX member QQQM must NOT be marked out_of_scope.
+    memberships = [
+        ("SP500", "WLTW", dt.date(2016, 1, 5), dt.date(2022, 1, 10), "BBG_WTW", None),
+        ("SP500", "WTW", dt.date(2022, 1, 10), None, "BBG_WTW", None),
+        ("SP500", "SLG", dt.date(2015, 12, 29), dt.date(2022, 1, 1), "BBG_SLG", None),
+        ("NDX", "QQQM", dt.date(2020, 1, 1), None, "BBG_QQQM", None),
+    ]
+    raw = [
+        {
+            "id": "wtw-post-rename-2016",
+            "ticker": "WTW",
+            "execution_date": "2016-01-05",
+            "split_from": 2.649,
+            "split_to": 1.0,
+            "adjustment_type": "reverse_split",
+        },
+        {
+            "id": "qqqm-ndx-split",
+            "ticker": "QQQM",
+            "execution_date": "2023-05-01",
+            "split_from": 1.0,
+            "split_to": 2.0,
+            "adjustment_type": "forward_split",
+        },
+        {
+            "id": "slg-dup-a",
+            "ticker": "SLG",
+            "execution_date": "2020-12-14",
+            "split_from": 1.0,
+            "split_to": 1.0343,
+            "adjustment_type": "stock_dividend",
+        },
+        {
+            "id": "slg-dup-b",
+            "ticker": "SLG",
+            "execution_date": "2020-12-14",
+            "split_from": 1.0,
+            "split_to": 1.0279,
+            "adjustment_type": "stock_dividend",
+        },
+    ]
+    records, unresolved = normalize_and_resolve_splits(raw, memberships, universe_id="SP500")
+    assert not unresolved
+    by_id = {r.split_id: r for r in records}
+    assert by_id["wtw-post-rename-2016"].composite_figi == "BBG_WTW"
+    assert by_id["wtw-post-rename-2016"].figi_resolution_source == "universe_memberships_figi"
+    assert by_id["qqqm-ndx-split"].validation_status == "unverified_no_bars"
+
+    # Write SLG day aggs around 2020-12-14 with observed open/prev_close = 0.9954
+    # (closer to 1/1.0279 = 0.9729 than 1/1.0343 = 0.9668).
+    massive_dir = tmp_path / "massive"
+    _write_day_agg(massive_dir, dt.date(2020, 12, 11), [("SLG", 100.0, 100.0)])
+    _write_day_agg(massive_dir, dt.date(2020, 12, 14), [("SLG", 99.54, 100.0)])
+    with caplog.at_level(logging.WARNING):
+        validated, report = validate_splits_against_day_aggs(
+            records, memberships, LocalStorage(massive_dir), universe_id="SP500"
+        )
+    assert report.mismatch_count == 0
+    val_ids = {s.split_id for s in validated}
+    assert "slg-dup-b" in val_ids
+    assert "slg-dup-a" not in val_ids
+    assert any("slg-dup-a" in m for m in caplog.messages)
+
