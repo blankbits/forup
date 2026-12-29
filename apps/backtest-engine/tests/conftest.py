@@ -97,6 +97,7 @@ def populate_synthetic_day(
                 int(c["signal_ts_ns"]),
                 int(c["signal_ts_ns"]),
                 0.0,
+                False,
                 99.98,
                 100.02,
                 100.0,
@@ -113,16 +114,17 @@ def populate_synthetic_day(
         ]
     n_ddl = (
         "event_id VARCHAR, quote_bucket_end_ts BIGINT, quote_last_sip_ts BIGINT, "
-        "quote_age_ms DOUBLE, bid_price DOUBLE, ask_price DOUBLE, mid_price DOUBLE, "
-        "bid_size UINTEGER, ask_size UINTEGER, spread_bps DOUBLE, bid_ask_imbalance DOUBLE, "
-        "trade_vs_mid_bps DOUBLE, level_vs_mid_bps DOUBLE, quote_updates UINTEGER, "
-        "is_locked BOOLEAN"
+        "quote_age_ms DOUBLE, is_stale_quote BOOLEAN, bid_price DOUBLE, ask_price DOUBLE, "
+        "mid_price DOUBLE, bid_size UINTEGER, ask_size UINTEGER, spread_bps DOUBLE, "
+        "bid_ask_imbalance DOUBLE, trade_vs_mid_bps DOUBLE, level_vs_mid_bps DOUBLE, "
+        "quote_updates UINTEGER, is_locked BOOLEAN"
     )
     n_types = [
         "VARCHAR",
         "BIGINT",
         "BIGINT",
         "DOUBLE",
+        "BOOLEAN",
         "DOUBLE",
         "DOUBLE",
         "DOUBLE",
@@ -181,11 +183,16 @@ def populate_synthetic_day(
 
     # 5. benchmarks/ew_sp500_1s
     d = sess.session_duration_s
-    b_ddl = "sec_since_open INTEGER, ew_ret_1s DOUBLE, ew_index DOUBLE, ew_cum_log_ret DOUBLE"
-    b_types = ["INTEGER", "DOUBLE", "DOUBLE", "DOUBLE"]
+    b_ddl = (
+        "sec_since_open INTEGER, ew_ret_1s DOUBLE, ew_index DOUBLE, ew_cum_log_ret DOUBLE, "
+        "corrected_constituents UINTEGER, outlier_step_constituents UINTEGER, "
+        "max_constituent_abs_ret_1s DOUBLE"
+    )
+    b_types = ["INTEGER", "DOUBLE", "DOUBLE", "DOUBLE", "UINTEGER", "UINTEGER", "DOUBLE"]
     step_log = math.log1p(bench_ret_per_s)
     b_rows = [
-        (s, bench_ret_per_s, math.exp(step_log * s), step_log * s) for s in range(1, d + 1)
+        (s, bench_ret_per_s, math.exp(step_log * s), step_log * s, 0, 0, abs(bench_ret_per_s))
+        for s in range(1, d + 1)
     ]
     write_parquet(
         derived_root / ew_benchmark_rel_path(trading_date, universe_id="SP500"),

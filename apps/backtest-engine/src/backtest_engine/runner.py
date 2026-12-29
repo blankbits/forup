@@ -639,6 +639,7 @@ class BacktestRunner:
         list[np.ndarray],
         list[dict[str, Any]],
         dict[str, Any] | None,
+        float,
     ]:
         """Evaluate all CPCV splits, reconstruct non-overlapping OOS paths, and compute PBO."""
         assert plan.n_blocks is not None and plan.k_test is not None
@@ -654,10 +655,12 @@ class BacktestRunner:
         block_oos_anoms: dict[tuple[int, int, int], Counter[str]] = {}
         day_quotes_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
         day_trades_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
+        fold_ebta_drifts: list[float] = []
 
         for sp in cpcv_splits:
             train_slices = [slices_by_day[d] for d in sp.train_dates]
             ebta_drift = compute_ebta_drift_per_s([benchmarks_by_day[d] for d in sp.train_dates])
+            fold_ebta_drifts.append(ebta_drift)
             fold_ctx = FoldContext(
                 fold_id=sp.split_id,
                 mode="cpcv",
@@ -771,6 +774,7 @@ class BacktestRunner:
                     )
 
         pbo_dict = asdict(compute_pbo(is_scores, oos_scores)) if n_strats >= 2 else None
+        median_ebta = float(np.median(fold_ebta_drifts)) if fold_ebta_drifts else 0.0
         return (
             path_trades_by_strat,
             path_skips_by_strat,
@@ -779,6 +783,7 @@ class BacktestRunner:
             path_daily_matrices,
             cv_path_rows,
             pbo_dict,
+            median_ebta,
         )
 
     def _run_walk_forward_splits(
@@ -797,6 +802,7 @@ class BacktestRunner:
         dict[str, Counter[str]],
         list[dt.date],
         np.ndarray,
+        float,
     ]:
         """Evaluate chronological walk-forward fallback splits."""
         wf_splits = build_walk_forward_splits(
@@ -814,9 +820,11 @@ class BacktestRunner:
         seen_dates: set[dt.date] = set()
         day_quotes_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
         day_trades_cache: OrderedDict[tuple[dt.date, tuple[str, ...]], Any] = OrderedDict()
+        fold_ebta_drifts: list[float] = []
         for sp in wf_splits:
             train_slices = [slices_by_day[d] for d in sp.train_dates]
             ebta_drift = compute_ebta_drift_per_s([benchmarks_by_day[d] for d in sp.train_dates])
+            fold_ebta_drifts.append(ebta_drift)
             fold_ctx = FoldContext(
                 fold_id=sp.split_id,
                 mode="chronological_walk_forward",
@@ -861,7 +869,15 @@ class BacktestRunner:
                 for s in strat_list
             ]
         )
-        return oos_trades_by_strat, skips_by_strat, anoms_by_strat, eval_dates_oos, daily_matrix
+        median_ebta = float(np.median(fold_ebta_drifts)) if fold_ebta_drifts else 0.0
+        return (
+            oos_trades_by_strat,
+            skips_by_strat,
+            anoms_by_strat,
+            eval_dates_oos,
+            daily_matrix,
+            median_ebta,
+        )
 
     def _assemble_cv_reports(
         self,
@@ -889,6 +905,7 @@ class BacktestRunner:
         path_skips_by_strat: dict[str, list[Counter[str]]] | None = None,
         path_anoms_by_strat: dict[str, list[Counter[str]]] | None = None,
         strategy_run_ids: dict[str, str] | None = None,
+        reported_ebta_drift: float | None = None,
     ) -> CVRunReport:
         """Compute multiple-testing stats (SPA/RW/DSR) and optionally persist to ledger."""
         cv_plan_dict = asdict(plan)
@@ -925,7 +942,11 @@ class BacktestRunner:
                 )
 
         reports: dict[str, BacktestReport] = {}
-        ebta_full = compute_ebta_drift_per_s(list(benchmarks_by_day.values()))
+        ebta_full = (
+            float(reported_ebta_drift)
+            if reported_ebta_drift is not None
+            else compute_ebta_drift_per_s(list(benchmarks_by_day.values()))
+        )
         prior_m_by_family = {
             fid: self.ledger.count_trials(fid) for fid in {s.family_id for s in strat_list}
         }
@@ -1170,6 +1191,7 @@ class BacktestRunner:
                 path_daily_matrices,
                 cv_path_rows,
                 pbo_dict,
+                median_ebta,
             ) = self._run_cpcv_splits(
                 strat_list,
                 days,
@@ -1203,6 +1225,7 @@ class BacktestRunner:
                 path_skips_by_strat=path_skips_by_strat,
                 path_anoms_by_strat=path_anoms_by_strat,
                 strategy_run_ids=strategy_run_ids,
+                reported_ebta_drift=median_ebta,
             )
 
         (
@@ -1211,6 +1234,7 @@ class BacktestRunner:
             anoms_by_strat,
             eval_dates_oos,
             daily_matrix_for_tests,
+            median_ebta,
         ) = self._run_walk_forward_splits(
             strat_list,
             days,
@@ -1240,4 +1264,5 @@ class BacktestRunner:
             n_bootstrap=n_bootstrap,
             record_ledger=record_ledger,
             strategy_run_ids=strategy_run_ids,
+            reported_ebta_drift=median_ebta,
         )

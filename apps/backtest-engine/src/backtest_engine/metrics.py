@@ -4,7 +4,8 @@ Every report includes:
 - All 3 return views (`raw`, `ebta_detrended`, `market_residual`) side by side.
 - Direction breakdown (`combined`, `long`, `short`).
 - Dual daily aggregation:
-  - `trade_weighted`: weight-normalized daily return `sum(w_i * r_i) / sum(|w_i|)` on active days.
+  - `trade_weighted`: daily weight-sum divided by average active-day weight
+    `sum(w_i * r_i) / (total_weight / n_active_days)` over `eval_dates`.
   - `equal_weight_by_day`: simple unweighted mean across trades on each active day
     so high-volatility cluster days do not dominate headline statistics.
 - Tape-correction sensitivity audit comparing `all_rows` vs `excl_corrected`
@@ -123,34 +124,59 @@ def build_daily_return_series(
     if not eval_dates:
         return np.zeros(0, dtype=np.float64)
 
+    eval_date_set = set(eval_dates)
     by_day: dict[dt.date, list[EvaluatedTrade]] = defaultdict(list)
     for t in _filter_by_side(trades, side_filter):
-        by_day[t.fill.trading_date].append(t)
+        if t.fill.trading_date in eval_date_set:
+            by_day[t.fill.trading_date].append(t)
 
     series = np.zeros(len(eval_dates), dtype=np.float64)
-    for idx, day in enumerate(eval_dates):
-        day_trades = by_day.get(day)
-        if not day_trades:
-            continue
-        if aggregation == "equal_weight_by_day":
+    if aggregation == "equal_weight_by_day":
+        for idx, day in enumerate(eval_dates):
+            day_trades = by_day.get(day)
+            if not day_trades:
+                continue
             series[idx] = float(np.mean([t.return_for_view(view) for t in day_trades]))
-        else:
+    else:
+        total_weight = sum(abs(float(t.fill.weight)) for ts in by_day.values() for t in ts)
+        n_active = len(by_day)
+        avg_daily_weight = (
+            (total_weight / n_active) if (total_weight > 0.0 and n_active > 0) else 0.0
+        )
+        for idx, day in enumerate(eval_dates):
+            day_trades = by_day.get(day)
+            if not day_trades or avg_daily_weight <= 0.0:
+                continue
             weights = np.array(
                 [abs(float(t.fill.weight)) for t in day_trades],
                 dtype=np.float64,
             )
             rets = np.array([t.return_for_view(view) for t in day_trades], dtype=np.float64)
-            w_sum = float(weights.sum())
-            series[idx] = float(np.dot(weights, rets) / w_sum) if w_sum > 0.0 else 0.0
+            series[idx] = float(np.dot(weights, rets) / avg_daily_weight)
     return series
+
+
+def _equity_curve(daily_returns: np.ndarray) -> np.ndarray:
+    """Compute compounded equity curve floored at `0.0` (absorbs total wipeout)."""
+    if len(daily_returns) == 0:
+        return np.zeros(0, dtype=np.float64)
+    eq = np.empty(len(daily_returns), dtype=np.float64)
+    cur = 1.0
+    for i, r in enumerate(daily_returns):
+        if cur <= 0.0:
+            cur = 0.0
+        else:
+            cur = max(0.0, cur * (1.0 + float(r)))
+        eq[i] = cur
+    return eq
 
 
 def _max_drawdown(daily_returns: np.ndarray) -> float:
     if len(daily_returns) == 0:
         return 0.0
-    equity = np.cumprod(1.0 + daily_returns)
+    equity = _equity_curve(daily_returns)
     peak = np.maximum.accumulate(np.concatenate(([1.0], equity)))[1:]
-    drawdowns = (equity / peak) - 1.0
+    drawdowns = np.where(peak > 0.0, (equity / peak) - 1.0, 0.0)
     return float(abs(min(0.0, float(drawdowns.min()))))
 
 
@@ -189,7 +215,7 @@ def compute_metric_bundle(
         subset, eval_dates, view=view, aggregation=aggregation, side_filter=None
     )
 
-    total_ret = float(np.prod(1.0 + daily) - 1.0) if len(daily) > 0 else 0.0
+    total_ret = float(_equity_curve(daily)[-1] - 1.0) if len(daily) > 0 else 0.0
     mean_bps = float(np.mean(trade_bps))
     median_bps = float(np.median(trade_bps))
     std_bps = float(np.std(trade_bps, ddof=1)) if len(trade_bps) > 1 else 0.0

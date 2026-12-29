@@ -435,3 +435,64 @@ def test_run_cv_rejects_duplicate_strategy_ids_and_ledger_direct_lookup(
     loaded = ledger.get_run(rep.run_id)
     assert loaded is not None
     assert loaded[0].run_id == rep.run_id
+
+
+def test_loader_stale_nbbo_causality_and_benchmark_validation(tmp_path: Path) -> None:
+    import duckdb
+    from forup_lake.paths import ew_benchmark_rel_path, nbbo_features_rel_path
+    from forup_lake.storage import LocalStorage
+    from forup_lake.testing import MINI_LAKE_DATES, build_mini_lake
+
+    from backtest_engine.config import EngineConfig
+    from backtest_engine.data import CausalityViolationError, MarketDataLoader
+
+    lake = build_mini_lake(tmp_path / "lake")
+    day = MINI_LAKE_DATES[-1]
+    cfg = EngineConfig()
+    loader = MarketDataLoader(
+        cfg,
+        LocalStorage(lake / "massive"),
+        LocalStorage(lake / "derived"),
+        LocalStorage(lake / "signals"),
+    )
+    sl = loader.load_day_slice(day, include_nbbo=True)
+    assert len(sl.candidates) == 1
+    assert "nbbo_is_stale_quote" in sl.candidates[0]
+    assert sl.candidates[0]["nbbo_is_stale_quote"] is False
+
+    bm = loader.load_day_benchmark(day)
+    assert bm.corrected_constituents is not None
+    assert bm.outlier_step_constituents is not None
+    assert bm.max_constituent_abs_ret_1s is not None
+
+    # Corrupt quote_last_sip_ts > signal_ts_ns -> must fail causality guard.
+    nbbo_path = lake / "signals" / nbbo_features_rel_path(day)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE nb AS SELECT * FROM read_parquet('{nbbo_path}');
+            UPDATE nb SET quote_last_sip_ts = signal_ts_ns + 1_000_000;
+            COPY nb TO '{nbbo_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+    with pytest.raises(CausalityViolationError, match="NBBO SIP timestamp"):
+        loader.load_day_slice(day, include_nbbo=True)
+
+    # Corrupt ew_ret_1s with NaN -> must fail finiteness guard.
+    bm_path = lake / "derived" / ew_benchmark_rel_path(day)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE bm AS SELECT * FROM read_parquet('{bm_path}');
+            UPDATE bm SET ew_ret_1s = CAST('nan' AS DOUBLE) WHERE sec_since_open = 1;
+            COPY bm TO '{bm_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+    with pytest.raises(ValueError, match="Non-finite benchmark"):
+        loader.load_day_benchmark(day)
