@@ -26,7 +26,7 @@ def test_real_sp500_canonical_seed_loads_cleanly() -> None:
     assert cov_start == dt.date(2015, 12, 29)
     assert cov_end == dt.date(2026, 12, 22)
     assert sorted(p.name for p in sources) == ["coverage.json", "memberships.csv"]
-    assert len(intervals) == 783
+    assert len(intervals) == 785
 
     start_active = [
         iv
@@ -265,15 +265,28 @@ def test_figi_us_composite_fixes_sndk_and_ir_split() -> None:
     for iv in intervals:
         by_sym.setdefault(iv.symbol, []).append(iv)
 
-    # IR split at 2020-03-03: old Ingersoll-Rand plc -> TT, Gardner Denver -> IR
+    # IR split at 2020-03-02: old Ingersoll-Rand plc -> TT, Gardner Denver -> IR
     ir = by_sym["IR"]
     assert [(iv.valid_from, iv.valid_to, iv.composite_figi, iv.share_class_figi) for iv in ir] == [
-        (dt.date(2015, 12, 29), dt.date(2020, 3, 3), "BBG000BM6788", "BBG001S5SBV6"),
-        (dt.date(2020, 3, 3), None, "BBG002R1CW27", "BBG002R1CW36"),
+        (dt.date(2015, 12, 29), dt.date(2020, 3, 2), "BBG000BM6788", "BBG001S5SBV6"),
+        (dt.date(2020, 3, 2), None, "BBG002R1CW27", "BBG002R1CW36"),
     ]
+    assert by_sym["TT"][0].valid_from == dt.date(2020, 3, 2)
     assert by_sym["TT"][0].composite_figi == "BBG000BM6788"
     assert by_sym["TT"][0].share_class_figi == "BBG001S5SBV6"
     assert by_sym["TT"][0].cik == "0001466258"
+
+    # AA/ARNC/HWM continuous issuer lineage (CIK 0000004281) and FOX/FOXA 2019-03-19 split
+    assert by_sym["AA"][0].composite_figi == "BBG000B9WH86"
+    assert by_sym["ARNC"][0].composite_figi == "BBG00DYNJGH9"
+    assert by_sym["HWM"][0].composite_figi == "BBG00DYNJGH9"
+    assert by_sym["JCI"][0].valid_to == dt.date(2016, 9, 6)
+    assert by_sym["FOX"][0].valid_to == dt.date(2019, 3, 19)
+    assert by_sym["FOX"][0].composite_figi is None
+    assert by_sym["FOX"][1].valid_from == dt.date(2019, 3, 19)
+    assert by_sym["FOXA"][0].valid_to == dt.date(2019, 3, 19)
+    assert by_sym["FOXA"][0].composite_figi is None
+    assert by_sym["FOXA"][1].valid_from == dt.date(2019, 3, 19)
 
     # SNDK 2015-2016 vs 2025 spin-off have distinct FIGIs
     sndk = by_sym["SNDK"]
@@ -312,5 +325,5 @@ def test_build_refdata_writes_parquet_and_manifest(tmp_path: Path) -> None:
     st = result.universes["SP500"]
     assert st.active_count == 503
     assert st.figi_resolved_rows == 752
-    assert st.figi_total_rows == 783
+    assert st.figi_total_rows == 785
 

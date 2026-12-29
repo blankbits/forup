@@ -292,6 +292,11 @@ class _MembershipResolver:
         self._by_symbol_all: dict[str, list[tuple[dt.date, dt.date | None, str | None]]] = (
             defaultdict(list)
         )
+        self._by_key: dict[str, list[tuple[dt.date, dt.date | None]]] = defaultdict(list)
+        self._by_key_all: dict[str, list[tuple[dt.date, dt.date | None]]] = defaultdict(list)
+        self._by_key_tickers: dict[str, list[tuple[dt.date, dt.date | None, str]]] = defaultdict(
+            list
+        )
         self._unambiguous: dict[str, str] = {}
 
         sym_keys: dict[str, set[str]] = defaultdict(set)
@@ -300,20 +305,64 @@ class _MembershipResolver:
             self._by_symbol_all[sym].append((vf, vt, key))
             if uid == self.universe_id:
                 self._by_symbol[sym].append((vf, vt, key))
+                if key:
+                    self._by_key[key].append((vf, vt))
             if key:
                 sym_keys[sym].add(key)
+                self._by_key_all[key].append((vf, vt))
+                self._by_key_tickers[key].append((vf, vt, sym))
 
         for sym, keys in sym_keys.items():
             if len(keys) == 1:
                 self._unambiguous[sym] = next(iter(keys))
 
+    def active_ticker_for_key(self, key: str, execution_date: dt.date) -> str | None:
+        """Return the PIT active ticker for `key` on `execution_date` (or None)."""
+        for vf, vt, sym in self._by_key_tickers.get(key, ()):
+            if vf <= execution_date and (vt is None or execution_date < vt):
+                return sym
+        return None
+
+    def _has_active_ticker_other_key(
+        self, ticker: str, execution_date: dt.date, key: str
+    ) -> bool:
+        for vf, vt, other_key in self._by_symbol_all.get(ticker, ()):
+            if other_key != key and vf <= execution_date and (vt is None or execution_date < vt):
+                return True
+        return False
+
+    def _sibling_figi(self, ticker: str, execution_date: dt.date) -> str | None:
+        """Resolve a split filed under a post-rename ticker to its unambiguous active FIGI."""
+        key = self._unambiguous.get(ticker)
+        if not key or self._has_active_ticker_other_key(ticker, execution_date, key):
+            return None
+        for vf, vt in self._by_key_all.get(key, ()):
+            if (vf - self.warmup_delta) <= execution_date and (vt is None or execution_date < vt):
+                return key
+        return None
+
     def is_in_scope(self, ticker: str, execution_date: dt.date) -> bool:
-        """True if `ticker` is active on `execution_date` or within the warm-up window."""
+        """True if `ticker` (or its unambiguous sibling FIGI) is active or in warm-up."""
         for vf, vt, _key in self._by_symbol.get(ticker, ()):
             lo = vf - self.warmup_delta
             if lo <= execution_date and (vt is None or execution_date < vt):
                 return True
+        key = self._sibling_figi(ticker, execution_date)
+        if key:
+            for vf, vt in self._by_key.get(key, ()):
+                if (vf - self.warmup_delta) <= execution_date and (
+                    vt is None or execution_date < vt
+                ):
+                    return True
         return False
+
+    def is_in_any_universe_scope(self, ticker: str, execution_date: dt.date) -> bool:
+        """True if `ticker` (or its unambiguous sibling FIGI) belongs to any loaded universe."""
+        for vf, vt, _key in self._by_symbol_all.get(ticker, ()):
+            lo = vf - self.warmup_delta
+            if lo <= execution_date and (vt is None or execution_date < vt):
+                return True
+        return self._sibling_figi(ticker, execution_date) is not None
 
     def is_active_member(self, ticker: str, execution_date: dt.date) -> bool:
         for vf, vt, _key in self._by_symbol.get(ticker, ()):
@@ -339,11 +388,14 @@ class _MembershipResolver:
                 if key:
                     return key, "universe_memberships"
 
-        # 2. Warm-up / unambiguous ticker match (never guesses on reused tickers like UA).
+        # 2. Warm-up / unambiguous sibling-FIGI or ticker match (never guesses on reused tickers).
         if ticker in self._unambiguous:
             for vf, _vt, key in self._by_symbol.get(ticker, ()):
                 if key and (vf - self.warmup_delta) <= execution_date < vf:
                     return key, "universe_memberships_warmup"
+            sib = self._sibling_figi(ticker, execution_date)
+            if sib is not None:
+                return sib, "universe_memberships_figi"
             if self.is_in_scope(ticker, execution_date):
                 return self._unambiguous[ticker], "universe_memberships_ticker"
 
@@ -424,6 +476,7 @@ def normalize_and_resolve_splits(
             bronze_tickers_index=bronze_tickers_index,
         )
         in_scope = resolver.is_in_scope(raw_ticker, exec_date)
+        in_any_scope = resolver.is_in_any_universe_scope(raw_ticker, exec_date)
         if in_scope and figi is None:
             unresolved_in_scope.append(
                 SplitValidationFinding(
@@ -468,7 +521,7 @@ def normalize_and_resolve_splits(
             adjustment_type=adj_type,
             vendor_historical_adjustment_factor=vendor_hist_factor,
             figi_resolution_source=res_source,
-            validation_status="unverified_no_bars" if in_scope else "out_of_scope",
+            validation_status="unverified_no_bars" if in_any_scope else "out_of_scope",
             observed_price_jump_ratio=None,
             source="massive",
         )
@@ -597,6 +650,54 @@ def validate_splits_against_day_aggs(
                 if prev_close > 0:
                     jump_ratio_map[(ticker, day)] = open_px / prev_close
 
+    # Deduplicate vendor duplicate rows sharing (composite_figi, execution_date, adjustment_type)
+    # with slightly different ratios (e.g., SLG 2020-12-14 stock_dividend 1.0343 vs 1.0279) so
+    # split_factors() never double-multiplies them.
+    dup_groups: dict[tuple[str, dt.date, str], list[NormalizedSplit]] = defaultdict(list)
+    for sp in splits:
+        if sp.composite_figi is not None and resolver.is_in_scope(sp.ticker, sp.execution_date):
+            dup_groups[(sp.composite_figi, sp.execution_date, sp.adjustment_type)].append(sp)
+    dropped_split_ids: set[str] = set()
+    for (figi, exec_d, adj_t), grp in dup_groups.items():
+        if len(grp) <= 1:
+            continue
+        obs = None
+        active_tkr = resolver.active_ticker_for_key(figi, exec_d)
+        probe_tkrs = [s.ticker for s in grp] + ([active_tkr] if active_tkr else [])
+        for probe_tkr in probe_tkrs:
+            cand = jump_ratio_map.get((probe_tkr, exec_d))
+            if cand is not None and cand > 0:
+                obs = cand
+                break
+        if obs is not None and obs > 0:
+            obs_val = obs
+            winner = min(
+                grp,
+                key=lambda s: (abs(math.log(obs_val / s.price_factor)), s.split_id),
+            )
+        else:
+            winner = min(
+                grp,
+                key=lambda s: (-abs(math.log(s.price_factor)), s.split_id),
+            )
+        for s in grp:
+            if s.split_id != winner.split_id:
+                dropped_split_ids.add(s.split_id)
+                LOGGER.warning(
+                    "Dropping conflicting duplicate split %s for %s (%s) on %s (%s, %.6g); "
+                    "keeping %s (%.6g)",
+                    s.split_id,
+                    s.ticker,
+                    figi,
+                    exec_d.isoformat(),
+                    adj_t,
+                    s.price_factor,
+                    winner.split_id,
+                    winner.price_factor,
+                )
+    if dropped_split_ids:
+        splits = [sp for sp in splits if sp.split_id not in dropped_split_ids]
+
     log_tol = math.log(jump_tolerance)
     splits_by_ticker_date: dict[tuple[str, dt.date], list[NormalizedSplit]] = defaultdict(list)
     combined_factor_by_td: dict[tuple[str, dt.date], float] = defaultdict(lambda: 1.0)
@@ -604,6 +705,11 @@ def validate_splits_against_day_aggs(
         if resolver.is_in_scope(sp.ticker, sp.execution_date):
             splits_by_ticker_date[(sp.ticker, sp.execution_date)].append(sp)
             combined_factor_by_td[(sp.ticker, sp.execution_date)] *= sp.price_factor
+            if sp.composite_figi:
+                active_tkr = resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
+                if active_tkr and active_tkr != sp.ticker:
+                    splits_by_ticker_date[(active_tkr, sp.execution_date)].append(sp)
+                    combined_factor_by_td[(active_tkr, sp.execution_date)] *= sp.price_factor
 
     updated_splits: list[NormalizedSplit] = []
     mismatches: list[SplitValidationFinding] = []
@@ -633,6 +739,10 @@ def validate_splits_against_day_aggs(
 
         splits_checked += 1
         obs = jump_ratio_map.get((sp.ticker, sp.execution_date))
+        if (obs is None or obs <= 0) and sp.composite_figi:
+            active_tkr = resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
+            if active_tkr:
+                obs = jump_ratio_map.get((active_tkr, sp.execution_date))
         if obs is None or obs <= 0:
             unverified_no_bars_count += 1
             updated_splits.append(

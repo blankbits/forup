@@ -384,3 +384,22 @@ def test_match_bronze_ticker_rejects_out_of_window_candidate() -> None:
     assert match_bronze_ticker("SNDK", dt.date(2016, 2, 1), "SanDisk Corporation", index) is None
     assert match_bronze_ticker("SNDK", dt.date(2025, 12, 1), "Sandisk", index) is not None
 
+
+def test_match_bronze_ticker_rejects_single_low_similarity_or_unbounded_empty_name() -> None:
+    index = {
+        "PARA": [
+            {
+                "ticker": "PARA",
+                "name": "Parabolic Technologies, Inc.",
+                "composite_figi": "BBG00YG9XLK3",
+                "cik": "0001800000",
+                "active": True,
+            }
+        ]
+    }
+    assert match_bronze_ticker("PARA", dt.date(2023, 1, 1), "Paramount Global", index) is None
+    assert match_bronze_ticker("PARA", dt.date(2023, 1, 1), "", index) is None
+    hit = match_bronze_ticker("PARA", dt.date(2023, 1, 1), "Parabolic Technologies", index)
+    assert hit is not None and hit["composite_figi"] == "BBG00YG9XLK3"
+
+
