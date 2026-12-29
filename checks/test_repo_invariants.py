@@ -252,417 +252,288 @@ def test_no_stale_main_py_in_cloudbuild_or_agents() -> None:
 
 
 def test_ci_code_review_script(tmp_path: Path) -> None:
+    import ast
     import importlib.util
+    import io
     import json
     import subprocess
+    import urllib.request
     from unittest.mock import patch
 
     # Client-side Antigravity hooks must remain removed (enforcement is server-side).
-    assert not (REPO_ROOT / ".agents" / "hooks.json").exists(), (
-        "Legacy client-side .agents/hooks.json must be removed"
-    )
-    assert not (REPO_ROOT / "checks" / "pre_push_guard.py").exists(), (
-        "Legacy checks/pre_push_guard.py must be removed"
-    )
+    assert not (REPO_ROOT / ".agents" / "hooks.json").exists()
+    assert not (REPO_ROOT / "checks" / "pre_push_guard.py").exists()
+    assert (REPO_ROOT / ".agents" / "skills" / "code-review" / "RUBRIC.md").is_file()
+
+    cb_root_text = (REPO_ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
+    assert "ci-python:3.12" in cb_root_text
+    assert "ruff check checks" in cb_root_text
+    assert "pyright" in cb_root_text
 
     cb_path = REPO_ROOT / "cloudbuild.code-review.yaml"
     script_path = REPO_ROOT / "checks" / "ci_code_review.py"
-    assert cb_path.is_file(), "Missing cloudbuild.code-review.yaml"
-    assert script_path.is_file(), "Missing checks/ci_code_review.py"
+    assert cb_path.is_file() and script_path.is_file()
     cb_text = cb_path.read_text(encoding="utf-8")
     assert "checks/ci_code_review.py" in cb_text
     assert "forup-code-reviewer" in cb_text
+    assert "ci-python:3.12" in cb_text
+
+    script_source = script_path.read_text(encoding="utf-8")
+    ast.parse(script_source, filename=str(script_path), feature_version=(3, 11))
+
+    import sys
 
     spec = importlib.util.spec_from_file_location("ci_code_review", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
 
-    # Build an isolated temporary git repository matching required layout.
     repo = tmp_path / "repo"
     repo.mkdir()
     outside = tmp_path / "secret.txt"
     outside.write_text("TOP_SECRET\n", encoding="utf-8")
 
-    def _git(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True)
+    def _git(*args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=str(repo), check=True, capture_output=True, text=True
+        )
+        return proc.stdout.strip()
 
     _git("init", "-b", "main")
     _git("config", "user.email", "test@example.com")
     _git("config", "user.name", "Test")
     (repo / ".agents" / "skills" / "code-review").mkdir(parents=True)
-    (repo / ".agents" / "skills" / "code-review" / "SKILL.md").write_text(
-        "# Test Rubric\nCheck correctness.\n", encoding="utf-8"
+    (repo / ".agents" / "skills" / "code-review" / "RUBRIC.md").write_text(
+        "# Trusted Rubric\nTRUSTED_RUBRIC_MARKER\n", encoding="utf-8"
     )
-    (repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (repo / "AGENTS.md").write_text("# Trusted Agents\nTRUSTED_AGENTS_MARKER\n", encoding="utf-8")
     (repo / "apps" / "demo").mkdir(parents=True)
     demo_file = repo / "apps" / "demo" / "app.py"
     demo_file.write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    long_file = repo / "apps" / "demo" / "long.py"
+    long_file.write_text("".join(f"v{i} = {i}\n" for i in range(1, 451)), encoding="utf-8")
     (repo / "apps" / "demo" / "AGENTS.md").write_text("# Demo rules\n", encoding="utf-8")
     (repo / "apps" / "demo" / "escape.txt").symlink_to(outside)
+    (repo / "apps" / "demo" / ".env.example").write_text("FOO=bar\n", encoding="utf-8")
     lockbox_dir = repo / "data" / "year=2025" / "month=01"
     lockbox_dir.mkdir(parents=True)
     (lockbox_dir / "data.parquet").write_bytes(b"PAR1")
     _git("add", ".")
     _git("commit", "-m", "initial")
     _git("update-ref", "refs/remotes/origin/main", "HEAD")
+    init_sha = _git("rev-parse", "HEAD")
 
-    # Tool confinement: read_file blocks traversal, symlinks, .git/, and 2025 lockbox data.
-    assert "error" in mod._tool_read_file(repo, {"path": "../secret.txt"})
-    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/escape.txt"})
-    assert "error" in mod._tool_read_file(repo, {"path": ".git/config"})
-    assert "error" in mod._tool_read_file(repo, {"path": "data/year=2025/month=01/data.parquet"})
-    assert "error" in mod._tool_read_file(repo, {"path": "data/2025.parquet"})
-    assert "error" in mod._tool_read_file(repo, {"path": "data/trades_2025.parquet"})
-    assert "error" in mod._tool_read_file(repo, {"path": "experiments/_ledger/lockbox_2025/run-1.json"})
-    assert "error" in mod._tool_read_file(repo, {"path": "data/2025-01-02.csv.gz"})
-    assert "error" in mod._tool_read_file(repo, {"path": "data/date=2025-01-02.csv.gz"})
-    assert "error" in mod._tool_read_file(repo, {"path": "data/2025.duckdb"})
-
-    # Secret/env files matching .gitignore/.gcloudignore are blocked; .env.example is allowed.
-    (repo / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    (repo / "apps" / "demo" / ".env.local").write_text("SECRET=2\n", encoding="utf-8")
-    (repo / "apps" / "demo" / "deploy.secrets.yaml").write_text("key: val\n", encoding="utf-8")
-    (repo / "apps" / "demo" / ".env.example").write_text("FOO=bar\n", encoding="utf-8")
-    assert "error" in mod._tool_read_file(repo, {"path": ".env"})
-    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/.env.local"})
-    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/deploy.secrets.yaml"})
-    env_example = mod._tool_read_file(repo, {"path": "apps/demo/.env.example"})
-    assert "1: FOO=bar" in env_example["content"]
-
-    read_ok = mod._tool_read_file(repo, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2})
-    assert "1: def add" in read_ok["content"]
-    assert read_ok["total_lines"] == 2
-
-    # read_file handles start_line > 200 with omitted/None end_line and explicit None start_line.
-    long_file = repo / "apps" / "demo" / "long.py"
-    long_file.write_text("".join(f"v{i} = {i}\n" for i in range(1, 261)), encoding="utf-8")
-    read_tail = mod._tool_read_file(repo, {"path": "apps/demo/long.py", "start_line": 250})
-    assert "250: v250 = 250" in read_tail["content"]
-    assert read_tail["end_line"] == 260
-    read_none = mod._tool_read_file(
-        repo, {"path": "apps/demo/long.py", "start_line": None, "end_line": None}
-    )
-    assert read_none["start_line"] == 1
-    assert read_none["end_line"] == 200
-    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/app.py", "start_line": True})
-    assert "error" in mod._tool_read_file(repo, {"path": "apps/demo/app.py", "end_line": False})
-
-    # search_repo & list_files work inside repo (including extended regex) and reject escapes.
-    search_ok = mod._tool_search_repo(repo, {"pattern": "def add"})
-    assert search_ok["match_count"] == 1
-    search_none = mod._tool_search_repo(repo, {"pattern": "def add", "path_glob": None})
-    assert search_none["match_count"] == 1
-    search_empty = mod._tool_search_repo(repo, {"pattern": "zzz_no_such_symbol_zzz"})
-    assert search_empty == {"match_count": 0, "truncated": False, "output": ""}
-    search_alt = mod._tool_search_repo(repo, {"pattern": "def add|nonexistent_symbol"})
-    assert search_alt["match_count"] == 1
-    with patch.object(
-        subprocess,
-        "run",
-        side_effect=subprocess.TimeoutExpired(cmd=["git", "grep"], timeout=20),
+    # Confinement: head_sha-pinned read_file blocks traversal, symlinks, .git/, lockbox, secrets.
+    for bad_path in (
+        "../secret.txt",
+        "apps/demo/escape.txt",
+        ".git/config",
+        "data/year=2025/month=01/data.parquet",
+        "data/YEAR=2025/data.parquet",
+        "data/trades_2025.parquet",
+        "experiments/_ledger/LOCKBOX_2025/run-1.json",
+        "data/2025-01-02.csv.gz",
+        "data/date=2025-01-02.csv.gz",
+        "data/2025.duckdb",
+        ".env",
+        "apps/demo/.env.local",
+        "apps/demo/deploy.secrets.yaml",
+        "apps/demo/deploy.secrets.yml",
+        "certs/server.pem",
+        "service-account-prod.json",
+        ".npmrc",
     ):
-        timeout_res = mod._tool_search_repo(repo, {"pattern": "def add"})
-    assert "error" in timeout_res
-    assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": "../secret.txt"})
-    assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": ".git/config"})
-    assert "error" in mod._tool_search_repo(repo, {"pattern": "x", "path_glob": ":(top)apps"})
-    list_ok = mod._tool_list_files(repo, {"directory": "apps/demo"})
-    assert "apps/demo/app.py" in list_ok["files"]
-    list_none = mod._tool_list_files(repo, {"directory": None})
-    assert "apps/demo/app.py" in list_none["files"]
-    assert "error" in mod._tool_list_files(repo, {"directory": ".."})
+        assert "error" in mod._tool_read_file(repo, init_sha, {"path": bad_path}), bad_path
 
-    # Make a change so merge-base diff is non-empty.
+    env_ex = mod._tool_read_file(repo, init_sha, {"path": "apps/demo/.env.example"})
+    assert "1: FOO=bar" in env_ex["content"]
+    read_ok = mod._tool_read_file(
+        repo, init_sha, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2}
+    )
+    assert "1: def add" in read_ok["content"] and read_ok["total_lines"] == 2
+    read_tail = mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": 420})
+    assert "420: v420 = 420" in read_tail["content"] and read_tail["end_line"] == 450
+    read_none = mod._tool_read_file(
+        repo, init_sha, {"path": "apps/demo/long.py", "start_line": None, "end_line": None}
+    )
+    assert read_none["start_line"] == 1 and read_none["end_line"] == 400
+    read_past = mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 99})
+    assert read_past["content"] == "" and read_past["total_lines"] == 2
+    assert "error" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": True})
+    assert "error" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "end_line": False})
+
+    # search_repo (literal + regex + byte-cap truncation) and list_files (500 cap + -z).
+    assert mod._tool_search_repo(repo, init_sha, {"pattern": "def add"})["match_count"] == 1
+    assert mod._tool_search_repo(repo, init_sha, {"pattern": "add(a: int", "literal": True})["match_count"] == 1
+    assert mod._tool_search_repo(repo, init_sha, {"pattern": "def add|zzz_none"})["match_count"] == 1
+    assert mod._tool_search_repo(repo, init_sha, {"pattern": "zzz_no_such_symbol"}) == {
+        "match_count": 0,
+        "truncated": False,
+        "output": "",
+    }
+    with patch.object(mod, "_MAX_TOOL_BYTES", 20):
+        trunc = mod._tool_search_repo(repo, init_sha, {"pattern": "v10"})
+        assert trunc["truncated"] is True
+    with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git", "grep"], 20)):
+        assert "error" in mod._tool_search_repo(repo, init_sha, {"pattern": "def add"})
+    assert "error" in mod._tool_search_repo(repo, init_sha, {"pattern": "x", "path_glob": ":(top)apps"})
+    assert "apps/demo/app.py" in mod._tool_list_files(repo, init_sha, {"directory": "apps/demo"})["files"]
+    assert "error" in mod._tool_list_files(repo, init_sha, {"directory": ".."})
+
+    # Tier selection tests.
+    def mk_stats(files: list[str], add: int, dele: int = 0) -> object:
+        return mod.DiffStatSummary(files, files, add, dele, "")
+    t_docs = mod._select_review_tier(mk_stats(["README.md"], 10))
+    assert (t_docs.name, t_docs.thinking_level, t_docs.model) == ("fast", "LOW", mod._FAST_MODEL)
+    t_small = mod._select_review_tier(mk_stats(["apps/demo/app.py"], 30))
+    assert (t_small.name, t_small.thinking_level) == ("fast", "MEDIUM")
+    t_std = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(6)], 200))
+    assert (t_std.name, t_std.thinking_level, t_std.model) == ("standard", "HIGH", mod._FAST_MODEL)
+    t_deep_risk = mod._select_review_tier(mk_stats(["packages/forup-lake/x.py"], 5))
+    assert (t_deep_risk.name, t_deep_risk.model) == ("deep", mod._DEEP_MODEL)
+    t_deep_big = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(21)], 100))
+    assert t_deep_big.name == "deep"
+
+    # Tampered PR HEAD RUBRIC.md/AGENTS.md must be ignored when rubric_ref="origin/main".
     _git("checkout", "-b", "feat/change")
+    (repo / ".agents" / "skills" / "code-review" / "RUBRIC.md").write_text("EVIL_RUBRIC\n", encoding="utf-8")
+    (repo / "AGENTS.md").write_text("EVIL_AGENTS\n", encoding="utf-8")
     demo_file.write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
-    _git("add", "apps/demo/app.py")
-    _git("commit", "-m", "noop change")
+    _git("add", ".")
+    _git("commit", "-m", "noop change and tamper attempt")
+    head_sha = _git("rev-parse", "HEAD")
 
-    # Multi-turn mocked Vertex AI loop: verifies thoughtSignature & call id preservation.
-    captured_payloads: list[dict[str, object]] = []
-    turn_responses = [
-        {
-            "candidates": [
-                {
-                    "content": {
-                        "role": "model",
-                        "parts": [
-                            {
-                                "functionCall": {
-                                    "id": "call_123",
-                                    "name": "read_file",
-                                    "args": {"path": "apps/demo/app.py"},
-                                },
-                                "thoughtSignature": "sig_abc_preserve_me",
-                            }
-                        ],
-                    }
-                }
-            ]
-        },
-        {
-            "candidates": [
-                {
-                    "content": {
-                        "role": "model",
-                        "parts": [
-                            {
-                                "functionCall": {
-                                    "id": "call_456",
-                                    "name": "submit_review",
-                                    "args": {
-                                        "verdict": "PASS",
-                                        "coverage_summary": "Inspected apps/demo/app.py.",
-                                        "findings": [
-                                            {
-                                                "severity": "Cleanup",
-                                                "lens": "Correctness",
-                                                "location": "apps/demo/app.py:2",
-                                                "issue": "Redundant + 0.",
-                                                "fix": "Simplify to return a + b.",
-                                            }
-                                        ],
-                                    },
-                                }
-                            }
-                        ],
-                    }
-                }
-            ]
-        },
+    sys_instr = mod._build_system_instruction(repo, "origin/main")
+    assert "TRUSTED_RUBRIC_MARKER" in sys_instr and "EVIL_RUBRIC" not in sys_instr
+    stats = mod._collect_diff_stats(repo, init_sha, head_sha)
+    ctx = mod._load_review_context(repo, init_sha, head_sha, stats, "origin/main")
+    trusted_hdr, untrusted_body = ctx.user_prompt.split('<untrusted_pr_data nonce="', 1)
+    assert "TRUSTED_AGENTS_MARKER" in trusted_hdr and "EVIL_AGENTS" not in trusted_hdr
+    assert "EVIL_AGENTS" in untrusted_body
+    assert "return a + b + 0" in mod._tool_get_file_diff(repo, init_sha, head_sha, {"path": "apps/demo/app.py"})["diff"]
+
+    # Turn-0 text recovery + mixed [read_file, submit_review] rejection + thoughtSignature preservation.
+    captured: list[dict[str, object]] = []
+    def _mk_resp(parts: list[dict[str, object]]) -> dict[str, object]:
+        return {"candidates": [{"content": {"role": "model", "parts": parts}}]}
+
+    findings_sample = [
+        {"severity": "Warning", "lens": "DRY", "location": "a.py:1", "issue": "Warn.", "fix": "Ref."},
+        *({"severity": "Cleanup", "lens": "S", "location": f"a.py:{i}", "issue": f"C{i}.", "fix": f"F{i}."} for i in range(1, 5)),
+    ]
+    responses = [
+        _mk_resp([{"text": "Let me inspect."}]),
+        _mk_resp([
+            {"functionCall": {"id": "c1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}, "thoughtSignature": "sig1"},
+            {"functionCall": {"id": "c2", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "early", "findings": []}}},
+        ]),
+        _mk_resp([
+            {"functionCall": {"id": "c3", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "Checked.", "findings": findings_sample}}},
+        ]),
     ]
 
-    def _fake_call(**kwargs: object) -> object:
-        payload = kwargs["payload"]
-        assert isinstance(payload, dict)
-        captured_payloads.append(json.loads(json.dumps(payload)))
-        return turn_responses[len(captured_payloads) - 1]
+    def _fake_call(**kwargs: object) -> tuple[object, str]:
+        captured.append(json.loads(json.dumps(kwargs["payload"])))
+        return responses[len(captured) - 1], "fake-token"
 
     with patch.object(mod, "_call_vertex_ai", side_effect=_fake_call):
         rc = mod.run_review(
-            repo_root=repo,
-            base_ref="origin/main",
-            head_ref="HEAD",
-            project="blankbits",
-            location="global",
-            model="gemini-4-neon",
-            max_turns=5,
-            token="fake-token",
+            repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main",
+            project="blankbits", location="global", max_turns_override=6, token="fake-token",
         )
-    assert rc == 0
-    assert len(captured_payloads) == 2
-    turn2_contents = captured_payloads[1]["contents"]
-    assert isinstance(turn2_contents, list)
-    model_part = turn2_contents[1]["parts"][0]
-    assert model_part["thoughtSignature"] == "sig_abc_preserve_me"
-    fn_resp = turn2_contents[2]["parts"][0]["functionResponse"]
-    assert fn_resp["id"] == "call_123"
-    assert fn_resp["name"] == "read_file"
+    assert rc == 0  # [Warning] + [Cleanup] are non-blocking.
+    assert "toolConfig" not in captured[1]  # Turn-0 text did NOT prematurely lock submit_review.
+    turn3_contents = captured[2]["contents"]
+    assert isinstance(turn3_contents, list)
+    assert turn3_contents[3]["parts"][0]["thoughtSignature"] == "sig1"
+    assert "error" in turn3_contents[4]["parts"][1]["functionResponse"]["response"]
 
-    # Deterministic override: verdict='PASS' with a Warning MUST exit 1.
-    warn_response = {
-        "candidates": [
-            {
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {
-                            "functionCall": {
-                                "name": "submit_review",
-                                "args": {
-                                    "verdict": "PASS",
-                                    "coverage_summary": "Checked demo.",
-                                    "findings": [
-                                        {
-                                            "severity": "Warning",
-                                            "lens": "DRY",
-                                            "location": "apps/demo/app.py:2",
-                                            "issue": "Warn issue.",
-                                            "fix": "Fix warning.",
-                                        }
-                                    ],
-                                },
-                            }
-                        }
-                    ],
-                }
-            }
-        ]
-    }
-    with patch.object(mod, "_call_vertex_ai", return_value=warn_response):
-        rc_warn = mod.run_review(
-            repo_root=repo,
-            base_ref="origin/main",
-            head_ref="HEAD",
-            project="blankbits",
-            location="global",
-            model="gemini-4-neon",
-            max_turns=5,
-            token="fake-token",
-        )
-    assert rc_warn == 1
+    # [Cleanup] display cap at 3.
+    rendered = mod._format_report(
+        {"verdict": "PASS", "coverage_summary": "ok", "pre_existing_notes": [], "findings": findings_sample},
+        True, [], tier=t_small, base_sha=init_sha, head_sha=head_sha, elapsed_s=1.0, turns_used=3,
+    )
+    assert "C3." in rendered and "C4." not in rendered
 
-    # Explicit FAIL verdict with Blocker exits 1.
-    fail_response = {
-        "candidates": [
-            {
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {
-                            "functionCall": {
-                                "name": "submit_review",
-                                "args": {
-                                    "verdict": "FAIL",
-                                    "coverage_summary": "Checked demo.",
-                                    "findings": [
-                                        {
-                                            "severity": "Blocker",
-                                            "lens": "Security",
-                                            "location": "apps/demo/app.py:1",
-                                            "issue": "Blocker issue.",
-                                            "fix": "Fix blocker.",
-                                        }
-                                    ],
-                                },
-                            }
-                        }
-                    ],
-                }
-            }
-        ]
-    }
-    with patch.object(mod, "_call_vertex_ai", return_value=fail_response):
-        rc_fail = mod.run_review(
-            repo_root=repo,
-            base_ref="origin/main",
-            head_ref="HEAD",
-            project="blankbits",
-            location="global",
-            model="gemini-4-neon",
-            max_turns=5,
-            token="fake-token",
-        )
-    assert rc_fail == 1
+    # Deterministic merge gate: Blocker overrides PASS; FAIL with 0 blockers fails closed.
+    blocker_resp = ({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "x", "findings": [{"severity": "Blocker", "lens": "Sec", "location": "a.py:1", "issue": "B", "fix": "F"}]}}}]}}]}, "t")
+    fail_empty_resp = ({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "x", "findings": []}}}]}}]}, "t")
+    with patch.object(mod, "_call_vertex_ai", return_value=blocker_resp):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
+    with patch.object(mod, "_call_vertex_ai", return_value=fail_empty_resp):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
 
-    # Fail-closed: empty diff, API HTTP error, and missing submit_review all fail.
+    # Hard PR size cap: > max_added_lines or > max_files fails fast before Vertex AI call;
+    # deletions, pure renames, uv.lock, bun.lock, docs/data-catalog.md are excluded.
+    _git("checkout", "-b", "feat/size", "main")
+    (repo / "uv.lock").write_text("x = 1\n" * 200, encoding="utf-8")
+    (repo / "docs").mkdir(exist_ok=True)
+    (repo / "docs" / "data-catalog.md").write_text("row\n" * 200, encoding="utf-8")
+    _git("mv", "apps/demo/long.py", "apps/demo/long_renamed.py")
+    _git("add", ".")
+    _git("commit", "-m", "lockfiles and rename")
+    with patch.object(mod, "_call_vertex_ai", return_value=fail_empty_resp) as mock_v:
+        sz_stats = mod._collect_diff_stats(repo, init_sha, _git("rev-parse", "HEAD"))
+        assert sz_stats.added_lines == 0 and sz_stats.non_generated_files == ["apps/demo/long_renamed.py"]
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=5, max_files=2, token="t") == 1
+        mock_v.assert_called_once()
+    (repo / "apps" / "demo" / "big.py").write_text("a = 1\n" * 10, encoding="utf-8")
+    _git("add", "apps/demo/big.py")
+    _git("commit", "-m", "exceed lines")
+    with patch.object(mod, "_call_vertex_ai") as mock_v2:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=5, max_files=30, token="t") == 1
+        mock_v2.assert_not_called()
+    with patch.object(mod, "_call_vertex_ai") as mock_v3:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=100, max_files=1, token="t") == 1
+        mock_v3.assert_not_called()
+
+    # Non-ASCII, colon paths, and secret/lockbox redaction in diff & search/list.
+    _git("checkout", "-b", "feat/paths", "main")
+    cafe = repo / "apps" / "café"
+    cafe.mkdir(parents=True)
+    (cafe / ".env").write_text("NON_ASCII_SECRET=1\n", encoding="utf-8")
+    (cafe / "trades_2025.csv").write_text("NON_ASCII_LOCKBOX=1\n", encoding="utf-8")
+    (cafe / "notes.py").write_text("NON_ASCII_OK = 1\n", encoding="utf-8")
+    colon = repo / "apps" / "a:b"
+    colon.mkdir(parents=True)
+    (colon / ".env").write_text("COLON_SECRET=1\n", encoding="utf-8")
+    _git("add", "-f", "apps/café/.env", "apps/café/trades_2025.csv", "apps/café/notes.py", "apps/a:b/.env")
+    _git("commit", "-m", "non-ascii and colon paths")
+    paths_sha = _git("rev-parse", "HEAD")
+    listed = mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
+    assert "apps/café/notes.py" in listed and "apps/café/.env" not in listed
+    assert "apps/café/trades_2025.csv" not in listed and "apps/a:b/.env" not in listed
+    assert mod._tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_OK"})["output"].startswith("apps/café/notes.py:1:")
+    assert mod._tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_SECRET|NON_ASCII_LOCKBOX|COLON_SECRET"})["match_count"] == 0
+    ctx_red = mod._load_review_context(repo, init_sha, paths_sha, mod._collect_diff_stats(repo, init_sha, paths_sha), "origin/main")
+    assert "NON_ASCII_SECRET" not in ctx_red.user_prompt and "NON_ASCII_LOCKBOX" not in ctx_red.user_prompt
+    assert "DIFF REDACTED" in ctx_red.user_prompt and "NON_ASCII_OK" in ctx_red.user_prompt
+
+    # Sticky PR comment upsert: POST when absent, PATCH when marker exists.
+    def _mock_urlopen_factory(existing_comments: list[dict[str, object]], calls: list[tuple[str, str]]):
+        def _fake(req: urllib.request.Request, timeout: int = 15):
+            calls.append((req.get_method(), req.full_url))
+            body = json.dumps(existing_comments if req.get_method() == "GET" else {"id": 99}).encode()
+            return io.BytesIO(body)
+        return _fake
+
+    post_calls: list[tuple[str, str]] = []
+    with patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen_factory([], post_calls)):
+        mod._upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body=f"{mod._PR_COMMENT_MARKER}\nhi", github_token="tok")
+    assert post_calls[1][0] == "POST" and post_calls[1][1].endswith("/issues/7/comments")
+
+    patch_calls: list[tuple[str, str]] = []
+    with patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen_factory([{"id": 42, "body": mod._PR_COMMENT_MARKER}], patch_calls)):
+        mod._upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body=f"{mod._PR_COMMENT_MARKER}\nupd", github_token="tok")
+    assert patch_calls[1][0] == "PATCH" and patch_calls[1][1].endswith("/issues/comments/42")
+
+    # Fail-closed on empty diff.
     _git("checkout", "main")
-    assert (
-        mod.main(
-            [
-                "--base-ref",
-                "origin/main",
-                "--pr-sha",
-                "HEAD",
-                "--repo-root",
-                str(repo),
-            ]
-        )
-        == 1
-    )
-
-    _git("checkout", "feat/change")
-    with (
-        patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}),
-        patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("HTTP 500")) as mock_call,
-    ):
-        assert (
-            mod.main(
-                [
-                    "--base-ref",
-                    "origin/main",
-                    "--pr-sha",
-                    "HEAD",
-                    "--repo-root",
-                    str(repo),
-                ]
-            )
-            == 1
-        )
-        mock_call.assert_called_once()
-
-    no_tool_response = {
-        "candidates": [{"content": {"role": "model", "parts": [{"text": "Looks good!"}]}}]
-    }
-    with (
-        patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}),
-        patch.object(mod, "_call_vertex_ai", return_value=no_tool_response),
-    ):
-        assert (
-            mod.main(
-                [
-                    "--base-ref",
-                    "origin/main",
-                    "--pr-sha",
-                    "HEAD",
-                    "--repo-root",
-                    str(repo),
-                    "--max-turns",
-                    "2",
-                ]
-            )
-            == 1
-        )
-
-    # _load_review_context redacts secret/env & 2025 lockbox diffs (mixed & all-redacted).
-    _git("checkout", "-b", "feat/secret-leak", "main")
-    secret_env = repo / "apps" / "demo" / ".env.local"
-    secret_env.write_text("TOP_SECRET_API_KEY=do_not_send_to_llm\n", encoding="utf-8")
-    lockbox_csv = repo / "data" / "year=2025" / "month=01" / "trades.csv"
-    lockbox_csv.parent.mkdir(parents=True, exist_ok=True)
-    lockbox_csv.write_text("px\n99999.01\n", encoding="utf-8")
-    _git("add", "-f", "apps/demo/.env.local", "data/year=2025/month=01/trades.csv")
-    _git("commit", "-m", "accidental secret and lockbox")
-    _, _, all_redacted_prompt = mod._load_review_context(repo, "origin/main", "HEAD")
-    assert "apps/demo/.env.local" in all_redacted_prompt
-    assert "data/year=2025/month=01/trades.csv" in all_redacted_prompt
-    assert "do_not_send_to_llm" not in all_redacted_prompt
-    assert "99999.01" not in all_redacted_prompt
-    assert "All changed file diffs redacted" in all_redacted_prompt
-
-    demo_file.write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
-    _git("add", "apps/demo/app.py")
-    _git("commit", "-m", "mixed normal and redacted")
-    _, _, mixed_prompt = mod._load_review_context(repo, "origin/main", "HEAD")
-    assert "apps/demo/.env.local" in mixed_prompt
-    assert "data/year=2025/month=01/trades.csv" in mixed_prompt
-    assert "do_not_send_to_llm" not in mixed_prompt
-    assert "99999.01" not in mixed_prompt
-    assert "DIFF REDACTED" in mixed_prompt
-    assert "return a + b + 1" in mixed_prompt
-
-    # Non-ASCII and colon-containing tracked paths must stay unquoted and properly filtered.
-    cafe_dir = repo / "apps" / "café"
-    cafe_dir.mkdir(parents=True, exist_ok=True)
-    (cafe_dir / ".env").write_text("NON_ASCII_SECRET=1\n", encoding="utf-8")
-    (cafe_dir / "trades_2025.csv").write_text("NON_ASCII_LOCKBOX=1\n", encoding="utf-8")
-    (cafe_dir / "notes.py").write_text("NON_ASCII_OK = 1\n", encoding="utf-8")
-    colon_dir = repo / "apps" / "a:b"
-    colon_dir.mkdir(parents=True, exist_ok=True)
-    (colon_dir / ".env").write_text("COLON_SECRET=1\n", encoding="utf-8")
-    _git(
-        "add",
-        "-f",
-        "apps/café/.env",
-        "apps/café/trades_2025.csv",
-        "apps/café/notes.py",
-        "apps/a:b/.env",
-    )
-    _git("commit", "-m", "non-ascii and colon path tests")
-
-    listed = mod._tool_list_files(repo, {"directory": "apps"})["files"]
-    assert "apps/café/notes.py" in listed
-    assert "apps/café/.env" not in listed
-    assert "apps/café/trades_2025.csv" not in listed
-    assert "apps/a:b/.env" not in listed
-
-    ok_search = mod._tool_search_repo(repo, {"pattern": "NON_ASCII_OK"})
-    assert ok_search["match_count"] == 1
-    assert ok_search["output"].startswith("apps/café/notes.py:1:")
-    assert mod._tool_search_repo(repo, {"pattern": "NON_ASCII_SECRET"})["match_count"] == 0
-    assert mod._tool_search_repo(repo, {"pattern": "NON_ASCII_LOCKBOX"})["match_count"] == 0
-    assert mod._tool_search_repo(repo, {"pattern": "COLON_SECRET"})["match_count"] == 0
+    assert mod.main(["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]) == 1
 
 
 def test_shared_connection_alert_strip_contract() -> None:

@@ -8,15 +8,15 @@
 
 steps:
   - id: repo-invariants
-    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    name: us-east1-docker.pkg.dev/blankbits/forup/ci-python:3.12
     entrypoint: bash
     args:
       - -ceu
       - |
-        apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git >/dev/null
         uv lock --check
         uv sync --frozen --package forup-lake --extra dev
+        .venv/bin/ruff check checks
+        .venv/bin/pyright --pythonpath .venv/bin/python checks
         .venv/bin/pytest -v checks/test_repo_invariants.py
 
   - id: biome-lint
