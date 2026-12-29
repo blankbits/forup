@@ -292,6 +292,10 @@ class NBBOQuoteExecutionModel:
                     )
                 entry_price = h_entry
             weight = float(intent.weight)
+            if not (math.isfinite(weight) and weight > 0.0):
+                raise ValueError(
+                    f"OrderIntent has invalid weight={weight!r} for event_id={intent.event_id}"
+                )
             if active_hooks.depth_cap_hook is not None:
                 weight = float(active_hooks.depth_cap_hook(intent, entry_q))
                 if not (math.isfinite(weight) and weight >= 0.0):
@@ -317,6 +321,7 @@ class NBBOQuoteExecutionModel:
 
             # Exit resolution: never silently drop an already-entered trade.
             exit_anomalies: list[str] = []
+            fb_has_corrected = False
             exit_ts_ns = exit_target_ts_ns
             exit_q = quotes.asof_quote(intent.ticker, exit_target_ts_ns)
             exit_q_clean = exit_q is not None and exit_q.is_clean(
@@ -374,25 +379,33 @@ class NBBOQuoteExecutionModel:
                         min_entry_sec = max(1, min(session.session_duration_s, raw_e_sec))
                         raw_max_sec = session.sec_since_open(exit_target_ts_ns)
                         max_sec = max(min_entry_sec, min(session.session_duration_s, raw_max_sec))
-                        fb = resolved_fallback.next_close_after(
+                        fb = resolved_fallback.next_close_after_with_flag(
                             intent.composite_figi, max_sec, session.session_duration_s
                         )
                         if fb is None:
-                            asof_fb = resolved_fallback.asof_close(intent.composite_figi, max_sec)
+                            asof_fb = resolved_fallback.asof_close_with_flag(
+                                intent.composite_figi, max_sec
+                            )
                             if asof_fb is not None and asof_fb[0] > min_entry_sec:
                                 asof_ts_ns = session.rth_open_ts_ns + asof_fb[0] * NS_PER_SECOND
                                 if (
-                                    not exit_q_clean
-                                    or exit_q is None
+                                    exit_q is None
                                     or asof_ts_ns > int(exit_q.bucket_end_ts)
+                                    or (exit_q.is_valid_nbbo and not exit_q_clean)
                                 ):
                                     fb = asof_fb
                         if fb is not None:
-                            fb_sec, fb_close = fb
+                            fb_sec, fb_close, fb_corr = fb
                             exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
                             exit_price = float(fb_close)
+                            fb_has_corrected = bool(fb_corr)
                             exit_anomalies.append("exit_fallback_trades_1s")
-                    if exit_price is None and exit_q_clean and exit_q is not None:
+                    if (
+                        exit_price is None
+                        and exit_q_clean
+                        and exit_q is not None
+                        and int(exit_q.bucket_end_ts) > int(entry_target_ts_ns)
+                    ):
                         assert exit_q.bid_price is not None and exit_q.ask_price is not None
                         exit_bid = exit_q.bid_price
                         exit_ask = exit_q.ask_price
@@ -452,7 +465,9 @@ class NBBOQuoteExecutionModel:
                 exit_spread_bps=exit_spread_bps,
                 exit_quote_age_s=exit_age_s,
                 weight=weight,
-                has_later_corrected_trade=bool(intent.has_later_corrected_trade),
+                has_later_corrected_trade=(
+                    bool(intent.has_later_corrected_trade) or fb_has_corrected
+                ),
                 exit_anomalies=tuple(exit_anomalies),
                 tags=dict(intent.tags),
             )

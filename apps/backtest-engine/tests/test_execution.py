@@ -650,3 +650,136 @@ def test_populate_synthetic_day_trades_1s_loads_cleanly(tmp_path: Path) -> None:
     assert tc is not None
     assert tc._secs["BBG_AAA"] == [10]
     assert tc._closes["BBG_AAA"] == [pytest.approx(101.5)]
+
+
+def test_audit2_weight_stale_exit_tombstone_benchmark_and_wf_scaling(tmp_path: Path) -> None:
+    import duckdb
+    import numpy as np
+    from forup_lake.paths import ew_benchmark_rel_path
+    from forup_lake.storage import LocalStorage
+    from forup_lake.testing import MINI_LAKE_DATES, build_mini_lake
+
+    from backtest_engine.benchmarks import attach_benchmark_returns
+    from backtest_engine.config import EngineConfig
+    from backtest_engine.cv import CPCVPlan, build_walk_forward_splits
+    from backtest_engine.data import DayBenchmark, MarketDataLoader
+    from backtest_engine.metrics import compute_tape_correction_audit
+
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+
+    # 1. OrderIntent rejects NaN / +Inf / -Inf / <= 0 weight.
+    for bad_w in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0):
+        with pytest.raises(ValueError, match="weight"):
+            OrderIntent(
+                event_id="bad_w",
+                trading_date=day,
+                composite_figi="BBG_X",
+                ticker="X",
+                signal_ts_ns=t0 + 60 * NS_PER_SECOND,
+                side=1,
+                exit_spec=FixedHorizonExit(60),
+                weight=bad_w,
+            )
+
+    # 2. Pre-entry exit_stale_quote blocked & pre-tombstone asof_fb blocked.
+    entry_ts = t0 + 101 * NS_PER_SECOND
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            # Only quote is at entry_ts (101) -> stale exit check must reject bucket_end_ts <= entry
+            "PRE": [QuoteSnapshot(entry_ts, entry_ts, 99.98, 100.02, 100, 100, False)],
+            # Entry valid at 101, invalid tombstone at 161 newer than fallback trade at 150
+            "TOMB": [
+                QuoteSnapshot(entry_ts, entry_ts, 99.98, 100.02, 100, 100, False),
+                QuoteSnapshot(
+                    t0 + 161 * NS_PER_SECOND,
+                    t0 + 161 * NS_PER_SECOND,
+                    None,
+                    None,
+                    0,
+                    0,
+                    False,
+                    is_valid_nbbo=False,
+                ),
+            ],
+            # Fallback corrected flag propagation
+            "CORR": [QuoteSnapshot(entry_ts, entry_ts, 99.98, 100.02, 100, 100, False)],
+        },
+    )
+    fallback = DayTradesClose(
+        trading_date=day,
+        _secs={"BBG_TOMB": [150], "BBG_CORR": [170]},
+        _closes={"BBG_TOMB": [101.0], "BBG_CORR": [102.0]},
+        _corrected={"BBG_TOMB": [False], "BBG_CORR": [True]},
+    )
+    model = NBBOQuoteExecutionModel()
+    res = model.simulate_day(
+        [
+            _intent(day, 100, event_id="pre", ticker="PRE", figi="BBG_PRE", horizon_s=60),
+            _intent(day, 100, event_id="tomb", ticker="TOMB", figi="BBG_TOMB", horizon_s=60),
+            _intent(day, 100, event_id="corr", ticker="CORR", figi="BBG_CORR", horizon_s=60),
+        ],
+        quotes,
+        sess,
+        trades_close_fallback=fallback,
+    )
+    assert res.skip_counts == {"exit_unresolved": 2}
+    assert len(res.fills) == 1
+    assert res.fills[0].event_id == "corr"
+    assert res.fills[0].has_later_corrected_trade is True
+
+    # 3. Benchmark anomaly flags trade and excludes from excl_corrected.
+    d_len = sess.session_duration_s
+    out_cnt = np.zeros(d_len, dtype=np.uint32)
+    out_cnt[120] = 1  # sec 121 inside [101, 170]
+    bm = DayBenchmark(
+        trading_date=day,
+        session_duration_s=d_len,
+        ew_ret_1s=np.zeros(d_len, dtype=np.float64),
+        ew_index=np.ones(d_len, dtype=np.float64),
+        ew_cum_log_ret=np.zeros(d_len, dtype=np.float64),
+        outlier_step_constituents=out_cnt,
+    )
+    clean_fill = res.fills[0]
+    from dataclasses import replace
+
+    unflagged_fill = replace(clean_fill, has_later_corrected_trade=False)
+    evals = attach_benchmark_returns([unflagged_fill], {day: bm}, ebta_drift_per_s=0.0)
+    assert evals[0].bench_has_anomaly is True
+    audit = compute_tape_correction_audit(evals, [day])
+    assert audit.corrected_trade_count == 1
+    assert audit.excl_corrected.trade_weighted.combined.raw.n_trades == 0
+
+    # 4. load_day_benchmark rejects incomplete (< d seconds) parquet.
+    lake = build_mini_lake(tmp_path / "lake")
+    ml_day = MINI_LAKE_DATES[-1]
+    bm_path = lake / "derived" / ew_benchmark_rel_path(ml_day)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE bm AS SELECT * FROM read_parquet('{bm_path}') WHERE sec_since_open <= 10;
+            COPY bm TO '{bm_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+    loader = MarketDataLoader(
+        EngineConfig(),
+        LocalStorage(lake / "massive"),
+        LocalStorage(lake / "derived"),
+        LocalStorage(lake / "signals"),
+    )
+    with pytest.raises(ValueError, match="Incomplete benchmark"):
+        loader.load_day_benchmark(ml_day)
+
+    # 5. Walk-forward scales test_len on short windows.
+    short_days = [dt.date(2024, 6, 3) + dt.timedelta(days=i) for i in range(10)]
+    plan = CPCVPlan.walk_forward(right_embargo_td=0, left_purge_td=0, reason="short")
+    wf = build_walk_forward_splits(short_days, plan, test_block_td=60)
+    assert len(wf) >= 1
+    assert len(wf[0].train_indices) >= 5
+

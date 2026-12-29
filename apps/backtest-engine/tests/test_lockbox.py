@@ -150,14 +150,15 @@ def test_run_cv_checks_and_records_all_families_for_lockbox(
     fam_c = FixedSideStub(strategy_id="strat_c", family_id="fam_c")
     fam_d = FixedSideStub(strategy_id="strat_d", family_id="fam_d")
     auth3 = LockboxAuthorization.authorize("fresh mixed family", authorized_by="qa")
-    runner.run_cv(
-        [fam_c, fam_d],
-        dt.date(2025, 1, 2),
-        dt.date(2025, 1, 2),
-        force_walk_forward=True,
-        lockbox_auth=auth3,
-        record_ledger=False,
-    )
+    with pytest.raises(ValueError, match="zero splits"):
+        runner.run_cv(
+            [fam_c, fam_d],
+            dt.date(2025, 1, 2),
+            dt.date(2025, 1, 2),
+            force_walk_forward=True,
+            lockbox_auth=auth3,
+            record_ledger=False,
+        )
     assert len(ledger.list_lockbox_audits(family_id="fam_c")) == 1
     assert len(ledger.list_lockbox_audits(family_id="fam_d")) == 1
     # Sentinel files under _ledger/lockbox_2025/families/ must not appear in list_lockbox_audits.

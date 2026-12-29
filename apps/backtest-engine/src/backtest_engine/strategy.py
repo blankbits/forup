@@ -8,6 +8,7 @@ portfolio/concurrency limits belong strictly to external Layer 3 strategies.
 from __future__ import annotations
 
 import datetime as dt
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -80,8 +81,8 @@ class OrderIntent:
     def __post_init__(self) -> None:
         if self.side not in (1, -1):
             raise ValueError(f"side must be +1 or -1, got {self.side}")
-        if self.weight <= 0.0:
-            raise ValueError(f"weight must be positive, got {self.weight}")
+        if not math.isfinite(self.weight) or self.weight <= 0.0:
+            raise ValueError(f"weight must be finite and positive, got {self.weight}")
 
 
 @dataclass(frozen=True)

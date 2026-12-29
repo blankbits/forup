@@ -214,6 +214,24 @@ class DayBenchmark:
         log_diff = float(self.ew_cum_log_ret[x_idx] - self.ew_cum_log_ret[e_idx])
         return math.exp(log_diff) - 1.0
 
+    def has_interval_anomaly(self, entry_sec_since_open: int, exit_sec_since_open: int) -> bool:
+        """Return True if any constituent had a correction or outlier clamp in [entry, exit]."""
+        d = self.session_duration_s
+        if d <= 0:
+            return False
+        e_idx = max(0, min(d - 1, int(entry_sec_since_open) - 1))
+        x_idx = max(e_idx, min(d - 1, int(exit_sec_since_open) - 1))
+        if self.corrected_constituents is not None and len(self.corrected_constituents) > x_idx:
+            if bool(np.any(self.corrected_constituents[e_idx : x_idx + 1] > 0)):
+                return True
+        if (
+            self.outlier_step_constituents is not None
+            and len(self.outlier_step_constituents) > x_idx
+        ):
+            if bool(np.any(self.outlier_step_constituents[e_idx : x_idx + 1] > 0)):
+                return True
+        return False
+
 
 @dataclass
 class DayTradesClose:
@@ -222,27 +240,49 @@ class DayTradesClose:
     trading_date: dt.date
     _secs: dict[str, list[int]] = field(default_factory=dict)
     _closes: dict[str, list[float]] = field(default_factory=dict)
+    _corrected: dict[str, list[bool]] = field(default_factory=dict)
+
+    def _is_corrected(self, composite_figi: str, idx: int) -> bool:
+        flags = self._corrected.get(composite_figi)
+        if not flags or idx >= len(flags):
+            return False
+        return bool(flags[idx])
 
     def asof_close(self, composite_figi: str, max_sec_since_open: int) -> tuple[int, float] | None:
+        res = self.asof_close_with_flag(composite_figi, max_sec_since_open)
+        return (res[0], res[1]) if res is not None else None
+
+    def asof_close_with_flag(
+        self, composite_figi: str, max_sec_since_open: int
+    ) -> tuple[int, float, bool] | None:
         secs = self._secs.get(composite_figi)
         if not secs:
             return None
         idx = bisect.bisect_right(secs, int(max_sec_since_open)) - 1
         if idx < 0:
             return None
-        return secs[idx], self._closes[composite_figi][idx]
+        return secs[idx], self._closes[composite_figi][idx], self._is_corrected(composite_figi, idx)
 
     def next_close_after(
         self, composite_figi: str, min_sec_since_open: int, max_sec_since_open: int
     ) -> tuple[int, float] | None:
         """Return earliest RTH `trades_1s` close with `min_sec <= sec <= max_sec`."""
+        res = self.next_close_after_with_flag(
+            composite_figi, min_sec_since_open, max_sec_since_open
+        )
+        return (res[0], res[1]) if res is not None else None
+
+    def next_close_after_with_flag(
+        self, composite_figi: str, min_sec_since_open: int, max_sec_since_open: int
+    ) -> tuple[int, float, bool] | None:
+        """Return `(sec, close, has_later_corrected_trade)` for earliest RTH close in range."""
         secs = self._secs.get(composite_figi)
         if not secs:
             return None
         idx = bisect.bisect_left(secs, int(min_sec_since_open))
         if idx >= len(secs) or secs[idx] > int(max_sec_since_open):
             return None
-        return secs[idx], self._closes[composite_figi][idx]
+        return secs[idx], self._closes[composite_figi][idx], self._is_corrected(composite_figi, idx)
 
 
 @dataclass(frozen=True)
@@ -589,6 +629,7 @@ class MarketDataLoader:
         ew_ret = np.zeros(d, dtype=np.float64)
         ew_idx = np.ones(d, dtype=np.float64)
         ew_cum_log = np.zeros(d, dtype=np.float64)
+        seen = np.zeros(d, dtype=bool)
         corr_cnt = np.zeros(d, dtype=np.uint32) if has_audit else None
         out_cnt = np.zeros(d, dtype=np.uint32) if has_audit else None
         max_abs = np.zeros(d, dtype=np.float64) if has_audit else None
@@ -607,6 +648,7 @@ class MarketDataLoader:
                 ew_ret[pos] = r_f
                 ew_idx[pos] = i_f
                 ew_cum_log[pos] = l_f
+                seen[pos] = True
                 if (
                     has_audit
                     and corr_cnt is not None
@@ -617,6 +659,13 @@ class MarketDataLoader:
                     out_cnt[pos] = int(r[5]) if r[5] is not None else 0
                     m_f = float(r[6]) if r[6] is not None else 0.0
                     max_abs[pos] = m_f if math.isfinite(m_f) else 0.0
+
+        if not bool(seen.all()):
+            missing_cnt = int((~seen).sum())
+            raise ValueError(
+                f"Incomplete benchmark on {trading_date.isoformat()}: "
+                f"missing {missing_cnt}/{d} RTH seconds"
+            )
 
         return DayBenchmark(
             trading_date=trading_date,
@@ -661,6 +710,17 @@ class MarketDataLoader:
                     )
                     join_sql = "SEMI JOIN req_figis AS rf ON b.composite_figi = rf.composite_figi"
                 bar_sql = _quote_sql_str(str(local))
+                bar_cols = {
+                    str(r[0])
+                    for r in con.execute(
+                        f"DESCRIBE SELECT * FROM read_parquet({bar_sql})"
+                    ).fetchall()
+                }
+                corr_expr = (
+                    "COALESCE(b.has_later_corrected_trade, false)"
+                    if "has_later_corrected_trade" in bar_cols
+                    else "false"
+                )
                 _sh, _sl, settled_close, _sv, _sdv = settled_bar_exprs(
                     con, bar_sql, table_alias="b"
                 )
@@ -669,7 +729,8 @@ class MarketDataLoader:
                     SELECT
                         b.composite_figi,
                         b.sec_since_open::INTEGER,
-                        ({settled_close})::DOUBLE AS settled_close
+                        ({settled_close})::DOUBLE AS settled_close,
+                        {corr_expr} AS has_later_corrected_trade
                     FROM read_parquet({bar_sql}) AS b
                     {join_sql}
                     WHERE b.is_rth = true
@@ -684,8 +745,15 @@ class MarketDataLoader:
 
         secs_map: dict[str, list[int]] = {}
         closes_map: dict[str, list[float]] = {}
-        for figi, sec, close_px in rows:
+        corrected_map: dict[str, list[bool]] = {}
+        for figi, sec, close_px, has_corr in rows:
             key = str(figi)
             secs_map.setdefault(key, []).append(int(sec))
             closes_map.setdefault(key, []).append(float(close_px))
-        return DayTradesClose(trading_date=trading_date, _secs=secs_map, _closes=closes_map)
+            corrected_map.setdefault(key, []).append(bool(has_corr))
+        return DayTradesClose(
+            trading_date=trading_date,
+            _secs=secs_map,
+            _closes=closes_map,
+            _corrected=corrected_map,
+        )
