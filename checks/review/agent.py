@@ -349,6 +349,21 @@ def _fn_part(fc_obj: dict[str, Any], payload_res: dict[str, Any]) -> dict[str, A
     return {"functionResponse": fn_resp}
 
 
+def _append_user_nudge(contents: list[dict[str, Any]], text: str) -> None:
+    if contents and contents[-1].get("role") == "user" and isinstance(contents[-1].get("parts"), list):
+        parts: list[Any] = contents[-1]["parts"]
+        fn_resps = [p["functionResponse"] for p in parts if isinstance(p, dict) and isinstance(p.get("functionResponse"), dict)]
+        if fn_resps:
+            last_resp = fn_resps[-1].get("response")
+            if isinstance(last_resp, dict):
+                prev = str(last_resp.get("_review_note") or "").strip()
+                last_resp["_review_note"] = f"{prev} {text}".strip() if prev else text
+                return
+        parts.append({"text": text})
+        return
+    contents.append({"role": "user", "parts": [{"text": text}]})
+
+
 def _add_usage(totals: dict[str, int] | None, usage: dict[str, Any], prefix: str) -> None:
     if totals is None:
         return
@@ -566,10 +581,11 @@ def run_review(
         if turn == tier.max_turns and not schema_grace_used:
             break
         if force_submit and not final_nudge_sent:
-            # Append to the trailing user message to keep alternating roles and preserve the implicit prefix cache.
-            contents[-1]["parts"].append({
-                "text": "This is your final turn. Do NOT call read tools; call `submit_review` now with your complete `coverage_summary` and `findings`.",
-            })
+            # Inject into functionResponse (or append to trailing text turn) to keep alternating roles and preserve prefix cache.
+            _append_user_nudge(
+                contents,
+                "This is your final turn. Do NOT call read tools; call `submit_review` now with your complete `coverage_summary` and `findings`.",
+            )
             final_nudge_sent = True
         turns_used = turn + 1
         thinking_level = tier.verdict_thinking_level if force_submit else tier.explore_thinking_level
