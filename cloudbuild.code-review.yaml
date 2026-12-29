@@ -1,25 +1,34 @@
-# Server-side mandatory PR code review (enforced by GitHub Ruleset on main).
-# Runs as least-privilege SA forup-code-reviewer@blankbits.iam.gserviceaccount.com.
+# Server-side mandatory PR code review fallback/reference config.
+# Live trigger `forup-pr-code-review` uses an inline build spec executing
+# `checks/ci_code_review.py` and `.agents/skills/code-review/RUBRIC.md` from `origin/main`
+# as least-privilege SA `forup-code-reviewer@blankbits.iam.gserviceaccount.com`.
 steps:
   - id: code-review
-    name: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    name: us-east1-docker.pkg.dev/blankbits/forup/ci-python:3.12
     entrypoint: bash
     env:
       - "GCP_PROJECT=$PROJECT_ID"
       - "COMMIT_SHA=$COMMIT_SHA"
-      - "FORUP_REVIEW_MODEL=gemini-4-neon"
+      - "PR_NUMBER=$_PR_NUMBER"
       - "FORUP_REVIEW_LOCATION=global"
     args:
       - -ceu
       - |
-        apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git >/dev/null
+        target_sha="$${COMMIT_SHA:-HEAD}"
         git fetch --no-tags --depth=100 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
-        if ! git merge-base origin/main HEAD >/dev/null 2>&1; then
-          git fetch --no-tags --unshallow origin 2>/dev/null || true
+        if ! git merge-base origin/main "$${target_sha}" >/dev/null 2>&1; then
+          git fetch --no-tags --deepen=200 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main || true
+          git fetch --no-tags --unshallow https://github.com/blankbits/forup.git 2>/dev/null || true
           git fetch --no-tags https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
         fi
-        python3 checks/ci_code_review.py --base-ref origin/main --pr-sha "$${COMMIT_SHA:-HEAD}"
+        # PR A bootstrap: origin/main still holds v1 without --rubric-ref/--pr-number.
+        # Post-merge, the live trigger switches to an inline build spec reading
+        # checks/ci_code_review.py from origin/main (and PR B syncs this file).
+        python3 checks/ci_code_review.py \
+          --base-ref origin/main \
+          --rubric-ref origin/main \
+          --pr-sha "$${target_sha}" \
+          --pr-number "$${PR_NUMBER:-}"
 
 timeout: 600s
 options:
