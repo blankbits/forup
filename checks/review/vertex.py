@@ -31,7 +31,7 @@ def get_access_token() -> str:
         return env_token
     req = urllib.request.Request(METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=1) as resp:
             token = json.loads(resp.read().decode("utf-8")).get("access_token")
             if isinstance(token, str) and token.strip():
                 return token.strip()

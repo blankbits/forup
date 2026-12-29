@@ -209,12 +209,51 @@ def format_windowed_lines(lines: list[str], hunk_ranges: list[tuple[int, int]]) 
     return "\n".join(out_parts), emitted
 
 
-def prepack_changed_files(
+_SIBLING_SRC_RE = re.compile(r"^((?:apps|packages)/[^/]+)/src/.+/([^/]+)\.py$")
+
+
+def _is_catalog_trigger_source(rel_path: str) -> bool:
+    norm = strip_rel_prefix(rel_path)
+    low = norm.lower()
+    return not (low.endswith(".md") or low.startswith("docs/") or "/tests/" in f"/{norm}" or low.startswith("checks/eval_"))
+
+
+def _list_added_files(repo_root: Path, base_sha: str, head_sha: str, attr_ref: str) -> set[str]:
+    rc, out, _ = run_git(repo_root, [f"--attr-source={attr_ref}", "diff", "--diff-filter=A", "--name-only", "-z", base_sha, head_sha], strip=False)
+    if rc != 0 or not out:
+        return set()
+    return {p for p in out.split("\x00") if p}
+
+
+def _discover_sibling_tests(repo_root: Path, head_sha: str, candidates: list[str], existing: set[str]) -> list[str]:
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for path in candidates:
+        m = _SIBLING_SRC_RE.match(strip_rel_prefix(path))
+        if not m:
+            continue
+        stem = m.group(2)
+        if stem == "__init__" or stem.startswith("test_"):
+            continue
+        test_path = f"{m.group(1)}/tests/test_{stem}.py"
+        if test_path not in existing and test_path not in seen:
+            seen.add(test_path)
+            wanted.append(test_path)
+    if not wanted:
+        return []
+    rc, out, _ = run_git(repo_root, ["--literal-pathspecs", "ls-tree", "-z", "--name-only", head_sha, "--", *wanted], strip=False)
+    if rc != 0 or not out:
+        return []
+    present = {p for p in out.split("\x00") if p}
+    return [p for p in wanted if p in present]
+
+
+def _prepack_changed_files_detailed(
     repo_root: Path, head_sha: str, candidates: list[str], policy: ReviewPolicy,
     *, base_sha: str = "", attr_source: str = "",
     max_total_bytes: int | None = None, max_lines: int | None = None,
     force_full_paths: frozenset[str] = frozenset(),
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, set[str], dict[str, str]]:
     budget = policy.max_prepack_file_bytes if max_total_bytes is None else max_total_bytes
     line_cap = policy.max_prepack_file_lines if max_lines is None else max_lines
     safe_paths: list[str] = []
@@ -225,18 +264,23 @@ def prepack_changed_files(
             continue
     blobs = _batch_read_blobs(repo_root, head_sha, safe_paths, budget)
     sections: list[str] = []
+    packed_full: set[str] = set()
+    packed_texts: dict[str, str] = {}
     used_bytes = 0
     for rel_path in safe_paths:
         data = blobs.get(rel_path)
         if data is None:
             continue
-        lines = data.decode("utf-8", errors="replace").splitlines()
+        raw_text = data.decode("utf-8", errors="replace")
+        lines = raw_text.splitlines()
         if not lines:
             continue
         effective_cap = max(line_cap, 1200) if rel_path in force_full_paths else line_cap
+        is_full = False
         if len(lines) <= effective_cap:
             numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines, start=1))
             header = f"#### `{rel_path}` ({len(lines)} lines)"
+            is_full = True
         elif base_sha and rel_path not in force_full_paths:
             hunks = extract_hunk_ranges(repo_root, base_sha, head_sha, rel_path, attr_source=attr_source)
             if not hunks:
@@ -252,15 +296,48 @@ def prepack_changed_files(
             continue
         sections.append(block)
         used_bytes += block_bytes
-    return sections, len(sections)
+        packed_texts[rel_path] = raw_text
+        if is_full:
+            packed_full.add(rel_path)
+    return sections, len(sections), packed_full, packed_texts
+
+
+def prepack_changed_files(
+    repo_root: Path, head_sha: str, candidates: list[str], policy: ReviewPolicy,
+    *, base_sha: str = "", attr_source: str = "",
+    max_total_bytes: int | None = None, max_lines: int | None = None,
+    force_full_paths: frozenset[str] = frozenset(),
+) -> tuple[list[str], int]:
+    sections, count, _, _ = _prepack_changed_files_detailed(
+        repo_root, head_sha, candidates, policy,
+        base_sha=base_sha, attr_source=attr_source,
+        max_total_bytes=max_total_bytes, max_lines=max_lines,
+        force_full_paths=force_full_paths,
+    )
+    return sections, count
+
+
+def _diff_triggers_catalog(diff_out: str, packed_texts: dict[str, str], omitted_new: set[str]) -> bool:
+    for p in omitted_new:
+        if _is_catalog_trigger_source(p) and _CATALOG_TRIGGER_RE.search(packed_texts.get(p, "")):
+            return True
+    if not diff_out:
+        return False
+    cur_eligible = True
+    for line in diff_out.split("\n"):
+        if line.startswith("diff --git "):
+            parts = line.split(" b/", 1)
+            cur_eligible = _is_catalog_trigger_source(parts[1]) if len(parts) == 2 else True
+        elif cur_eligible and _CATALOG_TRIGGER_RE.search(line):
+            return True
+    return False
 
 
 def load_review_context(
     repo_root: Path, base_sha: str, head_sha: str, stats: DiffStatSummary, rubric_ref: str,
     policy: ReviewPolicy,
     *, prior_blockers: list[dict[str, str]] | None = None, full_base_sha: str | None = None,
-    pr_metadata: dict[str, str] | None = None, rebased: bool = False,
-    diff_pathspecs: tuple[str, ...] = (), attr_source: str = "",
+    pr_metadata: dict[str, str] | None = None, attr_source: str = "",
 ) -> ReviewContext:
     attr_ref = attr_source or full_base_sha or base_sha
     changed_files = stats.changed_files
@@ -275,19 +352,35 @@ def load_review_context(
         return (2 if "/tests/" in f"/{norm}" or p.lower().endswith(".md") else 1, p)
 
     candidates.sort(key=_priority)
+    # Skip pre-packing root AGENTS.md because it is already loaded in system_instruction.
+    prepack_list = [p for p in candidates if strip_rel_prefix(p) != "AGENTS.md"]
+    sibling_tests = _discover_sibling_tests(repo_root, head_sha, candidates, set(prepack_list))
+    prepack_list.extend(sibling_tests)
+
+    added_files = _list_added_files(repo_root, base_sha, head_sha, attr_ref)
+    prepacked_sections, prepacked_count, packed_full, packed_texts = _prepack_changed_files_detailed(
+        repo_root, head_sha, prepack_list, policy,
+        base_sha=base_sha, attr_source=attr_ref,
+    )
+    omitted_new = sorted(p for p in candidates if p in added_files and p in packed_full)
+
     packed_chunks: list[str] = []
     if skipped_gen:
         packed_chunks.append(f"[Lockfile/generated diff(s) omitted inline (verified by CI): {', '.join(f'`{p}`' for p in skipped_gen)}]\n")
+    if omitted_new:
+        packed_chunks.append(
+            f"[New file(s) omitted from inline diff; full contents pre-packed below: {', '.join(f'`{p}`' for p in omitted_new)}]\n"
+        )
     diff_out = ""
-    if candidates:
-        base_specs = [f":(literal){p}" for p in diff_pathspecs] if diff_pathspecs else ["."]
-        excludes = [f":(exclude,literal){p}" for p in sorted(set(skipped_gen))]
+    diff_targets = [p for p in candidates if p not in set(omitted_new)]
+    if diff_targets:
+        excludes = [f":(exclude,literal){p}" for p in sorted({*skipped_gen, *omitted_new})]
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=True) as order_f:
-            order_f.write("\n".join(candidates) + "\n")
+            order_f.write("\n".join(diff_targets) + "\n")
             order_f.flush()
             rc, diff_out, stderr = run_git(
                 repo_root,
-                [f"--attr-source={attr_ref}", "diff", "-M", "-U5", f"-O{order_f.name}", base_sha, head_sha, "--", *base_specs, *excludes],
+                [f"--attr-source={attr_ref}", "diff", "-M", "-U3", f"-O{order_f.name}", base_sha, head_sha, "--", ".", *excludes],
                 strip=False,
             )
         if rc != 0:
@@ -299,15 +392,14 @@ def load_review_context(
             )
             packed_chunks.append(diff_out)
     diff_body = "\n".join(packed_chunks) if packed_chunks else "[No inline diffs to display.]"
-    prepack_list = list(candidates)
-    force_full: set[str] = set()
-    if CATALOG_PATH not in prepack_list and _CATALOG_TRIGGER_RE.search(diff_out):
-        prepack_list.append(CATALOG_PATH)
-        force_full.add(CATALOG_PATH)
-    prepacked_sections, prepacked_count = prepack_changed_files(
-        repo_root, head_sha, prepack_list, policy,
-        base_sha=base_sha, attr_source=attr_ref, force_full_paths=frozenset(force_full),
-    )
+    if CATALOG_PATH not in prepack_list and _diff_triggers_catalog(diff_out, packed_texts, set(omitted_new)):
+        cat_secs, cat_cnt = prepack_changed_files(
+            repo_root, head_sha, [CATALOG_PATH], policy,
+            base_sha=base_sha, attr_source=attr_ref, force_full_paths=frozenset({CATALOG_PATH}),
+        )
+        if cat_secs:
+            prepacked_sections.extend(cat_secs)
+            prepacked_count += cat_cnt
     commit_messages = load_commit_messages(repo_root, base_sha, head_sha)
     agents_sections = [
         f"### {rel_path} (from trusted base)\n{content}"
@@ -329,9 +421,8 @@ def load_review_context(
     prepacked_section = "\n\n### Pre-Packed Changed Files (Head)\n" + "\n\n".join(prepacked_sections) if prepacked_sections else ""
     delta_trusted_block = ""
     if full_base_sha is not None:
-        rebase_note = " (rebased onto clean main)" if rebased else ""
         task_line = (
-            f"Incremental delta re-review of `{base_sha}`..`{head_sha}`{rebase_note} "
+            f"Incremental delta re-review of `{base_sha}`..`{head_sha}` "
             f"(full PR `{full_base_sha}`..`{head_sha}`). "
             "Verify that ALL prior `[Blocker]` findings are resolved and check ONLY this delta for new regressions. "
             "If ANY prior `[Blocker]` is NOT fully resolved in this delta (including in files untouched by this delta), "
