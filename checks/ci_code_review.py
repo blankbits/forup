@@ -14,6 +14,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import fnmatch
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import random
@@ -31,24 +34,35 @@ from typing import Any
 _DEFAULT_PROJECT = "blankbits"
 _DEFAULT_LOCATION = "global"
 _DEFAULT_REPO_SLUG = "blankbits/forup"
-_FAST_MODEL = "gemini-3.8-flash"
+_FAST_MODEL = "gemini-helium"
 _DEEP_MODEL = "gemini-4-neon"
 _MAX_ADDED_LINES = 1200
 _MAX_CHANGED_FILES = 30
-_MAX_DIFF_BYTES = 120_000
+_MAX_DIFF_BYTES = 250_000
+_MAX_PREPACK_FILE_BYTES = 120_000
+_MAX_PREPACK_FILE_LINES = 350
+_MAX_COMMIT_MSG_BYTES = 4_000
 _MAX_READ_LINES = 400
 _MAX_TOOL_BYTES = 32_000
 _MAX_SEARCH_LINES = 200
 _MAX_LIST_ENTRIES = 500
 _MAX_CLEANUP_DISPLAY = 3
+_DELTA_MAX_CHURN = 250
+_DELTA_MAX_FILES = 10
+_MAX_STATE_BLOCKERS = 10
+_MAX_STATE_STR_LEN = 600
+_MAX_STATE_FILES = 60
 _SOFT_DEADLINE_SECONDS = 450.0
 _API_TIMEOUT_SECONDS = 120
 _MAX_API_RETRIES = 5
 _RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 _VALID_SEVERITIES = frozenset({"Blocker", "Warning", "Cleanup"})
-_VALID_THINKING_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH"})
+_VALID_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"})
 _REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
+_TRUSTED_COMMENT_ASSOC = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 _PR_COMMENT_MARKER = "<!-- forup-code-review-report -->"
+_PR_STATE_RE = re.compile(r"<!--\s*forup-code-review-state:\s*(\{.*?\})\s*-->")
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _LOCKBOX_PATH_RE = re.compile(
     r"(?:^|/)(?:year=2025|date=2025-\d{2}-\d{2}|lockbox_2025)(?:/|\.|$)",
     re.IGNORECASE,
@@ -60,6 +74,8 @@ _DATA_EXTENSIONS = (
 )
 _SECRET_SUFFIXES = (".secrets.yaml", ".secrets.yml", ".pem", ".key", ".p12")
 _SECRET_EXACT_NAMES = frozenset({".env", ".npmrc", ".envrc"})
+_GATE_PREFIXES = ("checks/", ".agents/skills/code-review/")
+_GATE_EXACT = frozenset({"biome.json", "pyproject.toml", ".agents/hooks.json"})
 _HIGH_RISK_PREFIXES = ("packages/", "checks/", ".agents/", "deploy/")
 _HIGH_RISK_EXACT = frozenset({"biome.json", "pyproject.toml"})
 _METADATA_TOKEN_URL = (
@@ -162,7 +178,8 @@ _TOOL_DECLARATIONS: list[dict[str, Any]] = [
 class ReviewTier:
     name: str
     model: str
-    thinking_level: str
+    explore_thinking_level: str
+    verdict_thinking_level: str
     max_turns: int
 
 
@@ -177,6 +194,13 @@ class DiffStatSummary:
 
 
 @dataclass(frozen=True)
+class DeltaReview:
+    prior_head_sha: str
+    prior_blockers: list[dict[str, str]]
+    delta_stats: DiffStatSummary
+
+
+@dataclass(frozen=True)
 class ReviewContext:
     base_sha: str
     head_sha: str
@@ -184,6 +208,8 @@ class ReviewContext:
     stats: DiffStatSummary
     omitted_files: list[str]
     diff_bytes: int
+    prepacked_files: int = 0
+
 
 
 def _run_git(
@@ -254,11 +280,27 @@ def _is_generated_or_lockfile(rel_posix: str) -> bool:
     return name in {"uv.lock", "bun.lock"} or norm == "docs/data-catalog.md"
 
 
-def _is_high_risk_path(rel_posix: str) -> bool:
+def _strip_rel_prefix(rel_posix: str) -> str:
     norm = rel_posix.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
-    norm = norm.lstrip("/")
+    return norm.lstrip("/")
+
+
+def _is_gate_path(rel_posix: str) -> bool:
+    norm = _strip_rel_prefix(rel_posix)
+    if any(norm.startswith(prefix) for prefix in _GATE_PREFIXES):
+        return True
+    if norm in _GATE_EXACT:
+        return True
+    name = norm.rsplit("/", 1)[-1]
+    return name.startswith("cloudbuild") and name.endswith(".yaml")
+
+
+def _is_high_risk_path(rel_posix: str) -> bool:
+    norm = _strip_rel_prefix(rel_posix)
+    if _is_gate_path(norm):
+        return True
     if any(norm.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES):
         return True
     if "/deploy/" in f"/{norm}":
@@ -266,7 +308,7 @@ def _is_high_risk_path(rel_posix: str) -> bool:
     if norm in _HIGH_RISK_EXACT or norm.endswith("catalog/datasets.yaml"):
         return True
     name = norm.rsplit("/", 1)[-1]
-    return name == "Dockerfile" or (name.startswith("cloudbuild") and name.endswith(".yaml"))
+    return name == "Dockerfile"
 
 
 def _normalize_repo_rel_path(raw_path: str, *, allow_empty: bool = False) -> str:
@@ -386,7 +428,7 @@ def _safe_file_diff(
     target_set = set(targets)
     extras = [f":(exclude,literal){p}" for p in matched if p not in target_set]
     rc, diff_out, stderr = _run_git(
-        repo_root, ["diff", "-M", base_sha, head_sha, "--", *lit_targets, *extras], strip=False
+        repo_root, ["diff", "-M", "-U5", base_sha, head_sha, "--", *lit_targets, *extras], strip=False
     )
     if rc != 0:
         return None, stderr or f"git diff failed with exit code {rc}"
@@ -567,26 +609,57 @@ def _collect_diff_stats(repo_root: Path, base_sha: str, head_sha: str) -> DiffSt
     return DiffStatSummary(changed_files, non_gen, added_lines, deleted_lines, stat_text, rename_sources)
 
 
+def _apply_tier_env_overrides(tier: ReviewTier) -> ReviewTier:
+    env_model = os.environ.get("FORUP_REVIEW_MODEL", "").strip()
+    env_thinking = os.environ.get("FORUP_REVIEW_THINKING_LEVEL", "").strip().upper()
+    model = env_model or tier.model
+    if env_thinking in _VALID_THINKING_LEVELS:
+        return ReviewTier(tier.name, model, env_thinking, env_thinking, tier.max_turns)
+    return ReviewTier(tier.name, model, tier.explore_thinking_level, tier.verdict_thinking_level, tier.max_turns)
+
+
 def _select_review_tier(stats: DiffStatSummary) -> ReviewTier:
     non_gen = stats.non_generated_files
     file_count = len(non_gen)
     total_churn = stats.added_lines + stats.deleted_lines
     risk_paths = [*non_gen, *(stats.rename_sources[p] for p in non_gen if p in stats.rename_sources)]
+    has_gate_change = any(_is_gate_path(p) for p in risk_paths)
     has_high_risk = any(_is_high_risk_path(p) for p in risk_paths)
-    docs_only = bool(non_gen) and all(p.lower().endswith(".md") for p in non_gen)
+    docs_only = bool(non_gen) and not has_gate_change and all(p.lower().endswith(".md") for p in non_gen)
 
-    if not has_high_risk and file_count <= 5 and total_churn <= 150:
-        tier = ReviewTier("fast", _FAST_MODEL, "LOW" if docs_only else "MEDIUM", 6)
-    elif not has_high_risk and file_count <= 20 and total_churn <= 800:
-        tier = ReviewTier("standard", _FAST_MODEL, "HIGH", 10)
+    if docs_only:
+        tier = ReviewTier("fast", _FAST_MODEL, "LOW", "LOW", 4)
+    elif not has_high_risk and file_count <= 5 and total_churn <= 150:
+        tier = ReviewTier("fast", _FAST_MODEL, "MEDIUM", "MEDIUM", 4)
+    elif (not has_high_risk and file_count <= 20 and total_churn <= 800) or (
+        has_high_risk and not has_gate_change and file_count <= 4 and total_churn <= 120
+    ):
+        tier = ReviewTier("standard", _FAST_MODEL, "MEDIUM", "HIGH", 6)
+    elif has_gate_change and file_count <= 3 and total_churn <= 60:
+        tier = ReviewTier("deep", _DEEP_MODEL, "MEDIUM", "HIGH", 5)
     else:
-        tier = ReviewTier("deep", _DEEP_MODEL, "HIGH", 14)
+        tier = ReviewTier("deep", _DEEP_MODEL, "MEDIUM", "HIGH", 8)
 
-    env_model = os.environ.get("FORUP_REVIEW_MODEL", "").strip()
-    env_thinking = os.environ.get("FORUP_REVIEW_THINKING_LEVEL", "").strip().upper()
-    model = env_model or tier.model
-    thinking = env_thinking if env_thinking in _VALID_THINKING_LEVELS else tier.thinking_level
-    return ReviewTier(tier.name, model, thinking, tier.max_turns)
+    return _apply_tier_env_overrides(tier)
+
+
+def _select_delta_tier(delta_stats: DiffStatSummary) -> ReviewTier:
+    risk_paths = [
+        *delta_stats.non_generated_files,
+        *(delta_stats.rename_sources[p] for p in delta_stats.non_generated_files if p in delta_stats.rename_sources),
+    ]
+    delta_has_gate = any(_is_gate_path(p) for p in risk_paths)
+    delta_has_high_risk = any(_is_high_risk_path(p) for p in risk_paths)
+    delta_churn = delta_stats.added_lines + delta_stats.deleted_lines
+    use_deep = delta_has_gate or (delta_has_high_risk and delta_churn > 80)
+    tier = ReviewTier(
+        "delta",
+        _DEEP_MODEL if use_deep else _FAST_MODEL,
+        "MEDIUM",
+        "HIGH" if use_deep else "MEDIUM",
+        4,
+    )
+    return _apply_tier_env_overrides(tier)
 
 
 def _validate_submission(args: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -642,13 +715,25 @@ def _escape_md_cell(text: str) -> str:
 def _format_report(
     submission: dict[str, Any], passed: bool, blockers: list[dict[str, str]],
     *, tier: ReviewTier, base_sha: str, head_sha: str, elapsed_s: float, turns_used: int,
+    delta_from_sha: str | None = None,
 ) -> str:
+    if tier.explore_thinking_level == tier.verdict_thinking_level:
+        thinking_label = f"`thinkingLevel={tier.verdict_thinking_level}`"
+    else:
+        thinking_label = f"`thinkingLevel={tier.explore_thinking_level}->{tier.verdict_thinking_level}`"
+    if delta_from_sha:
+        range_line = (
+            f"- **Range:** `{delta_from_sha[:12]}..{head_sha[:12]}` "
+            f"(incremental delta; full PR `{base_sha[:12]}..{head_sha[:12]}`)"
+        )
+    else:
+        range_line = f"- **Range:** `{base_sha[:12]}..{head_sha[:12]}`"
     lines = [
         _PR_COMMENT_MARKER,
         f"## `forup` Server-Side Code Review: **{'PASS' if passed else 'FAIL'}**",
         "",
-        f"- **Tier:** `{tier.name}` | **Model:** `{tier.model}` (`thinkingLevel={tier.thinking_level}`)",
-        f"- **Range:** `{base_sha[:12]}..{head_sha[:12]}`",
+        f"- **Tier:** `{tier.name}` | **Model:** `{tier.model}` ({thinking_label})",
+        range_line,
         f"- **Telemetry:** `{turns_used}/{tier.max_turns}` turns in `{elapsed_s:.1f}s`",
         "",
         "### Coverage Summary",
@@ -710,28 +795,232 @@ def _format_size_cap_report(
     return "\n".join(lines) + "\n"
 
 
-def _upsert_github_pr_comment(*, repo_slug: str, pr_number: int, body: str, github_token: str) -> None:
+def _format_blocked_paths_report(
+    blocked_paths: list[str], *, base_sha: str, head_sha: str,
+) -> str:
+    listed = "\n".join(f"- `{p}`" for p in blocked_paths)
+    lines = [
+        _PR_COMMENT_MARKER,
+        "## `forup` Server-Side Code Review: **FAIL (Blocked Secret or 2025 Lockbox Path)**",
+        "",
+        f"- **Range:** `{base_sha[:12]}..{head_sha[:12]}`",
+        "- **Policy:** Blocked deterministically before calling the LLM so secret or `2025` OOS lockbox paths are never sent to external models.",
+        "",
+        "### Blocked Path(s)",
+        listed,
+        "",
+        "Remove these file(s) from the PR history (and rotate any exposed secret), then push again.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _compute_rubric_sha(repo_root: Path, rubric_ref: str) -> str:
+    h = hashlib.sha256()
+    for rel_path in (".agents/skills/code-review/RUBRIC.md", "checks/ci_code_review.py"):
+        if rubric_ref:
+            rc, blob_sha, _ = _run_git(repo_root, ["rev-parse", f"{rubric_ref}:{rel_path}"])
+            digest = blob_sha if rc == 0 and blob_sha else "MISSING"
+        else:
+            full = repo_root / rel_path
+            digest = hashlib.sha256(full.read_bytes()).hexdigest() if full.is_file() else "MISSING"
+        h.update(f"{rel_path}:{digest}\n".encode())
+    return h.hexdigest()[:16]
+
+
+def _sign_review_state(state_body: dict[str, Any], secret: str) -> str:
+    canonical = json.dumps(state_body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()[:24]
+
+
+def _encode_state_comment(state_body: dict[str, Any], secret: str) -> str:
+    signed = dict(state_body)
+    signed["sig"] = _sign_review_state(state_body, secret)
+    raw = json.dumps(signed, sort_keys=True, separators=(",", ":")).replace(">", "\\u003e")
+    return f"<!-- forup-code-review-state: {raw} -->"
+
+
+def _verify_and_parse_state(comment_body: str, secret: str) -> dict[str, Any] | None:
+    if not secret or not comment_body:
+        return None
+    match = _PR_STATE_RE.search(comment_body)
+    if match is None:
+        return None
+    try:
+        parsed = json.loads(match.group(1))
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    sig = parsed.pop("sig", None)
+    if not isinstance(sig, str) or len(sig) != 24:
+        return None
+    expected = _sign_review_state(parsed, secret)
+    if not hmac.compare_digest(expected, sig):
+        return None
+    if parsed.get("v") != 1:
+        return None
+    if not all(
+        isinstance(parsed.get(k), str) and parsed[k]
+        for k in ("base_sha", "head_sha", "rubric_sha", "verdict")
+    ):
+        return None
+    blockers = parsed.get("blockers")
+    files = parsed.get("files")
+    if not isinstance(blockers, list) or not all(
+        isinstance(b, dict) and isinstance(b.get("location"), str) and isinstance(b.get("issue"), str)
+        for b in blockers
+    ):
+        return None
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        return None
+    return parsed
+
+
+def _build_review_state(
+    *, base_sha: str, head_sha: str, rubric_sha: str, passed: bool,
+    blockers: list[dict[str, str]], full_stats: DiffStatSummary,
+) -> dict[str, Any] | None:
+    if len(full_stats.non_generated_files) > _MAX_STATE_FILES:
+        return None
+    if len(blockers) > _MAX_STATE_BLOCKERS or (not passed and not blockers):
+        return None
+    if any(
+        len(b["location"]) > _MAX_STATE_STR_LEN or len(b["issue"]) > _MAX_STATE_STR_LEN
+        for b in blockers
+    ):
+        return None
+    return {
+        "v": 1,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "rubric_sha": rubric_sha,
+        "verdict": "PASS" if passed else "FAIL",
+        "blockers": [
+            {"location": b["location"], "issue": b["issue"]}
+            for b in blockers
+        ],
+        "files": sorted(full_stats.non_generated_files),
+    }
+
+
+def _github_headers(github_token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+    }
+
+
+def _fetch_pr_comments(*, repo_slug: str, pr_number: int, github_token: str) -> list[dict[str, Any]]:
+    if pr_number <= 0 or not github_token:
+        return []
+    url = f"https://api.github.com/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=_github_headers(github_token)), timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [i for i in data if isinstance(i, dict)] if isinstance(data, list) else []
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+        sys.stderr.write(f"[ci-review] WARNING: failed to fetch PR comments: {exc}\n")
+        return []
+
+
+def _find_sticky_comment_id(comments: list[dict[str, Any]], github_token: str) -> int | None:
+    hmac_match: int | None = None
+    trusted_match: int | None = None
+    for item in comments:
+        cid = item.get("id")
+        body = item.get("body")
+        if not isinstance(cid, int) or not isinstance(body, str) or _PR_COMMENT_MARKER not in body:
+            continue
+        if item.get("author_association") not in _TRUSTED_COMMENT_ASSOC:
+            continue
+        if _verify_and_parse_state(body, github_token) is not None:
+            hmac_match = cid
+        else:
+            trusted_match = cid
+    return hmac_match if hmac_match is not None else trusted_match
+
+
+def _upsert_github_pr_comment(
+    *, repo_slug: str, pr_number: int, body: str, github_token: str,
+    state: dict[str, Any] | None = None,
+    existing_comments: list[dict[str, Any]] | None = None,
+) -> None:
     if pr_number <= 0 or not github_token:
         return
     base_url = f"https://api.github.com/repos/{repo_slug}/issues/{pr_number}/comments"
-    headers = {
-        "Authorization": f"Bearer {github_token}", "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json",
-    }
+    headers = _github_headers(github_token)
     try:
-        with urllib.request.urlopen(urllib.request.Request(f"{base_url}?per_page=100", headers=headers), timeout=15) as resp:
-            existing = json.loads(resp.read().decode("utf-8"))
-        comment_id = next(
-            (i["id"] for i in existing if isinstance(i, dict) and isinstance(i.get("body"), str)
-             and _PR_COMMENT_MARKER in i["body"] and isinstance(i.get("id"), int)),
-            None,
-        ) if isinstance(existing, list) else None
-        payload = json.dumps({"body": body[:60_000]}).encode("utf-8")
-        url, method = (f"https://api.github.com/repos/{repo_slug}/issues/comments/{comment_id}", "PATCH") if comment_id is not None else (base_url, "POST")
+        comments = existing_comments if existing_comments is not None else _fetch_pr_comments(
+            repo_slug=repo_slug, pr_number=pr_number, github_token=github_token
+        )
+        comment_id = _find_sticky_comment_id(comments, github_token)
+        state_suffix = f"\n{_encode_state_comment(state, github_token)}\n" if state is not None else ""
+        if state_suffix and len(state_suffix) < 59_000:
+            final_body = body[: 60_000 - len(state_suffix)] + state_suffix
+        else:
+            final_body = body[:60_000]
+        payload = json.dumps({"body": final_body}).encode("utf-8")
+        url, method = (
+            (f"https://api.github.com/repos/{repo_slug}/issues/comments/{comment_id}", "PATCH")
+            if comment_id is not None
+            else (base_url, "POST")
+        )
         with urllib.request.urlopen(urllib.request.Request(url, data=payload, headers=headers, method=method), timeout=15) as resp:
             resp.read()
     except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
         sys.stderr.write(f"[ci-review] WARNING: failed to post PR comment: {exc}\n")
+
+
+def _try_load_delta_review(
+    *, repo_root: Path, base_sha: str, head_sha: str, rubric_sha: str,
+    existing_comments: list[dict[str, Any]], github_token: str,
+) -> DeltaReview | None:
+    if not existing_comments or not github_token:
+        return None
+    prior_state: dict[str, Any] | None = None
+    for item in reversed(existing_comments):
+        body = item.get("body")
+        if not isinstance(body, str) or _PR_COMMENT_MARKER not in body:
+            continue
+        if item.get("author_association") not in _TRUSTED_COMMENT_ASSOC:
+            continue
+        parsed = _verify_and_parse_state(body, github_token)
+        if parsed is not None:
+            prior_state = parsed
+            break
+    if prior_state is None:
+        return None
+    if prior_state["base_sha"] != base_sha or prior_state["rubric_sha"] != rubric_sha:
+        return None
+    prior_head = prior_state["head_sha"]
+    if prior_head == head_sha or not _HEX_SHA_RE.match(prior_head):
+        return None
+    rc, _, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", prior_head, head_sha])
+    if rc != 0:
+        return None
+    try:
+        delta_stats = _collect_diff_stats(repo_root, prior_head, head_sha)
+    except RuntimeError:
+        return None
+    delta_churn = delta_stats.added_lines + delta_stats.deleted_lines
+    if delta_churn > _DELTA_MAX_CHURN or len(delta_stats.non_generated_files) > _DELTA_MAX_FILES:
+        return None
+    prior_files = set(prior_state["files"])
+    touched_delta = [
+        *delta_stats.non_generated_files,
+        *(delta_stats.rename_sources[p] for p in delta_stats.non_generated_files if p in delta_stats.rename_sources),
+    ]
+    if any(_is_redacted_path(p) for p in touched_delta):
+        return None
+    if any(_is_high_risk_path(p) and p not in prior_files for p in touched_delta):
+        return None
+    return DeltaReview(
+        prior_head_sha=prior_head,
+        prior_blockers=prior_state["blockers"],
+        delta_stats=delta_stats,
+    )
 
 
 def _get_access_token() -> str:
@@ -760,7 +1049,100 @@ def _get_access_token() -> str:
 
 def _vertex_endpoint(project: str, location: str, model: str) -> str:
     host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
-    return f"https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+    return f"https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse"
+
+
+def _parse_sse_response(raw_stream: Any) -> dict[str, Any]:
+    merged_parts: list[dict[str, Any]] = []
+    finish_reason: Any = None
+    usage_metadata: dict[str, Any] | None = None
+    prompt_feedback: Any = None
+    is_sse: bool | None = None
+    raw_lines: list[bytes] = []
+    saw_chunk = False
+
+    for raw_line in raw_stream:
+        line_bytes = raw_line if isinstance(raw_line, bytes) else bytes(raw_line) if isinstance(raw_line, bytearray) else str(raw_line).encode("utf-8")
+        stripped = line_bytes.strip()
+        if not stripped:
+            continue
+        if is_sse is None:
+            is_sse = stripped.startswith((b"data:", b"event:", b":"))
+        if not is_sse:
+            raw_lines.append(line_bytes)
+            continue
+        if not stripped.startswith(b"data:"):
+            continue
+        data_bytes = stripped[5:].strip()
+        if not data_bytes or data_bytes == b"[DONE]":
+            continue
+        chunk = json.loads(data_bytes.decode("utf-8"))
+        if not isinstance(chunk, dict):
+            raise TypeError("Vertex AI SSE chunk must be a JSON object.")
+        if chunk.get("error"):
+            raise RuntimeError(f"Vertex AI SSE error: {chunk['error']!r}")
+        saw_chunk = True
+        if "promptFeedback" in chunk and chunk["promptFeedback"] is not None:
+            prompt_feedback = chunk["promptFeedback"]
+        raw_usage = chunk.get("usageMetadata")
+        if isinstance(raw_usage, dict):
+            usage_metadata = raw_usage
+        candidates = chunk.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            continue
+        first = candidates[0]
+        if not isinstance(first, dict):
+            raise TypeError("Vertex AI candidate must be an object.")
+        if first.get("finishReason"):
+            finish_reason = first["finishReason"]
+        content = first.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            keys = set(part.keys())
+            if keys == {"text"} and isinstance(part["text"], str):
+                text_val = part["text"]
+                if not text_val:
+                    continue
+                if merged_parts and set(merged_parts[-1].keys()) == {"text"} and isinstance(merged_parts[-1]["text"], str):
+                    merged_parts[-1]["text"] += text_val
+                else:
+                    merged_parts.append({"text": text_val})
+            elif keys == {"text", "thought"} and isinstance(part["text"], str) and isinstance(part["thought"], bool):
+                text_val = part["text"]
+                if not text_val:
+                    continue
+                if (
+                    merged_parts
+                    and set(merged_parts[-1].keys()) == {"text", "thought"}
+                    and merged_parts[-1]["thought"] == part["thought"]
+                ):
+                    merged_parts[-1]["text"] += text_val
+                else:
+                    merged_parts.append({"text": text_val, "thought": part["thought"]})
+            else:
+                merged_parts.append(part)
+
+    if is_sse is False:
+        return json.loads(b"".join(raw_lines).decode("utf-8"))
+    if not saw_chunk:
+        raise RuntimeError("Empty SSE response from Vertex AI.")
+    if not merged_parts and prompt_feedback is not None:
+        return {"candidates": [], "promptFeedback": prompt_feedback}
+    if finish_reason is None and prompt_feedback is None:
+        raise http.client.IncompleteRead(b"")
+    candidate: dict[str, Any] = {"content": {"role": "model", "parts": merged_parts}}
+    if finish_reason is not None:
+        candidate["finishReason"] = finish_reason
+    result: dict[str, Any] = {"candidates": [candidate]}
+    if usage_metadata is not None:
+        result["usageMetadata"] = usage_metadata
+    if prompt_feedback is not None:
+        result["promptFeedback"] = prompt_feedback
+    return result
 
 
 def _retry_sleep_seconds(attempt: int, retry_after: str | None) -> float:
@@ -785,7 +1167,7 @@ def _call_vertex_ai(
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=_API_TIMEOUT_SECONDS) as resp:
-                return json.loads(resp.read().decode("utf-8")), current_token
+                return _parse_sse_response(resp), current_token
         except urllib.error.HTTPError as exc:
             err_detail = exc.read().decode("utf-8", errors="replace")[:500]
             if exc.code == 401 and allow_token_refresh and not refreshed:
@@ -800,7 +1182,7 @@ def _call_vertex_ai(
                 time.sleep(delay)
                 continue
             raise RuntimeError(f"Vertex AI HTTP {exc.code}: {err_detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             if attempt < _MAX_API_RETRIES:
                 delay = _retry_sleep_seconds(attempt, None)
                 sys.stderr.write(f"[ci-review] transient API error (attempt {attempt}): {exc}, sleeping {delay:.1f}s\n")
@@ -835,12 +1217,88 @@ def _build_system_instruction(repo_root: Path, rubric_ref: str) -> str:
     )
 
 
+def _load_commit_messages(repo_root: Path, base_sha: str, head_sha: str) -> str:
+    rc, out, _ = _run_git(
+        repo_root,
+        ["log", "--no-merges", "--format=%h %s%n%b", "--max-count=15", f"{base_sha}..{head_sha}"],
+    )
+    if rc != 0 or not out:
+        return ""
+    clipped, _ = _truncate_utf8(out, _MAX_COMMIT_MSG_BYTES, "... [commit messages truncated]")
+    return clipped
+
+
+def _fence_for_content(text: str) -> str:
+    longest = 0
+    current = 0
+    for ch in text:
+        if ch == "`":
+            current += 1
+            if current > longest:
+                longest = current
+        else:
+            current = 0
+    return "`" * max(3, longest + 1)
+
+
+def _prepack_changed_files(
+    repo_root: Path,
+    head_sha: str,
+    candidates: list[str],
+    *,
+    max_total_bytes: int = _MAX_PREPACK_FILE_BYTES,
+    max_lines: int = _MAX_PREPACK_FILE_LINES,
+) -> tuple[list[str], int]:
+    sections: list[str] = []
+    used_bytes = 0
+    for raw_path in candidates:
+        try:
+            rel_path = _normalize_repo_rel_path(raw_path)
+        except ValueError:
+            continue
+        rc, tree_out, _ = _run_git(
+            repo_root, ["--literal-pathspecs", "ls-tree", "-l", "-z", head_sha, "--", rel_path]
+        )
+        if rc != 0 or not tree_out:
+            continue
+        entries = [e for e in tree_out.split("\x00") if e]
+        if not entries:
+            continue
+        meta = entries[0].split("\t", 1)[0].split()
+        if len(meta) < 4 or meta[1] != "blob" or meta[0] not in _REGULAR_BLOB_MODES:
+            continue
+        try:
+            blob_size = int(meta[3])
+        except ValueError:
+            continue
+        if blob_size > max_total_bytes - used_bytes:
+            continue
+        rc, data, _ = _run_git_bytes(repo_root, ["show", f"{head_sha}:{rel_path}"])
+        if rc != 0 or b"\x00" in data[:4096]:
+            continue
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        if not lines or len(lines) > max_lines:
+            continue
+        numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines, start=1))
+        fence = _fence_for_content(numbered)
+        block = f"#### `{rel_path}` ({len(lines)} lines)\n{fence}text\n{numbered}\n{fence}"
+        block_bytes = len(block.encode("utf-8"))
+        if used_bytes + block_bytes > max_total_bytes:
+            continue
+        sections.append(block)
+        used_bytes += block_bytes
+    return sections, len(sections)
+
+
 def _load_review_context(
     repo_root: Path,
     base_sha: str,
     head_sha: str,
     stats: DiffStatSummary,
     rubric_ref: str,
+    *,
+    prior_blockers: list[dict[str, str]] | None = None,
+    full_base_sha: str | None = None,
 ) -> ReviewContext:
     def _is_entry_redacted(p: str) -> bool:
         old = stats.rename_sources.get(p)
@@ -891,6 +1349,9 @@ def _load_review_context(
         else:
             omitted_files.append(path)
 
+    prepacked_sections, prepacked_count = _prepack_changed_files(repo_root, head_sha, candidates)
+    commit_messages = _load_commit_messages(repo_root, base_sha, head_sha)
+
     agents_sections: list[str] = []
     root_agents = _read_trusted_file(repo_root, rubric_ref, "AGENTS.md")
     if root_agents:
@@ -916,24 +1377,52 @@ def _load_review_context(
             "\n\n### Omitted Diff Files (Call `get_file_diff` on each)\n"
             + "\n".join(f"- `{p}`" for p in omitted_files)
         )
+    commit_section = ""
+    if commit_messages:
+        c_fence = _fence_for_content(commit_messages)
+        commit_section = f"\n\n### PR Commit Messages (Intent)\n{c_fence}text\n{commit_messages}\n{c_fence}"
+    prepacked_section = ""
+    if prepacked_sections:
+        prepacked_section = "\n\n### Pre-Packed Changed Files (Head)\n" + "\n\n".join(prepacked_sections)
+
+    delta_header = ""
+    if full_base_sha is not None:
+        task_line = (
+            f"Incremental delta re-review of `{base_sha}`..`{head_sha}` "
+            f"(full PR `{full_base_sha}`..`{head_sha}`). "
+            "Verify that all prior `[Blocker]` findings are resolved and check ONLY this delta for new regressions."
+        )
+        if prior_blockers:
+            items = "\n".join(
+                f"- `{b['location']}`: {b['issue']}" for b in prior_blockers
+            )
+            delta_header = f"\n\n### Prior [Blocker] Findings to Verify as Resolved\n{items}"
+        else:
+            delta_header = "\n\n### Prior [Blocker] Findings to Verify as Resolved\nNone."
+    else:
+        task_line = f"Review pull request changes from `{base_sha}` to `{head_sha}`."
 
     diff_body = "\n".join(packed_chunks) if packed_chunks else "[No inline diffs to display.]"
     user_prompt = (
-        f"Review pull request changes from `{base_sha}` to `{head_sha}`.\n\n"
+        f"{task_line}\n\n"
         f"### {_CI_ENFORCED_SUMMARY}\n\n"
         + "\n\n".join(agents_sections)
         + f"\n\n<untrusted_pr_data nonce=\"{nonce}\">\n"
         + f"### Changed Files ({len(changed_files)})\n"
         + "\n".join(f"- `{p}`" for p in changed_files)
+        + delta_header
+        + commit_section
         + "\n\n### Diff Stat\n```text\n"
         + stats.stat_text
         + "\n```"
         + omitted_section
         + "\n\n### Unified Diff\n"
         + diff_body
+        + prepacked_section
         + f"\n</untrusted_pr_data nonce=\"{nonce}\">\n\n"
-        "Batch independent `read_file`/`search_repo`/`list_files`/`get_file_diff` calls in "
-        "parallel when possible. When finished, call `submit_review` once."
+        "Target 1–3 turns when pre-packed files and diffs provide sufficient evidence; batch "
+        "independent tool calls in parallel and only read additional files to verify a concrete "
+        "potential defect. When finished, call `submit_review` once."
     )
     return ReviewContext(
         base_sha=base_sha,
@@ -942,6 +1431,7 @@ def _load_review_context(
         stats=stats,
         omitted_files=omitted_files,
         diff_bytes=used_bytes,
+        prepacked_files=prepacked_count,
     )
 
 
@@ -1023,10 +1513,24 @@ def _resolve_shas(repo_root: Path, base_ref: str, head_ref: str) -> tuple[str, s
     return base_sha, head_sha
 
 
-def _maybe_post_comment(repo_slug: str, pr_number: int, body: str) -> None:
+def _maybe_post_comment(
+    repo_slug: str,
+    pr_number: int,
+    body: str,
+    *,
+    state: dict[str, Any] | None = None,
+    existing_comments: list[dict[str, Any]] | None = None,
+) -> None:
     gh_token = os.environ.get("GITHUB_REVIEW_TOKEN", "").strip()
     if pr_number > 0 and gh_token:
-        _upsert_github_pr_comment(repo_slug=repo_slug, pr_number=pr_number, body=body, github_token=gh_token)
+        _upsert_github_pr_comment(
+            repo_slug=repo_slug,
+            pr_number=pr_number,
+            body=body,
+            github_token=gh_token,
+            state=state,
+            existing_comments=existing_comments,
+        )
 
 
 def run_review(
@@ -1047,14 +1551,69 @@ def run_review(
         _maybe_post_comment(repo_slug, pr_number, report)
         return 1
 
-    base_tier = _select_review_tier(stats)
-    tier = ReviewTier(base_tier.name, base_tier.model, base_tier.thinking_level, max(1, max_turns_override)) if max_turns_override is not None else base_tier
+    blocked_paths = sorted(
+        {p for p in [*stats.changed_files, *stats.rename_sources.values()] if _is_redacted_path(p)}
+    )
+    if blocked_paths:
+        report = _format_blocked_paths_report(blocked_paths, base_sha=base_sha, head_sha=head_sha)
+        sys.stdout.write(report)
+        _maybe_post_comment(repo_slug, pr_number, report)
+        return 1
+
+    gh_token = os.environ.get("GITHUB_REVIEW_TOKEN", "").strip()
+    rubric_sha = _compute_rubric_sha(repo_root, rubric_ref)
+    existing_comments: list[dict[str, Any]] | None = None
+    delta: DeltaReview | None = None
+    if pr_number > 0 and gh_token:
+        existing_comments = _fetch_pr_comments(repo_slug=repo_slug, pr_number=pr_number, github_token=gh_token)
+        delta = _try_load_delta_review(
+            repo_root=repo_root,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            rubric_sha=rubric_sha,
+            existing_comments=existing_comments,
+            github_token=gh_token,
+        )
+
+    if delta is not None:
+        base_tier = _select_delta_tier(delta.delta_stats)
+        ctx_base_sha = delta.prior_head_sha
+        ctx_stats = delta.delta_stats
+        delta_from_sha: str | None = delta.prior_head_sha
+    else:
+        base_tier = _select_review_tier(stats)
+        ctx_base_sha = base_sha
+        ctx_stats = stats
+        delta_from_sha = None
+
+    tier = (
+        ReviewTier(
+            base_tier.name,
+            base_tier.model,
+            base_tier.explore_thinking_level,
+            base_tier.verdict_thinking_level,
+            max(1, max_turns_override),
+        )
+        if max_turns_override is not None
+        else base_tier
+    )
     system_instruction = _build_system_instruction(repo_root, rubric_ref)
-    ctx = _load_review_context(repo_root, base_sha, head_sha, stats, rubric_ref)
+    ctx = _load_review_context(
+        repo_root,
+        ctx_base_sha,
+        head_sha,
+        ctx_stats,
+        rubric_ref,
+        prior_blockers=delta.prior_blockers if delta is not None else None,
+        full_base_sha=base_sha if delta is not None else None,
+    )
     sys.stderr.write(
-        f"[ci-review] start tier={tier.name} model={tier.model} thinking={tier.thinking_level} "
-        f"max_turns={tier.max_turns} files={len(stats.non_generated_files)} "
-        f"+{stats.added_lines}/-{stats.deleted_lines} diff_bytes={ctx.diff_bytes} omitted={len(ctx.omitted_files)}\n"
+        f"[ci-review] start tier={tier.name} model={tier.model} "
+        f"thinking={tier.explore_thinking_level}->{tier.verdict_thinking_level} "
+        f"max_turns={tier.max_turns} files={len(ctx_stats.non_generated_files)} "
+        f"+{ctx_stats.added_lines}/-{ctx_stats.deleted_lines} diff_bytes={ctx.diff_bytes} "
+        f"prepacked={ctx.prepacked_files} omitted={len(ctx.omitted_files)} "
+        f"delta={delta_from_sha[:12] if delta_from_sha else 'none'}\n"
     )
 
     allow_refresh = token is None
@@ -1072,11 +1631,12 @@ def run_review(
         if turn == tier.max_turns and not schema_grace_used:
             break
         turns_used = turn + 1
+        thinking_level = tier.verdict_thinking_level if force_submit else tier.explore_thinking_level
 
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": contents, "tools": tools_payload,
-            "generationConfig": {"thinkingConfig": {"thinkingLevel": tier.thinking_level}},
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": thinking_level}},
         }
         if force_submit:
             payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["submit_review"]}}
@@ -1113,7 +1673,7 @@ def run_review(
         ]
         tool_names = [str(fc.get("name") or "") for fc in function_calls]
         sys.stderr.write(
-            f"[ci-review] turn={turns_used}/{tier.max_turns} "
+            f"[ci-review] turn={turns_used}/{tier.max_turns} thinking={thinking_level} "
             f"elapsed={time.monotonic() - t_start:.1f}s api={api_s:.1f}s tools={tool_names} "
             f"tokens={usage.get('promptTokenCount', '?')}/{usage.get('thoughtsTokenCount', 0)}/"
             f"{usage.get('candidatesTokenCount', '?')}/{usage.get('cachedContentTokenCount', 0)} "
@@ -1140,7 +1700,7 @@ def run_review(
         has_submit = any(fc.get("name") == "submit_review" for fc in function_calls)
         read_calls = [(str(fc.get("name") or ""), fc.get("args") if isinstance(fc.get("args"), dict) else {}) for fc in function_calls if fc.get("name") != "submit_review"]
         if has_submit and read_calls:
-            read_iter = iter(_execute_read_tools_parallel(repo_root, base_sha, head_sha, read_calls, read_cache, stats.rename_sources))
+            read_iter = iter(_execute_read_tools_parallel(repo_root, ctx_base_sha, head_sha, read_calls, read_cache, ctx_stats.rename_sources))
             mixed_err = {"error": "Cannot call `submit_review` in the same turn as read tools. Inspect the returned tool outputs first, then call `submit_review`."}
             contents.append({"role": "user", "parts": [_fn_part(fc, mixed_err if fc.get("name") == "submit_review" else next(read_iter)) for fc in function_calls]})
             continue
@@ -1151,7 +1711,7 @@ def run_review(
                 contents.append({"role": "user", "parts": [_fn_part(fc, {"error": "Call `submit_review` only once per turn."}) for fc in submit_calls]})
                 continue
             fc = submit_calls[0]
-            res, maybe_sub = _execute_tool_call(repo_root, base_sha, head_sha, "submit_review", fc.get("args") if isinstance(fc.get("args"), dict) else {})
+            res, maybe_sub = _execute_tool_call(repo_root, ctx_base_sha, head_sha, "submit_review", fc.get("args") if isinstance(fc.get("args"), dict) else {})
             if maybe_sub is not None:
                 submission = maybe_sub
                 break
@@ -1160,16 +1720,23 @@ def run_review(
             contents.append({"role": "user", "parts": [_fn_part(fc, res)]})
             continue
 
-        read_results = _execute_read_tools_parallel(repo_root, base_sha, head_sha, read_calls, read_cache, stats.rename_sources)
+        read_results = _execute_read_tools_parallel(repo_root, ctx_base_sha, head_sha, read_calls, read_cache, ctx_stats.rename_sources)
         contents.append({"role": "user", "parts": [_fn_part(fc, res) for fc, res in zip(function_calls, read_results, strict=True)]})
 
     if submission is None:
         raise RuntimeError(f"Reviewer did not submit a valid review within {tier.max_turns} turns.")
 
     passed, blockers = _evaluate_verdict(submission)
-    report = _format_report(submission, passed, blockers, tier=tier, base_sha=base_sha, head_sha=head_sha, elapsed_s=time.monotonic() - t_start, turns_used=turns_used)
+    report = _format_report(
+        submission, passed, blockers, tier=tier, base_sha=base_sha, head_sha=head_sha,
+        elapsed_s=time.monotonic() - t_start, turns_used=turns_used, delta_from_sha=delta_from_sha,
+    )
     sys.stdout.write(report)
-    _maybe_post_comment(repo_slug, pr_number, report)
+    state = _build_review_state(
+        base_sha=base_sha, head_sha=head_sha, rubric_sha=rubric_sha,
+        passed=passed, blockers=blockers, full_stats=stats,
+    )
+    _maybe_post_comment(repo_slug, pr_number, report, state=state, existing_comments=existing_comments)
     return 0 if passed else 1
 
 
@@ -1200,7 +1767,7 @@ def main(argv: list[str] | None = None) -> int:
             max_turns_override=args.max_turns if args.max_turns > 0 else None,
             quota_project=quota_project, pr_number=pr_number, repo_slug=args.repo_slug,
         )
-    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+    except (RuntimeError, OSError, ValueError, TypeError, http.client.HTTPException) as exc:
         sys.stderr.write(f"ERROR: server-side code review failed (failing closed): {exc}\n")
         return 1
 
