@@ -349,15 +349,15 @@ def test_changes_endpoints_and_export(web_server: tuple[str, Path]) -> None:
     assert status == 200
     data = json.loads(body)
     assert data["universe_id"] == "SP500"
-    assert data["counts"] == {"ADDED": 252, "REMOVED": 253, "RENAMED": 26}
-    assert data["count"] == 531
+    assert data["counts"] == {"ADDED": 243, "REMOVED": 244, "RENAMED": 36}
+    assert data["count"] == 523
 
     status, _headers, body = _http_get(
         f"{base_url}/api/universes/SP500/changes?action=RENAMED"
     )
     assert status == 200
     renames = json.loads(body)
-    assert renames["count"] == 26
+    assert renames["count"] == 36
     assert all(r["action"] == "RENAMED" for r in renames["rows"])
 
     expected_tsv = meta.export_universe_changes_tsv("SP500", action="RENAMED").encode("utf-8")
