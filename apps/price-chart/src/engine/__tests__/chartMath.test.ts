@@ -502,7 +502,7 @@ describe('inferPriceDecimals & formatPrice', () => {
       { t: t0, tradingDate: '2024-06-14', o: 100, h: 101, l: 99, c: 100.5, v: 500, n: 12 },
     ];
     const opts = { symbol: 'SPY', timespan: 'minute' as const, bucketSec: 60, extendedHours: false };
-    for (const cond of [2, 10, 22, 30, 32, 33]) {
+    for (const cond of [2, 5, 7, 10, 12, 13, 15, 16, 20, 21, 22, 29, 30, 32, 33, 35, 38, 42, 44, 52, 53, 54]) {
       const next = applyLiveEventToBars(
         baseBars,
         { ev: 'T', sym: 'SPY', p: 150, s: 10, t: t0 + 5_000, c: [cond] },
@@ -510,6 +510,13 @@ describe('inferPriceDecimals & formatPrice', () => {
       );
       expect(next).toBe(baseBars);
     }
+    // Extended-hours Form T (12) contributes volume without mutating OHLC.
+    const formTExt = applyLiveEventToBars(
+      baseBars,
+      { ev: 'T', sym: 'SPY', p: 150, s: 10, t: t0 + 5_000, c: [12] },
+      { ...opts, extendedHours: true }
+    );
+    expect(formTExt[0]).toMatchObject({ o: 100, h: 101, l: 99, c: 100.5, v: 510, n: 13 });
     // Odd-lot 37 updates volume and count on the active bar without changing OHLC.
     const oddLot = applyLiveEventToBars(
       baseBars,

@@ -47,6 +47,7 @@ export function createDuckDbLakeClient({
   let auth = null;
   let cachedToken = '';
   let cachedTokenExpiryMs = 0;
+  let tokenPromise = null;
 
   let instancePromise = null;
   let httpfsReady = false;
@@ -54,12 +55,29 @@ export function createDuckDbLakeClient({
   let activeSecretScope = '';
   let queryChain = Promise.resolve();
 
+  function invalidateAuthToken() {
+    cachedToken = '';
+    cachedTokenExpiryMs = 0;
+    tokenPromise = null;
+    activeSecretToken = '';
+    activeSecretScope = '';
+  }
+
+  function isUnauthorizedError(err) {
+    const msg = String(err?.message || err || '');
+    return /\b401\b|unauthorized/i.test(msg);
+  }
+
   function getAuthToken() {
-    if (getBearerToken) {
-      return (async () => {
-        if (cachedToken && Date.now() + TOKEN_REFRESH_BUFFER_MS < cachedTokenExpiryMs) {
-          return cachedToken;
-        }
+    if (cachedToken && Date.now() + TOKEN_REFRESH_BUFFER_MS < cachedTokenExpiryMs) {
+      return Promise.resolve(cachedToken);
+    }
+    if (tokenPromise) {
+      return tokenPromise;
+    }
+
+    const p = (async () => {
+      if (getBearerToken) {
         const res = await getBearerToken();
         const token = String(res?.token || '').trim();
         if (!token) {
@@ -71,13 +89,8 @@ export function createDuckDbLakeClient({
             ? res.expiryMs
             : Date.now() + TOKEN_FALLBACK_TTL_MS;
         return cachedToken;
-      })();
-    }
-
-    return (async () => {
-      if (cachedToken && Date.now() + TOKEN_REFRESH_BUFFER_MS < cachedTokenExpiryMs) {
-        return cachedToken;
       }
+
       if (!GoogleAuth) {
         throw new Error('createDuckDbLakeClient requires GoogleAuth when getBearerToken is not provided.');
       }
@@ -101,6 +114,14 @@ export function createDuckDbLakeClient({
           : Date.now() + TOKEN_FALLBACK_TTL_MS;
       return cachedToken;
     })();
+
+    const wrapped = p.finally(() => {
+      if (tokenPromise === wrapped) {
+        tokenPromise = null;
+      }
+    });
+    tokenPromise = wrapped;
+    return wrapped;
   }
 
   function getHttpScope() {
@@ -108,6 +129,28 @@ export function createDuckDbLakeClient({
       return httpBaseUrl.replace(/\/+$/, '');
     }
     return DEFAULT_GCS_SCOPE;
+  }
+
+  async function applyHttpSecret(conn) {
+    if (!httpfsReady) {
+      await conn.run('LOAD httpfs;').catch(async () => {
+        await conn.run('INSTALL httpfs;');
+        await conn.run('LOAD httpfs;');
+      });
+      httpfsReady = true;
+    }
+    const scope = getHttpScope();
+    const token = await getAuthToken();
+    if (token !== activeSecretToken || scope !== activeSecretScope) {
+      const headersSql = token
+        ? `EXTRA_HTTP_HEADERS MAP {'Authorization': ${sqlString(`Bearer ${token}`)}}, `
+        : '';
+      await conn.run(
+        `CREATE OR REPLACE SECRET gcs_http (TYPE HTTP, ${headersSql}SCOPE ${sqlString(scope)});`
+      );
+      activeSecretToken = token;
+      activeSecretScope = scope;
+    }
   }
 
   /**
@@ -121,7 +164,7 @@ export function createDuckDbLakeClient({
     /** @type {Map<string, string>} */
     const map = new Map();
     if (!gsInfo) return map;
-    const token = await getAuthToken();
+    let token = await getAuthToken();
     const prefix = gsInfo.prefix
       ? `${gsInfo.prefix}/silver/${dataset}/`
       : `silver/${dataset}/`;
@@ -144,15 +187,25 @@ export function createDuckDbLakeClient({
       const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(
         gsInfo.bucket
       )}/o?${qs.toString()}`;
-      const fetchOpts = {
-        headers: { Authorization: `Bearer ${token}` },
-      };
-      if (typeof AbortSignal?.timeout === 'function' && listTimeoutMs > 0) {
-        fetchOpts.signal = AbortSignal.timeout(listTimeoutMs);
+
+      let resp;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const fetchOpts = {
+          headers: { Authorization: `Bearer ${token}` },
+        };
+        if (typeof AbortSignal?.timeout === 'function' && listTimeoutMs > 0) {
+          fetchOpts.signal = AbortSignal.timeout(listTimeoutMs);
+        }
+        resp = await fetchImpl(url, fetchOpts);
+        if (resp.status === 401 && attempt === 0) {
+          invalidateAuthToken();
+          token = await getAuthToken();
+          continue;
+        }
+        break;
       }
-      const resp = await fetchImpl(url, fetchOpts);
-      if (!resp.ok) {
-        throw new Error(`GCS list failed for ${dataset} (HTTP ${resp.status})`);
+      if (!resp || !resp.ok) {
+        throw new Error(`GCS list failed for ${dataset} (HTTP ${resp ? resp.status : 'unknown'})`);
       }
       const data = await resp.json();
       const items = Array.isArray(data?.items) ? data.items.slice() : [];
@@ -212,28 +265,19 @@ export function createDuckDbLakeClient({
       await conn.run(`SET threads = ${threads};`);
 
       if (isRemoteHttp) {
-        if (!httpfsReady) {
-          await conn.run('LOAD httpfs;').catch(async () => {
-            await conn.run('INSTALL httpfs;');
-            await conn.run('LOAD httpfs;');
-          });
-          httpfsReady = true;
-        }
-        const scope = getHttpScope();
-        const token = await getAuthToken();
-        if (token !== activeSecretToken || scope !== activeSecretScope) {
-          const headersSql = token
-            ? `EXTRA_HTTP_HEADERS MAP {'Authorization': ${sqlString(`Bearer ${token}`)}}, `
-            : '';
-          await conn.run(
-            `CREATE OR REPLACE SECRET gcs_http (TYPE HTTP, ${headersSql}SCOPE ${sqlString(scope)});`
-          );
-          activeSecretToken = token;
-          activeSecretScope = scope;
-        }
+        await applyHttpSecret(conn);
       }
 
-      return await fn(conn);
+      try {
+        return await fn(conn);
+      } catch (err) {
+        if (isRemoteHttp && isUnauthorizedError(err)) {
+          invalidateAuthToken();
+          await applyHttpSecret(conn);
+          return await fn(conn);
+        }
+        throw err;
+      }
     } finally {
       if (conn) {
         try {
@@ -265,14 +309,14 @@ export function createDuckDbLakeClient({
     } finally {
       instancePromise = null;
       httpfsReady = false;
-      activeSecretToken = '';
-      activeSecretScope = '';
+      invalidateAuthToken();
       release();
     }
   }
 
   return {
     getAuthToken,
+    invalidateAuthToken,
     getHttpScope,
     listGcsDatasetObjects,
     withDuckDb,

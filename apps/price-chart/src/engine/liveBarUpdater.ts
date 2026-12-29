@@ -23,24 +23,34 @@ export interface MassiveLiveEvent {
 
 const isNyRth = isNyRthBar;
 const getMondayWeekStart = getIsoMondayDate;
-// SIP conditions that must not set live OHLC: average-price (2), derivatively-priced (10),
-// prior-reference-price (22), out-of-seq/late (30, 32, 33).
-const NON_PRICE_OR_VOL_CONDITIONS = new Set([2, 10, 22, 30, 32, 33]);
-const ODD_LOT_CONDITION = 37;
+// Aligned with derived-market-data bars.py CTA/UTP SIP condition filters.
+const BASE_EXCLUDED_TRADE_CONDITIONS = new Set([15, 16, 38, 42, 43, 44, 46, 48, 49, 50, 51, 54]);
+const PRICE_EXCLUDED_TRADE_CONDITIONS = new Set([
+  2, 5, 7, 10, 12, 13, 20, 21, 22, 29, 30, 32, 33, 35, 37, 52, 53,
+]);
+const FORM_T_CONDITION = 12;
 
-function classifyTradeCondition(event: MassiveLiveEvent): 'eligible' | 'odd_lot' | 'skip' {
+function classifyTradeCondition(
+  event: MassiveLiveEvent,
+  extendedHours: boolean
+): 'eligible' | 'odd_lot' | 'skip' {
   if (!Array.isArray(event.c)) return 'eligible';
-  let hasOddLot = false;
+  let volumeOnly = false;
   for (let i = 0; i < event.c.length; i++) {
     const code = Number(event.c[i]);
-    if (NON_PRICE_OR_VOL_CONDITIONS.has(code)) {
+    if (BASE_EXCLUDED_TRADE_CONDITIONS.has(code)) {
       return 'skip';
     }
-    if (code === ODD_LOT_CONDITION) {
-      hasOddLot = true;
+    if (code === FORM_T_CONDITION) {
+      if (!extendedHours) return 'skip';
+      volumeOnly = true;
+    } else if (code === 37) {
+      volumeOnly = true;
+    } else if (PRICE_EXCLUDED_TRADE_CONDITIONS.has(code)) {
+      return 'skip';
     }
   }
-  return hasOddLot ? 'odd_lot' : 'eligible';
+  return volumeOnly ? 'odd_lot' : 'eligible';
 }
 
 /**
@@ -74,7 +84,7 @@ export function applyLiveEventToBars(
     if (!options.extendedHours && !isNyRth(ts, 60)) {
       return bars as OhlcvBar[];
     }
-    const tradeKind = classifyTradeCondition(event);
+    const tradeKind = classifyTradeCondition(event, options.extendedHours);
     if (tradeKind === 'skip') {
       return bars as OhlcvBar[];
     }

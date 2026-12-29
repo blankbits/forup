@@ -9,6 +9,7 @@ export const MAX_VAP_BACKFILL_SPAN_NS = 36n * NS_PER_HOUR;
 const IMMUTABLE_LAG_NS = 30n * NS_PER_SEC;
 const DEFAULT_MASSIVE_API_ORIGIN = 'https://api.massive.com/';
 const SYMBOL_RE = /^[A-Z0-9.:/_-]{1,32}$/;
+const BASE_EXCLUDED_TRADE_CONDITIONS = new Set([15, 16, 38, 42, 43, 44, 46, 48, 49, 50, 51, 54]);
 
 const nyPartsFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York',
@@ -463,9 +464,15 @@ export function createLiveVapBackfiller(options = {}) {
         ) {
           continue;
         }
+        if (
+          Array.isArray(t.conditions) &&
+          t.conditions.some((c) => BASE_EXCLUDED_TRADE_CONDITIONS.has(Number(c)))
+        ) {
+          continue;
+        }
         const price = Number(t.price);
         const size = Number(t.size);
-        if (!(price > 0) || !(size > 0)) continue;
+        if (!Number.isFinite(price) || !Number.isFinite(size) || !(price > 0) || !(size > 0)) continue;
 
         if (prevPrice === 0) {
           firstPrice = price;

@@ -893,6 +893,24 @@ describe('Wave 3 trading-domain fixes', () => {
     });
   });
 
+  it('clears crossed or excluded stock quotes and drops BASE_EXCLUDED stock trades', () => {
+    const events = parseMassivePayload(
+      JSON.stringify([
+        { ev: 'Q', sym: 'SPY', bp: 601.0, bs: 2, ap: 600.0, as: 3, t: 1734103628360 },
+        { ev: 'Q', sym: 'SPY', bp: 600.0, bs: 2, ap: 600.1, as: 3, c: [14], t: 1734103628361 },
+        { ev: 'T', sym: 'SPY', p: 600.05, s: 100, c: [15], t: 1734103628362 },
+        { ev: 'T', sym: 'SPY', p: 600.05, s: 100, c: [44], t: 1734103628363 },
+        { ev: 'T', sym: 'SPY', p: 600.05, s: 100, c: [37], t: 1734103628364 },
+      ]),
+      1734103628370,
+      'stocks'
+    );
+    expect(events).toHaveLength(3);
+    expect(events[0]).toMatchObject({ kind: 'quote', bidPrice: null, askPrice: null, bidSize: 0, askSize: 0 });
+    expect(events[1]).toMatchObject({ kind: 'quote', bidPrice: null, askPrice: null, bidSize: 0, askSize: 0 });
+    expect(events[2]).toMatchObject({ kind: 'trade', price: 600.05, size: 100, conditions: [37] });
+  });
+
   it('classifies inside-spread trades using the Lee-Ready midpoint rule', () => {
     const spec = inferInstrumentSpec('SPY', 'stocks');
     const engine = new OrderBookEngine(spec);

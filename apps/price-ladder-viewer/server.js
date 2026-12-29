@@ -33,6 +33,11 @@ const MASSIVE_API_BASE_URL = (process.env.MASSIVE_API_BASE_URL || 'https://api.m
   ''
 );
 const MASSIVE_WS_BASE_URL = (process.env.MASSIVE_WS_BASE_URL || '').replace(/\/+$/, '');
+const BASE_EXCLUDED_TRADE_CONDITIONS = new Set([15, 16, 38, 42, 43, 44, 46, 48, 49, 50, 51, 54]);
+const NBBO_EXCLUDED_QUOTE_CONDITIONS = new Set([
+  4, 7, 9, 11, 14, 15, 16, 17, 18, 19, 20, 21, 23, 26, 27, 28, 29, 30, 32, 40, 42, 43, 71, 81, 82,
+  84, 85,
+]);
 const US_EQUITY_ROUND_LOT_SIZE = 100;
 const historicalStore = createHistoricalStore();
 const liveVapBackfiller = createLiveVapBackfiller();
@@ -269,29 +274,43 @@ async function handleBootstrap(req, res, url) {
       const sessionComplete = hasSessionValues;
 
       let quote = null;
-      const qRow =
-        quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results[0] : null;
-      if (qRow && (qRow.bid_price > 0 || qRow.ask_price > 0)) {
-        // US equities SIP quotes report sizes in round lots (100 shares); trades are exact shares.
-        quote = {
-          bidPrice: Number(qRow.bid_price) > 0 ? Number(qRow.bid_price) : null,
-          bidSize: (Number(qRow.bid_size) || 0) * US_EQUITY_ROUND_LOT_SIZE,
-          askPrice: Number(qRow.ask_price) > 0 ? Number(qRow.ask_price) : null,
-          askSize: (Number(qRow.ask_size) || 0) * US_EQUITY_ROUND_LOT_SIZE,
-          bidExchange: Number(qRow.bid_exchange) || 0,
-          askExchange: Number(qRow.ask_exchange) || 0,
-          timestampMs: toEpochMs(qRow.sip_timestamp || qRow.participant_timestamp),
-        };
+      const qResults =
+        quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results : null;
+      const qRow = qResults && qResults.length > 0 ? qResults[0] : null;
+      if (qRow) {
+        const bp = Number(qRow.bid_price);
+        const ap = Number(qRow.ask_price);
+        const qCondExcluded =
+          Array.isArray(qRow.conditions) &&
+          qRow.conditions.some((c) => NBBO_EXCLUDED_QUOTE_CONDITIONS.has(Number(c)));
+        const crossed = Number.isFinite(bp) && Number.isFinite(ap) && bp > 0 && ap > 0 && bp > ap;
+        if (!qCondExcluded && !crossed && (bp > 0 || ap > 0)) {
+          // US equities SIP quotes report sizes in round lots (100 shares); trades are exact shares.
+          quote = {
+            bidPrice: Number.isFinite(bp) && bp > 0 ? bp : null,
+            bidSize: (Number(qRow.bid_size) || 0) * US_EQUITY_ROUND_LOT_SIZE,
+            askPrice: Number.isFinite(ap) && ap > 0 ? ap : null,
+            askSize: (Number(qRow.ask_size) || 0) * US_EQUITY_ROUND_LOT_SIZE,
+            bidExchange: Number(qRow.bid_exchange) || 0,
+            askExchange: Number(qRow.ask_exchange) || 0,
+            timestampMs: toEpochMs(qRow.sip_timestamp || qRow.participant_timestamp),
+          };
+        }
       } else if (ticker?.lastQuote && (ticker.lastQuote.p > 0 || ticker.lastQuote.P > 0)) {
-        quote = {
-          bidPrice: Number(ticker.lastQuote.p) > 0 ? Number(ticker.lastQuote.p) : null,
-          bidSize: (Number(ticker.lastQuote.s) || 0) * US_EQUITY_ROUND_LOT_SIZE,
-          askPrice: Number(ticker.lastQuote.P) > 0 ? Number(ticker.lastQuote.P) : null,
-          askSize: (Number(ticker.lastQuote.S) || 0) * US_EQUITY_ROUND_LOT_SIZE,
-          bidExchange: 0,
-          askExchange: 0,
-          timestampMs: toEpochMs(ticker.lastQuote.t),
-        };
+        const bp = Number(ticker.lastQuote.p);
+        const ap = Number(ticker.lastQuote.P);
+        const crossed = Number.isFinite(bp) && Number.isFinite(ap) && bp > 0 && ap > 0 && bp > ap;
+        if (!crossed) {
+          quote = {
+            bidPrice: Number.isFinite(bp) && bp > 0 ? bp : null,
+            bidSize: (Number(ticker.lastQuote.s) || 0) * US_EQUITY_ROUND_LOT_SIZE,
+            askPrice: Number.isFinite(ap) && ap > 0 ? ap : null,
+            askSize: (Number(ticker.lastQuote.S) || 0) * US_EQUITY_ROUND_LOT_SIZE,
+            bidExchange: 0,
+            askExchange: 0,
+            timestampMs: toEpochMs(ticker.lastQuote.t),
+          };
+        }
       }
 
       const toBootstrapTrade = ({ price, size, exchange, timestampMs, conditions }) =>
@@ -318,10 +337,13 @@ async function handleBootstrap(req, res, url) {
         ) {
           continue;
         }
+        const conditions = normalizeConditions(t.conditions);
+        if (conditions && conditions.some((c) => BASE_EXCLUDED_TRADE_CONDITIONS.has(Number(c)))) {
+          continue;
+        }
         const price = Number(t.price) || 0;
         const size = Number(t.size) || 0;
-        if (price <= 0 || size <= 0 || tsNs === null) continue;
-        const conditions = normalizeConditions(t.conditions);
+        if (!Number.isFinite(price) || !Number.isFinite(size) || price <= 0 || size <= 0 || tsNs === null) continue;
         parsedTrades.push({
           price,
           size,
@@ -374,8 +396,10 @@ async function handleBootstrap(req, res, url) {
         }
       } else if (ticker?.lastTrade && ticker.lastTrade.p > 0 && ticker.lastTrade.s > 0) {
         const ltNs = toEpochNs(ticker.lastTrade.t);
-        if (ltNs === null || ltNs >= sessionStartNs) {
-          const conditions = normalizeConditions(ticker.lastTrade.c);
+        const conditions = normalizeConditions(ticker.lastTrade.c);
+        const ltExcluded =
+          conditions && conditions.some((c) => BASE_EXCLUDED_TRADE_CONDITIONS.has(Number(c)));
+        if (!ltExcluded && (ltNs === null || ltNs >= sessionStartNs)) {
           trades = [
             toBootstrapTrade({
               price: Number(ticker.lastTrade.p),

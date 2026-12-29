@@ -6,6 +6,12 @@ import type {
 } from '../../types/market';
 import { parseConditionList } from '../tradeConditions';
 
+const BASE_EXCLUDED_TRADE_CONDITIONS = new Set([15, 16, 38, 42, 43, 44, 46, 48, 49, 50, 51, 54]);
+const NBBO_EXCLUDED_QUOTE_CONDITIONS = new Set([
+  4, 7, 9, 11, 14, 15, 16, 17, 18, 19, 20, 21, 23, 26, 27, 28, 29, 30, 32, 40, 42, 43, 71, 81, 82,
+  84, 85,
+]);
+
 export function getMassiveWsUrl(
   assetClass: AssetClass,
   mode: FeedSourceMode,
@@ -132,6 +138,28 @@ export function parseMassivePayload(
       const as = (toFiniteNumber(msg.as) ?? 0) * quoteLotMultiplier;
       const t = toFiniteNumber(msg.t) ?? receivedAtMs;
       const pt = toFiniteNumber(msg.pt) ?? toFiniteNumber(msg.bt) ?? toFiniteNumber(msg.at) ?? t;
+      const rawQConds = parseConditionList(msg.c ?? msg.conditions);
+      const qExcluded =
+        assetClass === 'stocks' &&
+        Boolean(rawQConds?.some((c) => NBBO_EXCLUDED_QUOTE_CONDITIONS.has(Number(c))));
+      const crossed =
+        assetClass === 'stocks' && bp !== null && ap !== null && bp > 0 && ap > 0 && bp > ap;
+      if (qExcluded || crossed) {
+        out.push({
+          kind: 'quote',
+          symbol: sym,
+          bidPrice: null,
+          bidSize: 0,
+          askPrice: null,
+          askSize: 0,
+          bidExchange: 0,
+          askExchange: 0,
+          timestampMs: t,
+          exchangeTimestampMs: pt,
+          receivedAtMs,
+        });
+        continue;
+      }
       out.push({
         kind: 'quote',
         symbol: sym,
@@ -201,9 +229,15 @@ export function parseMassivePayload(
       const price = toFiniteNumber(msg.p);
       const size = toFiniteNumber(msg.s);
       if (!sym || price === null || size === null || price <= 0 || size <= 0) continue;
+      const conditions = parseConditionList(msg.c);
+      if (
+        assetClass === 'stocks' &&
+        conditions?.some((c) => BASE_EXCLUDED_TRADE_CONDITIONS.has(Number(c)))
+      ) {
+        continue;
+      }
       const t = toFiniteNumber(msg.t) ?? receivedAtMs;
       const pt = toFiniteNumber(msg.pt) ?? t;
-      const conditions = parseConditionList(msg.c);
       out.push({
         kind: 'trade',
         symbol: sym,

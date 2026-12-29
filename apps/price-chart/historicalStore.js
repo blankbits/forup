@@ -267,7 +267,7 @@ export function createHistoricalStore(options = {}) {
         hasFigi = cols.has('composite_figi');
         const figiSelect = hasFigi ? 'composite_figi' : 'NULL::VARCHAR AS composite_figi';
         const statusFilter = hasStatus
-          ? "AND COALESCE(validation_status, '') != 'mismatch'"
+          ? "AND COALESCE(validation_status, '') NOT IN ('mismatch', 'out_of_scope')"
           : '';
         const reader = await conn.runAndReadAll(
           `
@@ -282,6 +282,8 @@ export function createHistoricalStore(options = {}) {
             AND execution_date IS NOT NULL
             AND price_factor > 0
             AND volume_factor > 0
+            AND isfinite(price_factor)
+            AND isfinite(volume_factor)
             ${statusFilter}
           ORDER BY execution_date ASC
           `
@@ -373,7 +375,7 @@ export function createHistoricalStore(options = {}) {
     return { byTicker, byFigi, membershipsByTicker, hasFigi, degraded: false };
   }
 
-  function resolveMemberFigiAtDate(intervals, dateStr) {
+  function resolveMemberFigiAtDate(intervals, dateStr, allowFallback = true) {
     if (!intervals || intervals.length === 0) return null;
     for (let i = 0; i < intervals.length; i++) {
       const iv = intervals[i];
@@ -381,6 +383,7 @@ export function createHistoricalStore(options = {}) {
         return iv.figi;
       }
     }
+    if (!allowFallback) return null;
     let fallback = null;
     for (let i = 0; i < intervals.length; i++) {
       const iv = intervals[i];
@@ -395,23 +398,26 @@ export function createHistoricalStore(options = {}) {
     if (!bars || bars.length === 0) return bars;
     const intervals = splitsResult.membershipsByTicker.get(symbol);
     if (splitsResult.hasFigi && intervals && intervals.length > 0) {
-      const targetFigi = resolveMemberFigiAtDate(intervals, windowEndDate);
-      if (targetFigi) {
-        const figiSplits = splitsResult.byFigi.get(targetFigi);
-        if (!figiSplits || figiSplits.length === 0) return bars;
-        const distinctFigis = new Set(intervals.map((iv) => iv.figi));
-        if (distinctFigis.size <= 1) {
-          return applySplitAdjustments(bars, figiSplits, windowEndDate);
-        }
-        // Reused ticker: apply targetFigi splits only to bars matching targetFigi's interval.
-        const relevant = figiSplits.filter((s) => s.executionDate <= windowEndDate);
-        if (relevant.length === 0) return bars;
-        return bars.map((bar) => {
-          const barFigi = resolveMemberFigiAtDate(intervals, bar.tradingDate);
-          if (barFigi !== targetFigi) return bar;
-          return adjustBarWithRelevantSplits(bar, relevant);
-        });
+      const distinctFigis = new Set(intervals.map((iv) => iv.figi));
+      const isReused = distinctFigis.size > 1;
+      const targetFigi = resolveMemberFigiAtDate(intervals, windowEndDate, !isReused);
+      if (!targetFigi) {
+        // Pre-valid_from or inter-membership gap for a known symbol: never leak byTicker splits.
+        return bars;
       }
+      const figiSplits = splitsResult.byFigi.get(targetFigi);
+      if (!figiSplits || figiSplits.length === 0) return bars;
+      if (!isReused) {
+        return applySplitAdjustments(bars, figiSplits, windowEndDate);
+      }
+      // Reused ticker: strict [validFrom, validTo) matching so gaps never inherit prior issuer splits.
+      const relevant = figiSplits.filter((s) => s.executionDate <= windowEndDate);
+      if (relevant.length === 0) return bars;
+      return bars.map((bar) => {
+        const barFigi = resolveMemberFigiAtDate(intervals, bar.tradingDate, false);
+        if (barFigi !== targetFigi) return bar;
+        return adjustBarWithRelevantSplits(bar, relevant);
+      });
     }
     const tickerSplits = splitsResult.byTicker.get(symbol);
     return tickerSplits ? applySplitAdjustments(bars, tickerSplits, windowEndDate) : bars;
@@ -660,6 +666,10 @@ export function createHistoricalStore(options = {}) {
             AND high IS NOT NULL
             AND low IS NOT NULL
             AND close IS NOT NULL
+            AND isfinite(open)
+            AND isfinite(high)
+            AND isfinite(low)
+            AND isfinite(close)
           ORDER BY trading_date ASC
           `
         );
@@ -716,6 +726,10 @@ export function createHistoricalStore(options = {}) {
                 AND high IS NOT NULL
                 AND low IS NOT NULL
                 AND close IS NOT NULL
+                AND isfinite(open)
+                AND isfinite(high)
+                AND isfinite(low)
+                AND isfinite(close)
             )
             SELECT
               CAST(date_trunc('week', CAST(trading_date AS DATE)) AS VARCHAR) AS week_start,
@@ -781,6 +795,10 @@ export function createHistoricalStore(options = {}) {
             AND high IS NOT NULL
             AND low IS NOT NULL
             AND close IS NOT NULL
+            AND isfinite(open)
+            AND isfinite(high)
+            AND isfinite(low)
+            AND isfinite(close)
             ${rthFilterSql}
           GROUP BY bucket_ns
           ORDER BY bucket_ns ASC
