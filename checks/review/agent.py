@@ -30,6 +30,7 @@ from checks.review.git_tools import (
 from checks.review.github import (
     DeltaReview,
     build_review_state,
+    extract_blocker_path,
     fetch_pr_comments,
     fetch_pr_metadata,
     maybe_post_comment,
@@ -199,13 +200,8 @@ def select_delta_tier(
         *(delta_stats.rename_sources[p] for p in delta_stats.non_generated_files if p in delta_stats.rename_sources),
     ]
     for blocker in prior_blockers or ():
-        if not isinstance(blocker, dict):
-            continue
-        raw_path = blocker.get("path")
-        bp = raw_path.strip() if isinstance(raw_path, str) else ""
-        if not bp:
-            bp = str(blocker.get("location") or "").split(":", 1)[0].strip()
-        if bp and bp != "PR":
+        bp = extract_blocker_path(blocker)
+        if bp:
             risk_paths.append(bp)
     delta_has_gate = any(is_gate_path(p, policy) for p in risk_paths)
     delta_has_high_risk = any(is_high_risk_path(p, policy) for p in risk_paths)

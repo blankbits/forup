@@ -268,6 +268,17 @@ def maybe_post_comment(
     return False
 
 
+def extract_blocker_path(blocker: Any) -> str:
+    """Return the repo-relative path from a serialized blocker dict, or '' if absent/PR-level."""
+    if not isinstance(blocker, dict):
+        return ""
+    raw_path = blocker.get("path")
+    bp = raw_path.strip() if isinstance(raw_path, str) else ""
+    if not bp:
+        bp = str(blocker.get("location") or "").split(":", 1)[0].strip()
+    return "" if bp == "PR" else bp
+
+
 def try_load_delta_review(
     *, repo_root: Path, base_sha: str, head_sha: str, rubric_sha: str,
     existing_comments: list[dict[str, Any]], github_token: str,
@@ -313,13 +324,8 @@ def try_load_delta_review(
         return None
     touched_set = set(touched_delta)
     for blocker in prior_state["blockers"]:
-        if not isinstance(blocker, dict):
-            continue
-        raw_path = blocker.get("path")
-        bp = raw_path.strip() if isinstance(raw_path, str) else ""
-        if not bp:
-            bp = str(blocker.get("location") or "").split(":", 1)[0].strip()
-        if bp and bp != "PR" and is_high_risk_path(bp, policy) and bp not in touched_set:
+        bp = extract_blocker_path(blocker)
+        if bp and is_high_risk_path(bp, policy) and bp not in touched_set:
             return None
     return DeltaReview(prior_head, prior_state["blockers"], delta_stats, cum_churn)
 

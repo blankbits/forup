@@ -63,7 +63,9 @@ steps:
     args:
       - -ceu
       - |
-        if [[ -z "${_RUN_SERVICES}${_RUN_JOBS}" ]]; then
+        SERVICES="${_RUN_SERVICES}"
+        JOBS="${_RUN_JOBS}"
+        if [[ -z "$${SERVICES//[[:space:]]/}$${JOBS//[[:space:]]/}" ]]; then
           echo "ERROR: Both _RUN_SERVICES and _RUN_JOBS are empty; refusing no-op deploy." >&2
           exit 1
         fi
