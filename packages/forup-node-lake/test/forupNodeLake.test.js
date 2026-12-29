@@ -428,7 +428,7 @@ describe('createDuckDbLakeClient', () => {
         isRemoteHttp: true,
         getBearerToken: async () => {
           tokenCalls += 1;
-          return { token: `tok-${tokenCalls}`, expiresAtMs: Date.now() + 60_000 };
+          return { token: `tok-${tokenCalls}`, expiryMs: Date.now() + 60_000 };
         },
       });
       const ac2 = new AbortController();

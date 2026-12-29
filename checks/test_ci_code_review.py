@@ -1484,3 +1484,15 @@ def test_generated_rename_bypass_and_delta_blocker_hardening(tmp_path: Path) -> 
     assert t_hr_no_blk.model == "gemini-helium"
     assert (t_hr_blk.model, t_hr_blk.thinking_level) == ("gemini-4-neon", "MEDIUM")
     assert (t_gate_blk.model, t_gate_blk.thinking_level) == ("gemini-4-neon", "HIGH")
+
+
+def test_extract_blocker_path() -> None:
+    from checks.review.github import extract_blocker_path
+
+    assert extract_blocker_path({"path": " apps/refdata/src/splits.py ", "location": "ignored:1"}) == "apps/refdata/src/splits.py"
+    assert extract_blocker_path({"location": "checks/review/github.py:315-323"}) == "checks/review/github.py"
+    assert extract_blocker_path({"path": "PR"}) == ""
+    assert extract_blocker_path({"location": "PR"}) == ""
+    assert extract_blocker_path({"location": "PR:12"}) == ""
+    assert extract_blocker_path({}) == ""
+    assert extract_blocker_path("not-a-dict") == ""
