@@ -783,3 +783,46 @@ def test_audit2_weight_stale_exit_tombstone_benchmark_and_wf_scaling(tmp_path: P
     assert len(wf) >= 1
     assert len(wf[0].train_indices) >= 5
 
+
+def test_execution_hooks_reject_non_finite_costs() -> None:
+    from backtest_engine.execution import ExecutionHooks
+
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                QuoteSnapshot(
+                    t0 + 101 * NS_PER_SECOND,
+                    t0 + 101 * NS_PER_SECOND,
+                    99.99,
+                    100.01,
+                    100,
+                    100,
+                    False,
+                ),
+                QuoteSnapshot(
+                    t0 + 161 * NS_PER_SECOND,
+                    t0 + 161 * NS_PER_SECOND,
+                    100.09,
+                    100.11,
+                    100,
+                    100,
+                    False,
+                ),
+            ]
+        },
+    )
+    intent = _intent(day, 100, horizon_s=60)
+    with pytest.raises(ValueError, match="fee_bps"):
+        NBBOQuoteExecutionModel().simulate_day(
+            [intent], quotes, sess, hooks=ExecutionHooks(fee_hook=lambda _f: float("nan"))
+        )
+    with pytest.raises(ValueError, match="borrow_bps"):
+        NBBOQuoteExecutionModel().simulate_day(
+            [intent], quotes, sess, hooks=ExecutionHooks(borrow_cost_hook=lambda _f: float("inf"))
+        )
+

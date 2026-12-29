@@ -91,17 +91,27 @@ def load_config(config_path: Path | None = None) -> SignalsConfig:
         ),
         duckdb_threads=env_int("FORUP_DUCKDB_THREADS", int(p_raw.get("duckdb_threads", 4))),
     )
+    level_windows_td = tuple(int(x) for x in (t_raw.get("level_windows_td") or (1, 5, 20, 60)))
+    if level_windows_td != (1, 5, 20, 60):
+        raise ValueError(
+            f"Unsupported level_windows_td={level_windows_td!r}; expected (1, 5, 20, 60)."
+        )
     tod = TodConfig(
-        level_windows_td=tuple(int(x) for x in (t_raw.get("level_windows_td") or (1, 5, 20, 60))),
+        level_windows_td=level_windows_td,
         tod_windows_td=tuple(int(x) for x in (t_raw.get("tod_windows_td") or (5, 20, 60))),
         tod_bin_width_s=int(t_raw.get("tod_bin_width_s", 10)),
         tod_v10s_pool_radius_bins=int(t_raw.get("tod_v10s_pool_radius_bins", 2)),
         early_close_close_anchor_s=int(t_raw.get("early_close_close_anchor_s", 1800)),
     )
+    retouch_mode = str(lt_raw.get("retouch_mode", "none")).strip().lower()
+    if retouch_mode not in {"none", "cooldown"}:
+        raise ValueError(
+            f"Unsupported retouch_mode={retouch_mode!r}; expected 'none' or 'cooldown'."
+        )
     level_touches = LevelTouchesConfig(
         version=int(lt_raw.get("version", 1)),
         touch_epsilon_bps=float(lt_raw.get("touch_epsilon_bps", 0.0)),
-        retouch_mode=str(lt_raw.get("retouch_mode", "none")).strip().lower(),
+        retouch_mode=retouch_mode,
         retouch_excursion_bps=float(lt_raw.get("retouch_excursion_bps", 25.0)),
         retouch_cooldown_s=int(lt_raw.get("retouch_cooldown_s", 60)),
         z_eps=float(lt_raw.get("z_eps", 0.05)),

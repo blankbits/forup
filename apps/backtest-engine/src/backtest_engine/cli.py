@@ -229,7 +229,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.set_defaults(func=_cmd_validate)
 
     p_srv = sub.add_parser("serve", help="Run read-only scale-to-zero Ledger Web UX.")
-    p_srv.add_argument("--host", default="127.0.0.1")
+    default_host = "0.0.0.0" if os.environ.get("K_SERVICE") else "127.0.0.1"
+    p_srv.add_argument("--host", default=default_host)
     p_srv.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8080") or "8080"))
     p_srv.set_defaults(func=_cmd_serve)
 

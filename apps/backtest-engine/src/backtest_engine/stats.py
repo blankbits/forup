@@ -182,7 +182,7 @@ def compute_deflated_sharpe_ratio(
 
     mean_r = float(np.mean(r))
     std_r = float(np.std(r, ddof=1))
-    if std_r <= 0.0:
+    if float(np.ptp(r)) == 0.0 or std_r <= 1e-12 * max(1.0, abs(mean_r)):
         sr = 0.0
         skew = 0.0
         kurt = 3.0
@@ -190,6 +190,9 @@ def compute_deflated_sharpe_ratio(
         sr = mean_r / std_r
         skew = float(scipy_stats.skew(r, bias=False))
         kurt = float(scipy_stats.kurtosis(r, fisher=False, bias=False))
+        if not (math.isfinite(skew) and math.isfinite(kurt)):
+            skew = 0.0
+            kurt = 3.0
 
     # Expected maximum SR across M_eff independent standard normal trials scaled by 1/sqrt(n-1).
     if m_eff <= 1.0:

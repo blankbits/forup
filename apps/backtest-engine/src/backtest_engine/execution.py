@@ -478,6 +478,12 @@ class NBBOQuoteExecutionModel:
                     if active_hooks.borrow_cost_hook
                     else 0.0
                 )
+                if not math.isfinite(fee_bps):
+                    raise ValueError(f"Non-finite fee_bps returned by fee_hook: {fee_bps!r}")
+                if not math.isfinite(borrow_bps):
+                    raise ValueError(
+                        f"Non-finite borrow_bps returned by borrow_cost_hook: {borrow_bps!r}"
+                    )
                 from dataclasses import replace
 
                 fill = replace(fill, fee_bps=fee_bps, borrow_bps=borrow_bps)

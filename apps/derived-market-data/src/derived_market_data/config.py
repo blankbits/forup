@@ -34,8 +34,6 @@ class ParquetConfig(BaseParquetConfig):
 class BaselinesConfig:
     level_windows_td: tuple[int, ...] = (1, 5, 20, 60)
     tod_windows_td: tuple[int, ...] = (5, 20, 60)
-    tod_bin_width_s: int = 10
-    tod_v10s_pool_radius_bins: int = 2
 
 
 @dataclass(frozen=True)
@@ -105,8 +103,6 @@ def load_config(config_path: Path | None = None) -> DerivedMarketDataConfig:
     baselines = BaselinesConfig(
         level_windows_td=tuple(int(x) for x in (b_raw.get("level_windows_td") or (1, 5, 20, 60))),
         tod_windows_td=tuple(int(x) for x in (b_raw.get("tod_windows_td") or (5, 20, 60))),
-        tod_bin_width_s=int(b_raw.get("tod_bin_width_s", 10)),
-        tod_v10s_pool_radius_bins=int(b_raw.get("tod_v10s_pool_radius_bins", 2)),
     )
     return DerivedMarketDataConfig(
         storage=storage,

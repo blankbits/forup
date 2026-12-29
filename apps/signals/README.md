@@ -25,11 +25,10 @@ New detectors (for example, `orb` or `vwap_reversion`) plug into `DetectorRegist
 ## Local Setup & Offline Tests
 
 ```bash
+uv sync --frozen --package forup-signals --extra dev
 cd apps/signals
-uv venv .venv
-uv pip install --python .venv/bin/python -e ../../packages/forup-lake -e ".[dev]"
-.venv/bin/ruff check src tests
-.venv/bin/pytest -v
+../../.venv/bin/ruff check src tests
+../../.venv/bin/pytest -v
 ```
 
 ## CLI Examples (`2024` Sample)

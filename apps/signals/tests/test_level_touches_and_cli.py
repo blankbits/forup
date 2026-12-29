@@ -1047,3 +1047,80 @@ def test_cooldown_resets_away_since_on_cross_level_jump(tmp_path: Path) -> None:
     assert secs == [1, 31]
 
 
+def test_signals_cli_cancel_config_validation_and_schema_drift_early_return(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import argparse
+
+    from signals import cli as sig_cli
+    from signals.config import load_config
+    from signals.detectors.level_touches import LevelTouchesDetector
+    from signals.detectors.level_touches_nbbo import LevelTouchesNbboDetector
+    from signals.runner import DetectorRunSummary
+
+    # 1. CLI returns 143 when cancelled.
+    monkeypatch.setattr(
+        sig_cli.SignalsRunner,
+        "run_detectors",
+        lambda self, *a, **kw: [
+            DetectorRunSummary(
+                detector="level_touches",
+                shard_index=0,
+                shard_count=1,
+                total_dates=1,
+                shard_planned=1,
+                built=0,
+                skipped=0,
+                failed=0,
+                total_rows=0,
+                total_bytes=0,
+                failures=[],
+                cancelled=True,
+            )
+        ],
+    )
+    args = argparse.Namespace(
+        detectors=["level_touches"],
+        dates=["2024-06-13"],
+        start=None,
+        end=None,
+        include_deps=False,
+        shard_index=0,
+        shard_count=1,
+        force=False,
+        dry_run=False,
+    )
+    cfg_cancel = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    assert sig_cli._cmd_run(args, cfg_cancel) == 143
+
+    # 2. load_config rejects unsupported level_windows_td and retouch_mode.
+    bad_win = tmp_path / "bad_win.yaml"
+    bad_win.write_text("tod:\n  level_windows_td: [1, 5, 10]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="level_windows_td"):
+        load_config(bad_win)
+
+    bad_mode = tmp_path / "bad_mode.yaml"
+    bad_mode.write_text("level_touches:\n  retouch_mode: invalid\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="retouch_mode"):
+        load_config(bad_mode)
+
+    # 3. validate_date returns catalog_schema immediately without crashing on missing columns.
+    day = dt.date(2024, 6, 13)
+    cfg = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    sig_storage = LocalStorage(tmp_path / "signals")
+    con = duckdb.connect(":memory:")
+    try:
+        for det in (LevelTouchesDetector(), LevelTouchesNbboDetector()):
+            rel = det.output_rel_path(day, cfg)
+            out_path = Path(sig_storage.uri_for(rel))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(f"COPY (SELECT 1 AS wrong_col) TO '{out_path}' (FORMAT PARQUET)")
+            issues = det.validate_date(
+                day, config=cfg, signals_storage=sig_storage, con=con, tmp_dir=tmp_path / "tmp"
+            )
+            assert [i.rule for i in issues] == ["catalog_schema"]
+    finally:
+        con.close()
+
+

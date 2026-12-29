@@ -68,6 +68,6 @@ gcloud run jobs execute forup-derived-market-data-lite \
 
 ```bash
 cd apps/derived-market-data
-.venv/bin/ruff check src tests
-.venv/bin/pytest -v
+../../.venv/bin/ruff check src tests
+../../.venv/bin/pytest -v
 ```

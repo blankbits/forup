@@ -379,6 +379,8 @@ class LevelTouchesNbboDetector:
                     f"Catalog schema drift: {'; '.join(schema_errs)}",
                 )
             )
+            if any(err.startswith("missing column ") for err in schema_errs):
+                return issues
         sql_path = _quote_sql_str(str(local))
 
         dup_row = con.execute(
@@ -460,7 +462,7 @@ class LevelTouchesNbboDetector:
 
         cand_rel = level_touches_rel_path(trading_date, version=config.level_touches.version)
         if signals_storage.exists(cand_rel):
-            cand_local = stage_local_input(signals_storage, cand_rel, tmp_dir)
+            cand_local = stage_local_input(signals_storage, cand_rel, tmp_dir, reuse_cached=True)
             cand_sql = _quote_sql_str(str(cand_local))
             mismatch_row = con.execute(
                 f"""

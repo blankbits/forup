@@ -109,11 +109,16 @@ def _run_stages_cmd(
             cancel_event=cancel_event,
         )
     )
+    cancelled_any = False
     failed_any = False
     for summary in summaries:
         _print_summary(summary)
+        if summary.cancelled:
+            cancelled_any = True
         if summary.failed > 0:
             failed_any = True
+    if cancelled_any:
+        return 143
     return 1 if failed_any else 0
 
 

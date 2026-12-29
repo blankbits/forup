@@ -496,3 +496,81 @@ def test_loader_stale_nbbo_causality_and_benchmark_validation(tmp_path: Path) ->
         con.close()
     with pytest.raises(ValueError, match="Non-finite benchmark"):
         loader.load_day_benchmark(day)
+
+
+def test_ledger_claims_report_before_upload_skips_corrupt_and_options_405(
+    tmp_path: Path,
+) -> None:
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from forup_lake.storage import LocalStorage
+
+    from backtest_engine.ledger import ExperimentLedger, LedgerEntry
+    from backtest_engine.web import _make_handler
+
+    storage = LocalStorage(tmp_path / "exp")
+    ledger = ExperimentLedger(storage, scratch_dir=tmp_path / "scratch")
+
+    # 1. Seed a colliding report.json -> record_run must fail before deleting winner's file.
+    entry = LedgerEntry(
+        schema_version=1,
+        run_id="20260101T000000Z-deadbeef",
+        created_at_utc="2026-01-01T00:00:00+00:00",
+        git_sha="abc",
+        git_dirty=False,
+        strategy_id="s1",
+        family_id="f1",
+        strategy_version="1",
+        config_hash="h",
+        strategy_params={},
+        date_start="2024-01-02",
+        date_end="2024-01-03",
+        trading_days_count=2,
+        is_lockbox_2025=False,
+        run_mode="single",
+        cv_plan=None,
+        trial_count_m=1,
+        skip_summary={},
+        exit_anomaly_summary={},
+        headline_metrics={},
+    )
+    report_rel = f"runs/{entry.run_id}/report.json"
+    storage.write_text_exclusive(report_rel, '{"winner": true}\n')
+    with pytest.raises(FileExistsError):
+        ledger.record_run(entry, {"loser": True}, [], [])
+    assert storage.read_text(report_rel) == '{"winner": true}\n'
+
+    # 2. Corrupt & non-object JSON are skipped in list_runs() and count_trials().
+    storage.write_text("_ledger/runs/2026/01/corrupt.json", "{not-json")
+    storage.write_text("_ledger/runs/2026/01/array.json", "[]")
+    assert ledger.list_runs() == []
+    assert ledger.count_trials("f1") == 0
+
+    # 2b. Successful record_run creates a non-existent nested scratch_dir.
+    nested_scratch = tmp_path / "missing_scratch" / "nested"
+    ok_ledger = ExperimentLedger(storage, scratch_dir=nested_scratch)
+    ok_entry = LedgerEntry(
+        **{**entry.__dict__, "run_id": "20260101T000001Z-cafebabe"}
+    )
+    saved = ok_ledger.record_run(ok_entry, {"ok": True}, [], [])
+    assert nested_scratch.is_dir()
+    assert saved.run_id == ok_entry.run_id
+    assert [r.run_id for r in ok_ledger.list_runs()] == [ok_entry.run_id]
+
+    # 3. OPTIONS returns 405 Method Not Allowed.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(ledger))
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_address[1]}/api/runs", method="OPTIONS"
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 405
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=5)

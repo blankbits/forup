@@ -10,6 +10,7 @@ from pathlib import Path
 import duckdb
 from forup_lake.calendar import min_effective_days, session_info
 from forup_lake.catalog import validate_parquet_schema
+from forup_lake.duckdb_utils import configure_duckdb_from_config
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import (
     ew_benchmark_rel_path,
@@ -92,10 +93,25 @@ def validate_derived_dates(
     tables_checked = 0
     unique_dates = sorted(set(dates))
 
+    base_scratch = Path(config.storage.scratch_dir) if config.storage.scratch_dir else None
+    bench_prefix = f"benchmarks/ew_{config.universe.universe_id.lower()}_1s/v=1/"
+    existing_files: set[str] = set()
+    for prefix in (
+        "bars/trades_1s/v=3/",
+        "rollups/rth_daily_summary/v=1/",
+        "rollups/tod_10s_daily/v=1/",
+        bench_prefix,
+        "baselines/session_levels/v=1/",
+    ):
+        existing_files.update(derived_storage.list_files(prefix))
+
+    duck_tmpdir = tempfile.TemporaryDirectory(prefix="dmd_duck_", dir=base_scratch)
+    duck_tmp = Path(duck_tmpdir.name)
     con = duckdb.connect(database=":memory:")
     try:
+        configure_duckdb_from_config(con, config.parquet, duck_tmp, preserve_insertion_order=False)
         for day in unique_dates:
-            with tempfile.TemporaryDirectory(prefix="dmd_val_") as tmpdir:
+            with tempfile.TemporaryDirectory(prefix="dmd_val_", dir=base_scratch) as tmpdir:
                 tmp = Path(tmpdir)
                 day_iso = day.isoformat()
                 sess = session_info(day)
@@ -104,7 +120,7 @@ def validate_derived_dates(
 
                 # 1. trades_1s checks
                 bars_rel = trades_1s_rel_path(day)
-                if derived_storage.exists(bars_rel):
+                if bars_rel in existing_files:
                     tables_checked += 1
                     bars_local = _stage_unique(derived_storage, bars_rel, tmp)
                     bars_sql = _quote_sql_str(str(bars_local))
@@ -228,7 +244,7 @@ def validate_derived_dates(
 
                 # 2. rth_daily_summary checks
                 sum_rel = rth_daily_summary_rel_path(day)
-                if derived_storage.exists(sum_rel):
+                if sum_rel in existing_files:
                     tables_checked += 1
                     sum_local = _stage_unique(derived_storage, sum_rel, tmp)
                     sum_sql = _quote_sql_str(str(sum_local))
@@ -316,7 +332,7 @@ def validate_derived_dates(
 
                 # 3. tod_10s_daily checks
                 tod_rel = tod_10s_daily_rel_path(day)
-                if derived_storage.exists(tod_rel):
+                if tod_rel in existing_files:
                     tables_checked += 1
                     tod_local = _stage_unique(derived_storage, tod_rel, tmp)
                     tod_sql = _quote_sql_str(str(tod_local))
@@ -416,7 +432,7 @@ def validate_derived_dates(
 
                 # 4. ew_sp500_1s benchmark checks
                 bench_rel = ew_benchmark_rel_path(day, universe_id=config.universe.universe_id)
-                if derived_storage.exists(bench_rel):
+                if bench_rel in existing_files:
                     tables_checked += 1
                     bench_local = _stage_unique(derived_storage, bench_rel, tmp)
                     bench_sql = _quote_sql_str(str(bench_local))
@@ -573,7 +589,7 @@ def validate_derived_dates(
 
                 # 5. session_levels checks
                 lv_rel = session_levels_rel_path(day)
-                if derived_storage.exists(lv_rel):
+                if lv_rel in existing_files:
                     tables_checked += 1
                     lv_local = _stage_unique(derived_storage, lv_rel, tmp)
                     lv_sql = _quote_sql_str(str(lv_local))
@@ -753,6 +769,7 @@ def validate_derived_dates(
                     )
     finally:
         con.close()
+        duck_tmpdir.cleanup()
 
     if unique_dates and tables_checked == 0 and not allow_empty and not require_all:
         issues.append(

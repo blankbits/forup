@@ -54,7 +54,7 @@ backtest-engine serve --host 127.0.0.1 --port 8080
 
 ```bash
 cd apps/backtest-engine
-.venv/bin/ruff check src tests
-.venv/bin/pytest -v
+../../.venv/bin/ruff check src tests
+../../.venv/bin/pytest -v
 node --check src/backtest_engine/static/app.js
 ```

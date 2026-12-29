@@ -208,10 +208,11 @@ def _daily_return_rows(
 def _series_sharpe(series: np.ndarray) -> float:
     if len(series) < 2:
         return 0.0
+    mean = float(np.mean(series))
     std = float(np.std(series, ddof=1))
-    if std <= 0.0:
+    if float(np.ptp(series)) == 0.0 or std <= 1e-12 * max(1.0, abs(mean)):
         return 0.0
-    return math.sqrt(252.0) * (float(np.mean(series)) / std)
+    return math.sqrt(252.0) * (mean / std)
 
 
 def _headline_from_audit(
@@ -290,7 +291,9 @@ class BacktestRunner:
             config.execution
         )
         self.ledger = ledger or ExperimentLedger(
-            create_storage_backend(config.storage.resolved_experiments_uri()), config.parquet
+            create_storage_backend(config.storage.resolved_experiments_uri()),
+            config.parquet,
+            scratch_dir=config.storage.scratch_dir,
         )
 
     def _prepare_lockbox_and_loader(
