@@ -462,29 +462,18 @@ def test_gcp_boundaries_and_no_github_actions() -> None:
 
 
 def test_no_tracked_secrets_or_2025_data_files() -> None:
-    import fnmatch
     import subprocess
 
+    from checks.review.policy import (
+        is_lockbox_data_path,
+        is_secret_path,
+        load_review_policy,
+    )
+
+    policy = load_review_policy(REPO_ROOT, "")
     out = subprocess.check_output(["git", "ls-files", "-z"], cwd=str(REPO_ROOT))
     tracked = [p for p in out.decode("utf-8", errors="replace").split("\x00") if p]
-    lock_re = re.compile(r"(?:^|/)(?:year=2025|date=2025-\d{2}-\d{2}|lockbox_2025)(?:/|\.|$)", re.IGNORECASE)
-    yr_re = re.compile(r"(?:^|[/_-])2025(?:[-_/.]|$)")
-    data_exts = (".parquet", ".csv", ".csv.gz", ".tsv", ".tsv.gz", ".jsonl", ".jsonl.gz", ".feather", ".arrow", ".duckdb", ".duckdb.wal")
-    secret_suffixes = (".secrets.yaml", ".secrets.yml", ".pem", ".key", ".p12")
-    secret_names = {".env", ".npmrc", ".envrc"}
-    violations: list[str] = []
-    for rel in tracked:
-        name = rel.rsplit("/", 1)[-1].lower()
-        is_secret = (
-            name in secret_names
-            or (name.startswith(".env.") and name != ".env.example")
-            or name.endswith(secret_suffixes)
-            or fnmatch.fnmatch(name, "service-account*.json")
-            or fnmatch.fnmatch(name, "*credentials*.json")
-        )
-        is_lockbox = bool(lock_re.search(rel)) or (rel.lower().endswith(data_exts) and bool(yr_re.search(rel)))
-        if is_secret or is_lockbox:
-            violations.append(rel)
+    violations = [rel for rel in tracked if is_secret_path(rel, policy) or is_lockbox_data_path(rel, policy)]
     assert not violations, f"Tracked secret or 2025 lockbox data files found: {violations}"
 
 
