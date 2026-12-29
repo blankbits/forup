@@ -664,7 +664,7 @@ def test_sibling_figi_active_ticker_bar_lookup_and_recycled_demotion(tmp_path: P
     assert by_id2["fi-recycled-2021"].composite_figi is None
 
 
-def test_recycled_ticker_warmup_respects_resolved_figi() -> None:
+def test_recycled_ticker_warmup_respects_resolved_figi(tmp_path: Path) -> None:
     memberships = [
         ("SP500", "FOO", dt.date(2022, 4, 1), None, "BBG_B", "0000000002"),
     ]
@@ -698,10 +698,26 @@ def test_recycled_ticker_warmup_respects_resolved_figi() -> None:
     assert not findings
     assert len(records) == 1
     assert records[0].composite_figi == "BBG_A"
+    assert records[0].validation_status == "out_of_scope"
     # Confirm _MembershipResolver rejects BBG_A during BBG_B's 120d warm-up window.
-    from refdata.splits import _MembershipResolver
+    from forup_lake.storage import LocalStorage
+
+    from refdata.splits import _MembershipResolver, validate_splits_against_day_aggs
 
     resolver = _MembershipResolver(memberships, universe_id="SP500")
     assert resolver.is_in_scope("FOO", dt.date(2022, 1, 15), resolved_figi="BBG_A") is False
     assert resolver.is_in_scope("FOO", dt.date(2022, 1, 15), resolved_figi="BBG_B") is True
+
+    # Confirm validate_splits_against_day_aggs preserves out_of_scope for BBG_A.
+    massive_dir = tmp_path / "massive"
+    _write_day_agg(massive_dir, dt.date(2022, 1, 14), [("FOO", 20.0, 20.0)])
+    _write_day_agg(massive_dir, dt.date(2022, 1, 15), [("FOO", 20.0, 20.0)])
+    validated, report = validate_splits_against_day_aggs(
+        records, memberships, LocalStorage(massive_dir), universe_id="SP500"
+    )
+    assert report.ok is True
+    assert report.splits_checked == 0
+    assert report.mismatch_count == 0
+    assert validated[0].validation_status == "out_of_scope"
+    assert validated[0].composite_figi == "BBG_A"
 

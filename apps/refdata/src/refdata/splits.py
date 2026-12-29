@@ -624,7 +624,11 @@ def validate_splits_against_day_aggs(
     day_files = _list_day_aggs_files(massive_storage, start_date=start_date, end_date=end_date)
 
     if not day_files:
-        in_scope_count = sum(1 for s in splits if resolver.is_in_scope(s.ticker, s.execution_date))
+        in_scope_count = sum(
+            1
+            for s in splits
+            if resolver.is_in_scope(s.ticker, s.execution_date, resolved_figi=s.composite_figi)
+        )
         return splits, SplitsValidationReport(
             universe_id=uid,
             bar_start_date=None,
@@ -777,7 +781,9 @@ def validate_splits_against_day_aggs(
     for sp in splits:
         if sp.composite_figi is None and sp.validation_status == "out_of_scope":
             continue
-        if sp.composite_figi is not None and resolver.is_in_scope(sp.ticker, sp.execution_date):
+        if sp.composite_figi is not None and resolver.is_in_scope(
+            sp.ticker, sp.execution_date, resolved_figi=sp.composite_figi
+        ):
             dup_groups[(sp.composite_figi, sp.execution_date, sp.adjustment_type)].append(sp)
     dropped_split_ids: set[str] = set()
     for (figi, exec_d, adj_t), grp in dup_groups.items():
@@ -825,7 +831,7 @@ def validate_splits_against_day_aggs(
     for sp in splits:
         if sp.composite_figi is None and sp.validation_status == "out_of_scope":
             continue
-        if resolver.is_in_scope(sp.ticker, sp.execution_date):
+        if resolver.is_in_scope(sp.ticker, sp.execution_date, resolved_figi=sp.composite_figi):
             active_tkr = (
                 resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
                 if sp.composite_figi
@@ -845,7 +851,9 @@ def validate_splits_against_day_aggs(
     for sp in splits:
         if (
             sp.composite_figi is None and sp.validation_status == "out_of_scope"
-        ) or not resolver.is_in_scope(sp.ticker, sp.execution_date):
+        ) or not resolver.is_in_scope(
+            sp.ticker, sp.execution_date, resolved_figi=sp.composite_figi
+        ):
             updated_splits.append(sp)
             continue
 

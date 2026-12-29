@@ -256,25 +256,6 @@ def _count_minute_bars_in_lake(
 ) -> int | None:
     """Return minute bar count for `(symbol, iso_date)` from Silver Parquet, or `None`."""
     rel = _minute_aggs_rel_path(iso_date)
-    if staged_day_cache is not None and iso_date in staged_day_cache:
-        local_path = staged_day_cache[iso_date]
-        if local_path is None:
-            return None
-        con = duckdb.connect(database=":memory:")
-        try:
-            row = con.execute(
-                "SELECT COUNT(*) FROM read_parquet(?) WHERE ticker = ?",
-                [str(local_path), symbol],
-            ).fetchone()
-            return int(row[0]) if row is not None else 0
-        finally:
-            con.close()
-
-    if not massive_storage.exists(rel):
-        if staged_day_cache is not None:
-            staged_day_cache[iso_date] = None
-        return None
-
     def _query(target_path: Path) -> int:
         con = duckdb.connect(database=":memory:")
         try:
@@ -285,6 +266,17 @@ def _count_minute_bars_in_lake(
             return int(row[0]) if row is not None else 0
         finally:
             con.close()
+
+    if staged_day_cache is not None and iso_date in staged_day_cache:
+        local_path = staged_day_cache[iso_date]
+        if local_path is None:
+            return None
+        return _query(local_path)
+
+    if not massive_storage.exists(rel):
+        if staged_day_cache is not None:
+            staged_day_cache[iso_date] = None
+        return None
 
     if stage_dir is not None:
         local_path = stage_local_input(massive_storage, rel, stage_dir, reuse_cached=True)
