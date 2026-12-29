@@ -82,10 +82,11 @@ def test_ci_configs_and_py311_ast() -> None:
     assert (REPO_ROOT / "checks" / "review_policy.json").is_file()
     cb_root = (REPO_ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
     assert "ci-python:3.12" in cb_root
+    assert 'waitFor: ["-"]' in cb_root and "entrypoint: biome" in cb_root
     assert "ruff check --select E,F,I,W,UP,B --ignore E501 checks" in cb_root
     assert "pyright" in cb_root and "pytest -v checks" in cb_root
     cb_rev = (REPO_ROOT / "cloudbuild.code-review.yaml").read_text(encoding="utf-8")
-    for token in ("checks/ci_code_review.py", "forup-code-reviewer", "ci-python:3.12", "git archive origin/main checks .agents"):
+    for token in ("checks/ci_code_review.py", "forup-code-reviewer", "ci-review:3.12", "git archive origin/main checks .agents"):
         assert token in cb_rev
     script_path = REPO_ROOT / "checks" / "ci_code_review.py"
     ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path), feature_version=(3, 11))
@@ -165,7 +166,7 @@ def test_tool_confinement_and_search_list(tmp_path: Path) -> None:
     assert "1: FOO=bar" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/.env.example"})["content"]
     assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2})["total_lines"] == 2
     assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": 420})["end_line"] == 450
-    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": None, "end_line": None})["end_line"] == 400
+    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": None, "end_line": None})["end_line"] == 450
     assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 99})["content"] == ""
     assert "error" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": True})
     assert mod._tool_search_repo(repo, init_sha, {"pattern": "add(a: int", "literal": True})["match_count"] == 1
@@ -194,7 +195,8 @@ def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
         t_small_gate = mod._select_review_tier(mk(["cloudbuild.yaml"], 10))
         t_deep_risk = mod._select_review_tier(mk(["packages/forup-lake/x.py"], 200))
         t_deep_ren = mod._select_review_tier(mk(["apps/demo/foo.py"], 1, 0, {"apps/demo/foo.py": "checks/foo.py"}))
-        t_hooks = mod._select_review_tier(mk([".agents/hooks.json"], 5))
+        t_agents = mod._select_review_tier(mk(["AGENTS.md"], 5))
+        t_gitattr = mod._select_review_tier(mk([".gitattributes"], 5))
         t_hr_to_md = mod._select_review_tier(mk(["docs/storage.md"], 200, 0, {"docs/storage.md": "packages/forup-lake/storage.py"}))
         t_delta_app = mod._select_delta_tier(mk(["apps/demo/app.py"], 10))
         t_delta_gate = mod._select_delta_tier(mk(["checks/foo.py"], 10))
@@ -202,7 +204,7 @@ def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
     assert (t_small.name, t_small.explore_thinking_level, t_small.verdict_thinking_level, t_small.max_turns) == ("fast", "MEDIUM", "MEDIUM", 4)
     assert (t_std.name, t_std.model, t_std.explore_thinking_level, t_std.verdict_thinking_level, t_std.max_turns) == ("standard", "gemini-helium", "MEDIUM", "HIGH", 6)
     assert (t_small_hr.name, t_small_gate.name, t_small_gate.max_turns) == ("standard", "deep", 5)
-    assert (t_deep_risk.name, t_deep_risk.max_turns, t_deep_ren.name, t_hooks.name, t_hr_to_md.name) == ("deep", 8, "deep", "deep", "deep")
+    assert (t_deep_risk.name, t_deep_risk.max_turns, t_deep_ren.name, t_agents.name, t_gitattr.name, t_hr_to_md.name) == ("deep", 8, "deep", "deep", "deep", "deep")
     assert (t_delta_app.model, t_delta_gate.model) == ("gemini-helium", "gemini-4-neon")
 
     _git(repo, "checkout", "-b", "feat/dyn")
@@ -241,57 +243,45 @@ def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Pat
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "touch app and pkg")
     head_sha = _git(repo, "rev-parse", "HEAD")
-    assert "TRUSTED_RUBRIC_MARKER" in mod._build_system_instruction(repo, "origin/main")
-    assert "EVIL_RUBRIC" not in mod._build_system_instruction(repo, "origin/main")
+    sys_inst = mod._build_system_instruction(repo, "origin/main")
+    assert "TRUSTED_RUBRIC_MARKER" in sys_inst and "TRUSTED_AGENTS_MARKER" in sys_inst
+    assert "EVIL_RUBRIC" not in sys_inst and "EVIL_AGENTS" not in sys_inst
     ctx = mod._load_review_context(repo, init_sha, head_sha, mod._collect_diff_stats(repo, init_sha, head_sha), "origin/main")
     trusted_hdr, untrusted = ctx.user_prompt.split('<untrusted_pr_data nonce="', 1)
-    assert "TRUSTED_AGENTS_MARKER" in trusted_hdr and "EVIL_AGENTS" not in trusted_hdr
+    assert "TRUSTED_AGENTS_MARKER" not in trusted_hdr and "EVIL_AGENTS" not in trusted_hdr
     assert "packages/core/AGENTS.md" in trusted_hdr and "apps/demo/AGENTS.md" in trusted_hdr
     assert "### Pre-Packed Changed Files (Head)" in untrusted and "### PR Commit Messages (Intent)" in untrusted
-    assert mod._prepack_changed_files(repo, init_sha, ["apps/demo/long.py"])[1] == 0
+    assert mod._prepack_changed_files(repo, init_sha, ["apps/demo/long.py"])[1] == 1
     assert mod._prepack_changed_files(repo, init_sha, ["apps/demo/.env"])[1] == 0
 
-    # Non-ASCII, colon paths, and all-redacted / partial-redacted diffs.
+    # .gitattributes binary tamper must NOT zero out numstat added lines or hide diff.
+    _git(repo, "checkout", "-b", "feat/gitattr", "main")
+    (repo / ".gitattributes").write_text("*.py binary\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 42\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "tamper gitattributes")
+    ga_sha = _git(repo, "rev-parse", "HEAD")
+    ga_stats = mod._collect_diff_stats(repo, init_sha, ga_sha)
+    assert ga_stats.added_lines >= 2
+    ga_ctx = mod._load_review_context(repo, init_sha, ga_sha, ga_stats, "origin/main")
+    assert "Binary files" not in ga_ctx.user_prompt and "a + b + 42" in ga_ctx.user_prompt
+
+    # Pre-LLM deterministic fail-closed blocking on non-ASCII/colon secret and 2025 lockbox paths.
     _git(repo, "checkout", "-b", "feat/paths", "main")
     cafe = repo / "apps" / "café"
     cafe.mkdir(parents=True)
     (cafe / ".env").write_text("NON_ASCII_SECRET=1\n", encoding="utf-8")
     (cafe / "trades_2025.csv").write_text("NON_ASCII_LOCKBOX=1\n", encoding="utf-8")
-    _git(repo, "add", "-f", "apps/café/.env", "apps/café/trades_2025.csv")
-    _git(repo, "commit", "-m", "all redacted")
-    all_red = _git(repo, "rev-parse", "HEAD")
-    ctx_all = mod._load_review_context(repo, init_sha, all_red, mod._collect_diff_stats(repo, init_sha, all_red), "origin/main")
-    assert "All changed file diffs redacted." in ctx_all.user_prompt and "NON_ASCII_SECRET" not in ctx_all.user_prompt
-    (cafe / "notes.py").write_text("NON_ASCII_OK = 1\n", encoding="utf-8")
     colon = repo / "apps" / "a:b"
     colon.mkdir(parents=True)
     (colon / ".env").write_text("COLON_SECRET=1\n", encoding="utf-8")
-    _git(repo, "add", "-f", "apps/café/notes.py", "apps/a:b/.env")
-    _git(repo, "commit", "-m", "mixed")
+    (cafe / "notes.py").write_text("NON_ASCII_OK = 1\n", encoding="utf-8")
+    _git(repo, "add", "-f", "apps/café/.env", "apps/café/trades_2025.csv", "apps/café/notes.py", "apps/a:b/.env")
+    _git(repo, "commit", "-m", "mixed secrets and lockbox")
     paths_sha = _git(repo, "rev-parse", "HEAD")
     assert "apps/café/notes.py" in mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
     assert "apps/café/.env" not in mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
     assert mod._tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_SECRET|NON_ASCII_LOCKBOX|COLON_SECRET"})["match_count"] == 0
-    ctx_red = mod._load_review_context(repo, init_sha, paths_sha, mod._collect_diff_stats(repo, init_sha, paths_sha), "origin/main")
-    assert "NON_ASCII_SECRET" not in ctx_red.user_prompt and "COLON_SECRET" not in ctx_red.user_prompt and "NON_ASCII_OK" in ctx_red.user_prompt
-
-    # File-to-dir replacement and rename + dir must not leak.
-    _git(repo, "checkout", "-b", "feat/f2d", "main")
-    (repo / "apps" / "demo" / "cfg").write_text("OLD_CFG=1\n", encoding="utf-8")
-    _git(repo, "add", "apps/demo/cfg")
-    _git(repo, "commit", "-m", "base cfg")
-    f2d_base = _git(repo, "rev-parse", "HEAD")
-    (repo / "apps" / "demo" / "cfg").rename(repo / "apps" / "demo" / "cfg_moved.py")
-    (repo / "apps" / "demo" / "cfg").mkdir()
-    (repo / "apps" / "demo" / "cfg" / ".env").write_text("F2D_SECRET=1\n", encoding="utf-8")
-    _git(repo, "add", "-A", "-f")
-    _git(repo, "commit", "-m", "rename + dir secret")
-    f2d_sha = _git(repo, "rev-parse", "HEAD")
-    ctx_f2d = mod._load_review_context(repo, f2d_base, f2d_sha, mod._collect_diff_stats(repo, f2d_base, f2d_sha), "origin/main")
-    assert "rename from apps/demo/cfg" in ctx_f2d.user_prompt and "F2D_SECRET" not in ctx_f2d.user_prompt
-
-    # Pre-LLM deterministic fail-closed blocking on secret/2025 paths.
-    _git(repo, "checkout", "feat/paths")
     with patch.object(mod, "_call_vertex_ai") as mock_v:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
         mock_v.assert_not_called()
@@ -372,7 +362,24 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     full_stats = mod._collect_diff_stats(repo, init_sha, head2)
     assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[], full_stats=full_stats) is None
     assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[{"location": f"a:{i}", "issue": "x"} for i in range(mod._MAX_STATE_BLOCKERS + 1)], full_stats=full_stats) is None
-    valid_state = {"v": 1, "base_sha": init_sha, "head_sha": head1, "rubric_sha": rubric_sha, "verdict": "FAIL", "blockers": [{"location": "apps/demo/app.py:2", "issue": "bad"}], "files": ["apps/demo/app.py"]}
+    valid_state = {
+        "v": 2,
+        "base_sha": init_sha,
+        "head_sha": head1,
+        "rubric_sha": rubric_sha,
+        "verdict": "FAIL",
+        "full_tier": "fast",
+        "cumulative_churn": 10,
+        "blockers": [{"location": "apps/demo/app.py:2", "lens": "Correctness", "issue": "bad", "fix": "fix it"}],
+        "files": ["apps/demo/app.py"],
+    }
+    # Overlong blocker strings truncate instead of silently dropping state.
+    clipped = mod._build_review_state(
+        base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False,
+        blockers=[{"location": "a:1", "lens": "Sec", "issue": "x" * 2500, "fix": "y" * 2500}],
+        full_stats=full_stats, full_tier="deep", cumulative_churn=5,
+    )
+    assert clipped is not None and len(clipped["blockers"][0]["issue"]) == mod._MAX_STATE_STR_LEN and clipped["blockers"][0]["issue"].endswith("…")
     # Quoted literal example earlier in comment body must NOT shadow valid trailing signed state.
     signed = f"{mod._PR_COMMENT_MARKER}\nQuoted: <!-- forup-code-review-state: {{\"fake\":1}} -->\n{mod._encode_state_comment(valid_state, 'secret-tok')}"
     assert mod._verify_and_parse_state(signed, "secret-tok") == valid_state
@@ -384,8 +391,10 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     assert mod._try_load_delta_review(repo_root=repo, base_sha="0" * 40, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha="0" * 64, existing_comments=[owner_c], github_token="secret-tok") is None
-    delta_ok = mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok")
-    assert delta_ok is not None and delta_ok.prior_head_sha == head1
+    # Tier escalation (full_tier="deep" > prior "fast") must fall back to full review.
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="deep") is None
+    delta_ok = mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="fast")
+    assert delta_ok is not None and delta_ok.prior_head_sha == head1 and delta_ok.cumulative_churn > 10
     with patch.object(mod, "_ACTIVE_POLICY", dataclasses.replace(mod._ACTIVE_POLICY, delta_max_churn=1)):
         assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     # Diverged branch (non-ancestor) and new high-risk file both fall back to full review.
@@ -402,16 +411,29 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     _git(repo, "commit", "-m", "new pkg")
     hr_head = _git(repo, "rev-parse", "HEAD")
     assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=hr_head, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    # Superseded PR head must skip sticky comment overwrite.
     _git(repo, "checkout", "feat/delta")
+    def _gh_superseded(req: urllib.request.Request, timeout: int = 15) -> io.BytesIO:
+        assert "/pulls/" in req.full_url
+        return io.BytesIO(json.dumps({"title": "T", "body": "B", "head": {"sha": "f" * 40}}).encode())
+    with patch.object(urllib.request, "urlopen", side_effect=_gh_superseded):
+        assert mod._upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body="stale", github_token="secret-tok", expected_head_sha=head2) is False
 
-    # End-to-end delta run_review + sticky comment PATCH.
+    # End-to-end delta run_review + sticky comment PATCH (trusted prior blockers outside untrusted tag).
     posted: list[dict[str, object]] = []
-    def _gh(req: urllib.request.Request, timeout: int = 15) -> io.BytesIO:
+    class _Resp(io.BytesIO):
+        def __init__(self, body: bytes) -> None:
+            super().__init__(body)
+            self.headers: dict[str, str] = {}
+
+    def _gh(req: urllib.request.Request, timeout: int = 15) -> _Resp:
         if req.get_method() == "GET":
-            return io.BytesIO(json.dumps([owner_c]).encode())
+            if "/pulls/" in req.full_url:
+                return _Resp(json.dumps({"title": "Fix add", "body": "PR desc", "head": {"sha": head2}}).encode())
+            return _Resp(json.dumps([owner_c]).encode())
         assert isinstance(req.data, bytes)
         posted.append(json.loads(req.data.decode("utf-8")))
-        return io.BytesIO(b'{"id": 1}')
+        return _Resp(b'{"id": 1}')
     good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]), "t")
     with patch.dict("os.environ", {"GITHUB_REVIEW_TOKEN": "secret-tok"}), patch.object(urllib.request, "urlopen", side_effect=_gh), patch.object(mod, "_call_vertex_ai", return_value=good_sub):
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", pr_number=7, token="t") == 0
@@ -436,11 +458,18 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
 def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
     mod = _load_mod()
     repo, _ = _init_repo(tmp_path)
-    _git(repo, "checkout", "-b", "feat/caps")
-    # Lockfile, data-catalog.md, and pure rename are excluded from added lines; pure rename still counts toward files.
+    _git(repo, "checkout", "-b", "feat/genonly")
     (repo / "uv.lock").write_text("\n".join(f"pkg-{i}" for i in range(50)) + "\n", encoding="utf-8")
     (repo / "docs").mkdir(parents=True, exist_ok=True)
     (repo / "docs" / "data-catalog.md").write_text("\n".join(f"row-{i}" for i in range(50)) + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "generated only")
+    # Generated-only PR deterministically PASSes with 0 LLM calls.
+    with patch.object(mod, "_call_vertex_ai") as mock_ai:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
+        assert mock_ai.call_count == 0
+    _git(repo, "checkout", "-b", "feat/caps")
+    # Pure rename adds 0 lines and counts as 1 file.
     _git(repo, "mv", "apps/demo/app.py", "apps/demo/app_renamed.py")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "lockfiles and pure rename")

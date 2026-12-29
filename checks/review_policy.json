@@ -9,8 +9,8 @@
   },
   "diff_limits": {
     "max_diff_bytes": 250000,
-    "max_prepack_file_bytes": 120000,
-    "max_prepack_file_lines": 350
+    "max_prepack_file_bytes": 200000,
+    "max_prepack_file_lines": 600
   },
   "delta_limits": {
     "max_churn": 250,
@@ -19,9 +19,13 @@
   "gate_globs": [
     "checks/**",
     ".agents/skills/code-review/**",
+    "AGENTS.md",
+    "**/AGENTS.md",
+    ".gitattributes",
     "biome.json",
     "pyproject.toml",
-    ".agents/hooks.json",
+    "apps/*/pyproject.toml",
+    "apps/*/package.json",
     "**/cloudbuild*.yaml"
   ],
   "high_risk_globs": [
