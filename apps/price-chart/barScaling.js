@@ -87,6 +87,45 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const NY_TZ = 'America/New_York';
 const RTH_START_MIN = 9 * 60 + 30; // 09:30 ET
 const RTH_END_MIN = 16 * 60; // 16:00 ET
+const RTH_EARLY_END_MIN = 13 * 60; // 13:00 ET
+
+// Exact XNYS early-close dates (13:00 ET) for 2015-2027.
+const NYSE_EARLY_CLOSE_DATES = new Set([
+  '2015-11-27',
+  '2015-12-24',
+  '2016-11-25',
+  '2017-07-03',
+  '2017-11-24',
+  '2018-07-03',
+  '2018-11-23',
+  '2018-12-24',
+  '2019-07-03',
+  '2019-11-29',
+  '2019-12-24',
+  '2020-11-27',
+  '2020-12-24',
+  '2021-11-26',
+  '2022-11-25',
+  '2023-07-03',
+  '2023-11-24',
+  '2024-07-03',
+  '2024-11-29',
+  '2024-12-24',
+  '2025-07-03',
+  '2025-11-28',
+  '2025-12-24',
+  '2026-11-27',
+  '2026-12-24',
+  '2027-11-26',
+]);
+
+export function isNyseEarlyCloseDate(dateStr) {
+  return typeof dateStr === 'string' && NYSE_EARLY_CLOSE_DATES.has(dateStr);
+}
+
+export function getNyRthCloseMinute(dateStr) {
+  return isNyseEarlyCloseDate(dateStr) ? RTH_EARLY_END_MIN : RTH_END_MIN;
+}
 
 const nyDateTimeFormatter = new Intl.DateTimeFormat('en-US', {
   timeZone: NY_TZ,
@@ -121,11 +160,13 @@ export function isValidDateString(value) {
 
 /**
  * Compute DST-safe UTC nanosecond bounds [startNs, endNs) for US equity Regular Trading Hours
- * (09:30 <= HH:MM < 16:00 America/New_York) on a YYYY-MM-DD trading date.
+ * (09:30 <= HH:MM < 16:00 America/New_York, or 13:00 on NYSE early-close sessions)
+ * on a YYYY-MM-DD trading date.
  */
 export function getNyRthBoundsNs(dateStr) {
+  const closeHour = isNyseEarlyCloseDate(dateStr) ? 13 : 16;
   const startMs = nyWallClockToUtcMs(dateStr, 9, 30);
-  const endMs = nyWallClockToUtcMs(dateStr, 16, 0);
+  const endMs = nyWallClockToUtcMs(dateStr, closeHour, 0);
   return {
     startNs: BigInt(startMs) * 1_000_000n,
     endNs: BigInt(endMs) * 1_000_000n,
@@ -149,22 +190,30 @@ export function getDailyBarTradingDate(epochMs) {
 
 /**
  * Return true if the bar interval [startMin, startMin + bucketSec/60) in America/New_York
- * overlaps US equity Regular Trading Hours [09:30, 16:00).
+ * overlaps US equity Regular Trading Hours [09:30, 16:00) (or [09:30, 13:00) on early closes).
  * Using interval overlap preserves the 09:00 ET hourly bar covering 09:30–09:59 while
- * excluding 08:00 and 16:00 ET.
+ * excluding 08:00 and post-close bars.
  */
 export function isNyRthBar(epochMs, bucketSec = 60) {
   const parts = nyDateTimeFormatter.formatToParts(new Date(epochMs));
+  let year = '';
+  let month = '';
+  let day = '';
   let hour = 0;
   let minute = 0;
   for (const part of parts) {
-    if (part.type === 'hour') hour = part.value === '24' ? 0 : Number(part.value);
+    if (part.type === 'year') year = part.value;
+    else if (part.type === 'month') month = part.value;
+    else if (part.type === 'day') day = part.value;
+    else if (part.type === 'hour') hour = part.value === '24' ? 0 : Number(part.value);
     else if (part.type === 'minute') minute = Number(part.value);
   }
+  const dateStr = `${year}-${month}-${day}`;
+  const closeMin = getNyRthCloseMinute(dateStr);
   const barStartMin = hour * 60 + minute;
   const durationMin = Math.max(1, Math.round(Number(bucketSec || 60) / 60));
   const barEndMin = barStartMin + durationMin;
-  return barStartMin < RTH_END_MIN && barEndMin > RTH_START_MIN;
+  return barStartMin < closeMin && barEndMin > RTH_START_MIN;
 }
 
 /**

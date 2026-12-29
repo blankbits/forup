@@ -392,5 +392,134 @@ describe('historicalStore (Parquet V2 + HTTP Range + splits + fallback)', () => 
     const jan2 = second.bars.find((b: { tradingDate: string }) => b.tradingDate === '2024-01-02');
     expect(jan2.c).toBeCloseTo(48.2, 5);
   });
+
+  it('excludes mismatch splits and scopes reused-ticker splits by composite_figi', async () => {
+    const mDir = path.join(tmpDir, 'massive-h4');
+    const rDir = path.join(tmpDir, 'refdata-h4');
+    fs.mkdirSync(path.join(rDir, 'silver'), { recursive: true });
+    const inst = await DuckDBInstance.create(':memory:');
+    const conn = await inst.connect();
+    try {
+      for (const [d, c] of [
+        ['2023-12-29', 100.0],
+        ['2024-01-02', 200.0],
+        ['2024-01-04', 100.0],
+      ] as const) {
+        const [y, m] = d.split('-');
+        const dir = path.join(mDir, `silver/us_stocks_sip/day_aggs_v1/year=${y}/month=${m}/date=${d}`);
+        fs.mkdirSync(dir, { recursive: true });
+        const wsNs = BigInt(Date.parse(`${d}T05:00:00Z`)) * 1_000_000n;
+        await conn.run(`
+          COPY (
+            SELECT 'REUS'::VARCHAR AS ticker, 1000::BIGINT AS volume,
+                   ${c}::DOUBLE AS open, ${c}::DOUBLE AS close,
+                   ${c}::DOUBLE AS high, ${c}::DOUBLE AS low,
+                   ${wsNs.toString()}::BIGINT AS window_start, 10::UINTEGER AS transactions
+          ) TO '${path.join(dir, 'data.parquet')}'
+          (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+        `);
+      }
+      await conn.run(`
+        COPY (
+          SELECT * FROM (VALUES
+            ('SP500', 'REUS', DATE '2020-01-01', DATE '2024-01-01', 'BBG_OLD'),
+            ('SP500', 'REUS', DATE '2024-01-01', NULL::DATE, 'BBG_NEW')
+          ) AS t(universe_id, ticker, valid_from, valid_to, composite_figi)
+        ) TO '${path.join(rDir, 'silver', 'universe_memberships.parquet')}'
+        (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+      `);
+      await conn.run(`
+        COPY (
+          SELECT * FROM (VALUES
+            ('REUS', 'BBG_NEW', DATE '2024-01-03', 0.5::DOUBLE, 2.0::DOUBLE, 'verified'),
+            ('REUS', 'BBG_NEW', DATE '2024-01-04', 0.1::DOUBLE, 10.0::DOUBLE, 'mismatch')
+          ) AS t(ticker, composite_figi, execution_date, price_factor, volume_factor, validation_status)
+        ) TO '${path.join(rDir, 'silver', 'splits.parquet')}'
+        (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+      `);
+    } finally {
+      conn.closeSync();
+      inst.closeSync();
+    }
+
+    const store = createHistoricalStore({ storageUri: mDir, refdataUri: rDir });
+    const res = await store.getBars({
+      symbol: 'REUS',
+      preset: 'custom',
+      from: '2023-12-29',
+      to: '2024-01-04',
+      barSize: '1D',
+      adjusted: true,
+    });
+    expect(res.ok).toBe(true);
+    const byDate = new Map(res.bars.map((b: { tradingDate: string; c: number }) => [b.tradingDate, b.c]));
+    // 2023-12-29 belongs to BBG_OLD -> must NOT receive BBG_NEW's 2024-01-03 split!
+    expect(byDate.get('2023-12-29')).toBeCloseTo(100.0, 5);
+    // 2024-01-02 belongs to BBG_NEW -> receives verified 0.5x split, ignores mismatch 0.1x split!
+    expect(byDate.get('2024-01-02')).toBeCloseTo(100.0, 5);
+    expect(byDate.get('2024-01-04')).toBeCloseTo(100.0, 5);
+  });
+
+  it('falls back to byTicker when legacy splits.parquet omits composite_figi even with memberships present', async () => {
+    const mDir = path.join(tmpDir, 'massive-legacy-splits');
+    const rDir = path.join(tmpDir, 'refdata-legacy-splits');
+    fs.mkdirSync(path.join(rDir, 'silver'), { recursive: true });
+    const inst = await DuckDBInstance.create(':memory:');
+    const conn = await inst.connect();
+    try {
+      for (const [d, c] of [
+        ['2024-01-02', 200.0],
+        ['2024-01-04', 100.0],
+      ] as const) {
+        const [y, m] = d.split('-');
+        const dir = path.join(mDir, `silver/us_stocks_sip/day_aggs_v1/year=${y}/month=${m}/date=${d}`);
+        fs.mkdirSync(dir, { recursive: true });
+        const wsNs = BigInt(Date.parse(`${d}T05:00:00Z`)) * 1_000_000n;
+        await conn.run(`
+          COPY (
+            SELECT 'LGCF'::VARCHAR AS ticker, 1000::BIGINT AS volume,
+                   ${c}::DOUBLE AS open, ${c}::DOUBLE AS close,
+                   ${c}::DOUBLE AS high, ${c}::DOUBLE AS low,
+                   ${wsNs.toString()}::BIGINT AS window_start, 10::UINTEGER AS transactions
+          ) TO '${path.join(dir, 'data.parquet')}'
+          (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+        `);
+      }
+      await conn.run(`
+        COPY (
+          SELECT 'SP500' AS universe_id, 'LGCF' AS ticker,
+                 DATE '2020-01-01' AS valid_from, NULL::DATE AS valid_to,
+                 'BBG_LEGACY' AS composite_figi
+        ) TO '${path.join(rDir, 'silver', 'universe_memberships.parquet')}'
+        (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+      `);
+      // Legacy splits schema without composite_figi or validation_status.
+      await conn.run(`
+        COPY (
+          SELECT 'LGCF' AS ticker, DATE '2024-01-03' AS execution_date,
+                 0.5::DOUBLE AS price_factor, 2.0::DOUBLE AS volume_factor
+        ) TO '${path.join(rDir, 'silver', 'splits.parquet')}'
+        (FORMAT PARQUET, PARQUET_VERSION V2, COMPRESSION 'ZSTD');
+      `);
+    } finally {
+      conn.closeSync();
+      inst.closeSync();
+    }
+
+    const store = createHistoricalStore({ storageUri: mDir, refdataUri: rDir });
+    const res = await store.getBars({
+      symbol: 'LGCF',
+      preset: 'custom',
+      from: '2024-01-02',
+      to: '2024-01-04',
+      barSize: '1D',
+      adjusted: true,
+    });
+    expect(res.ok).toBe(true);
+    const byDate = new Map(res.bars.map((b: { tradingDate: string; c: number }) => [b.tradingDate, b.c]));
+    expect(byDate.get('2024-01-02')).toBeCloseTo(100.0, 5);
+    expect(byDate.get('2024-01-04')).toBeCloseTo(100.0, 5);
+  });
 });
+
 

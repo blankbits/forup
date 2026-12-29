@@ -453,5 +453,40 @@ describe('liveVapBackfill', () => {
     expect(res.truncated).toBe(true);
     expect(totalCalls).toBeLessThanOrEqual(3);
   });
+
+  it('includes correction=1 trades while excluding correction=8', async () => {
+    const startNs = nsFromIso('2026-01-15T14:30:00.000Z');
+    const untilNs = startNs + 5n * 60n * 1_000_000_000n;
+    const nowMs = Date.parse('2026-01-16T00:00:00.000Z');
+
+    const backfiller = createLiveVapBackfiller({
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            results: [
+              { price: 100.0, size: 10, correction: 0 },
+              { price: 100.05, size: 25, correction: 1 },
+              { price: 150.0, size: 999, correction: 8 },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )) as unknown as typeof fetch,
+      nowMsFn: () => nowMs,
+    });
+
+    const res = await backfiller.backfill({
+      symbol: 'SPY',
+      apiKey: 'test-key',
+      sessionStartNs: startNs,
+      untilNs,
+    });
+    expect(res.ok).toBe(true);
+    const totalVol = res.entries.reduce(
+      (acc: number, row: [number, number, number]) => acc + row[1] + row[2],
+      0
+    );
+    expect(totalVol).toBe(35);
+  });
 });
+
 
