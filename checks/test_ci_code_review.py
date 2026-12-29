@@ -140,6 +140,9 @@ def test_ci_configs_and_py311_ast() -> None:
     cb_rev = (REPO_ROOT / "cloudbuild.code-review.yaml").read_text(encoding="utf-8")
     for token in ("checks/ci_code_review.py", "forup-code-reviewer", "ci-review:3.12", "git archive origin/main checks .agents"):
         assert token in cb_rev
+    cb_smoke = (REPO_ROOT / "cloudbuild.review-smoke.yaml").read_text(encoding="utf-8")
+    assert "ci-review:3.12" in cb_smoke and "checks/eval_code_review.py --smoke" in cb_smoke
+    assert "GITHUB_REVIEW_TOKEN" not in cb_smoke and "secretManager" not in cb_smoke
     allowed_roots = sys.stdlib_module_names | {"checks"}
     for py_path in [
         REPO_ROOT / "checks" / "ci_code_review.py",
@@ -457,14 +460,30 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     assert verify_and_parse_state(signed, "secret-tok") == valid_state
     assert verify_and_parse_state(signed.replace("bad", "tampered"), "secret-tok") is None
     owner_c = {"id": 1, "body": signed, "author_association": "OWNER"}
+    owner_c2 = {"id": 2, "body": signed, "author_association": "OWNER"}
     bot_signed_c = {"id": 42, "body": signed, "author_association": "NONE"}
+    app_bot_c = {
+        "id": 43, "body": signed, "author_association": "NONE",
+        "performed_via_github_app": {"id": 12345}, "user": {"login": "forup-review[bot]"},
+    }
     unsigned_none_c = {"id": 98, "body": f"{PR_COMMENT_MARKER}\nspoof", "author_association": "NONE"}
     tampered_none_c = {"id": 99, "body": signed.replace("bad", "tampered"), "author_association": "NONE"}
-    assert find_sticky_comment_id([owner_c, unsigned_none_c, tampered_none_c], "secret-tok") == 1
-    assert find_sticky_comment_id([unsigned_none_c, tampered_none_c], "secret-tok") is None
-    assert find_sticky_comment_id([bot_signed_c], "secret-tok") == 42
-    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[unsigned_none_c, tampered_none_c], github_token="secret-tok") is None
-    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[bot_signed_c], github_token="secret-tok", full_tier="fast") is not None
+    assert find_sticky_comment_id([owner_c, owner_c2, unsigned_none_c, tampered_none_c], "secret-tok") == 1
+    assert find_sticky_comment_id([unsigned_none_c, tampered_none_c, bot_signed_c], "secret-tok") is None
+    with patch.dict("os.environ", {"FORUP_REVIEW_TRUSTED_APP_ID": "12345", "FORUP_REVIEW_BOT_LOGIN": ""}):
+        assert find_sticky_comment_id([bot_signed_c, app_bot_c], "secret-tok") == 43
+        assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[bot_signed_c], github_token="secret-tok", full_tier="fast") is None
+        assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[app_bot_c], github_token="secret-tok", full_tier="fast") is not None
+    with patch.dict("os.environ", {"FORUP_REVIEW_TRUSTED_APP_ID": "", "FORUP_REVIEW_BOT_LOGIN": "forup-review[bot]"}):
+        assert find_sticky_comment_id([bot_signed_c, app_bot_c], "secret-tok") == 43
+        assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[app_bot_c], github_token="secret-tok", full_tier="fast") is not None
+        inline_app_rev = json.dumps([
+            {"commit_id": head2, "body": f"{INLINE_REVIEW_MARKER}\nprev", "author_association": "NONE", "user": {"login": "forup-review[bot]"}},
+        ]).encode("utf-8")
+        inline_findings = [{"severity": "Blocker", "lens": "Correctness, Lifecycle & Regression Risk", "path": "apps/demo/app.py", "start_line": 2, "issue": "x", "fix": "y"}]
+        with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(inline_app_rev)):
+            assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=7, base_sha=init_sha, head_sha=head2, findings=inline_findings, github_token="secret-tok") is False
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[unsigned_none_c, tampered_none_c, bot_signed_c], github_token="secret-tok") is None
     assert try_load_delta_review(repo_root=repo, base_sha="0" * 40, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha="0" * 64, existing_comments=[owner_c], github_token="secret-tok") is None
@@ -998,20 +1017,83 @@ def test_audit_edge_cases(tmp_path: Path) -> None:
 
 
 def test_eval_harness_offline() -> None:
+    from types import SimpleNamespace
+
     from checks.eval_code_review import (
         extract_report_json,
         load_eval_cases,
         run_live_eval,
         run_offline_eval,
+        run_smoke_eval,
     )
 
     cases = load_eval_cases()
     assert len(cases) == 14
+    assert any(c["id"] == "web_dom_xss_innerhtml" for c in cases)
+    assert all(c["id"] != "web_missing_sigterm_drain" for c in cases)
     assert run_offline_eval() == []
     assert run_live_eval(case_id="no_such_case") == 1
     parsed = extract_report_json('header\n```json\n{"verdict": "FAIL", "findings": []}\n```\n')
     assert parsed == {"verdict": "FAIL", "findings": []}
     assert extract_report_json("no json block here") is None
+
+    # Mocked offline smoke eval: pass (0) verifying pure functionResponse nudge on Turn 2.
+    def _mock_vertex(*, endpoint: str, token: str, payload: dict[str, object], **kw: object) -> tuple[dict[str, object], str]:
+        contents = payload["contents"]
+        assert isinstance(contents, list)
+        if len(contents) == 1:
+            return _mk_resp([{"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}}]), token
+        last_parts = contents[-1]["parts"]
+        assert all("text" not in p for p in last_parts if isinstance(p, dict))
+        fn_resp = last_parts[0]["functionResponse"]["response"]
+        assert "final turn" in str(fn_resp.get("_review_note", ""))
+        return _mk_resp([{"functionCall": {"id": "s1", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]), token
+
+    sql_report = 'ok\n```json\n{"findings": [{"severity": "Blocker", "lens": "Correctness, Lifecycle & Regression Risk"}]}\n```\n'
+    real_subproc = subprocess.run
+
+    def _mock_subproc(cmd: list[str], *a: object, **kw: object) -> object:
+        if any("ci_code_review.py" in str(arg) for arg in cmd):
+            repo_arg = str(cmd[cmd.index("--repo-root") + 1])
+            if "sql_interpolation_injection" in repo_arg:
+                return SimpleNamespace(returncode=1, stdout=sql_report, stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return real_subproc(cmd, *a, **kw)  # type: ignore[arg-type]
+
+    with (
+        patch("checks.eval_code_review.get_access_token", return_value="tok"),
+        patch("checks.eval_code_review.call_vertex_ai", side_effect=_mock_vertex),
+        patch("checks.eval_code_review.subprocess.run", side_effect=_mock_subproc),
+    ):
+        assert run_smoke_eval(max_workers=2) == 0
+
+    def _mock_subproc_fail(cmd: list[str], *a: object, **kw: object) -> object:
+        if any("ci_code_review.py" in str(arg) for arg in cmd):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return real_subproc(cmd, *a, **kw)  # type: ignore[arg-type]
+
+    with (
+        patch("checks.eval_code_review.get_access_token", return_value="tok"),
+        patch("checks.eval_code_review.call_vertex_ai", side_effect=_mock_vertex),
+        patch("checks.eval_code_review.subprocess.run", side_effect=_mock_subproc_fail),
+    ):
+        assert run_smoke_eval(max_workers=2) == 1
+
+    import tempfile
+
+    from checks.eval_code_review import evaluate_case_offline
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_root = Path(td)
+        for idx, bad_lens in enumerate(([], ["Not A Lens"])):
+            bad_case = {
+                "id": f"bad_lens_case_{idx}",
+                "expected_tier": "fast",
+                "expected_verdict": "FAIL",
+                "expected_lens": bad_lens,
+                "head_files": {"README.md": "hi\n"},
+            }
+            assert any("invalid expected_lens" in f for f in evaluate_case_offline(bad_case, tmp_root))
 
 
 def test_final_turn_nudge_keeps_function_response_pure(tmp_path: Path) -> None:

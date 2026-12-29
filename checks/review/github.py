@@ -39,6 +39,22 @@ TRUSTED_COMMENT_ASSOC = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 TIER_RANK = {"fast": 0, "standard": 1, "deep": 2}
 
 
+def _is_trusted_review_author(item: dict[str, Any]) -> bool:
+    if item.get("author_association") in TRUSTED_COMMENT_ASSOC:
+        return True
+    trusted_app_id = os.environ.get("FORUP_REVIEW_TRUSTED_APP_ID", "").strip()
+    if trusted_app_id:
+        app = item.get("performed_via_github_app")
+        if isinstance(app, dict) and str(app.get("id") or "") == trusted_app_id:
+            return True
+    trusted_bot_login = os.environ.get("FORUP_REVIEW_BOT_LOGIN", "").strip().lower()
+    if trusted_bot_login:
+        user = item.get("user")
+        if isinstance(user, dict) and str(user.get("login") or "").lower() == trusted_bot_login:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class DeltaReview:
     prior_head_sha: str
@@ -189,9 +205,12 @@ def find_sticky_comment_id(comments: list[dict[str, Any]], github_token: str) ->
         cid, body = item.get("id"), item.get("body")
         if not isinstance(cid, int) or not isinstance(body, str) or PR_COMMENT_MARKER not in body:
             continue
+        if not _is_trusted_review_author(item):
+            continue
         if verify_and_parse_state(body, github_token) is not None:
-            hmac_match = cid
-        elif item.get("author_association") in TRUSTED_COMMENT_ASSOC:
+            if hmac_match is None:
+                hmac_match = cid
+        elif trusted_match is None:
             trusted_match = cid
     return hmac_match if hmac_match is not None else trusted_match
 
@@ -262,7 +281,9 @@ def try_load_delta_review(
         body = item.get("body")
         if not isinstance(body, str) or PR_COMMENT_MARKER not in body:
             continue
-        # Valid HMAC-v2 proves possession of GITHUB_REVIEW_TOKEN (supports future GitHub App bots with assoc=NONE).
+        if not _is_trusted_review_author(item):
+            continue
+        # Valid HMAC-v2 from a trusted author (or env-pinned GitHub App/bot) prevents NONE copy-paste replay.
         if (parsed := verify_and_parse_state(body, github_token)) is not None:
             prior_state = parsed
             break
@@ -386,7 +407,7 @@ def post_inline_pr_review(
                 isinstance(r, dict)
                 and r.get("commit_id") == head_sha
                 and INLINE_REVIEW_MARKER in str(r.get("body") or "")
-                and r.get("author_association") in TRUSTED_COMMENT_ASSOC
+                and _is_trusted_review_author(r)
                 for r in existing
             ):
                 return False
