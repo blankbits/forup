@@ -540,3 +540,95 @@ datasets:
     upstream: []
     description: Per-run backtest report JSON and ZSTD Parquet artifacts (trades, daily_returns, cv_paths).
     columns: []
+
+  - id: experiments.run_trades
+    tier: experiments
+    owner: apps/backtest-engine
+    domain_prefix: experiments
+    rel_path_template: runs/{run_id}/trades.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: run_id
+    grain: (run_id, event_id, exit_label)
+    causality: append_only_immutable
+    upstream: []
+    description: Per-run simulated trade log (ZSTD Parquet V2).
+    columns:
+      - {name: event_id, type: VARCHAR, description: Unique candidate/event identifier}
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: composite_figi, type: VARCHAR, description: Canonical OpenFIGI composite identifier}
+      - {name: ticker, type: VARCHAR, description: Active ticker symbol}
+      - {name: side, type: TINYINT, description: "Trade direction (+1 long, -1 short)"}
+      - {name: exit_label, type: VARCHAR, description: Exit rule/horizon label}
+      - {name: signal_ts_ns, type: BIGINT, description: Signal UTC timestamp (ns)}
+      - {name: entry_ts_ns, type: BIGINT, description: Entry execution UTC timestamp (ns)}
+      - {name: exit_ts_ns, type: BIGINT, description: Exit execution UTC timestamp (ns)}
+      - {name: entry_sec_since_open, type: INTEGER, description: Entry seconds since RTH open}
+      - {name: exit_sec_since_open, type: INTEGER, description: Exit seconds since RTH open}
+      - {name: holding_s, type: DOUBLE, description: Holding duration (seconds)}
+      - {name: entry_price, type: DOUBLE, description: Simulated entry execution price}
+      - {name: exit_price, type: DOUBLE, description: Simulated exit execution price}
+      - {name: entry_spread_bps, type: DOUBLE, description: "Entry NBBO spread (bps, nullable)"}
+      - {name: entry_quote_age_s, type: DOUBLE, description: "Entry NBBO quote age (s, nullable)"}
+      - {name: exit_spread_bps, type: DOUBLE, description: "Exit NBBO spread (bps, nullable)"}
+      - {name: exit_quote_age_s, type: DOUBLE, description: "Exit NBBO quote age (s, nullable)"}
+      - {name: weight, type: DOUBLE, description: Trade weight}
+      - {name: has_later_corrected_trade, type: BOOLEAN, description: Later corrected trade flag}
+      - {name: exit_anomalies, type: VARCHAR, description: Exit anomaly tags}
+      - {name: fee_bps, type: DOUBLE, description: Applied fee assumption (bps)}
+      - {name: borrow_bps, type: DOUBLE, description: Applied borrow assumption (bps)}
+      - {name: raw_ret, type: DOUBLE, description: Raw net trade return}
+      - {name: ebta_drift_ret, type: DOUBLE, description: Time-matched market drift return}
+      - {name: ebta_ret, type: DOUBLE, description: Detrended EBTA trade return}
+      - {name: bench_interval_ret, type: DOUBLE, description: EW benchmark interval return}
+      - {name: residual_ret, type: DOUBLE, description: Benchmark-residual trade return}
+      - {name: path_id, type: INTEGER, description: "Optional CPCV path id (nullable)"}
+      - {name: split_id, type: INTEGER, description: "Optional CV split id (nullable)"}
+
+  - id: experiments.run_daily_returns
+    tier: experiments
+    owner: apps/backtest-engine
+    domain_prefix: experiments
+    rel_path_template: runs/{run_id}/daily_returns.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: run_id
+    grain: (run_id, trading_date)
+    causality: append_only_immutable
+    upstream: []
+    description: Per-run daily aggregated return series (ZSTD Parquet V2).
+    columns:
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: raw_tw, type: DOUBLE, description: Trade-weighted raw daily return}
+      - {name: ebta_tw, type: DOUBLE, description: Trade-weighted EBTA daily return}
+      - {name: residual_tw, type: DOUBLE, description: Trade-weighted residual daily return}
+      - {name: raw_ew, type: DOUBLE, description: Equal-weighted raw daily return}
+      - {name: ebta_ew, type: DOUBLE, description: Equal-weighted EBTA daily return}
+      - {name: residual_ew, type: DOUBLE, description: Equal-weighted residual daily return}
+      - {name: n_trades, type: INTEGER, description: Trade count on session date}
+
+  - id: experiments.run_cv_paths
+    tier: experiments
+    owner: apps/backtest-engine
+    domain_prefix: experiments
+    rel_path_template: runs/{run_id}/cv_paths.parquet
+    schema_version: 1
+    format: parquet
+    partitioning: run_id
+    grain: (run_id, path_id, trading_date)
+    causality: append_only_immutable
+    upstream: []
+    description: Optional per-run purged CV path daily returns (ZSTD Parquet V2).
+    columns:
+      - {name: path_id, type: INTEGER, description: CV path identifier}
+      - {name: strategy_id, type: VARCHAR, description: Strategy identifier}
+      - {name: trading_date, type: DATE, description: Session date}
+      - {name: block_idx, type: INTEGER, description: CV block index}
+      - {name: split_id, type: INTEGER, description: CV split identifier}
+      - {name: raw_ret, type: DOUBLE, description: Trade-weighted raw return}
+      - {name: ebta_ret, type: DOUBLE, description: Trade-weighted EBTA return}
+      - {name: residual_ret, type: DOUBLE, description: Trade-weighted residual return}
+      - {name: raw_ew, type: DOUBLE, description: Equal-weighted raw return}
+      - {name: ebta_ew, type: DOUBLE, description: Equal-weighted EBTA return}
+      - {name: residual_ew, type: DOUBLE, description: Equal-weighted residual return}
+      - {name: n_trades, type: INTEGER, description: Trade count on session date}

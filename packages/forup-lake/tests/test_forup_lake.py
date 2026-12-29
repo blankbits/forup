@@ -49,7 +49,13 @@ def test_catalog_loads_and_renders_markdown() -> None:
     assert lt.path_version == 1
     assert lt.effective_path_version == 1
     assert get_dataset("signals.features.level_touches_nbbo").domain_prefix == "signals"
-    assert len(list_datasets(tier="experiments")) == 3
+    exp_ids = {s.id for s in list_datasets(tier="experiments")}
+    assert len(exp_ids) == 6
+    assert {
+        "experiments.run_trades",
+        "experiments.run_daily_returns",
+        "experiments.run_cv_paths",
+    }.issubset(exp_ids)
     assert all(s.domain_prefix == "experiments" for s in list_datasets(tier="experiments"))
     md = render_markdown_catalog()
     assert "# `forup` Data Catalog" in md
