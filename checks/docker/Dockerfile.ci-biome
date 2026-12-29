@@ -1,0 +1,12 @@
+FROM oven/bun:1 AS biome-src
+RUN mkdir -p /tmp/biome && cd /tmp/biome && bun init -y >/dev/null 2>&1 \
+    && bun add @biomejs/cli-linux-x64-musl@2.6.12 \
+    && BIOME_BIN="$(find /tmp/biome/node_modules/@biomejs -path '*/cli-linux-x64-musl/biome' -type f | head -n 1)" \
+    && test -n "$BIOME_BIN" \
+    && cp "$BIOME_BIN" /usr/local/bin/biome \
+    && chmod 0755 /usr/local/bin/biome
+
+FROM alpine:3.21
+COPY --from=biome-src /usr/local/bin/biome /usr/local/bin/biome
+RUN biome --version
+WORKDIR /workspace

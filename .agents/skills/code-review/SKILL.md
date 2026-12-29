@@ -10,7 +10,7 @@ description: >-
 
 Optional fresh-context pre-PR review locally (CI review is fast on most PRs; run locally for large or high-risk changes).
 
-> **Server-side enforcement:** [`.agents/skills/code-review/RUBRIC.md`](RUBRIC.md) and [`checks/review_policy.json`](../../../checks/review_policy.json) are loaded from `origin/main` and enforced on **every** PR targeting `main` by Cloud Build `forup-pr-code-review` (`checks/ci_code_review.py` over `checks/review/`). Reviews use structured findings (`lens` enum + grounded `path:start_line`), best-effort inline PR comments, and `[Blocker]`-only merge gating.
+> **Server-side enforcement:** [`.agents/skills/code-review/RUBRIC.md`](RUBRIC.md) and [`checks/review_policy.json`](../../../checks/review_policy.json) are loaded from `origin/main` and enforced on **every** PR targeting `main` by Cloud Build `forup-pr-code-review` (`checks/ci_code_review.py` over `checks/review/`). Reviews use single-model constant-`thinkingLevel` routing (preserving Vertex implicit prefix cache), structured findings (`lens` enum + grounded `path:start_line`), best-effort inline PR comments, and `[Blocker]`-only merge gating. Run `python3 checks/ci_code_review.py --preflight --base-ref origin/main --pr-sha HEAD` locally for an instant pre-PR routing/token estimate.
 
 ## How to Invoke Locally
 
@@ -23,6 +23,13 @@ Spawn 1 fresh, read-only `research` subagent via `invoke_subagent` (or split int
 ## Output Format
 
 Start with a 3–5 line **Coverage Summary**, then return verified diff-introduced findings in a `| Severity | Lens | Location | Issue & Concrete Fix |` table (`[Blocker]`, `[Warning]`, `[Cleanup]`), plus optional `[Pre-existing Note]` bullets (max 3). If clean, write: `No findings — safe to proceed.`
+
+### Extracting Server-Side Findings as JSON
+
+```bash
+gh pr view <PR_NUMBER> --repo blankbits/forup --json comments \
+  --jq '[.comments[] | select(.body | contains("<!-- forup-code-review-report -->")) | .body] | last | capture("```json\\n(?<j>[\\s\\S]*?)\\n```").j' | jq .
+```
 
 ## Maintenance: Graduate & Prune
 

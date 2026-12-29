@@ -15,13 +15,13 @@ steps:
       - -ceu
       - |
         uv lock --check
-        uv sync --frozen --package forup-lake --extra dev
-        .venv/bin/ruff check --select E,F,I,W,UP,B --ignore E501 checks
-        .venv/bin/pyright --pythonpath .venv/bin/python checks
-        .venv/bin/pytest -v checks
+        uv sync --frozen --package forup-lake --extra dev --no-cache
+        /opt/ci-venv/bin/ruff check --select E,F,I,W,UP,B --ignore E501 apps packages checks
+        /opt/ci-venv/bin/pyright --pythonpath /opt/ci-venv/bin/python checks
+        /opt/ci-venv/bin/pytest -v checks
 
   - id: biome-lint
-    name: us-east1-docker.pkg.dev/blankbits/forup/ci-python:3.12
+    name: us-east1-docker.pkg.dev/blankbits/forup/ci-biome:2.6.12
     waitFor: ["-"]
     entrypoint: biome
     args:

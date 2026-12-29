@@ -1,15 +1,7 @@
-FROM oven/bun:1 AS biome-src
-RUN mkdir -p /tmp/biome && cd /tmp/biome && bun init -y >/dev/null 2>&1 && bun add @biomejs/biome@2.6.12 \
-    && BIOME_BIN="$(find /tmp/biome/node_modules/@biomejs -path '*/cli-linux-*/biome' -type f | head -n 1)" \
-    && test -n "$BIOME_BIN" \
-    && cp "$BIOME_BIN" /usr/local/bin/biome \
-    && chmod 0755 /usr/local/bin/biome
-
 FROM ghcr.io/astral-sh/uv:python3.12-trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=biome-src /usr/local/bin/biome /usr/local/bin/biome
-ENV UV_CACHE_DIR=/opt/uv-cache \
+ENV UV_PROJECT_ENVIRONMENT=/opt/ci-venv \
     UV_LINK_MODE=copy
 WORKDIR /tmp/uv-warm
 COPY pyproject.toml uv.lock ./
@@ -21,8 +13,9 @@ COPY apps/forup-hub/pyproject.toml apps/forup-hub/
 COPY apps/massive-ingest/pyproject.toml apps/massive-ingest/
 COPY apps/refdata/pyproject.toml apps/refdata/
 COPY apps/signals/pyproject.toml apps/signals/
-RUN uv sync --frozen --package forup-lake --extra dev --no-install-workspace --no-install-project \
-    && rm -rf /tmp/uv-warm \
-    && biome --version \
+RUN uv sync --frozen --package forup-lake --extra dev --no-install-workspace --no-install-project --no-cache \
+    && rm -rf /tmp/uv-warm /root/.cache/uv \
+    && /opt/ci-venv/bin/ruff --version \
+    && /opt/ci-venv/bin/pytest --version \
     && git --version
 WORKDIR /workspace
