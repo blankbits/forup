@@ -84,14 +84,18 @@ def test_no_hardcoded_lake_paths_in_python_app_src() -> None:
 
 def test_node_favicons_match_canonical_forup_web_asset() -> None:
     expected = CANONICAL_FAVICON.read_bytes()
-    for fav in sorted(APPS_DIR.glob("*/public/favicon.svg")):
+    for app_dir in _app_dirs():
+        if not (app_dir / "package.json").is_file():
+            continue
+        fav = app_dir / "public" / "favicon.svg"
+        assert fav.is_file(), f"Missing {fav.relative_to(REPO_ROOT)}"
         assert fav.read_bytes() == expected, (
             f"{fav.relative_to(REPO_ROOT)} differs from packages/forup-web canonical favicon.svg"
         )
 
 
 def test_backtest_engine_2025_lockbox_literal_guard() -> None:
-    allowlist = {"lockbox.py", "config.py"}
+    allowlist = {"lockbox.py"}
     guard_re = re.compile(
         r"2025-"
         r"|\b2025(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\b"
@@ -99,14 +103,11 @@ def test_backtest_engine_2025_lockbox_literal_guard() -> None:
         r"|\.year\s*[=!<>]+\s*2025\b"
     )
     violations: list[str] = []
-    scan_roots = (
-        APPS_DIR / "backtest-engine" / "src",
-        APPS_DIR / "signals" / "src",
-        APPS_DIR / "derived-market-data" / "src",
-    )
-    for root in scan_roots:
-        for py_file in root.rglob("*.py"):
-            if root == APPS_DIR / "backtest-engine" / "src" and py_file.name in allowlist:
+    lockbox_apps = ("backtest-engine", "signals", "derived-market-data")
+    for app_name in lockbox_apps:
+        src_root = APPS_DIR / app_name / "src"
+        for py_file in src_root.rglob("*.py"):
+            if app_name == "backtest-engine" and py_file.name in allowlist:
                 continue
             for lineno, line in enumerate(py_file.read_text(encoding="utf-8").splitlines(), start=1):
                 stripped = line.strip()
@@ -114,13 +115,15 @@ def test_backtest_engine_2025_lockbox_literal_guard() -> None:
                     continue
                 if guard_re.search(line):
                     violations.append(f"{py_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
-    for yaml_file in sorted((APPS_DIR / "backtest-engine" / "config").glob("*.yaml")):
-        for lineno, line in enumerate(yaml_file.read_text(encoding="utf-8").splitlines(), start=1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            if guard_re.search(line):
-                violations.append(f"{yaml_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
+        cfg_dir = APPS_DIR / app_name / "config"
+        if cfg_dir.is_dir():
+            for yaml_file in sorted(cfg_dir.glob("*.yaml")):
+                for lineno, line in enumerate(yaml_file.read_text(encoding="utf-8").splitlines(), start=1):
+                    stripped = line.strip()
+                    if stripped.startswith("#"):
+                        continue
+                    if guard_re.search(line):
+                        violations.append(f"{yaml_file.relative_to(REPO_ROOT)}:{lineno}: {stripped}")
     assert not violations, (
         f"Unguarded 2025 literal found in lockbox-protected apps: {violations}"
     )
@@ -419,6 +422,12 @@ def test_mini_lake_matches_strict_catalog_schema(tmp_path: Path) -> None:
 
 
 def test_python_dockerfiles_copy_uv_workspace_and_non_root() -> None:
+    import tomllib
+
+    workspace_members = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )["tool"]["uv"]["workspace"]["members"]
+    assert workspace_members, "Expected non-empty [tool.uv.workspace].members"
     user_re = re.compile(r"^\s*USER\s+(?!root\b|0\b)\S+", re.MULTILINE)
     pip_re = re.compile(r"\bpip3?\s+install\b")
     for app_dir in _app_dirs():
@@ -429,6 +438,14 @@ def test_python_dockerfiles_copy_uv_workspace_and_non_root() -> None:
         text = dockerfile.read_text(encoding="utf-8")
         assert "pyproject.toml" in text and "uv.lock" in text, (
             f"{dockerfile.relative_to(REPO_ROOT)} must COPY root pyproject.toml and uv.lock"
+        )
+        missing_members = [
+            member
+            for member in workspace_members
+            if f"{member}/pyproject.toml" not in text or f"{member}/README.md" not in text
+        ]
+        assert not missing_members, (
+            f"{dockerfile.relative_to(REPO_ROOT)} missing uv workspace member COPYs: {missing_members}"
         )
         assert "uv sync --frozen" in text, (
             f"{dockerfile.relative_to(REPO_ROOT)} must run `uv sync --frozen`"
@@ -478,14 +495,19 @@ def test_no_tracked_secrets_or_2025_data_files() -> None:
 
 
 def test_massive_api_isolation() -> None:
-    forbidden_re = re.compile(r"api\.massive\.com|api\.polygon\.io|files\.massive\.com|MASSIVE_API_KEY|MASSIVE_S3_")
+    forbidden_re = re.compile(
+        r"api\.massive\.com|api\.polygon\.io|files\.massive\.com|socket\.massive\.com|delayed\.massive\.com|MASSIVE_API_KEY|MASSIVE_S3_"
+    )
     targets: list[Path] = []
-    for app_name in ("refdata", "derived-market-data", "signals", "backtest-engine", "forup-hub"):
-        targets.extend(sorted(p for p in (APPS_DIR / app_name / "src").rglob("*.py") if p.is_file()))
-    for app_name in ("price-chart", "price-ladder-viewer"):
-        hist = APPS_DIR / app_name / "historicalStore.js"
+    for app_dir in _app_dirs():
+        if app_dir.name == "massive-ingest":
+            continue
+        if (app_dir / "src").is_dir():
+            targets.extend(sorted(p for p in (app_dir / "src").rglob("*.py") if p.is_file()))
+        hist = app_dir / "historicalStore.js"
         if hist.is_file():
             targets.append(hist)
+    targets.extend(sorted(p for p in (REPO_ROOT / "packages").glob("*/src/**/*.py") if p.is_file()))
     violations: list[str] = []
     for path in targets:
         comment_prefixes = ("#",) if path.suffix == ".py" else ("//", "/*", "*")
@@ -499,7 +521,7 @@ def test_massive_api_isolation() -> None:
 
 
 def test_parquet_writers_use_validate_parquet_schema() -> None:
-    writer_re = re.compile(r"\bparquet_copy_options\b|\bFORMAT PARQUET\b")
+    writer_re = re.compile(r"\bparquet_copy_options(?:_from_config)?\b|\bFORMAT PARQUET\b")
     missing: list[str] = []
     for app_dir in _app_dirs():
         if not (app_dir / "pyproject.toml").is_file():

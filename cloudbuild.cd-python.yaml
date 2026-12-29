@@ -63,6 +63,10 @@ steps:
     args:
       - -ceu
       - |
+        if [[ -z "${_RUN_SERVICES}${_RUN_JOBS}" ]]; then
+          echo "ERROR: Both _RUN_SERVICES and _RUN_JOBS are empty; refusing no-op deploy." >&2
+          exit 1
+        fi
         IMAGE="${_REGION}-docker.pkg.dev/$PROJECT_ID/forup/${_APP}:$SHORT_SHA"
         for svc in ${_RUN_SERVICES}; do
           echo "Updating Cloud Run Service: $$svc -> $$IMAGE"

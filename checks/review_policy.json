@@ -38,8 +38,9 @@
     "**/catalog/datasets.yaml"
   ],
   "generated_globs": [
-    "**/uv.lock",
-    "**/bun.lock",
+    "uv.lock",
+    "apps/price-chart/bun.lock",
+    "apps/price-ladder-viewer/bun.lock",
     "docs/data-catalog.md"
   ],
   "secret_globs": [

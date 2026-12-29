@@ -188,16 +188,31 @@ def select_review_tier(
     return _apply_tier_env_overrides(tier)
 
 
-def select_delta_tier(delta_stats: DiffStatSummary, policy: ReviewPolicy = DEFAULT_POLICY) -> ReviewTier:
+def select_delta_tier(
+    delta_stats: DiffStatSummary,
+    policy: ReviewPolicy = DEFAULT_POLICY,
+    *,
+    prior_blockers: list[dict[str, str]] | None = None,
+) -> ReviewTier:
     risk_paths = [
         *delta_stats.non_generated_files,
         *(delta_stats.rename_sources[p] for p in delta_stats.non_generated_files if p in delta_stats.rename_sources),
     ]
+    for blocker in prior_blockers or ():
+        if not isinstance(blocker, dict):
+            continue
+        raw_path = blocker.get("path")
+        bp = raw_path.strip() if isinstance(raw_path, str) else ""
+        if not bp:
+            bp = str(blocker.get("location") or "").split(":", 1)[0].strip()
+        if bp and bp != "PR":
+            risk_paths.append(bp)
     delta_has_gate = any(is_gate_path(p, policy) for p in risk_paths)
     delta_has_high_risk = any(is_high_risk_path(p, policy) for p in risk_paths)
     delta_churn = delta_stats.added_lines + delta_stats.deleted_lines
-    use_deep = delta_has_gate or (delta_has_high_risk and delta_churn > 80)
-    tier = ReviewTier("delta", policy.deep_model if use_deep else policy.fast_model, "MEDIUM", 4)
+    use_deep = delta_has_gate or (delta_has_high_risk and (delta_churn > 80 or bool(prior_blockers)))
+    thinking_level = "HIGH" if delta_has_gate else "MEDIUM"
+    tier = ReviewTier("delta", policy.deep_model if use_deep else policy.fast_model, thinking_level, 4)
     return _apply_tier_env_overrides(tier)
 
 
@@ -496,7 +511,13 @@ def run_review(
         )
 
     if delta is not None:
-        base_tier, ctx_base_sha, ctx_stats, delta_from_sha, cum_churn = select_delta_tier(delta.delta_stats, policy), delta.prior_head_sha, delta.delta_stats, delta.prior_head_sha, delta.cumulative_churn
+        base_tier, ctx_base_sha, ctx_stats, delta_from_sha, cum_churn = (
+            select_delta_tier(delta.delta_stats, policy, prior_blockers=delta.prior_blockers),
+            delta.prior_head_sha,
+            delta.delta_stats,
+            delta.prior_head_sha,
+            delta.cumulative_churn,
+        )
     else:
         base_tier, ctx_base_sha, ctx_stats, delta_from_sha, cum_churn = full_tier_obj, base_sha, stats, None, 0
 

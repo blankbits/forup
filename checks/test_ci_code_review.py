@@ -267,7 +267,7 @@ def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
     assert (t_std.name, t_std.model, t_std.thinking_level, t_std.max_turns) == ("standard", "gemini-helium", "MEDIUM", 5)
     assert (t_small_hr.name, t_small_gate.name, t_small_gate.thinking_level, t_small_gate.max_turns) == ("standard", "deep", "HIGH", 4)
     assert (t_deep_risk.name, t_deep_risk.thinking_level, t_deep_risk.max_turns, t_deep_ren.name, t_agents.name, t_gitattr.name, t_hr_to_md.name) == ("deep", "MEDIUM", 5, "deep", "deep", "deep", "deep")
-    assert (t_delta_app.model, t_delta_gate.model, t_delta_gate.thinking_level) == ("gemini-helium", "gemini-4-neon", "MEDIUM")
+    assert (t_delta_app.model, t_delta_gate.model, t_delta_gate.thinking_level) == ("gemini-helium", "gemini-4-neon", "HIGH")
 
     _git(repo, "checkout", "-b", "feat/dyn")
     (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
@@ -1401,3 +1401,86 @@ def test_pr_b_speedups(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     assert "unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0" in cb_rev
 
 
+def test_generated_rename_bypass_and_delta_blocker_hardening(tmp_path: Path) -> None:
+    assert (REPO_ROOT / "checks" / "test_repo_invariants.py").is_file()
+    policy = load_review_policy(REPO_ROOT, "")
+
+    # 1. generated_globs are anchored strictly to CI-verified lockfiles/catalog.
+    assert not any(rx.match("apps/tmp/bun.lock") for rx in policy.generated_res)
+    assert any(rx.match("apps/price-chart/bun.lock") for rx in policy.generated_res)
+    assert any(rx.match("apps/price-ladder-viewer/bun.lock") for rx in policy.generated_res)
+    assert not any(rx.match("apps/tmp/uv.lock") for rx in policy.generated_res)
+    assert any(rx.match("uv.lock") for rx in policy.generated_res)
+
+    # 2. Renaming a gate file to a verified lockfile stays non-generated and triggers deep HIGH gate review.
+    repo, init_sha = _init_repo(tmp_path)
+    (repo / "checks").mkdir()
+    (repo / "checks" / "test_repo_invariants.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (repo / "apps" / "price-chart").mkdir(parents=True, exist_ok=True)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add invariant")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "feat/rename-bypass")
+    _git(repo, "mv", "checks/test_repo_invariants.py", "apps/price-chart/bun.lock")
+    _git(repo, "commit", "-m", "rename gate to lockfile")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    stats = collect_diff_stats(repo, base_sha, head_sha, policy)
+    assert "apps/price-chart/bun.lock" in stats.non_generated_files
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}):
+        tier = select_review_tier(stats, policy)
+    assert (tier.name, tier.model, tier.thinking_level) == ("deep", "gemini-4-neon", "HIGH")
+
+    # 3. Delta review falls back to full review if an unresolved high-risk/gate prior blocker is untouched.
+    _git(repo, "checkout", "-b", "feat/delta-blocker", base_sha)
+    (repo / "apps" / "demo" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "c1")
+    h1 = _git(repo, "rev-parse", "HEAD")
+    (repo / "README.md").write_text("docs update\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "c2")
+    h2 = _git(repo, "rev-parse", "HEAD")
+
+    rubric_sha = compute_rubric_sha(repo, base_sha)
+    gate_blocker = [{"severity": "Blocker", "lens": "Gate Integrity & Self-Modification", "path": "checks/test_repo_invariants.py", "location": "checks/test_repo_invariants.py:1", "issue": "bad", "fix": "fix"}]
+    prior_stats = DiffStatSummary(["checks/test_repo_invariants.py", "apps/demo/app.py"], ["checks/test_repo_invariants.py", "apps/demo/app.py"], 5, 0, "")
+    state = build_review_state(
+        base_sha=base_sha,
+        head_sha=h1,
+        rubric_sha=rubric_sha,
+        passed=False,
+        blockers=gate_blocker,
+        full_stats=prior_stats,
+        full_tier="deep",
+        cumulative_churn=5,
+    )
+    assert state is not None
+    signed_gate = f"{PR_COMMENT_MARKER}\n{encode_state_comment(state, 'secret-tok')}"
+    comments = [{"id": 1, "body": signed_gate, "author_association": "OWNER"}]
+    assert (
+        try_load_delta_review(
+            repo_root=repo,
+            base_sha=base_sha,
+            head_sha=h2,
+            rubric_sha=rubric_sha,
+            existing_comments=comments,
+            github_token="secret-tok",
+            full_tier="deep",
+            policy=policy,
+        )
+        is None
+    )
+
+    # 4. select_delta_tier keeps deep model (and HIGH for gate paths) when remediating prior blockers even with small churn.
+    small_hr = DiffStatSummary(["packages/forup-lake/src/storage.py"], ["packages/forup-lake/src/storage.py"], 5, 2, "")
+    hr_blocker = [{"path": "packages/forup-lake/src/storage.py", "location": "packages/forup-lake/src/storage.py:10", "issue": "bad", "fix": "fix"}]
+    small_gate = DiffStatSummary(["README.md"], ["README.md"], 1, 1, "")
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}):
+        t_hr_no_blk = select_delta_tier(small_hr, policy)
+        t_hr_blk = select_delta_tier(small_hr, policy, prior_blockers=hr_blocker)
+        t_gate_blk = select_delta_tier(small_gate, policy, prior_blockers=gate_blocker)
+    assert t_hr_no_blk.model == "gemini-helium"
+    assert (t_hr_blk.model, t_hr_blk.thinking_level) == ("gemini-4-neon", "MEDIUM")
+    assert (t_gate_blk.model, t_gate_blk.thinking_level) == ("gemini-4-neon", "HIGH")

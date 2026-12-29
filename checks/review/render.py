@@ -115,7 +115,7 @@ def format_size_cap_report(stats: DiffStatSummary, *, base_sha: str, head_sha: s
         "",
         f"- **Range:** `{base_sha[:12]}..{head_sha[:12]}`",
         f"- **Exceeded:** {', '.join(reasons)}",
-        "- **Note:** `uv.lock`, `**/bun.lock`, and `docs/data-catalog.md` are excluded from both caps. Deletions and pure renames add `0` lines but still count toward the file cap.",
+        "- **Note:** `uv.lock`, `apps/price-chart/bun.lock`, `apps/price-ladder-viewer/bun.lock`, and `docs/data-catalog.md` are excluded from both caps. Deletions and pure renames add `0` lines but still count toward the file cap.",
         "",
         "Split this PR into smaller, cohesive PRs (e.g., shared contract PR first, then app implementation PRs) and push again.",
     ]) + "\n"

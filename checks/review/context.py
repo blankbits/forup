@@ -18,7 +18,7 @@ from checks.review.git_tools import (
 )
 from checks.review.policy import (
     ReviewPolicy,
-    is_generated_or_lockfile,
+    is_generated_entry,
     is_high_risk_path,
     read_trusted_file,
     strip_rel_prefix,
@@ -341,8 +341,8 @@ def load_review_context(
 ) -> ReviewContext:
     attr_ref = attr_source or full_base_sha or base_sha
     changed_files = stats.changed_files
-    skipped_gen = [p for p in changed_files if is_generated_or_lockfile(p, policy)]
-    candidates = [p for p in changed_files if not is_generated_or_lockfile(p, policy)]
+    skipped_gen = [p for p in changed_files if is_generated_entry(p, stats.rename_sources, policy)]
+    candidates = [p for p in changed_files if not is_generated_entry(p, stats.rename_sources, policy)]
 
     def _priority(p: str) -> tuple[int, str]:
         old = stats.rename_sources.get(p)

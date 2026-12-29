@@ -311,6 +311,16 @@ def try_load_delta_review(
     touched_delta = [*delta_stats.non_generated_files, *(delta_stats.rename_sources[p] for p in delta_stats.non_generated_files if p in delta_stats.rename_sources)]
     if any(is_high_risk_path(p, policy) and p not in prior_files for p in touched_delta):
         return None
+    touched_set = set(touched_delta)
+    for blocker in prior_state["blockers"]:
+        if not isinstance(blocker, dict):
+            continue
+        raw_path = blocker.get("path")
+        bp = raw_path.strip() if isinstance(raw_path, str) else ""
+        if not bp:
+            bp = str(blocker.get("location") or "").split(":", 1)[0].strip()
+        if bp and bp != "PR" and is_high_risk_path(bp, policy) and bp not in touched_set:
+            return None
     return DeltaReview(prior_head, prior_state["blockers"], delta_stats, cum_churn)
 
 

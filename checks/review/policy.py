@@ -144,7 +144,7 @@ DEFAULT_POLICY = compile_policy({
     "delta_limits": {"max_churn": 250, "max_files": 10},
     "gate_globs": ["checks/**", ".agents/skills/code-review/**", "AGENTS.md", "**/AGENTS.md", ".gitattributes", "biome.json", "pyproject.toml", "apps/*/pyproject.toml", "apps/*/package.json", "**/cloudbuild*.yaml"],
     "high_risk_globs": ["packages/**", ".agents/**", "deploy/**", "**/deploy/**", "**/Dockerfile", "**/Dockerfile.*", "**/catalog/datasets.yaml"],
-    "generated_globs": ["**/uv.lock", "**/bun.lock", "docs/data-catalog.md"],
+    "generated_globs": ["uv.lock", "apps/price-chart/bun.lock", "apps/price-ladder-viewer/bun.lock", "docs/data-catalog.md"],
     "secret_globs": ["**/.env", "**/.env.*", "**/.npmrc", "**/.envrc", "**/*.secrets.yaml", "**/*.secrets.yml", "**/*.pem", "**/*.key", "**/*.p12", "**/service-account*.json", "**/*credentials*.json"],
     "secret_allow_globs": ["**/.env.example"],
     "lockbox_patterns": {"path_regex": _LOCKBOX_PATH_RE.pattern, "year_file_regex": _LOCKBOX_YEAR_FILE_RE.pattern, "data_extensions": list(_DATA_EXTENSIONS)},
@@ -220,6 +220,13 @@ def is_redacted_path(rel_posix: str, policy: ReviewPolicy) -> bool:
 def is_generated_or_lockfile(rel_posix: str, policy: ReviewPolicy) -> bool:
     norm = strip_rel_prefix(rel_posix)
     return any(rx.match(norm) for rx in policy.generated_res)
+
+
+def is_generated_entry(rel_posix: str, rename_sources: dict[str, str], policy: ReviewPolicy) -> bool:
+    if not is_generated_or_lockfile(rel_posix, policy):
+        return False
+    old = rename_sources.get(rel_posix)
+    return old is None or is_generated_or_lockfile(old, policy)
 
 
 def is_gate_path(rel_posix: str, policy: ReviewPolicy) -> bool:
