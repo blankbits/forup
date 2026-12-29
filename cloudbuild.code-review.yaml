@@ -4,7 +4,7 @@
 # as least-privilege SA `forup-code-reviewer@blankbits.iam.gserviceaccount.com`.
 steps:
   - id: code-review
-    name: us-east1-docker.pkg.dev/blankbits/forup/ci-python:3.12
+    name: us-east1-docker.pkg.dev/blankbits/forup/ci-review:3.12
     entrypoint: bash
     env:
       - "GCP_PROJECT=$PROJECT_ID"
@@ -17,11 +17,16 @@ steps:
       - -ceu
       - |
         target_sha="$${COMMIT_SHA:-HEAD}"
-        git fetch --no-tags --depth=20 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
+        git_auth=()
+        if [ -n "$${GITHUB_REVIEW_TOKEN:-}" ]; then
+          auth_hdr="$$(printf 'x-access-token:%s' "$${GITHUB_REVIEW_TOKEN}" | base64 | tr -d '\n')"
+          git_auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $${auth_hdr}")
+        fi
+        git "$${git_auth[@]}" fetch --no-tags --depth=20 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
         if ! git merge-base origin/main "$${target_sha}" >/dev/null 2>&1; then
-          git fetch --no-tags --deepen=200 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main || true
-          git fetch --no-tags --unshallow origin 2>/dev/null || git fetch --no-tags --unshallow https://github.com/blankbits/forup.git "$${target_sha}" 2>/dev/null || true
-          git fetch --no-tags https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
+          git "$${git_auth[@]}" fetch --no-tags --deepen=200 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main || true
+          git "$${git_auth[@]}" fetch --no-tags --unshallow origin 2>/dev/null || git "$${git_auth[@]}" fetch --no-tags --unshallow https://github.com/blankbits/forup.git "$${target_sha}" 2>/dev/null || true
+          git "$${git_auth[@]}" fetch --no-tags https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
         fi
         rm -rf /tmp/trusted && mkdir -p /tmp/trusted
         git archive origin/main checks .agents | tar -x -C /tmp/trusted

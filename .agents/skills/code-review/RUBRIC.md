@@ -6,14 +6,14 @@ Scope: **engineering correctness, security, shared-contract parity, and data qua
 
 ## Protocol
 
-1. Pre-packed changed files and commit intent are provided inline when they fit; use read-only tools (`read_file`, `search_repo`, `list_files`) to inspect callers, full enclosing functions, or tests only when needed to verify a concrete potential defect.
-2. Batch independent tool calls in parallel. Root and ancestor-directory `AGENTS.md` files from `origin/main` are already included in the prompt.
+1. Pre-packed changed files, scout-gathered context (on `deep` tier), and commit/PR intent are provided inline when they fit; use read-only tools (`read_file`, `search_repo`, `list_files`) to inspect callers, full enclosing functions, or tests only when needed to verify a concrete potential defect.
+2. Batch independent tool calls in parallel. Root and ancestor-directory `AGENTS.md` files from `origin/main` are already included as trusted instructions.
 3. Cite exact verified `path:line` evidence and a concrete failing input, sequence, race order, or broken invariant. Drop speculative claims.
 4. Target 1–3 turns when inline context suffices.
 
 ## Core Lenses (Always Check)
 
-1. **Gate Integrity & Self-Modification** — Scrutinize changes touching `checks/`, `cloudbuild*.yaml`, `.agents/`, `biome.json`, or `pyproject.toml` lint/type config for weakened checks, widened exemptions, dropped tests, suppressed rules, or broken fail-closed behavior.
+1. **Gate Integrity & Self-Modification** — Scrutinize changes touching `checks/`, `cloudbuild*.yaml`, `.agents/`, `AGENTS.md`, `**/AGENTS.md`, `.gitattributes`, `biome.json`, or `pyproject.toml`/`package.json` lint/type config for weakened checks, widened exemptions, dropped tests, suppressed rules, or broken fail-closed behavior.
 2. **Correctness, Lifecycle & Regression Risk** — Logic bugs, off-by-one/null defects, swallowed errors or signals, unvalidated SQL/subprocess/path inputs, async races, cancellation/abort gaps, lock or promise-chain poisoning, resource/timer/socket leaks, and missing regression tests for high-risk bug fixes.
 3. **Shared Primitives & Consumer Parity** — Reuse existing helpers under `packages/` before accepting duplicated utilities. When shared library contracts, `datasets.yaml`, or data writers change output columns, units, semantics, or nullability, verify producers, test fixtures, and downstream consumers stay aligned. Flag newly introduced dead exports or unused flags.
 4. **Security & Packaging** — No leaked credentials, tokens, or auth headers in logs, error JSON, WS broadcasts, or prompts. New entrypoints, files, CLI flags, env vars, or dependencies are reflected in `Dockerfile` `COPY`, `cloudbuild*.yaml`, and relevant `README.md` / `AGENTS.md` docs.
@@ -32,10 +32,6 @@ Scope: **engineering correctness, security, shared-contract parity, and data qua
 
 ## Negative Rules (Already Enforced by CI — Do Not Re-Report)
 
-- Ruff (`E,F,I,W,UP,B`) on Python `src/`, `tests/`, and `checks/` (`E501` ignored on `checks/`).
-- Pyright (`basic`) on Python `src/` and `checks/` (Python `tests/` NOT checked).
-- Biome `--diagnostic-level=error` on `**/*.{ts,tsx,js,mjs}` (still in scope: warn-only `useExhaustiveDependencies`, disabled `a11y/*`).
-- `tsc --noEmit` (`strict`, `noUnusedLocals`, `noUnusedParameters`) on Node TS `src/`.
-- Lockfiles & generated catalog (`uv lock --check`, `bun install --frozen-lockfile`, `docs/data-catalog.md` sync).
-- Mechanical invariants in `checks/test_repo_invariants.py`: GCP `blankbits`/`us-east1` & no GitHub Actions boundaries, Python Dockerfile `uv` workspace fan-out & non-root `USER`, `validate_parquet_schema()` presence on Parquet writers, single domain-prefix owner, Massive API isolation, tracked secrets/`2025` data files, shared favicons/`theme.css`/alert strip, and no duplicate storage classes.
+- **Required on `main` (`forup-pr-invariants`):** Ruff (`E,F,I,W,UP,B`, `E501` ignored) and Pyright (`basic`) on `checks/`, Biome `--diagnostic-level=error` on `packages/` and `apps/` (still in scope: warn-only `useExhaustiveDependencies`, disabled `a11y/*`), `uv lock --check`, and `checks/test_repo_invariants.py` (GCP `blankbits`/`us-east1` & no GitHub Actions boundaries, Python Dockerfile `uv` workspace fan-out & non-root `USER`, `validate_parquet_schema()` presence on Parquet writers, single domain-prefix owner, Massive API isolation, tracked secrets/`2025` data files, shared favicons/`theme.css`/alert strip, `docs/data-catalog.md` sync, and no duplicate storage classes).
+- **Path-filtered triggers (NOT required by `main` Ruleset):** App-level Ruff, Pyright (`basic`, `src/` only — `tests/` NOT checked), `tsc --noEmit`, and `bun install --frozen-lockfile`. Still flag clear type/syntax bugs in app code or tests if spotted.
 - Do **NOT** block on pre-existing issues outside the diff or request unrelated refactors.

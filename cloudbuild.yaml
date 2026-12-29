@@ -9,6 +9,7 @@
 steps:
   - id: repo-invariants
     name: us-east1-docker.pkg.dev/blankbits/forup/ci-python:3.12
+    waitFor: ["-"]
     entrypoint: bash
     args:
       - -ceu
@@ -20,12 +21,11 @@ steps:
         .venv/bin/pytest -v checks
 
   - id: biome-lint
-    name: oven/bun:1
-    entrypoint: bun
+    name: us-east1-docker.pkg.dev/blankbits/forup/ci-python:3.12
+    waitFor: ["-"]
+    entrypoint: biome
     args:
       [
-        "x",
-        "@biomejs/biome@2.6.12",
         "lint",
         "--config-path=.",
         "--diagnostic-level=error",
