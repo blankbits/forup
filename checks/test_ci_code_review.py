@@ -142,7 +142,11 @@ def test_ci_configs_and_py311_ast() -> None:
     for token in ("checks/ci_code_review.py", "forup-code-reviewer", "ci-review:3.12", "git archive origin/main checks .agents"):
         assert token in cb_rev
     allowed_roots = sys.stdlib_module_names | {"checks"}
-    for py_path in [REPO_ROOT / "checks" / "ci_code_review.py", *sorted((REPO_ROOT / "checks" / "review").glob("*.py"))]:
+    for py_path in [
+        REPO_ROOT / "checks" / "ci_code_review.py",
+        REPO_ROOT / "checks" / "eval_code_review.py",
+        *sorted((REPO_ROOT / "checks" / "review").glob("*.py")),
+    ]:
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path), feature_version=(3, 11))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -914,3 +918,140 @@ def test_structured_findings_grounding_contradiction_and_scout_thinking(tmp_path
     with patch.object(urllib.request, "urlopen", side_effect=_gh_pages):
         assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=9, base_sha=init_sha, head_sha=head_sha, findings=findings, github_token="tok") is False
     assert len(seen_urls) == 2 and "page=2" in seen_urls[1]
+
+
+def test_audit_edge_cases(tmp_path: Path) -> None:
+    import time
+    from types import SimpleNamespace
+
+    from checks.review.git_tools import parse_numstat_z
+    from checks.review.github import fetch_pr_comments
+    from checks.review.render import MAX_CLEANUP_DISPLAY, escape_md_cell
+    from checks.review.vertex import get_access_token
+
+    # 1. Deadline clamping in call_vertex_ai (expired deadline + insufficient retry budget).
+    with patch.object(urllib.request, "urlopen") as mu:
+        with pytest.raises(TimeoutError, match="deadline"):
+            call_vertex_ai(endpoint="https://x", token="t", payload={}, deadline=time.monotonic() - 1.0)
+        mu.assert_not_called()
+
+    def _http_503(req: urllib.request.Request, timeout: int = 10) -> io.BytesIO:
+        raise urllib.error.HTTPError(req.full_url, 503, "busy", Message(), io.BytesIO(b"busy"))
+
+    with (
+        patch.object(urllib.request, "urlopen", side_effect=_http_503),
+        patch("checks.review.vertex.retry_sleep_seconds", return_value=20.0),
+        patch("checks.review.vertex.time.sleep") as msleep,
+    ):
+        with pytest.raises(RuntimeError, match="no budget to retry"):
+            call_vertex_ai(endpoint="https://x", token="t", payload={}, deadline=time.monotonic() + 5.0)
+        msleep.assert_not_called()
+
+    # 2. Binary --numstat record parses with 0 added/deleted lines.
+    changed, adds, dels, renames = parse_numstat_z("-\t-\tassets/logo.png\x003\t1\tapp.py\x00", DEFAULT_POLICY)
+    assert changed == ["assets/logo.png", "app.py"] and (adds, dels, renames) == (3, 1, {})
+
+    # 3. Prepack byte-budget eviction & 4-backtick fence escaping + -O high-risk-first ordering.
+    repo, init_sha = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/edge")
+    (repo / "apps" / "demo" / "big.py").write_text("x = '" + ("a" * 300) + "'\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "small.py").write_text("s = '```md```'\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "apps" / "demo" / "tests" / "test_a.py").write_text("def test_a(): pass\n", encoding="utf-8")
+    (repo / "packages" / "core" / "util.py").write_text("U = 9\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Docs\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "mixed files")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+    secs, cnt = prepack_changed_files(repo, head_sha, ["apps/demo/big.py", "apps/demo/small.py"], DEFAULT_POLICY, max_total_bytes=200)
+    assert cnt == 1 and "small.py" in secs[0] and "````text" in secs[0]
+    ctx = load_review_context(repo, init_sha, head_sha, collect_diff_stats(repo, init_sha, head_sha, DEFAULT_POLICY), "origin/main", DEFAULT_POLICY)
+    pos_pkg = ctx.user_prompt.find("diff --git a/packages/core/util.py")
+    pos_app = ctx.user_prompt.find("diff --git a/apps/demo/small.py")
+    pos_tst = ctx.user_prompt.find("diff --git a/apps/demo/tests/test_a.py")
+    pos_doc = ctx.user_prompt.find("diff --git a/README.md")
+    assert 0 < pos_pkg < pos_app < pos_tst and pos_app < pos_doc
+
+    # 4. MAX_CLEANUP_DISPLAY cap and markdown cell escaping.
+    assert escape_md_cell("a|b\nc\r\nd") == "a\\|b c d"
+    cleanups = [
+        {"severity": "Cleanup", "lens": "Security & Packaging", "path": "PR", "start_line": 0, "end_line": 0, "issue": f"c{i}", "fix": "f"}
+        for i in range(MAX_CLEANUP_DISPLAY + 2)
+    ]
+    warns = [{"severity": "Warning", "lens": "Security & Packaging", "path": "PR", "start_line": 0, "end_line": 0, "issue": "w1", "fix": "fw"}]
+    md = format_report(
+        {"verdict": "PASS", "coverage_summary": "ok", "findings": [*warns, *cleanups], "pre_existing_notes": []},
+        True, [], tier_name="fast", model="gemini-helium", explore_thinking_level="LOW", verdict_thinking_level="LOW",
+        max_turns=4, base_sha=init_sha, head_sha=head_sha, elapsed_s=1.0, turns_used=1,
+    )
+    assert "w1" in md and "c0" in md and f"c{MAX_CLEANUP_DISPLAY - 1}" in md and f"| c{MAX_CLEANUP_DISPLAY} " not in md
+
+    # 5. 60 KB comment truncation keeps trailing HMAC state block intact and verifiable.
+    st = build_review_state(
+        base_sha=init_sha, head_sha=head_sha, rubric_sha=compute_rubric_sha(repo, "origin/main"),
+        passed=True, blockers=[], full_stats=collect_diff_stats(repo, init_sha, head_sha, DEFAULT_POLICY),
+    )
+    assert st is not None
+    patched_bodies: list[str] = []
+
+    class _PResp(io.BytesIO):
+        def __init__(self, body: bytes, link: str = "") -> None:
+            super().__init__(body)
+            self.headers: dict[str, str] = {"Link": link} if link else {}
+
+    def _gh_trunc(req: urllib.request.Request, timeout: int = 15) -> _PResp:
+        if req.get_method() == "GET":
+            return _PResp(b"[]")
+        assert isinstance(req.data, bytes)
+        patched_bodies.append(str(json.loads(req.data.decode("utf-8"))["body"]))
+        return _PResp(b'{"id": 1}')
+
+    with patch.object(urllib.request, "urlopen", side_effect=_gh_trunc):
+        assert upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=5, body="X" * 70_000, github_token="sec", state=st) is True
+    assert len(patched_bodies[0]) <= 60_000 and "… *(report truncated)*" in patched_bodies[0]
+    assert verify_and_parse_state(patched_bodies[0], "sec") == st
+
+    # 6. Multi-turn text-only nudging: 1st nudges, 2nd forces submit_review (mode=ANY).
+    seen_cfgs: list[object] = []
+    t_resp = _mk_resp([{"text": "still thinking"}])
+    ok_resp = _mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "done", "findings": []}}}])
+
+    def _nudge_ai(**kw: object) -> tuple[dict[str, object], str]:
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        seen_cfgs.append(p.get("toolConfig"))
+        if len(seen_cfgs) <= 2:
+            return t_resp, "t"
+        return ok_resp, "t"
+
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_nudge_ai):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=4, token="t") == 0
+    assert seen_cfgs[0] is None and seen_cfgs[1] is None and seen_cfgs[2] is not None
+
+    # 7. get_access_token fallback chain: env -> metadata -> gcloud -> RuntimeError.
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "env-tok"}, clear=False):
+        assert get_access_token() == "env-tok"
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": ""}, clear=False), patch.object(urllib.request, "urlopen", return_value=_PResp(b'{"access_token": "meta-tok"}')):
+        assert get_access_token() == "meta-tok"
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": ""}, clear=False), patch.object(urllib.request, "urlopen", side_effect=OSError("no meta")), patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="gc-tok\n")):
+        assert get_access_token() == "gc-tok"
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": ""}, clear=False), patch.object(urllib.request, "urlopen", side_effect=OSError("no meta")), patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="")):
+        with pytest.raises(RuntimeError, match="access token"):
+            get_access_token()
+
+    # 8. fetch_pr_comments follows Link rel=next pagination.
+    def _gh_comments(req: urllib.request.Request, timeout: int = 15) -> _PResp:
+        if "page=2" not in req.full_url:
+            return _PResp(json.dumps([{"id": 1}]).encode("utf-8"), link='<https://api.github.com/repos/blankbits/forup/issues/5/comments?page=2>; rel="next"')
+        return _PResp(json.dumps([{"id": 2}]).encode("utf-8"))
+
+    with patch.object(urllib.request, "urlopen", side_effect=_gh_comments):
+        assert [c["id"] for c in fetch_pr_comments(repo_slug="blankbits/forup", pr_number=5, github_token="tok")] == [1, 2]
+
+
+def test_eval_harness_offline() -> None:
+    from checks.eval_code_review import load_eval_cases, run_offline_eval
+
+    cases = load_eval_cases()
+    assert len(cases) == 10
+    assert run_offline_eval() == []
