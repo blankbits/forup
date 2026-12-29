@@ -319,4 +319,72 @@ describe('createDuckDbLakeClient', () => {
       closedInstances: 1,
     });
   });
+
+  it('dedupes concurrent token fetches and retries once on HTTP 401', async () => {
+    const mockDb = makeMockDuckDb();
+    let tokCalls = 0;
+    const client = createDuckDbLakeClient({
+      DuckDBInstance: mockDb.DuckDBInstance,
+      isRemoteHttp: true,
+      getBearerToken: async () => {
+        tokCalls += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        return { token: `tok-${tokCalls}`, expiryMs: Date.now() + 600_000 };
+      },
+      fetchImpl: async () => {
+        if (tokCalls === 1) {
+          return { ok: false, status: 401, async json() { return {}; } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { items: [] };
+          },
+        };
+      },
+    });
+
+    const [t1, t2] = await Promise.all([client.getAuthToken(), client.getAuthToken()]);
+    assert.equal(t1, 'tok-1');
+    assert.equal(t2, 'tok-1');
+    assert.equal(tokCalls, 1);
+
+    await client.listGcsDatasetObjects({ bucket: 'b', prefix: 'p' }, 'd');
+    assert.equal(tokCalls, 2);
+
+    let dbAttempts = 0;
+    const res = await client.withDuckDb(async () => {
+      dbAttempts += 1;
+      if (dbAttempts === 1) {
+        throw new Error('HTTP Error: HTTP GET error on url (HTTP 401)');
+      }
+      return 'retried-ok';
+    });
+    assert.equal(res, 'retried-ok');
+    assert.equal(dbAttempts, 2);
+    assert.equal(tokCalls, 3);
+  });
+
+  it('prevents invalidated in-flight token fetch from overwriting fresh token', async () => {
+    const mockDb = makeMockDuckDb();
+    /** @type {Array<(v: { token: string; expiryMs: number }) => void>} */
+    const resolvers = [];
+    const client = createDuckDbLakeClient({
+      DuckDBInstance: mockDb.DuckDBInstance,
+      getBearerToken: () =>
+        new Promise((resolve) => {
+          resolvers.push(resolve);
+        }),
+    });
+
+    const p1 = client.getAuthToken();
+    client.invalidateAuthToken();
+    const p2 = client.getAuthToken();
+    resolvers[1]({ token: 'fresh-tok', expiryMs: Date.now() + 600_000 });
+    assert.equal(await p2, 'fresh-tok');
+    resolvers[0]({ token: 'stale-tok', expiryMs: Date.now() + 600_000 });
+    assert.equal(await p1, 'stale-tok');
+    assert.equal(await client.getAuthToken(), 'fresh-tok');
+  });
 });

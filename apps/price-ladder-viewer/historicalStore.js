@@ -29,6 +29,20 @@ const AVAILABILITY_CACHE_MS = 5 * 60 * 1000;
 const MAX_BOUNDS_CACHE_SIZE = 256;
 // US equities SIP quotes report sizes in round lots (100 shares); trade prints are in exact shares.
 const US_EQUITY_ROUND_LOT_SIZE = 100;
+const BASE_EXCLUDED_TRADE_COND_LIST =
+  "'15','16','38','42','43','44','46','48','49','50','51','54'";
+const BASE_EXCLUDED_TRADE_FILTER_SQL = `
+  AND (
+    conditions IS NULL
+    OR trim(CAST(conditions AS VARCHAR)) = ''
+    OR NOT list_bool_or(
+      list_transform(
+        string_split(trim(CAST(conditions AS VARCHAR)), ','),
+        lambda c: trim(c, ' []') IN (${BASE_EXCLUDED_TRADE_COND_LIST})
+      )
+    )
+  )
+`;
 
 /**
  * Provider-backed historical market data store reading `massive-ingest` Silver Parquet V2
@@ -83,6 +97,22 @@ export function createHistoricalStore(options = {}) {
 
   /** @type {Map<string, { quoteCount: number; tradeCount: number; quoteMinNs: bigint | null; quoteMaxNs: bigint | null; tradeMinNs: bigint | null; tradeMaxNs: bigint | null }>} */
   const boundsCache = new Map();
+  /** @type {Map<string, boolean>} */
+  const quotesHasValidColCache = new Map();
+
+  async function quotesHasIsValidNbbo(conn, quotesUri) {
+    if (quotesHasValidColCache.has(quotesUri)) {
+      return quotesHasValidColCache.get(quotesUri);
+    }
+    const descReader = await conn.runAndReadAll(
+      `DESCRIBE SELECT * FROM read_parquet(${sqlString(quotesUri)}) LIMIT 0`
+    );
+    const hasCol = descReader
+      .getRowObjects()
+      .some((r) => String(r.column_name || '') === 'is_valid_nbbo');
+    quotesHasValidColCache.set(quotesUri, hasCol);
+    return hasCol;
+  }
 
   function formatStorageUri(dataset, dateStr, objOrLocalPath) {
     if (options.httpBaseUrl || gsInfo || objOrLocalPath) {
@@ -106,6 +136,7 @@ export function createHistoricalStore(options = {}) {
       return availabilityCache;
     }
     boundsCache.clear();
+    quotesHasValidColCache.clear();
 
     let quotes;
     let trades;
@@ -177,6 +208,8 @@ export function createHistoricalStore(options = {}) {
     }
 
     const bounds = await withDuckDb(async (conn) => {
+      const hasValidCol = await quotesHasIsValidNbbo(conn, quotesUri);
+      const validPred = hasValidCol ? 'AND COALESCE(is_valid_nbbo, false)' : '';
       const qReader = await conn.runAndReadAll(
         `
         SELECT
@@ -186,11 +219,14 @@ export function createHistoricalStore(options = {}) {
         FROM read_parquet(${sqlString(quotesUri)})
         WHERE ticker = ${sqlString(symbol)}
           AND bucket_end_ts IS NOT NULL
+          AND isfinite(bid_price)
+          AND isfinite(ask_price)
           AND bid_price > 0
           AND ask_price > 0
           AND bid_price <= ask_price
           AND bid_size > 0
           AND ask_size > 0
+          ${validPred}
         `
       );
       const qRow = qReader.getRowObjects()[0] || {};
@@ -204,9 +240,11 @@ export function createHistoricalStore(options = {}) {
         FROM read_parquet(${sqlString(tradesUri)})
         WHERE ticker = ${sqlString(symbol)}
           AND sip_timestamp IS NOT NULL
+          AND isfinite(price)
           AND price > 0
           AND size > 0
           AND (correction IS NULL OR correction IN (0, 1))
+          ${BASE_EXCLUDED_TRADE_FILTER_SQL}
         `
       );
       const tRow = tReader.getRowObjects()[0] || {};
@@ -229,6 +267,10 @@ export function createHistoricalStore(options = {}) {
     const safeWindowSec = Math.max(5, Math.min(300, Math.round(windowSec || 60)));
     const windowEndNs = fromNs + BigInt(safeWindowSec) * 1_000_000_000n;
     const limitPlusOne = MAX_CHUNK_EVENTS + 1;
+    const hasValidCol = await quotesHasIsValidNbbo(conn, quotesUri);
+    const validSelect = hasValidCol
+      ? 'COALESCE(is_valid_nbbo, false) AS is_valid_nbbo'
+      : 'true AS is_valid_nbbo';
 
     const qReader = await conn.runAndReadAll(
       `
@@ -239,16 +281,12 @@ export function createHistoricalStore(options = {}) {
         ask_price,
         ask_size,
         COALESCE(bid_exchange, 0) AS bid_exchange,
-        COALESCE(ask_exchange, 0) AS ask_exchange
+        COALESCE(ask_exchange, 0) AS ask_exchange,
+        ${validSelect}
       FROM read_parquet(${sqlString(quotesUri)})
       WHERE ticker = ${sqlString(symbol)}
         AND bucket_end_ts >= ${fromNs.toString()}::BIGINT
         AND bucket_end_ts < ${windowEndNs.toString()}::BIGINT
-        AND bid_price > 0
-        AND ask_price > 0
-        AND bid_price <= ask_price
-        AND bid_size > 0
-        AND ask_size > 0
       ORDER BY bucket_end_ts ASC
       LIMIT ${limitPlusOne}
       `
@@ -267,9 +305,11 @@ export function createHistoricalStore(options = {}) {
       WHERE ticker = ${sqlString(symbol)}
         AND sip_timestamp >= ${fromNs.toString()}::BIGINT
         AND sip_timestamp < ${windowEndNs.toString()}::BIGINT
+        AND isfinite(price)
         AND price > 0
         AND size > 0
         AND (correction IS NULL OR correction IN (0, 1))
+        ${BASE_EXCLUDED_TRADE_FILTER_SQL}
       ORDER BY sip_timestamp ASC, sequence_number ASC
       LIMIT ${limitPlusOne}
       `
@@ -300,18 +340,42 @@ export function createHistoricalStore(options = {}) {
         const r = qRows[qi++];
         const ns = toBigIntOrNull(r.ts_ns);
         if (ns === null) continue;
+        const bp = toNum(r.bid_price, Number.NaN);
+        const ap = toNum(r.ask_price, Number.NaN);
+        const bs = toNum(r.bid_size, 0);
+        const as = toNum(r.ask_size, 0);
+        const valid =
+          Boolean(r.is_valid_nbbo) &&
+          Number.isFinite(bp) &&
+          Number.isFinite(ap) &&
+          bp > 0 &&
+          ap > 0 &&
+          bp <= ap &&
+          bs > 0 &&
+          as > 0;
         merged.push({
           ns,
-          ev: {
-            k: 'q',
-            t: nsToMs(ns),
-            bp: toNum(r.bid_price),
-            bs: toNum(r.bid_size) * US_EQUITY_ROUND_LOT_SIZE,
-            ap: toNum(r.ask_price),
-            as: toNum(r.ask_size) * US_EQUITY_ROUND_LOT_SIZE,
-            bx: toNum(r.bid_exchange),
-            ax: toNum(r.ask_exchange),
-          },
+          ev: valid
+            ? {
+                k: 'q',
+                t: nsToMs(ns),
+                bp,
+                bs: bs * US_EQUITY_ROUND_LOT_SIZE,
+                ap,
+                as: as * US_EQUITY_ROUND_LOT_SIZE,
+                bx: toNum(r.bid_exchange),
+                ax: toNum(r.ask_exchange),
+              }
+            : {
+                k: 'q',
+                t: nsToMs(ns),
+                bp: 0,
+                bs: 0,
+                ap: 0,
+                as: 0,
+                bx: 0,
+                ax: 0,
+              },
         });
       } else {
         const r = tRows[ti++];
@@ -550,6 +614,8 @@ export function createHistoricalStore(options = {}) {
     const startTsNs = BigInt(Math.trunc(validation.startTimeMs)) * NS_PER_MS;
 
     const { bootstrap, chunk } = await withDuckDb(async (conn) => {
+      const hasValidCol = await quotesHasIsValidNbbo(conn, quotesUri);
+      const validPred = hasValidCol ? 'AND COALESCE(is_valid_nbbo, false)' : '';
       // Causal session aggregates strictly before startTsNs
       const sReader = await conn.runAndReadAll(
         `
@@ -562,9 +628,11 @@ export function createHistoricalStore(options = {}) {
         FROM read_parquet(${sqlString(tradesUri)})
         WHERE ticker = ${sqlString(cleanSym)}
           AND sip_timestamp < ${startTsNs.toString()}::BIGINT
+          AND isfinite(price)
           AND price > 0
           AND size > 0
           AND (correction IS NULL OR correction IN (0, 1))
+          ${BASE_EXCLUDED_TRADE_FILTER_SQL}
         `
       );
       const sRow = sReader.getRowObjects()[0] || {};
@@ -593,22 +661,28 @@ export function createHistoricalStore(options = {}) {
           FROM read_parquet(${sqlString(tradesUri)})
           WHERE ticker = ${sqlString(cleanSym)}
             AND sip_timestamp < ${startTsNs.toString()}::BIGINT
+            AND isfinite(price)
             AND price > 0
             AND size > 0
             AND (correction IS NULL OR correction IN (0, 1))
+            ${BASE_EXCLUDED_TRADE_FILTER_SQL}
         ),
         causal_quotes AS (
           SELECT
             bucket_end_ts,
             CASE
-              WHEN bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
+              WHEN isfinite(bid_price) AND isfinite(ask_price)
+               AND bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
                AND bid_size > 0 AND ask_size > 0
+               ${validPred}
               THEN bid_price
               ELSE NULL
             END AS bid_price,
             CASE
-              WHEN bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
+              WHEN isfinite(bid_price) AND isfinite(ask_price)
+               AND bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
                AND bid_size > 0 AND ask_size > 0
+               ${validPred}
               THEN ask_price
               ELSE NULL
             END AS ask_price
@@ -672,6 +746,9 @@ export function createHistoricalStore(options = {}) {
         .map((r) => [toNum(r.price), toNum(r.buy_vol), toNum(r.sell_vol)])
         .filter(([p, b, s]) => p > 0 && b + s > 0);
 
+      const validSelect = hasValidCol
+        ? 'COALESCE(is_valid_nbbo, false) AS is_valid_nbbo'
+        : 'true AS is_valid_nbbo';
       // Latest 1s NBBO snapshot at or before startTsNs (do not skip tombstones so halts block carry-forward)
       const qReader = await conn.runAndReadAll(
         `
@@ -682,7 +759,8 @@ export function createHistoricalStore(options = {}) {
           ask_price,
           ask_size,
           COALESCE(bid_exchange, 0) AS bid_exchange,
-          COALESCE(ask_exchange, 0) AS ask_exchange
+          COALESCE(ask_exchange, 0) AS ask_exchange,
+          ${validSelect}
         FROM read_parquet(${sqlString(quotesUri)})
         WHERE ticker = ${sqlString(cleanSym)}
           AND bucket_end_ts <= ${startTsNs.toString()}::BIGINT
@@ -691,12 +769,15 @@ export function createHistoricalStore(options = {}) {
         `
       );
       const qRow = qReader.getRowObjects()[0];
-      const qBidPrice = qRow ? toNum(qRow.bid_price, 0) : 0;
-      const qAskPrice = qRow ? toNum(qRow.ask_price, 0) : 0;
+      const qBidPrice = qRow ? toNum(qRow.bid_price, Number.NaN) : Number.NaN;
+      const qAskPrice = qRow ? toNum(qRow.ask_price, Number.NaN) : Number.NaN;
       const qBidSize = qRow ? toNum(qRow.bid_size, 0) : 0;
       const qAskSize = qRow ? toNum(qRow.ask_size, 0) : 0;
       const quote =
         qRow &&
+        Boolean(qRow.is_valid_nbbo) &&
+        Number.isFinite(qBidPrice) &&
+        Number.isFinite(qAskPrice) &&
         qBidPrice > 0 &&
         qAskPrice > 0 &&
         qBidPrice <= qAskPrice &&
@@ -725,9 +806,11 @@ export function createHistoricalStore(options = {}) {
         FROM read_parquet(${sqlString(tradesUri)})
         WHERE ticker = ${sqlString(cleanSym)}
           AND sip_timestamp < ${startTsNs.toString()}::BIGINT
+          AND isfinite(price)
           AND price > 0
           AND size > 0
           AND (correction IS NULL OR correction IN (0, 1))
+          ${BASE_EXCLUDED_TRADE_FILTER_SQL}
         ORDER BY sip_timestamp DESC, sequence_number DESC
         LIMIT ${BOOTSTRAP_TRADES_LIMIT}
         `
