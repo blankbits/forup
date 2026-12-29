@@ -283,18 +283,31 @@ def test_load_skips_corrupt_receipts_and_malformed_blob_metadata(tmp_path: Path)
     storage.write_text(receipt_relative_path(dataset, bad_day), "{not valid json")
     storage.write_text(f"_meta/{dataset}/manifest.json", "{corrupt legacy")
 
+    bad_tickers_day = dt.date(2024, 6, 12)
+    bt_entry = _sample_entry(dataset, bad_tickers_day.isoformat(), etag="bt")
+    storage.write_text(
+        receipt_relative_path(dataset, bad_tickers_day), json.dumps(asdict(bt_entry))
+    )
+
     meta_map = {
         receipt_relative_path(dataset, good_day): {
             "trading_date": good_day.isoformat(),
             "source_etag": "good",
             "schema_version": "not-an-int",
         },
+        receipt_relative_path(dataset, bad_tickers_day): {
+            "trading_date": bad_tickers_day.isoformat(),
+            "source_etag": "bt",
+            "schema_version": "1",
+            "distinct_tickers": "not-an-int",
+        },
         receipt_relative_path(dataset, bad_day): {},
     }
     meta_storage = _MetadataOnlyStorage(tmp_path, meta_map)
     loaded = DatasetManifest.load(dataset, meta_storage)
-    # Good day fell back to JSON after malformed blob metadata; bad day was skipped cleanly.
+    # Good day & bad distinct_tickers day fell back to JSON; corrupt JSON day was skipped cleanly.
     assert good_day.isoformat() in loaded.fingerprints
+    assert bad_tickers_day.isoformat() in loaded.fingerprints
     assert bad_day.isoformat() not in loaded.fingerprints
 
 

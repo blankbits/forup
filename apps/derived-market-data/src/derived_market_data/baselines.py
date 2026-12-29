@@ -377,6 +377,7 @@ def build_session_levels_for_date(
                                           AND b.bucket_end_ts > {h_sess.rth_open_ts_ns}
                                           AND b.bucket_end_ts <= {close_cutoff_ns}
                                           AND ({sc_expr}) IS NOT NULL
+                                          AND COALESCE({sv_expr}, 0) > 0
                                     ),
                                     arg_max({sc_expr}, b.bucket_end_ts) FILTER (
                                         WHERE b.is_rth AND ({sc_expr}) IS NOT NULL

@@ -194,16 +194,18 @@ def test_ew_benchmark_staggered_entry_carry_forward_and_warmup_exclusion(tmp_pat
     assert rows[1][6] == pytest.approx(math.log(1.10))
     assert rows[1][7] == pytest.approx(6200.0)
     assert rows[2][1:4] == (2, 2, 1)
-    expected_log_s3 = math.log(196.0 / 200.0) / 2.0
-    assert rows[2][4] == pytest.approx(math.exp(expected_log_s3) - 1.0)
-    assert rows[2][5] == pytest.approx(1.10 * math.exp(expected_log_s3))
-    assert rows[2][6] == pytest.approx(math.log(1.10) + expected_log_s3)
+    # Buy-and-hold: AAA entered at 100 -> 110 (q=0.01, val=1.10); BBB entered at 200 (q=0.0055).
+    # At sec 3 BBB -> 196 (-2%), total val = 1.10 + 1.10*(196/200) = 2.178, I_3 = 1.089 (-1%).
+    expected_i3 = 1.089
+    assert rows[2][4] == pytest.approx(expected_i3 / 1.10 - 1.0)
+    assert rows[2][5] == pytest.approx(expected_i3)
+    assert rows[2][6] == pytest.approx(math.log(expected_i3))
     assert rows[2][7] == pytest.approx(1960.0)
     # Sec 4: odd-lot-only bar (price_eligible_count=0) contributes to ew_dollar_volume_1s (M1)
     # without moving ew_ret_1s or active_constituents.
     assert rows[3][1:4] == (2, 2, 0)
     assert rows[3][4] == pytest.approx(0.0)
-    assert rows[3][5] == pytest.approx(1.10 * math.exp(expected_log_s3))
+    assert rows[3][5] == pytest.approx(expected_i3)
     assert rows[3][7] == pytest.approx(999.0)
 
     report = validate_derived_dates([day], config=config, derived_storage=derived)
@@ -294,7 +296,7 @@ def test_ew_benchmark_zero_bid_ask_bounce_drift(tmp_path: Path) -> None:
     refdata = _make_refdata(day=day, active_figis=[("FIGI_A", "AAA"), ("FIGI_B", "BBB")])
     rows: list[tuple[str, str, int, bool, float, float, int]] = []
     # Two names oscillating +/-1% out of phase: simple-return rebalancing drifts upward;
-    # geometric log-return index MUST stay at exactly 1.0.
+    # self-financing buy-and-hold equal-weight basket returns to exactly 1.0.
     for sec in range(1, 22):
         px_a = 100.0 if sec % 2 == 1 else 101.0
         px_b = 101.0 if sec % 2 == 1 else 100.0

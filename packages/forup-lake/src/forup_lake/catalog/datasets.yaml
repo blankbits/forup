@@ -257,8 +257,8 @@ datasets:
       - {name: settled_close, type: DOUBLE, description: Settled RTH close}
       - {name: settled_rth_volume, type: BIGINT, description: "Settled RTH share volume including official closing-auction prints (SUM(tod_10s_daily.settled_volume) == settled_rth_volume - settled_closing_auction_volume)"}
       - {name: settled_rth_dollar_volume, type: DOUBLE, description: "Settled RTH dollar volume including official closing-auction prints"}
-      - {name: settled_closing_auction_volume, type: BIGINT, description: "Settled official closing-auction share volume in [rth_open, rth_close + 300s] (already included in settled_rth_volume)"}
-      - {name: settled_closing_auction_dollar_volume, type: DOUBLE, description: "Settled official closing-auction dollar volume in [rth_open, rth_close + 300s] (already included in settled_rth_dollar_volume)"}
+      - {name: settled_closing_auction_volume, type: BIGINT, description: "Settled post-close official closing-auction share volume in (rth_close, rth_close + 300s] (already included in settled_rth_volume)"}
+      - {name: settled_closing_auction_dollar_volume, type: DOUBLE, description: "Settled post-close official closing-auction dollar volume in (rth_close, rth_close + 300s] (already included in settled_rth_dollar_volume)"}
 
   - id: derived.rollups.tod_10s_daily
     tier: derived_core

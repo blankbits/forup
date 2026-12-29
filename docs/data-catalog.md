@@ -271,8 +271,8 @@ Lightweight settled RTH daily OHLCV rollup emitted alongside trades_1s for fast 
 | `settled_close` | `DOUBLE` | Settled RTH close |
 | `settled_rth_volume` | `BIGINT` | Settled RTH share volume including official closing-auction prints (SUM(tod_10s_daily.settled_volume) == settled_rth_volume - settled_closing_auction_volume) |
 | `settled_rth_dollar_volume` | `DOUBLE` | Settled RTH dollar volume including official closing-auction prints |
-| `settled_closing_auction_volume` | `BIGINT` | Settled official closing-auction share volume in [rth_open, rth_close + 300s] (already included in settled_rth_volume) |
-| `settled_closing_auction_dollar_volume` | `DOUBLE` | Settled official closing-auction dollar volume in [rth_open, rth_close + 300s] (already included in settled_rth_dollar_volume) |
+| `settled_closing_auction_volume` | `BIGINT` | Settled post-close official closing-auction share volume in (rth_close, rth_close + 300s] (already included in settled_rth_volume) |
+| `settled_closing_auction_dollar_volume` | `DOUBLE` | Settled post-close official closing-auction dollar volume in (rth_close, rth_close + 300s] (already included in settled_rth_dollar_volume) |
 
 ### `derived.rollups.tod_10s_daily`
 

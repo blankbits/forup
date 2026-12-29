@@ -119,9 +119,15 @@ STALE_VOLUME_EXCLUDED_CONDITIONS_ALWAYS: tuple[str, ...] = (
     "30",  # Sold Last
     "32",  # Sold Out of Sequence
     "33",  # Sold Out of Sequence & Stopped Stock
+    "35",  # Stock Option (delta-neutral option leg)
     "52",  # Contingent Trade
     "53",  # Qualified Contingent Trade (QCT)
 )
+
+# Off-exchange FINRA TRF (exchange=4) prints reported >2s after participant execution
+# carry no late SIP condition code under Rule 6380A; exclude them from timely OHLC/volume.
+TRF_EXCHANGE_CODE = 4
+TRF_MAX_REPORTING_LAG_NS = 2 * NS_PER_SECOND
 
 
 @dataclass(frozen=True)
@@ -198,11 +204,15 @@ def _build_trades_1s_sql(
     has_cond = "conditions" in col_names
     has_id = "id" in col_names
     has_seq = "sequence_number" in col_names
+    has_exch = "exchange" in col_names
+    has_part_ts = "participant_timestamp" in col_names
 
     corr_expr = "COALESCE(t.correction, 0::SMALLINT)" if has_corr else "0::SMALLINT"
     cond_expr = "t.conditions" if has_cond else "NULL::VARCHAR"
     id_expr = "t.id" if has_id else "NULL::VARCHAR"
     seq_expr = "COALESCE(t.sequence_number, -1::BIGINT)" if has_seq else "-1::BIGINT"
+    exch_expr = "COALESCE(t.exchange::INTEGER, -1::INTEGER)" if has_exch else "-1::INTEGER"
+    part_ts_expr = "t.participant_timestamp::BIGINT" if has_part_ts else "NULL::BIGINT"
     close_auction_end_ns = rth_close_ts_ns + 300 * NS_PER_SECOND
 
     # Dual live + settled streams:
@@ -245,11 +255,11 @@ def _build_trades_1s_sql(
              AND r.seq_key = c12.seq_key
         """
         live_price_expr = (
-            "CASE WHEN r.corr = 1 AND c12.orig_price IS NOT NULL "
+            "CASE WHEN r.corr = 1 AND c12.id IS NOT NULL "
             "THEN c12.orig_price ELSE r.raw_price END"
         )
         live_size_expr = (
-            "CASE WHEN r.corr = 1 AND c12.orig_size IS NOT NULL "
+            "CASE WHEN r.corr = 1 AND c12.id IS NOT NULL "
             "THEN c12.orig_size ELSE r.raw_size END"
         )
         live_cond_expr = (
@@ -272,6 +282,13 @@ def _build_trades_1s_sql(
             f"lambda c: trim(c, ' []')) END"
         )
 
+    stale_trf_expr = (
+        f"(r.exchange = {TRF_EXCHANGE_CODE} "
+        "AND r.participant_timestamp IS NOT NULL "
+        "AND r.participant_timestamp > 0 "
+        f"AND (r.sip_timestamp - r.participant_timestamp) > {TRF_MAX_REPORTING_LAG_NS})"
+    )
+
     return f"""
         WITH {corr12_cte}
         raw_scoped AS (
@@ -282,6 +299,8 @@ def _build_trades_1s_sql(
                 {seq_expr} AS seq_key,
                 {id_expr} AS trade_id,
                 {corr_expr} AS corr,
+                {exch_expr} AS exchange,
+                {part_ts_expr} AS participant_timestamp,
                 t.price::DOUBLE AS raw_price,
                 t.size::BIGINT AS raw_size,
                 {cond_expr} AS raw_conditions
@@ -296,6 +315,9 @@ def _build_trades_1s_sql(
                 r.ticker,
                 r.sip_timestamp,
                 r.seq_key,
+                r.exchange,
+                r.participant_timestamp,
+                {stale_trf_expr} AS is_stale_trf,
                 (r.corr IN (0, 1)) AS is_settled,
                 (r.corr IN (1, 7, 8)) AS is_later_corrected,
                 {unmatched_corr1_expr} AS is_unmatched_corr1,
@@ -316,6 +338,7 @@ def _build_trades_1s_sql(
                 ticker,
                 sip_timestamp,
                 seq_key,
+                is_stale_trf,
                 is_settled,
                 is_later_corrected,
                 is_unmatched_corr1,
@@ -349,6 +372,7 @@ def _build_trades_1s_sql(
                 ticker,
                 sip_timestamp,
                 seq_key,
+                is_stale_trf,
                 is_settled,
                 is_later_corrected,
                 is_unmatched_corr1,
@@ -437,21 +461,28 @@ def _build_trades_1s_sql(
                 sec_since_open,
                 is_rth,
                 pass_base,
-                (pass_base AND pass_price_cond) AS is_price_eligible,
+                (pass_base AND pass_price_cond AND NOT is_stale_trf) AS is_price_eligible,
                 (
                     pass_base
                     AND pass_stale_vol_cond
+                    AND NOT is_stale_trf
                     AND (NOT is_rth OR NOT has_form_t)
                 ) AS is_live_vol_eligible,
-                (settled_pass_base AND settled_pass_price_cond) AS is_settled_price_eligible,
+                (
+                    settled_pass_base
+                    AND settled_pass_price_cond
+                    AND NOT is_stale_trf
+                ) AS is_settled_price_eligible,
                 (
                     settled_pass_base
                     AND settled_pass_stale_vol_cond
+                    AND NOT is_stale_trf
                     AND (NOT is_rth OR NOT settled_has_form_t)
                 ) AS is_settled_vol_eligible,
                 (
                     settled_pass_base
                     AND settled_pass_price_cond
+                    AND NOT is_stale_trf
                     AND settled_has_close_cond
                     AND sip_timestamp >= {rth_open_ts_ns}
                     AND sip_timestamp <= {close_auction_end_ns}
@@ -524,13 +555,31 @@ def _build_trades_1s_sql(
                 )::DOUBLE AS settled_dollar_volume,
                 arg_max(
                     settled_price,
-                    struct_pack(ts := sip_timestamp, seq := seq_key)
+                    struct_pack(sz := settled_size, ts := sip_timestamp, seq := seq_key)
                 ) FILTER (
                     WHERE is_settled_closing_auction
                 ) AS settled_closing_auction_price,
-                max(sip_timestamp) FILTER (
+                max(settled_size) FILTER (
+                    WHERE is_settled_closing_auction
+                ) AS settled_closing_auction_size,
+                arg_max(
+                    sip_timestamp,
+                    struct_pack(sz := settled_size, ts := sip_timestamp, seq := seq_key)
+                ) FILTER (
                     WHERE is_settled_closing_auction
                 ) AS settled_closing_auction_ts,
+                COALESCE(
+                    SUM(settled_size) FILTER (
+                        WHERE is_settled_closing_auction AND NOT is_rth
+                    ),
+                    0
+                )::BIGINT AS settled_closing_auction_post_vol,
+                COALESCE(
+                    SUM(settled_price * settled_size) FILTER (
+                        WHERE is_settled_closing_auction AND NOT is_rth
+                    ),
+                    0.0
+                )::DOUBLE AS settled_closing_auction_post_dvol,
                 COALESCE(bool_or(is_later_corrected), false) AS has_later_corrected_trade,
                 (COUNT(*) FILTER (WHERE is_unmatched_corr1))::BIGINT AS unmatched_corr1_count
             FROM eligible
@@ -574,7 +623,10 @@ def _build_trades_1s_sql(
             has_later_corrected_trade,
             settled_dollar_volume,
             settled_closing_auction_price,
+            settled_closing_auction_size,
             settled_closing_auction_ts,
+            settled_closing_auction_post_vol,
+            settled_closing_auction_post_dvol,
             unmatched_corr1_count
         FROM agg
         ORDER BY composite_figi, bucket_end_ts
@@ -687,16 +739,26 @@ def _emit_daily_rollups(
                 max({sh_expr}) FILTER (WHERE is_rth) AS raw_settled_high,
                 min({sl_expr}) FILTER (WHERE is_rth) AS raw_settled_low,
                 COALESCE(
-                    arg_max(settled_closing_auction_price, settled_closing_auction_ts) FILTER (
+                    arg_max(
+                        settled_closing_auction_price,
+                        struct_pack(
+                            sz := settled_closing_auction_size,
+                            ts := settled_closing_auction_ts
+                        )
+                    ) FILTER (
                         WHERE settled_closing_auction_price IS NOT NULL
                     ),
                     arg_max({sc_expr}, bucket_end_ts) FILTER (
                         WHERE is_rth AND ({sc_expr}) IS NOT NULL
                     )
                 ) AS settled_close,
-                COALESCE(SUM({sv_expr}) FILTER (WHERE is_rth), 0)::BIGINT AS settled_rth_volume,
+                COALESCE(SUM({sv_expr}) FILTER (WHERE is_rth), 0)::BIGINT AS continuous_rth_volume,
                 COALESCE(SUM(settled_dollar_volume) FILTER (WHERE is_rth), 0.0)::DOUBLE
-                    AS settled_rth_dollar_volume
+                    AS continuous_rth_dollar_volume,
+                COALESCE(SUM(settled_closing_auction_post_vol), 0)::BIGINT
+                    AS settled_closing_auction_volume,
+                COALESCE(SUM(settled_closing_auction_post_dvol), 0.0)::DOUBLE
+                    AS settled_closing_auction_dollar_volume
             FROM bars_agg
             GROUP BY composite_figi
             HAVING max({sh_expr}) FILTER (WHERE is_rth) IS NOT NULL
@@ -714,8 +776,12 @@ def _emit_daily_rollups(
                 raw_settled_low, COALESCE(settled_close, raw_settled_low)
             ) AS settled_low,
             settled_close,
-            settled_rth_volume,
-            settled_rth_dollar_volume
+            (continuous_rth_volume + settled_closing_auction_volume)::BIGINT
+                AS settled_rth_volume,
+            (continuous_rth_dollar_volume + settled_closing_auction_dollar_volume)::DOUBLE
+                AS settled_rth_dollar_volume,
+            settled_closing_auction_volume,
+            settled_closing_auction_dollar_volume
         FROM per_figi
         ORDER BY composite_figi
     """

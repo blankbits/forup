@@ -113,13 +113,20 @@ def asof_join_trades_to_quotes(
     """Align each trade causally with the latest completed 1s NBBO snapshot."""
     trades_glob = silver_glob(storage_root, trades_dataset)
     quotes_glob = silver_glob(storage_root, quotes_dataset)
-    q_cols = {
-        str(r[0])
-        for r in con.execute(
-            f"DESCRIBE SELECT * FROM read_parquet({_quote_sql_str(quotes_glob)}, "
-            "hive_partitioning=true) LIMIT 0"
-        ).fetchall()
-    }
+    clean_quotes = quotes_dataset.strip("/")
+    day_quotes_glob = (
+        f"{str(storage_root).rstrip('/')}/silver/{clean_quotes}/"
+        f"year={trading_date:%Y}/month={trading_date:%m}/date={trading_date:%Y-%m-%d}/*.parquet"
+    )
+    try:
+        q_cols = {
+            str(r[0])
+            for r in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet({_quote_sql_str(day_quotes_glob)}) LIMIT 0"
+            ).fetchall()
+        }
+    except duckdb.IOException:
+        q_cols = set()
     valid_col = "is_valid_nbbo" if "is_valid_nbbo" in q_cols else "TRUE AS is_valid_nbbo"
     return con.sql(
         f"""

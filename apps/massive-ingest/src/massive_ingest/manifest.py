@@ -175,6 +175,7 @@ def _fingerprint_from_blob_metadata(meta: dict[str, str]) -> ManifestFingerprint
         row_count = int(meta.get("row_count", 0) or 0)
         silver_size_bytes = int(meta.get("silver_size_bytes", 0) or 0)
         source_size_bytes = int(meta.get("source_size_bytes", 0) or 0)
+        distinct_tickers = _parse_int_or_none(meta.get("distinct_tickers"))
     except (ValueError, TypeError):
         LOGGER.warning("Ignoring malformed receipt blob metadata for %s", trading_date)
         return None
@@ -184,7 +185,7 @@ def _fingerprint_from_blob_metadata(meta: dict[str, str]) -> ManifestFingerprint
         schema_version=schema_version,
         row_count=row_count,
         silver_size_bytes=silver_size_bytes,
-        distinct_tickers=_parse_int_or_none(meta.get("distinct_tickers")),
+        distinct_tickers=distinct_tickers,
         ingested_at_utc=str(meta.get("ingested_at_utc", "")),
         full_market=_parse_legacy_full_market(meta),
         source_size_bytes=source_size_bytes,

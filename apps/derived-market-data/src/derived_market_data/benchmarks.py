@@ -1,15 +1,18 @@
-"""Causal 1-second equal-weight universe benchmark (`derived/benchmarks/ew_sp500_1s/v=1/`).
+"""Causal 1-second intraday buy-and-hold equal-weight universe benchmark (`ew_sp500_1s/v=1/`).
 
-Builds a dense RTH 1-second equal-weight return series (`sec_since_open = 1 .. session_duration_s`)
+Builds a dense RTH 1-second equal-weight basket (`sec_since_open = 1 .. session_duration_s`)
 strictly from point-in-time active universe constituents in `derived/bars/trades_1s/v=3/`:
 - Zero backward backfill: each constituent enters `active_constituents` at its first causal RTH
-  price-eligible print with `0.0` return.
-- Carry-forward on quiet seconds: non-trading seconds contribute `0.0` return for active names.
+  price-eligible print with fixed shares `q_i = I_{s_i - 1} / P_{i, s_i}` (zero jump).
+- Exact self-financing buy-and-hold wealth path: zero bid-ask bounce compounding and zero
+  Value-Line volatility drag (`ew_ret_1s = ew_index[t] / ew_index[t-1] - 1`).
+- Self-healing symmetric `[0.5x, 2.0x]` single-tick outlier clamp relative to last clean price.
 - Excludes warmup-only symbols (`refdata.active_members(trading_date)`).
 """
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import math
 import tempfile
@@ -34,7 +37,8 @@ from derived_market_data.config import DerivedMarketDataConfig
 
 EW_BENCHMARK_STAGE = "ew_sp500_1s"
 EW_BENCHMARK_SCHEMA_VERSION = 1
-_MAX_ABS_CONSTITUENT_LOG_RET = math.log(2.0)  # Symmetric [0.5x, 2.0x] 1s step log-return clip
+_MAX_PRICE_STEP_MULT = 2.0  # Symmetric [0.5x, 2.0x] single-tick clamp
+_MIN_PRICE_STEP_MULT = 0.5
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,103 @@ def _parquet_copy_options(config: DerivedMarketDataConfig) -> str:
     return parquet_copy_options_from_config(config.parquet)
 
 
+def _compute_buy_and_hold_rows(
+    *,
+    session_duration_s: int,
+    universe_count: int,
+    rth_open_ts_ns: int,
+    trading_date_iso: str,
+    bar_rows: list[tuple[int, int, float, bool]],
+    dvol_rows: list[tuple[int, float]],
+) -> tuple[list[tuple[object, ...]], int]:
+    """Compute dense 1..session_duration_s buy-and-hold equal-weight basket rows.
+
+    `bar_rows` must be sorted by `(sec_since_open, figi_idx)` where `sec_since_open` is in
+    `[1, session_duration_s]` and `figi_idx` is in `[0, universe_count)`.
+    """
+    n = session_duration_s
+    dvol_by_sec = [0.0] * n
+    for sec, dv in dvol_rows:
+        if 1 <= sec <= n:
+            dvol_by_sec[sec - 1] = dv
+
+    shares = [0.0] * universe_count
+    eff_price = [0.0] * universe_count
+    active_count = 0
+    total_value = 0.0
+    index_level = 1.0
+
+    row_i = 0
+    n_rows = len(bar_rows)
+    out_rows: list[tuple[object, ...]] = []
+    for sec in range(1, n + 1):
+        traded = 0
+        corrected = 0
+        outliers = 0
+        max_abs_step = 0.0
+        new_prices: list[tuple[int, float]] = []
+
+        while row_i < n_rows and bar_rows[row_i][0] == sec:
+            _s, figi_idx, close_px, has_corr = bar_rows[row_i]
+            row_i += 1
+            traded += 1
+            if has_corr:
+                corrected += 1
+            if shares[figi_idx] > 0.0:
+                prev_px = eff_price[figi_idx]
+                raw_abs_ret = abs((close_px / prev_px) - 1.0)
+                if raw_abs_ret > max_abs_step:
+                    max_abs_step = raw_abs_ret
+                lo = prev_px * _MIN_PRICE_STEP_MULT
+                hi = prev_px * _MAX_PRICE_STEP_MULT
+                if close_px < lo:
+                    p_eff = lo
+                    outliers += 1
+                elif close_px > hi:
+                    p_eff = hi
+                    outliers += 1
+                else:
+                    p_eff = close_px
+                total_value += shares[figi_idx] * (p_eff - prev_px)
+                eff_price[figi_idx] = p_eff
+            else:
+                new_prices.append((figi_idx, close_px))
+
+        if active_count > 0:
+            new_index = total_value / active_count
+            ew_ret = (new_index / index_level) - 1.0
+            index_level = new_index
+        else:
+            ew_ret = 0.0
+
+        for figi_idx, p_first in new_prices:
+            shares[figi_idx] = index_level / p_first
+            eff_price[figi_idx] = p_first
+            total_value += index_level
+            active_count += 1
+
+        bucket_end_ts = rth_open_ts_ns + sec * NS_PER_SECOND
+        out_rows.append(
+            (
+                trading_date_iso,
+                bucket_end_ts,
+                sec,
+                universe_count,
+                active_count,
+                traded,
+                corrected,
+                outliers,
+                max_abs_step,
+                ew_ret,
+                index_level,
+                math.log(index_level),
+                dvol_by_sec[sec - 1],
+            )
+        )
+
+    return out_rows, active_count
+
+
 def build_ew_benchmark_1s_for_date(
     trading_date: dt.date,
     *,
@@ -66,7 +167,7 @@ def build_ew_benchmark_1s_for_date(
     known_bars_sizes: dict[str, int] | None = None,
     scratch_root: Path | None = None,
 ) -> BenchmarkBuildResult:
-    """Build dense causal 1s equal-weight benchmark Parquet for one trading date."""
+    """Build dense causal 1s buy-and-hold equal-weight benchmark Parquet for one trading date."""
     sess = session_info(trading_date)
     active = refdata.active_members(trading_date)
     if not active:
@@ -108,29 +209,34 @@ def build_ew_benchmark_1s_for_date(
         tmp = Path(tmpdir)
         bars_local = stage_local_input(derived_storage, bars_rel, tmp)
         out_local = tmp / "data.parquet"
+        csv_local = tmp / "ew_rows.csv"
         duckdb_tmp = tmp / "duckdb_tmp"
         duckdb_tmp.mkdir(parents=True, exist_ok=True)
 
         con = duckdb.connect(database=":memory:")
         try:
             _configure_duckdb(con, config, duckdb_tmp)
-            con.execute("CREATE TEMP TABLE active_members (composite_figi VARCHAR NOT NULL)")
+            con.execute(
+                "CREATE TEMP TABLE active_members ("
+                "composite_figi VARCHAR NOT NULL, figi_idx INTEGER NOT NULL)"
+            )
             con.executemany(
-                "INSERT INTO active_members (composite_figi) VALUES (?)",
-                [(figi,) for figi, _ticker in active],
+                "INSERT INTO active_members (composite_figi, figi_idx) VALUES (?, ?)",
+                [(figi, idx) for idx, (figi, _ticker) in enumerate(active)],
             )
 
             bars_sql = _quote_sql_str(str(bars_local))
-            day_sql = _quote_sql_str(day_iso)
-            select_sql = f"""
-                WITH eligible AS (
+            bar_rows = [
+                (int(r[0]), int(r[1]), float(r[2]), bool(r[3]))
+                for r in con.execute(
+                    f"""
                     SELECT
-                        b.composite_figi,
                         CAST(b.sec_since_open AS INTEGER) AS sec_since_open,
+                        m.figi_idx,
                         b.close::DOUBLE AS close,
                         COALESCE(b.has_later_corrected_trade, false) AS has_later_corrected_trade
                     FROM read_parquet({bars_sql}) AS b
-                    SEMI JOIN active_members AS m
+                    INNER JOIN active_members AS m
                       ON b.composite_figi = m.composite_figi
                     WHERE b.is_rth = true
                       AND b.sec_since_open BETWEEN 1 AND {sess.session_duration_s}
@@ -138,8 +244,14 @@ def build_ew_benchmark_1s_for_date(
                       AND isfinite(b.close)
                       AND b.close > 0
                       AND b.price_eligible_count > 0
-                ),
-                rth_dollar_vol AS (
+                    ORDER BY sec_since_open, m.figi_idx
+                    """
+                ).fetchall()
+            ]
+            dvol_rows = [
+                (int(r[0]), float(r[1]))
+                for r in con.execute(
+                    f"""
                     SELECT
                         CAST(b.sec_since_open AS INTEGER) AS sec_since_open,
                         SUM(b.dollar_volume)::DOUBLE AS ew_dollar_volume_1s
@@ -152,163 +264,64 @@ def build_ew_benchmark_1s_for_date(
                       AND isfinite(b.dollar_volume)
                       AND b.dollar_volume >= 0
                     GROUP BY CAST(b.sec_since_open AS INTEGER)
-                ),
-                steps AS (
-                    SELECT
-                        composite_figi,
-                        sec_since_open,
-                        has_later_corrected_trade,
-                        LAG(close) OVER (
-                            PARTITION BY composite_figi
-                            ORDER BY sec_since_open
-                        ) AS prev_close,
-                        close
-                    FROM eligible
-                ),
-                step_rets AS (
-                    SELECT
-                        composite_figi,
-                        sec_since_open,
-                        has_later_corrected_trade,
-                        prev_close,
-                        CASE
-                            WHEN prev_close IS NOT NULL AND prev_close > 0
-                            THEN (close / prev_close) - 1.0
-                            ELSE 0.0
-                        END AS raw_step_ret,
-                        CASE
-                            WHEN prev_close IS NOT NULL AND prev_close > 0
-                            THEN LN(close / prev_close)
-                            ELSE 0.0
-                        END AS raw_log_ret
-                    FROM steps
-                ),
-                per_sec AS (
-                    SELECT
-                        sec_since_open,
-                        SUM(CASE WHEN prev_close IS NULL THEN 1 ELSE 0 END)::BIGINT
-                            AS new_entrants,
-                        COUNT(DISTINCT composite_figi)::UINTEGER AS traded_constituents,
-                        COUNT(DISTINCT composite_figi) FILTER (
-                            WHERE has_later_corrected_trade
-                        )::UINTEGER AS corrected_constituents,
-                        COUNT(DISTINCT composite_figi) FILTER (
-                            WHERE prev_close IS NOT NULL AND prev_close > 0
-                              AND ABS(raw_log_ret) > {_MAX_ABS_CONSTITUENT_LOG_RET}
-                        )::UINTEGER AS outlier_step_constituents,
-                        COALESCE(MAX(ABS(raw_step_ret)), 0.0)::DOUBLE
-                            AS max_constituent_abs_ret_1s,
-                        SUM(
-                            CASE
-                                WHEN prev_close IS NOT NULL AND prev_close > 0
-                                THEN LEAST(
-                                    {_MAX_ABS_CONSTITUENT_LOG_RET}::DOUBLE,
-                                    GREATEST(-{_MAX_ABS_CONSTITUENT_LOG_RET}::DOUBLE, raw_log_ret)
-                                )
-                                ELSE 0.0
-                            END
-                        )::DOUBLE AS sum_log_ret
-                    FROM step_rets
-                    GROUP BY sec_since_open
-                ),
-                grid AS (
-                    SELECT
-                        CAST(gs.sec_since_open AS INTEGER) AS sec_since_open
-                    FROM range(1, {sess.session_duration_s + 1}) AS gs(sec_since_open)
-                ),
-                dense AS (
-                    SELECT
-                        g.sec_since_open,
-                        COALESCE(p.new_entrants, 0) AS new_entrants,
-                        COALESCE(p.traded_constituents, 0)::UINTEGER AS traded_constituents,
-                        COALESCE(p.corrected_constituents, 0)::UINTEGER AS corrected_constituents,
-                        COALESCE(p.outlier_step_constituents, 0)::UINTEGER
-                            AS outlier_step_constituents,
-                        COALESCE(p.max_constituent_abs_ret_1s, 0.0)::DOUBLE
-                            AS max_constituent_abs_ret_1s,
-                        COALESCE(p.sum_log_ret, 0.0)::DOUBLE AS sum_log_ret,
-                        COALESCE(dv.ew_dollar_volume_1s, 0.0)::DOUBLE AS ew_dollar_volume_1s
-                    FROM grid AS g
-                    LEFT JOIN per_sec AS p
-                      ON g.sec_since_open = p.sec_since_open
-                    LEFT JOIN rth_dollar_vol AS dv
-                      ON g.sec_since_open = dv.sec_since_open
-                ),
-                with_active AS (
-                    SELECT
-                        sec_since_open,
-                        SUM(new_entrants) OVER (
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        )::UINTEGER AS active_constituents,
-                        COALESCE(
-                            SUM(new_entrants) OVER (
-                                ORDER BY sec_since_open
-                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                            ),
-                            0
-                        )::UINTEGER AS prior_active_constituents,
-                        traded_constituents,
-                        corrected_constituents,
-                        outlier_step_constituents,
-                        max_constituent_abs_ret_1s,
-                        sum_log_ret,
-                        ew_dollar_volume_1s
-                    FROM dense
-                ),
-                with_ret AS (
-                    SELECT
-                        sec_since_open,
-                        active_constituents,
-                        traded_constituents,
-                        corrected_constituents,
-                        outlier_step_constituents,
-                        max_constituent_abs_ret_1s,
-                        CASE
-                            WHEN prior_active_constituents > 0
-                            THEN sum_log_ret / prior_active_constituents::DOUBLE
-                            ELSE 0.0::DOUBLE
-                        END AS ew_log_ret_1s,
-                        ew_dollar_volume_1s
-                    FROM with_active
-                ),
-                with_cum AS (
-                    SELECT
-                        sec_since_open,
-                        active_constituents,
-                        traded_constituents,
-                        corrected_constituents,
-                        outlier_step_constituents,
-                        max_constituent_abs_ret_1s,
-                        (EXP(ew_log_ret_1s) - 1.0)::DOUBLE AS ew_ret_1s,
-                        SUM(ew_log_ret_1s) OVER (
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        )::DOUBLE AS ew_cum_log_ret,
-                        ew_dollar_volume_1s
-                    FROM with_ret
-                )
-                SELECT
-                    DATE {day_sql} AS trading_date,
-                    ({sess.rth_open_ts_ns}::BIGINT
-                        + sec_since_open::BIGINT * {NS_PER_SECOND}::BIGINT) AS bucket_end_ts,
-                    sec_since_open,
-                    {universe_count}::UINTEGER AS universe_constituents,
-                    active_constituents,
-                    traded_constituents,
-                    corrected_constituents,
-                    outlier_step_constituents,
-                    max_constituent_abs_ret_1s,
-                    ew_ret_1s,
-                    EXP(ew_cum_log_ret)::DOUBLE AS ew_index,
-                    ew_cum_log_ret,
-                    ew_dollar_volume_1s
-                FROM with_cum
-                ORDER BY bucket_end_ts
-            """
+                    """
+                ).fetchall()
+            ]
+
+            out_rows, max_active = _compute_buy_and_hold_rows(
+                session_duration_s=sess.session_duration_s,
+                universe_count=universe_count,
+                rth_open_ts_ns=sess.rth_open_ts_ns,
+                trading_date_iso=day_iso,
+                bar_rows=bar_rows,
+                dvol_rows=dvol_rows,
+            )
+
+            with csv_local.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.writer(fh)
+                writer.writerows(out_rows)
+
+            csv_sql = _quote_sql_str(str(csv_local))
             copy_opts = _parquet_copy_options(config)
             con.execute(
-                f"COPY ({select_sql}) TO {_quote_sql_str(str(out_local))} ({copy_opts})"
+                f"""
+                COPY (
+                    SELECT
+                        trading_date,
+                        bucket_end_ts,
+                        sec_since_open,
+                        universe_constituents,
+                        active_constituents,
+                        traded_constituents,
+                        corrected_constituents,
+                        outlier_step_constituents,
+                        max_constituent_abs_ret_1s,
+                        ew_ret_1s,
+                        ew_index,
+                        ew_cum_log_ret,
+                        ew_dollar_volume_1s
+                    FROM read_csv(
+                        {csv_sql},
+                        header=false,
+                        columns={{
+                            'trading_date': 'DATE',
+                            'bucket_end_ts': 'BIGINT',
+                            'sec_since_open': 'INTEGER',
+                            'universe_constituents': 'UINTEGER',
+                            'active_constituents': 'UINTEGER',
+                            'traded_constituents': 'UINTEGER',
+                            'corrected_constituents': 'UINTEGER',
+                            'outlier_step_constituents': 'UINTEGER',
+                            'max_constituent_abs_ret_1s': 'DOUBLE',
+                            'ew_ret_1s': 'DOUBLE',
+                            'ew_index': 'DOUBLE',
+                            'ew_cum_log_ret': 'DOUBLE',
+                            'ew_dollar_volume_1s': 'DOUBLE'
+                        }}
+                    )
+                    ORDER BY bucket_end_ts
+                ) TO {_quote_sql_str(str(out_local))} ({copy_opts})
+                """
             )
 
             ok, reason = verify_local_parquet(out_local)
@@ -318,13 +331,7 @@ def build_ew_benchmark_1s_for_date(
             if schema_errors:
                 raise ValueError(f"ew_sp500_1s schema mismatch: {'; '.join(schema_errors)}")
 
-            out_sql = _quote_sql_str(str(out_local))
-            row = con.execute(
-                f"SELECT COUNT(*), COALESCE(MAX(active_constituents), 0) "
-                f"FROM read_parquet({out_sql})"
-            ).fetchone()
-            assert row is not None
-            row_count, max_active = row
+            row_count = len(out_rows)
         finally:
             con.close()
 
