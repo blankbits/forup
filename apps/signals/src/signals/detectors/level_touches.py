@@ -207,6 +207,7 @@ def level_touches_config_hash(config: SignalsConfig) -> str:
             "retouch_mode": config.level_touches.retouch_mode,
             "retouch_excursion_bps": config.level_touches.retouch_excursion_bps,
             "retouch_cooldown_s": config.level_touches.retouch_cooldown_s,
+            "cooldown_spec": "end_of_bar_full_range_v2",
             "z_eps": config.level_touches.z_eps,
         },
     }
@@ -696,22 +697,7 @@ def _compute_first_touch_events(
             )
             is_first_bar = int(row[col_idx["price_bar_seq"]]) == 1
 
-            if retouch_mode == "cooldown":
-                for (side, w), (l_px, _l_dt) in active_levels.items():
-                    key = (side, w)
-                    if armed[key]:
-                        continue
-                    dist_away = abs(b_close - l_px) / l_px if l_px > 0 else 0.0
-                    if dist_away >= excursion_frac:
-                        started = away_since[key]
-                        if started is None:
-                            away_since[key] = sec
-                        elif (sec - started) >= cooldown_s:
-                            armed[key] = True
-                            away_since[key] = None
-                    else:
-                        away_since[key] = None
-
+            touched_this_bar: set[tuple[str, int]] = set()
             for side in ("high", "low"):
                 hits: list[tuple[int, float, dt.date, str]] = []
                 for w in _LEVEL_WINDOWS:
@@ -740,6 +726,7 @@ def _compute_first_touch_events(
                     touch_count[key] += 1
                     armed[key] = False
                     away_since[key] = None
+                    touched_this_bar.add(key)
 
                 hits.sort(key=lambda h: h[0])
                 min_w = hits[0][0]
@@ -852,6 +839,25 @@ def _compute_first_touch_events(
                         "split_adjusted_any": bool(lv["split_adjusted_any"]),
                     }
                 )
+
+            if retouch_mode == "cooldown":
+                for (side, w), (l_px, _l_dt) in active_levels.items():
+                    key = (side, w)
+                    if armed[key] or key in touched_this_bar:
+                        continue
+                    if l_px <= 0 or (b_low <= l_px <= b_high):
+                        dist_away = 0.0
+                    else:
+                        dist_away = min(abs(b_low - l_px), abs(b_high - l_px)) / l_px
+                    if dist_away >= excursion_frac:
+                        started = away_since[key]
+                        if started is None:
+                            away_since[key] = sec
+                        elif (sec - started) >= cooldown_s:
+                            armed[key] = True
+                            away_since[key] = None
+                    else:
+                        away_since[key] = None
 
     del bar_rows, bars_by_figi
     return raw_candidates
@@ -1519,17 +1525,38 @@ class LevelTouchesDetector:
                 )
             )
 
+        sess = session_info(trading_date)
+        desc_rows = con.execute(f"DESCRIBE SELECT * FROM read_parquet({sql_path})").fetchall()
+        cols_types = {str(r[0]): str(r[1]).upper() for r in desc_rows}
+        finite_preds = [
+            f"({col} IS NOT NULL AND NOT isfinite({col}))"
+            for col, dtype in cols_types.items()
+            if "DOUBLE" in dtype or "FLOAT" in dtype
+        ]
+        frac_preds = [
+            f"({col} IS NOT NULL AND ({col} < 0.0 OR {col} > 1.0 + 1e-9))"
+            for col in ("iso_vol_frac_60s", "odd_lot_vol_frac_60s")
+            if col in cols_types
+        ]
+        extra_preds = [*finite_preds, *frac_preds]
+        extra_sql = ("OR " + " OR ".join(extra_preds)) if extra_preds else ""
+
         bad_row = con.execute(
             f"""
             SELECT COUNT(*)
             FROM read_parquet({sql_path})
             WHERE primary_level_date >= trading_date
+               OR sec_since_open < 1
+               OR sec_since_open > {sess.session_duration_s}
+               OR signal_ts_ns <= {sess.rth_open_ts_ns}
+               OR signal_ts_ns > {sess.rth_close_ts_ns}
                OR vol_10s > vol_60s
                OR vol_60s > vol_300s
                OR vol_300s > cum_vol
                OR level_count_touched != len(levels_touched)
                OR approach_side NOT IN ('from_below', 'from_above', 'gapped_beyond')
                OR level_side NOT IN ('high', 'low')
+               {extra_sql}
             """
         ).fetchone()
         assert bad_row is not None
@@ -1540,7 +1567,8 @@ class LevelTouchesDetector:
                     self.name,
                     day_iso,
                     "structural_invariants",
-                    f"Found {bad_cand} candidate rows failing causality/volume/schema checks.",
+                    f"Found {bad_cand} candidate rows failing causality/RTH/volume/finite/"
+                    "schema checks.",
                 )
             )
         return issues

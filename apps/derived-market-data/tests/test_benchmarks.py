@@ -194,13 +194,17 @@ def test_ew_benchmark_staggered_entry_carry_forward_and_warmup_exclusion(tmp_pat
     assert rows[1][6] == pytest.approx(math.log(1.10))
     assert rows[1][7] == pytest.approx(6200.0)
     assert rows[2][1:4] == (2, 2, 1)
-    assert rows[2][4] == pytest.approx(-0.01)
-    assert rows[2][5] == pytest.approx(1.10 * 0.99)
+    expected_log_s3 = math.log(196.0 / 200.0) / 2.0
+    assert rows[2][4] == pytest.approx(math.exp(expected_log_s3) - 1.0)
+    assert rows[2][5] == pytest.approx(1.10 * math.exp(expected_log_s3))
+    assert rows[2][6] == pytest.approx(math.log(1.10) + expected_log_s3)
     assert rows[2][7] == pytest.approx(1960.0)
+    # Sec 4: odd-lot-only bar (price_eligible_count=0) contributes to ew_dollar_volume_1s (M1)
+    # without moving ew_ret_1s or active_constituents.
     assert rows[3][1:4] == (2, 2, 0)
     assert rows[3][4] == pytest.approx(0.0)
-    assert rows[3][5] == pytest.approx(1.10 * 0.99)
-    assert rows[3][7] == pytest.approx(0.0)
+    assert rows[3][5] == pytest.approx(1.10 * math.exp(expected_log_s3))
+    assert rows[3][7] == pytest.approx(999.0)
 
     report = validate_derived_dates([day], config=config, derived_storage=derived)
     assert report.ok, report.issues
@@ -253,22 +257,60 @@ def test_ew_benchmark_clips_extreme_step_return_and_records_audit_cols(tmp_path:
         [
             ("FIGI_A", "AAA", 1, True, 100.0, 1000.0, 1),
             ("FIGI_A", "AAA", 2, True, 10_000.0, 100_000.0, 1),  # +9900% fat-finger
+            ("FIGI_A", "AAA", 3, True, 100.0, 1000.0, 1),  # round-trip back to 100
         ],
     )
     build_ew_benchmark_1s_for_date(day, config=config, derived_storage=derived, refdata=refdata)
     out_path = derived.uri_for(ew_benchmark_rel_path(day, universe_id="SP500"))
     con = duckdb.connect(":memory:")
     try:
-        row = con.execute(
+        r2, r3 = con.execute(
             f"""
-            SELECT ew_ret_1s, outlier_step_constituents, max_constituent_abs_ret_1s
+            SELECT ew_ret_1s, ew_index, ew_cum_log_ret,
+                   outlier_step_constituents, max_constituent_abs_ret_1s
             FROM read_parquet('{out_path}')
-            WHERE sec_since_open = 2
+            WHERE sec_since_open IN (2, 3)
+            ORDER BY sec_since_open
             """
-        ).fetchone()
+        ).fetchall()
     finally:
         con.close()
-    assert row is not None
-    assert row[0] == pytest.approx(4.0)
-    assert row[1] == 1
-    assert row[2] == pytest.approx(99.0)
+    # Symmetric log clip at +ln(2) => exp(ln(2)) - 1 = +1.0 (2x)
+    assert r2[0] == pytest.approx(1.0)
+    assert r2[1] == pytest.approx(2.0)
+    assert r2[2] == pytest.approx(math.log(2.0))
+    assert r2[3] == 1
+    assert r2[4] == pytest.approx(99.0)
+    # Round-trip bad print cancels EXACTLY back to ew_index == 1.0!
+    assert r3[0] == pytest.approx(-0.5)
+    assert r3[1] == pytest.approx(1.0)
+    assert r3[2] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_ew_benchmark_zero_bid_ask_bounce_drift(tmp_path: Path) -> None:
+    day = dt.date(2024, 6, 14)
+    derived = LocalStorage(tmp_path / "derived")
+    config = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    refdata = _make_refdata(day=day, active_figis=[("FIGI_A", "AAA"), ("FIGI_B", "BBB")])
+    rows: list[tuple[str, str, int, bool, float, float, int]] = []
+    # Two names oscillating +/-1% out of phase: simple-return rebalancing drifts upward;
+    # geometric log-return index MUST stay at exactly 1.0.
+    for sec in range(1, 22):
+        px_a = 100.0 if sec % 2 == 1 else 101.0
+        px_b = 101.0 if sec % 2 == 1 else 100.0
+        rows.append(("FIGI_A", "AAA", sec, True, px_a, 1000.0, 1))
+        rows.append(("FIGI_B", "BBB", sec, True, px_b, 1000.0, 1))
+    _write_trades_1s(derived, day, rows)
+    build_ew_benchmark_1s_for_date(day, config=config, derived_storage=derived, refdata=refdata)
+    out_path = derived.uri_for(ew_benchmark_rel_path(day, universe_id="SP500"))
+    con = duckdb.connect(":memory:")
+    try:
+        (final_idx, final_log) = con.execute(
+            f"SELECT ew_index, ew_cum_log_ret FROM read_parquet('{out_path}') "
+            "WHERE sec_since_open = 21"
+        ).fetchone()  # type: ignore[misc]
+    finally:
+        con.close()
+    assert final_idx == pytest.approx(1.0, abs=1e-12)
+    assert final_log == pytest.approx(0.0, abs=1e-12)
+

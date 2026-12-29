@@ -203,6 +203,22 @@ class NBBOQuoteExecutionModel:
                 )
                 continue
 
+            if not entry_q.is_valid_nbbo:
+                skip_counter["entry_missing_quote"] += 1
+                skips.append(
+                    SkippedIntent(
+                        event_id=intent.event_id,
+                        trading_date=intent.trading_date,
+                        composite_figi=intent.composite_figi,
+                        ticker=intent.ticker,
+                        signal_ts_ns=intent.signal_ts_ns,
+                        side=intent.side,
+                        reason="entry_missing_quote",
+                        detail={"entry_target_ts_ns": entry_target_ts_ns},
+                    )
+                )
+                continue
+
             if not entry_q.is_clean(reject_locked_or_crossed=h.reject_locked_or_crossed):
                 skip_counter["entry_locked_crossed"] += 1
                 skips.append(
@@ -285,6 +301,21 @@ class NBBOQuoteExecutionModel:
                         f"depth_cap_hook returned invalid weight={weight!r} "
                         f"for event_id={intent.event_id}"
                     )
+                if weight == 0.0:
+                    skip_counter["entry_depth_capped"] += 1
+                    skips.append(
+                        SkippedIntent(
+                            event_id=intent.event_id,
+                            trading_date=intent.trading_date,
+                            composite_figi=intent.composite_figi,
+                            ticker=intent.ticker,
+                            signal_ts_ns=intent.signal_ts_ns,
+                            side=intent.side,
+                            reason="entry_depth_capped",
+                            detail={"raw_weight": float(intent.weight)},
+                        )
+                    )
+                    continue
 
             # Exit resolution: never silently drop an already-entered trade.
             exit_anomalies: list[str] = []

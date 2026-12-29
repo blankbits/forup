@@ -71,26 +71,27 @@ datasets:
     owner: apps/massive-ingest
     domain_prefix: massive
     rel_path_template: silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet
-    schema_version: 3
+    schema_version: 4
     format: parquet
     partitioning: year/month/date
     grain: (ticker, bucket_end_ts)
-    causality: "<= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot)"
+    causality: "<= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot with invalid-state tombstones)"
     upstream: []
-    description: Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Massive S3 SIP quotes flat files.
+    description: Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Massive S3 SIP quotes flat files; emits tombstone rows (is_valid_nbbo = false, NULL bid/ask fields) when the latest quote in a bucket is halted, crossed, one-sided, non-firm, or stub so prior quotes never carry forward.
     columns:
       - {name: ticker, type: VARCHAR, description: Exchange ticker symbol}
       - {name: bucket_end_ts, type: BIGINT, description: Right-closed 1s bucket end (UTC ns)}
       - {name: last_sip_timestamp, type: BIGINT, description: Latest quote SIP timestamp inside bucket (UTC ns)}
-      - {name: bid_price, type: DOUBLE, description: National best bid price}
-      - {name: bid_size, type: UINTEGER, description: National best bid size (round lots)}
-      - {name: ask_price, type: DOUBLE, description: National best ask price}
-      - {name: ask_size, type: UINTEGER, description: National best ask size (round lots)}
-      - {name: bid_exchange, type: SMALLINT, description: National best bid exchange code}
-      - {name: ask_exchange, type: SMALLINT, description: National best ask exchange code}
+      - {name: bid_price, type: DOUBLE, description: National best bid price (NULL on tombstone rows)}
+      - {name: bid_size, type: UINTEGER, description: National best bid size in round lots (NULL on tombstone rows)}
+      - {name: ask_price, type: DOUBLE, description: National best ask price (NULL on tombstone rows)}
+      - {name: ask_size, type: UINTEGER, description: National best ask size in round lots (NULL on tombstone rows)}
+      - {name: bid_exchange, type: SMALLINT, description: National best bid exchange code (NULL on tombstone rows)}
+      - {name: ask_exchange, type: SMALLINT, description: National best ask exchange code (NULL on tombstone rows)}
       - {name: tape, type: TINYINT, description: "SIP tape identifier (1=A, 2=B, 3=C)"}
       - {name: quote_updates, type: UINTEGER, description: Eligible quote updates in bucket}
-      - {name: is_locked, type: BOOLEAN, description: "True when bid_price == ask_price (locked quote; crossed quotes with bid_price > ask_price are excluded upstream)"}
+      - {name: is_locked, type: BOOLEAN, description: "True when bid_price == ask_price on a valid quote (false on tombstone rows; crossed quotes emit tombstones)"}
+      - {name: is_valid_nbbo, type: BOOLEAN, description: "True when the latest SIP quote in the 1s bucket is a valid firm two-sided uncrossed NBBO; false for tombstone rows superseding prior quotes during halts/crosses/one-sided markets"}
 
   - id: massive.silver.minute_aggs_v1
     tier: raw
@@ -298,12 +299,12 @@ datasets:
       - {name: active_constituents, type: UINTEGER, description: Constituents with >=1 causal RTH print so far}
       - {name: traded_constituents, type: UINTEGER, description: Constituents printing in this second}
       - {name: corrected_constituents, type: UINTEGER, description: Constituents printing in this second with a later-corrected SIP print}
-      - {name: outlier_step_constituents, type: UINTEGER, description: Constituents whose 1s step return hit the outlier clip bound}
+      - {name: outlier_step_constituents, type: UINTEGER, description: "Constituents whose 1s log-return exceeded the symmetric ±ln(2) ([0.5x, 2.0x]) clip bound"}
       - {name: max_constituent_abs_ret_1s, type: DOUBLE, description: Maximum absolute constituent 1s step return observed in second}
-      - {name: ew_ret_1s, type: DOUBLE, description: Equal-weight 1s simple return}
+      - {name: ew_ret_1s, type: DOUBLE, description: "Equal-weight geometric 1s return: exp(mean(clipped constituent log-returns)) - 1"}
       - {name: ew_index, type: DOUBLE, description: Cumulative intraday index starting at 1.0}
       - {name: ew_cum_log_ret, type: DOUBLE, description: Cumulative intraday log return}
-      - {name: ew_dollar_volume_1s, type: DOUBLE, description: Aggregate constituent dollar volume in second}
+      - {name: ew_dollar_volume_1s, type: DOUBLE, description: "Aggregate RTH constituent dollar volume in second (odd-lot inclusive)"}
 
   - id: derived.baselines.session_levels
     tier: derived_core

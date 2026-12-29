@@ -210,6 +210,9 @@ def select_best_openfigi_candidate(
     for cand in candidates:
         if cand.get("marketSector") != "Equity":
             continue
+        exch_code = str(cand.get("exchCode") or "").strip().upper()
+        if exch_code and exch_code != "US":
+            continue
         sec_type2 = cand.get("securityType2")
         if sec_type2 not in ALLOWED_SECURITY_TYPES:
             continue
@@ -381,12 +384,14 @@ def match_bronze_ticker(
     ranked = sorted(candidates, key=_rank, reverse=True)
     # Refuse to guess between distinct historical entities sharing a ticker symbol.
     best = ranked[0]
+    top_rank = _rank(best)
+    if top_rank[0] == 0:
+        return None
     best_figi = str(best.get("composite_figi") or "").strip()
     best_cik = str(best.get("cik") or "").strip()
     if not (best_figi or best_cik):
         return None
     if len(ranked) > 1:
-        top_rank = _rank(ranked[0])
         second_rank = _rank(ranked[1])
         if not company_name.strip():
             alive_ids = {

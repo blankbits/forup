@@ -38,6 +38,7 @@ export const DEFAULT_REFDATA_STORAGE_URI = `${DEFAULT_LAKE_URI}/refdata`;
 const DAY_AGGS_DATASET = 'us_stocks_sip/day_aggs_v1';
 const MINUTE_AGGS_DATASET = 'us_stocks_sip/minute_aggs_v1';
 const SPLITS_REL_PATH = 'silver/splits.parquet';
+const MEMBERSHIPS_REL_PATH = 'silver/universe_memberships.parquet';
 const SYMBOL_RE = /^[A-Z0-9.:/_-]{1,20}$/;
 
 const AVAILABILITY_CACHE_MS = 5 * 60 * 1000;
@@ -157,7 +158,7 @@ export function createHistoricalStore(options = {}) {
   /** @type {{ expiresAtMs: number; days: Map<string, string>; minutes: Map<string, string>; dayDates: string[]; minuteDates: string[] } | null} */
   let availabilityCache = null;
 
-  /** @type {{ expiresAtMs: number; byTicker: Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>> } | null} */
+  /** @type {{ expiresAtMs: number; byTicker: Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>; byFigi: Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>; membershipsByTicker: Map<string, Array<{ validFrom: string; validTo: string | null; figi: string }>>; degraded?: boolean } | null} */
   let splitsCache = null;
 
   /** @type {Map<string, { expiresAtMs: number; payload: Record<string, unknown> }>} */
@@ -167,18 +168,24 @@ export function createHistoricalStore(options = {}) {
     return formatLakeObjectUri(bucketInfo, rawPath, localBase, options.httpBaseUrl);
   }
 
-  function resolveSplitsUri() {
-    if (options.splitsHttpPath) {
-      return formatObjectUri(null, options.splitsHttpPath, localRefRoot);
+  function resolveRefdataFileUri(relPath, overrideHttpPath) {
+    if (overrideHttpPath) {
+      return formatObjectUri(null, overrideHttpPath, localRefRoot);
     }
     if (refGsInfo) {
-      const objPath = refGsInfo.prefix
-        ? `${refGsInfo.prefix}/${SPLITS_REL_PATH}`
-        : SPLITS_REL_PATH;
+      const objPath = refGsInfo.prefix ? `${refGsInfo.prefix}/${relPath}` : relPath;
       return `https://storage.googleapis.com/${refGsInfo.bucket}/${encodeObjectPath(objPath)}`;
     }
-    const localPath = path.join(localRefRoot, SPLITS_REL_PATH);
+    const localPath = path.join(localRefRoot, relPath);
     return fs.existsSync(localPath) ? localPath : null;
+  }
+
+  function resolveSplitsUri() {
+    return resolveRefdataFileUri(SPLITS_REL_PATH, options.splitsHttpPath);
+  }
+
+  function resolveMembershipsUri() {
+    return resolveRefdataFileUri(MEMBERSHIPS_REL_PATH, options.membershipsHttpPath);
   }
 
   async function getAvailabilityMaps(forceRefresh = false) {
@@ -219,24 +226,54 @@ export function createHistoricalStore(options = {}) {
   async function loadSplitsMap() {
     const now = Date.now();
     if (splitsCache && now < splitsCache.expiresAtMs) {
-      return { byTicker: splitsCache.byTicker, degraded: Boolean(splitsCache.degraded) };
+      return {
+        byTicker: splitsCache.byTicker,
+        byFigi: splitsCache.byFigi,
+        membershipsByTicker: splitsCache.membershipsByTicker,
+        hasFigi: Boolean(splitsCache.hasFigi),
+        degraded: Boolean(splitsCache.degraded),
+      };
     }
 
     const splitsUri = resolveSplitsUri();
+    const membershipsUri = resolveMembershipsUri();
     /** @type {Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>} */
     const byTicker = new Map();
+    /** @type {Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>} */
+    const byFigi = new Map();
+    /** @type {Map<string, Array<{ validFrom: string; validTo: string | null; figi: string }>>} */
+    const membershipsByTicker = new Map();
+    let hasFigi = false;
 
     if (!splitsUri) {
-      splitsCache = { expiresAtMs: now + SPLITS_CACHE_MS, byTicker, degraded: false };
-      return { byTicker, degraded: false };
+      splitsCache = {
+        expiresAtMs: now + SPLITS_CACHE_MS,
+        byTicker,
+        byFigi,
+        membershipsByTicker,
+        hasFigi: false,
+        degraded: false,
+      };
+      return { byTicker, byFigi, membershipsByTicker, hasFigi: false, degraded: false };
     }
 
     try {
       await withDuckDb(async (conn) => {
+        const descReader = await conn.runAndReadAll(
+          `DESCRIBE SELECT * FROM read_parquet(${sqlString(splitsUri)})`
+        );
+        const cols = new Set(descReader.getRowObjects().map((r) => String(r.column_name || '')));
+        const hasStatus = cols.has('validation_status');
+        hasFigi = cols.has('composite_figi');
+        const figiSelect = hasFigi ? 'composite_figi' : 'NULL::VARCHAR AS composite_figi';
+        const statusFilter = hasStatus
+          ? "AND COALESCE(validation_status, '') != 'mismatch'"
+          : '';
         const reader = await conn.runAndReadAll(
           `
           SELECT
             UPPER(ticker) AS ticker,
+            ${figiSelect},
             CAST(execution_date AS VARCHAR) AS execution_date,
             price_factor,
             volume_factor
@@ -245,35 +282,137 @@ export function createHistoricalStore(options = {}) {
             AND execution_date IS NOT NULL
             AND price_factor > 0
             AND volume_factor > 0
+            ${statusFilter}
           ORDER BY execution_date ASC
           `
         );
         for (const row of reader.getRowObjects()) {
           const ticker = String(row.ticker || '').trim().toUpperCase();
+          const figi = row.composite_figi ? String(row.composite_figi).trim() : '';
           const executionDate = formatIsoDate(row.execution_date);
           const priceFactor = toNum(row.price_factor, 0);
           const volumeFactor = toNum(row.volume_factor, 0);
           if (!ticker || !isValidDateString(executionDate) || priceFactor <= 0 || volumeFactor <= 0) {
             continue;
           }
+          const rec = { executionDate, priceFactor, volumeFactor };
           let list = byTicker.get(ticker);
           if (!list) {
             list = [];
             byTicker.set(ticker, list);
           }
-          list.push({ executionDate, priceFactor, volumeFactor });
+          list.push(rec);
+          if (figi) {
+            let fList = byFigi.get(figi);
+            if (!fList) {
+              fList = [];
+              byFigi.set(figi, fList);
+            }
+            fList.push(rec);
+          }
+        }
+
+        if (membershipsUri) {
+          try {
+            const memReader = await conn.runAndReadAll(
+              `
+              SELECT
+                UPPER(ticker) AS ticker,
+                CAST(valid_from AS VARCHAR) AS valid_from,
+                CAST(valid_to AS VARCHAR) AS valid_to,
+                composite_figi
+              FROM read_parquet(${sqlString(membershipsUri)})
+              WHERE ticker IS NOT NULL
+                AND valid_from IS NOT NULL
+                AND composite_figi IS NOT NULL
+              ORDER BY UPPER(ticker), valid_from ASC
+              `
+            );
+            for (const row of memReader.getRowObjects()) {
+              const ticker = String(row.ticker || '').trim().toUpperCase();
+              const validFrom = formatIsoDate(row.valid_from);
+              const validToRaw = row.valid_to ? formatIsoDate(row.valid_to) : '';
+              const validTo = isValidDateString(validToRaw) ? validToRaw : null;
+              const figi = String(row.composite_figi || '').trim();
+              if (!ticker || !isValidDateString(validFrom) || !figi) continue;
+              let list = membershipsByTicker.get(ticker);
+              if (!list) {
+                list = [];
+                membershipsByTicker.set(ticker, list);
+              }
+              list.push({ validFrom, validTo, figi });
+            }
+          } catch {
+            // Optional memberships enrichment unavailable; fall back to ticker-keyed validated splits.
+          }
         }
       });
     } catch {
       // Splits enrichment failed transiently; avoid caching unadjusted bars under adjusted=1
       if (splitsErrorCacheMs > 0) {
-        splitsCache = { expiresAtMs: now + splitsErrorCacheMs, byTicker, degraded: true };
+        splitsCache = {
+          expiresAtMs: now + splitsErrorCacheMs,
+          byTicker,
+          byFigi,
+          membershipsByTicker,
+          hasFigi: false,
+          degraded: true,
+        };
       }
-      return { byTicker, degraded: true };
+      return { byTicker, byFigi, membershipsByTicker, hasFigi: false, degraded: true };
     }
 
-    splitsCache = { expiresAtMs: now + SPLITS_CACHE_MS, byTicker, degraded: false };
-    return { byTicker, degraded: false };
+    splitsCache = {
+      expiresAtMs: now + SPLITS_CACHE_MS,
+      byTicker,
+      byFigi,
+      membershipsByTicker,
+      hasFigi,
+      degraded: false,
+    };
+    return { byTicker, byFigi, membershipsByTicker, hasFigi, degraded: false };
+  }
+
+  function resolveMemberFigiAtDate(intervals, dateStr) {
+    if (!intervals || intervals.length === 0) return null;
+    for (let i = 0; i < intervals.length; i++) {
+      const iv = intervals[i];
+      if (iv.validFrom <= dateStr && (iv.validTo === null || dateStr < iv.validTo)) {
+        return iv.figi;
+      }
+    }
+    let fallback = null;
+    for (let i = 0; i < intervals.length; i++) {
+      const iv = intervals[i];
+      if (iv.validFrom <= dateStr) {
+        fallback = iv.figi;
+      }
+    }
+    return fallback;
+  }
+
+  function applySplitsForSymbol(bars, symbol, windowEndDate, splitsResult) {
+    if (!bars || bars.length === 0) return bars;
+    const intervals = splitsResult.membershipsByTicker.get(symbol);
+    if (splitsResult.hasFigi && intervals && intervals.length > 0) {
+      const targetFigi = resolveMemberFigiAtDate(intervals, windowEndDate);
+      if (targetFigi) {
+        const figiSplits = splitsResult.byFigi.get(targetFigi);
+        if (!figiSplits || figiSplits.length === 0) return bars;
+        const distinctFigis = new Set(intervals.map((iv) => iv.figi));
+        if (distinctFigis.size <= 1) {
+          return applySplitAdjustments(bars, figiSplits, windowEndDate);
+        }
+        // Reused ticker: apply targetFigi splits only to bars matching targetFigi's interval.
+        return bars.map((bar) => {
+          const barFigi = resolveMemberFigiAtDate(intervals, bar.tradingDate);
+          if (barFigi !== targetFigi) return bar;
+          return applySplitAdjustments([bar], figiSplits, windowEndDate)[0];
+        });
+      }
+    }
+    const tickerSplits = splitsResult.byTicker.get(symbol);
+    return tickerSplits ? applySplitAdjustments(bars, tickerSplits, windowEndDate) : bars;
   }
 
   function applySplitAdjustments(bars, splitsForTicker, windowEndDate) {
@@ -550,10 +689,7 @@ export function createHistoricalStore(options = {}) {
         if (dailyBars.length > 0) {
           const splitsResult = await loadSplitsMap();
           splitsDegraded = splitsResult.degraded;
-          const tickerSplits = splitsResult.byTicker.get(cleanSym);
-          if (tickerSplits) {
-            dailyBars = applySplitAdjustments(dailyBars, tickerSplits, windowEndDate);
-          }
+          dailyBars = applySplitsForSymbol(dailyBars, cleanSym, windowEndDate, splitsResult);
         }
         bars = aggregateDailyBarsToWeekly(dailyBars);
         splitsApplied = true;
@@ -670,10 +806,7 @@ export function createHistoricalStore(options = {}) {
     if (adjusted && !splitsApplied && bars.length > 0) {
       const splitsResult = await loadSplitsMap();
       splitsDegraded = splitsResult.degraded;
-      const tickerSplits = splitsResult.byTicker.get(cleanSym);
-      if (tickerSplits) {
-        bars = applySplitAdjustments(bars, tickerSplits, windowEndDate);
-      }
+      bars = applySplitsForSymbol(bars, cleanSym, windowEndDate, splitsResult);
     }
 
     const summary = computePeriodSummary(bars);

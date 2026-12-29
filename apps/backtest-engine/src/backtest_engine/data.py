@@ -23,7 +23,7 @@ from typing import Any
 import duckdb
 import numpy as np
 from forup_lake.calendar import SessionBounds, session_bounds, trading_days_in_range
-from forup_lake.duckdb_utils import configure_duckdb_from_config
+from forup_lake.duckdb_utils import configure_duckdb_from_config, settled_bar_exprs
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import (
     dataset_rel_path,
@@ -69,9 +69,12 @@ class QuoteSnapshot:
     bid_size: int | None
     ask_size: int | None
     is_locked: bool
+    is_valid_nbbo: bool = True
 
     def is_clean(self, *, reject_locked_or_crossed: bool = True) -> bool:
         """Return True if bid/ask are finite, positive, and uncrossed/unlocked."""
+        if not self.is_valid_nbbo:
+            return False
         if not (_is_finite_positive(self.bid_price) and _is_finite_positive(self.ask_price)):
             return False
         assert self.bid_price is not None and self.ask_price is not None
@@ -473,6 +476,17 @@ class MarketDataLoader:
                 else:
                     ticker_join = ""
 
+                q_cols = {
+                    str(r[0])
+                    for r in con.execute(
+                        f"DESCRIBE SELECT * FROM read_parquet({quotes_sql})"
+                    ).fetchall()
+                }
+                valid_col_sql = (
+                    "COALESCE(q.is_valid_nbbo, false)"
+                    if "is_valid_nbbo" in q_cols
+                    else "true"
+                )
                 where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
                 sql = f"""
                     SELECT
@@ -483,7 +497,8 @@ class MarketDataLoader:
                         q.ask_price::DOUBLE AS ask_price,
                         q.bid_size,
                         q.ask_size,
-                        COALESCE(q.is_locked, false) AS is_locked
+                        COALESCE(q.is_locked, false) AS is_locked,
+                        {valid_col_sql} AS is_valid_nbbo
                     FROM read_parquet({quotes_sql}) AS q
                     {ticker_join}
                     {where_sql}
@@ -499,6 +514,7 @@ class MarketDataLoader:
                     bid_sz,
                     ask_sz,
                     is_locked,
+                    is_valid_nbbo,
                 ) in con.execute(sql).fetchall():
                     snap = QuoteSnapshot(
                         bucket_end_ts=int(bucket_end_ts),
@@ -508,6 +524,7 @@ class MarketDataLoader:
                         bid_size=(int(bid_sz) if bid_sz is not None else None),
                         ask_size=(int(ask_sz) if ask_sz is not None else None),
                         is_locked=bool(is_locked),
+                        is_valid_nbbo=bool(is_valid_nbbo),
                     )
                     by_ticker.setdefault(str(tkr), []).append(snap)
             finally:
@@ -649,17 +666,22 @@ class MarketDataLoader:
                         [figi_list],
                     )
                     join_sql = "SEMI JOIN req_figis AS rf ON b.composite_figi = rf.composite_figi"
+                bar_sql = _quote_sql_str(str(local))
+                _sh, _sl, settled_close, _sv, _sdv = settled_bar_exprs(
+                    con, bar_sql, table_alias="b"
+                )
                 rows = con.execute(
                     f"""
                     SELECT
                         b.composite_figi,
                         b.sec_since_open::INTEGER,
-                        b.close::DOUBLE
-                    FROM read_parquet({_quote_sql_str(str(local))}) AS b
+                        ({settled_close})::DOUBLE AS settled_close
+                    FROM read_parquet({bar_sql}) AS b
                     {join_sql}
                     WHERE b.is_rth = true
-                      AND b.close IS NOT NULL
-                      AND b.close > 0
+                      AND ({settled_close}) IS NOT NULL
+                      AND isfinite({settled_close})
+                      AND ({settled_close}) > 0
                     ORDER BY b.composite_figi, b.sec_since_open
                     """
                 ).fetchall()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from pathlib import Path
 
 import pytest
 from forup_lake.calendar import NS_PER_SECOND, session_info
@@ -433,4 +434,175 @@ def test_stale_exit_preferred_over_older_backward_trades_1s_fallback() -> None:
     assert res.fills[0].exit_price == pytest.approx(101.98)
     assert "exit_stale_quote" in res.fills[0].exit_anomalies
     assert "exit_fallback_trades_1s" not in res.fills[0].exit_anomalies
+
+
+def test_tombstone_blocks_entry_carry_forward_and_rolls_exit() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    # Signal 1 at sec=100 (entry sec=101): valid quote at sec=99, tombstone at sec=100 -> skip!
+    # Signal 2 at sec=200 (entry sec=201, exit sec=261): valid entry at 201, tombstone at 261,
+    # clean recovery quote at 265 -> rolls exit to 265!
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                QuoteSnapshot(
+                    t0 + 99 * NS_PER_SECOND,
+                    t0 + 99 * NS_PER_SECOND,
+                    99.98,
+                    100.02,
+                    100,
+                    100,
+                    False,
+                    is_valid_nbbo=True,
+                ),
+                QuoteSnapshot(
+                    t0 + 100 * NS_PER_SECOND,
+                    t0 + 100 * NS_PER_SECOND,
+                    None,
+                    None,
+                    None,
+                    None,
+                    False,
+                    is_valid_nbbo=False,
+                ),
+                QuoteSnapshot(
+                    t0 + 201 * NS_PER_SECOND,
+                    t0 + 201 * NS_PER_SECOND,
+                    99.98,
+                    100.02,
+                    100,
+                    100,
+                    False,
+                    is_valid_nbbo=True,
+                ),
+                QuoteSnapshot(
+                    t0 + 261 * NS_PER_SECOND,
+                    t0 + 261 * NS_PER_SECOND,
+                    None,
+                    None,
+                    None,
+                    None,
+                    False,
+                    is_valid_nbbo=False,
+                ),
+                QuoteSnapshot(
+                    t0 + 265 * NS_PER_SECOND,
+                    t0 + 265 * NS_PER_SECOND,
+                    100.48,
+                    100.52,
+                    100,
+                    100,
+                    False,
+                    is_valid_nbbo=True,
+                ),
+            ]
+        },
+    )
+    model = NBBOQuoteExecutionModel()
+    res = model.simulate_day(
+        [_intent(day, 100, horizon_s=60), _intent(day, 200, horizon_s=60)],
+        quotes,
+        sess,
+    )
+    assert len(res.skips) == 1
+    assert res.skips[0].reason == "entry_missing_quote"
+    assert len(res.fills) == 1
+    assert res.fills[0].exit_ts_ns == t0 + 265 * NS_PER_SECOND
+    assert res.fills[0].exit_price == pytest.approx(100.48)
+
+
+def test_depth_cap_hook_zero_skips_with_entry_depth_capped() -> None:
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    quotes = DayQuotes.from_ticker_map(
+        day,
+        sess,
+        {
+            "AAA": [
+                QuoteSnapshot(
+                    t0 + 101 * NS_PER_SECOND,
+                    t0 + 101 * NS_PER_SECOND,
+                    99.98,
+                    100.02,
+                    100,
+                    100,
+                    False,
+                ),
+            ]
+        },
+    )
+    model = NBBOQuoteExecutionModel()
+    res = model.simulate_day(
+        [_intent(day, 100, horizon_s=60)],
+        quotes,
+        sess,
+        hooks=ExecutionHooks(depth_cap_hook=lambda _i, _q: 0.0),
+    )
+    assert res.fills == []
+    assert len(res.skips) == 1
+    assert res.skips[0].reason == "entry_depth_capped"
+
+
+def test_load_day_trades_close_uses_settled_override_and_filters_nan(tmp_path: Path) -> None:
+    import duckdb
+    from forup_lake.paths import trades_1s_rel_path
+    from forup_lake.storage import LocalStorage
+
+    from backtest_engine.config import EngineConfig, StorageConfig
+    from backtest_engine.data import MarketDataLoader
+
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    t0 = sess.rth_open_ts_ns
+    derived_dir = tmp_path / "derived"
+    bar_path = derived_dir / trades_1s_rel_path(day)
+    bar_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE b (
+                composite_figi VARCHAR, sec_since_open INTEGER, is_rth BOOLEAN,
+                close DOUBLE, settled_high_override DOUBLE, settled_low_override DOUBLE,
+                settled_close_override DOUBLE, settled_volume_override BIGINT,
+                settled_dollar_volume_override DOUBLE, has_later_corrected_trade BOOLEAN,
+                bucket_end_ts BIGINT
+            );
+            INSERT INTO b VALUES
+                ('BBG_AAA', 10, true, 100.0, 102.5, 102.5, 102.5, 100, 10250.0, true,
+                 {t0 + 10 * NS_PER_SECOND}),
+                ('BBG_AAA', 20, true, CAST('NaN' AS DOUBLE), NULL, NULL, NULL, NULL, NULL, false,
+                 {t0 + 20 * NS_PER_SECOND}),
+                ('BBG_AAA', 30, true, 103.0, NULL, NULL, NULL, NULL, NULL, false,
+                 {t0 + 30 * NS_PER_SECOND});
+            COPY b TO '{bar_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+
+    cfg = EngineConfig(
+        storage=StorageConfig(
+            root_uri=str(tmp_path),
+            massive_uri=str(tmp_path / "massive"),
+            derived_uri=str(derived_dir),
+            signals_uri=str(tmp_path / "signals"),
+            experiments_uri=str(tmp_path / "experiments"),
+        )
+    )
+    loader = MarketDataLoader(
+        cfg,
+        massive_storage=LocalStorage(tmp_path / "massive"),
+        derived_storage=LocalStorage(derived_dir),
+        signals_storage=LocalStorage(tmp_path / "signals"),
+    )
+    tc = loader.load_day_trades_close(day, figis=["BBG_AAA"])
+    assert tc is not None
+    assert tc._secs["BBG_AAA"] == [10, 30]
+    assert tc._closes["BBG_AAA"] == [pytest.approx(102.5), pytest.approx(103.0)]
+
 

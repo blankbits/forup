@@ -7,8 +7,10 @@ import {
   estimateTradingDays,
   getDailyBarTradingDate,
   getMaxTradingDaysForBarSize,
+  getNyRthBoundsNs,
   isNyRthBar,
   isNyRthTimestamp,
+  isNyseEarlyCloseDate,
   resolveBarSpec,
 } from '../../../barScaling.js';
 
@@ -117,5 +119,15 @@ describe('barScaling', () => {
     expect(count).toBeGreaterThan(2_600_000);
     expect(count).toBeLessThan(2_610_000);
     expect(elapsedMs).toBeLessThan(50);
+    expect(isNyRthBar(Date.parse('2024-11-29T17:59:00Z'), 60)).toBe(true); // 12:59 EST early close
+    expect(isNyRthBar(Date.parse('2024-11-29T18:00:00Z'), 60)).toBe(false); // 13:00 EST after early close
+    expect(isNyRthBar(Date.parse('2024-11-29T19:00:00Z'), 3600)).toBe(false); // 14:00 EST hourly bar
+    expect(isNyseEarlyCloseDate('2024-11-29')).toBe(true);
+    expect(isNyseEarlyCloseDate('2024-11-27')).toBe(false);
+    const earlyBounds = getNyRthBoundsNs('2024-11-29');
+    expect(earlyBounds.endNs - earlyBounds.startNs).toBe(12_600n * 1_000_000_000n);
+    const regBounds = getNyRthBoundsNs('2024-11-27');
+    expect(regBounds.endNs - regBounds.startNs).toBe(23_400n * 1_000_000_000n);
   });
 });
+

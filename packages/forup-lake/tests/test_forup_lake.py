@@ -613,3 +613,47 @@ def test_settled_bar_exprs_and_slice_contiguous_shard(tmp_path: Path) -> None:
     finally:
         con.close()
 
+
+def test_stage_local_input_reuse_cached_checks_expected_size(tmp_path: Path) -> None:
+    from forup_lake.storage import _download_to_target, _is_usable_cached_file
+
+    class _FakeGCS:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.downloads = 0
+            self.root_uri = "gs://fake-bucket"
+
+        def download_file(self, _rel: str, dest: Path) -> Path:
+            self.downloads += 1
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(self.payload)
+            return dest
+
+    target = tmp_path / "cached.bin"
+    target.write_bytes(b"12345")
+    assert _is_usable_cached_file(target, expected_size=5) is True
+    assert _is_usable_cached_file(target, expected_size=6) is False
+
+    fake = _FakeGCS(b"123456")
+    out = _download_to_target(
+        fake,  # type: ignore[arg-type]
+        "foo/bar.bin",
+        target,
+        reuse_cached=True,
+        expected_size=6,
+    )
+    assert out == target
+    assert fake.downloads == 1
+    assert target.read_bytes() == b"123456"
+
+    # Second call with matching expected_size must reuse cache without re-downloading.
+    _download_to_target(
+        fake,  # type: ignore[arg-type]
+        "foo/bar.bin",
+        target,
+        reuse_cached=True,
+        expected_size=6,
+    )
+    assert fake.downloads == 1
+
+

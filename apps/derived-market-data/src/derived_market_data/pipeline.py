@@ -17,6 +17,7 @@ from forup_lake.paths import (
     massive_dataset_rel_path,
     rth_daily_summary_rel_path,
     session_levels_rel_path,
+    tod_10s_daily_rel_path,
     trades_1s_rel_path,
 )
 from forup_lake.refdata import RefdataSnapshot
@@ -252,6 +253,9 @@ class DerivedMarketDataPipeline:
                 **self.derived_storage.list_files_with_sizes("bars/"),
                 **self.derived_storage.list_files_with_sizes("rollups/"),
             }
+        rollup_sizes: dict[str, int] | None = None
+        if stage == TRADES_1S_STAGE:
+            rollup_sizes = self.derived_storage.list_files_with_sizes("rollups/")
 
         schema_ver = self._stage_schema_version(stage)
         config_hash = self.config.stage_config_hash(stage)
@@ -299,6 +303,14 @@ class DerivedMarketDataPipeline:
                         output_sizes=output_sizes,
                         force=False,
                     )
+                    if not should_build and stage == TRADES_1S_STAGE:
+                        rth_rel = rth_daily_summary_rel_path(day)
+                        tod_rel = tod_10s_daily_rel_path(day)
+                        rth_sz = rollup_sizes.get(rth_rel, 0) if rollup_sizes is not None else 0
+                        tod_sz = rollup_sizes.get(tod_rel, 0) if rollup_sizes is not None else 0
+                        if rth_sz <= 0 or tod_sz <= 0:
+                            should_build = True
+                            reason = "missing_companion_rollup"
                 if not should_build:
                     skipped += 1
                     LOGGER.debug("Skipping %s %s (%s)", stage, day.isoformat(), reason)
@@ -393,6 +405,11 @@ class DerivedMarketDataPipeline:
     ) -> list[StageRunSummary]:
         """Execute stages sequentially in topological dependency order."""
         ordered_stages = expand_stage_names(stages)
+        if shard_count > 1 and TRADES_1S_STAGE in ordered_stages and len(ordered_stages) > 1:
+            raise ValueError(
+                "Cannot combine sharded trades_1s with downstream stages in one run; "
+                "run trades_1s sharded first, then downstream stages."
+            )
         summaries: list[StageRunSummary] = []
 
         base_scratch = scratch_root or (

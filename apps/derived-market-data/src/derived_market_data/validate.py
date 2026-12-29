@@ -146,9 +146,67 @@ def validate_derived_dates(
                                OR (open IS NOT NULL AND high IS NOT NULL AND open > high + 1e-9)
                                OR (close IS NOT NULL AND low IS NOT NULL AND close < low - 1e-9)
                                OR (close IS NOT NULL AND high IS NOT NULL AND close > high + 1e-9)
+                               OR (open IS NOT NULL AND NOT isfinite(open))
+                               OR (high IS NOT NULL AND NOT isfinite(high))
+                               OR (low IS NOT NULL AND NOT isfinite(low))
+                               OR (close IS NOT NULL AND NOT isfinite(close))
+                               OR dollar_volume IS NULL
+                               OR NOT isfinite(dollar_volume)
                                OR volume < 0
                                OR stale_volume < 0
                                OR dollar_volume < 0
+                               OR (
+                                   settled_high_override IS NOT NULL
+                                   AND NOT isfinite(settled_high_override)
+                               )
+                               OR (
+                                   settled_low_override IS NOT NULL
+                                   AND NOT isfinite(settled_low_override)
+                               )
+                               OR (
+                                   settled_close_override IS NOT NULL
+                                   AND NOT isfinite(settled_close_override)
+                               )
+                               OR (
+                                   settled_dollar_volume_override IS NOT NULL
+                                   AND (
+                                       NOT isfinite(settled_dollar_volume_override)
+                                       OR settled_dollar_volume_override < 0
+                                   )
+                               )
+                               OR (
+                                   settled_volume_override IS NOT NULL
+                                   AND settled_volume_override < 0
+                               )
+                               OR (
+                                   settled_high_override IS NOT NULL
+                                   AND settled_low_override IS NOT NULL
+                                   AND settled_low_override > settled_high_override + 1e-9
+                               )
+                               OR (
+                                   settled_close_override IS NOT NULL
+                                   AND settled_low_override IS NOT NULL
+                                   AND settled_close_override < settled_low_override - 1e-9
+                               )
+                               OR (
+                                   settled_close_override IS NOT NULL
+                                   AND settled_high_override IS NOT NULL
+                                   AND settled_close_override > settled_high_override + 1e-9
+                               )
+                               OR (
+                                   first_sip_offset_ns IS NOT NULL
+                                   AND last_sip_offset_ns IS NOT NULL
+                                   AND first_sip_offset_ns > last_sip_offset_ns
+                               )
+                               OR (
+                                   last_sip_offset_ns IS NOT NULL
+                                   AND last_sip_offset_ns >= 1000000000
+                               )
+                               OR (
+                                   is_rth != (
+                                       sec_since_open BETWEEN 1 AND {sess.session_duration_s}
+                                   )
+                               )
                             """,
                         )
                         if bad_bars > 0:
@@ -157,7 +215,8 @@ def validate_derived_dates(
                                     "trades_1s",
                                     day_iso,
                                     "ohlcv_invariants",
-                                    f"Found {bad_bars} rows violating OHLCV bounds.",
+                                    f"Found {bad_bars} rows violating OHLCV/finite/offset/RTH "
+                                    "invariants.",
                                 )
                             )
                 elif require_all:
@@ -206,7 +265,11 @@ def validate_derived_dates(
                             f"""
                             SELECT COUNT(*)
                             FROM read_parquet({sum_sql})
-                            WHERE settled_low > settled_high + 1e-9
+                            WHERE NOT isfinite(settled_high)
+                               OR NOT isfinite(settled_low)
+                               OR (settled_close IS NOT NULL AND NOT isfinite(settled_close))
+                               OR NOT isfinite(settled_rth_dollar_volume)
+                               OR settled_low > settled_high + 1e-9
                                OR (settled_close IS NOT NULL AND settled_close < settled_low - 1e-9)
                                OR (
                                    settled_close IS NOT NULL
@@ -340,17 +403,33 @@ def validate_derived_dates(
                         )
                     else:
                         expected_rows = session_info(day).session_duration_s
-                        row_cnt, bad_ts, bad_active, bad_idx = _fetchone(
+                        expected_min_ts = sess.rth_open_ts_ns + 1_000_000_000
+                        expected_max_ts = sess.rth_close_ts_ns
+                        (
+                            row_cnt,
+                            bad_ts,
+                            bad_active,
+                            bad_idx,
+                            bad_vals,
+                            bad_bounds,
+                        ) = _fetchone(
                             con,
                             f"""
                             WITH ordered AS (
                                 SELECT
+                                    sec_since_open,
                                     bucket_end_ts,
                                     LAG(bucket_end_ts) OVER (ORDER BY sec_since_open) AS prev_ts,
+                                    universe_constituents,
                                     active_constituents,
+                                    traded_constituents,
                                     LAG(active_constituents) OVER (ORDER BY sec_since_open)
                                         AS prev_active,
-                                    ew_index
+                                    ew_ret_1s,
+                                    ew_index,
+                                    ew_cum_log_ret,
+                                    ew_dollar_volume_1s,
+                                    max_constituent_abs_ret_1s
                                 FROM read_parquet({bench_sql})
                             )
                             SELECT
@@ -366,7 +445,35 @@ def validate_derived_dates(
                                     WHERE ew_index IS NULL
                                        OR NOT isfinite(ew_index)
                                        OR ew_index <= 0
-                                )
+                                ),
+                                COUNT(*) FILTER (
+                                    WHERE ew_ret_1s IS NULL OR NOT isfinite(ew_ret_1s)
+                                       OR ew_cum_log_ret IS NULL OR NOT isfinite(ew_cum_log_ret)
+                                       OR ew_dollar_volume_1s IS NULL
+                                       OR NOT isfinite(ew_dollar_volume_1s)
+                                       OR ew_dollar_volume_1s < 0
+                                       OR max_constituent_abs_ret_1s IS NULL
+                                       OR NOT isfinite(max_constituent_abs_ret_1s)
+                                       OR max_constituent_abs_ret_1s < 0
+                                       OR active_constituents > universe_constituents
+                                       OR traded_constituents > active_constituents
+                                       OR (
+                                           ew_index IS NOT NULL AND isfinite(ew_index)
+                                           AND ew_index > 0 AND ew_cum_log_ret IS NOT NULL
+                                           AND isfinite(ew_cum_log_ret)
+                                           AND ABS(LN(ew_index) - ew_cum_log_ret) > 1e-9
+                                       )
+                                ),
+                                CASE
+                                    WHEN COUNT(*) > 0 AND (
+                                        MIN(sec_since_open) != 1
+                                        OR MAX(sec_since_open) != {expected_rows}
+                                        OR MIN(bucket_end_ts) != {expected_min_ts}
+                                        OR MAX(bucket_end_ts) != {expected_max_ts}
+                                    )
+                                    THEN 1
+                                    ELSE 0
+                                END
                             FROM ordered
                             """,
                         )
@@ -404,6 +511,26 @@ def validate_derived_dates(
                                     day_iso,
                                     "finite_positive_index",
                                     f"Found {bad_idx} non-finite or non-positive ew_index rows.",
+                                )
+                            )
+                        if bad_vals > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "ew_sp500_1s",
+                                    day_iso,
+                                    "benchmark_value_invariants",
+                                    f"Found {bad_vals} rows failing finite/constituent/"
+                                    "log-index invariants.",
+                                )
+                            )
+                        if bad_bounds > 0:
+                            issues.append(
+                                ValidationIssue(
+                                    "ew_sp500_1s",
+                                    day_iso,
+                                    "timestamp_bounds",
+                                    "ew_sp500_1s min/max sec_since_open or bucket_end_ts "
+                                    "does not match NYSE session bounds.",
                                 )
                             )
                 elif require_all:
@@ -502,6 +629,69 @@ def validate_derived_dates(
                                     "monotonicity.",
                                 )
                             )
+
+                        lv_float_candidates = (
+                            "prev_close",
+                            "prev_rth_vol_1td",
+                            "prev_rth_dollar_vol_1td",
+                            "high_1td",
+                            "low_1td",
+                            "high_5td",
+                            "low_5td",
+                            "high_20td",
+                            "low_20td",
+                            "high_60td",
+                            "low_60td",
+                            "avg_rth_vol_5td",
+                            "std_rth_vol_5td",
+                            "avg_log_rth_vol_5td",
+                            "std_log_rth_vol_5td",
+                            "avg_rth_dollar_vol_5td",
+                            "avg_rth_vol_20td",
+                            "std_rth_vol_20td",
+                            "avg_log_rth_vol_20td",
+                            "std_log_rth_vol_20td",
+                            "avg_rth_dollar_vol_20td",
+                            "avg_rth_vol_60td",
+                            "std_rth_vol_60td",
+                            "avg_log_rth_vol_60td",
+                            "std_log_rth_vol_60td",
+                            "avg_rth_dollar_vol_60td",
+                            "avg_range_pct_20td",
+                        )
+                        lv_bound_preds = [
+                            f"({c} IS NOT NULL AND NOT isfinite({c}))"
+                            for c in lv_float_candidates
+                            if c in lv_cols
+                        ]
+                        for w in (1, 5, 20, 60):
+                            if f"low_{w}td" in lv_cols and f"high_{w}td" in lv_cols:
+                                lv_bound_preds.append(
+                                    f"(low_{w}td IS NOT NULL AND high_{w}td IS NOT NULL "
+                                    f"AND low_{w}td > high_{w}td + 1e-9)"
+                                )
+                        if {"prev_close", "low_1td", "high_1td"}.issubset(lv_cols):
+                            lv_bound_preds.append(
+                                "(prev_close IS NOT NULL AND low_1td IS NOT NULL "
+                                "AND high_1td IS NOT NULL AND "
+                                "(prev_close < low_1td - 1e-9 OR prev_close > high_1td + 1e-9))"
+                            )
+                        if lv_bound_preds:
+                            (lv_bad,) = _fetchone(
+                                con,
+                                f"SELECT COUNT(*) FROM read_parquet({lv_sql}) "
+                                f"WHERE {' OR '.join(lv_bound_preds)}",
+                            )
+                            if lv_bad > 0:
+                                issues.append(
+                                    ValidationIssue(
+                                        "session_levels",
+                                        day_iso,
+                                        "level_value_bounds",
+                                        f"Found {lv_bad} rows with non-finite values, "
+                                        "low > high, or prev_close outside [low_1td, high_1td].",
+                                    )
+                                )
 
                         if "history_td_count" in lv_cols and "avg_rth_vol_60td" in lv_cols:
                             max_hist, non_null_v60 = _fetchone(

@@ -560,7 +560,7 @@ def validate_splits_against_day_aggs(
                        d.close
                 FROM read_parquet(?, filename=true) AS d
                 SEMI JOIN scope_syms AS s ON d.ticker = s.ticker
-                WHERE d.open > 0 AND d.close > 0
+                WHERE isfinite(d.open) AND isfinite(d.close) AND d.open > 0 AND d.close > 0
                 ORDER BY trading_date, ticker
                 """,
                 [local_paths],

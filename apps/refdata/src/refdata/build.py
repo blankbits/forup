@@ -120,6 +120,46 @@ def validate_no_overlaps(intervals: list[MembershipInterval]) -> None:
                         f"[{iv.valid_from}, {iv.valid_to}) and [{nxt.valid_from}, {nxt.valid_to})"
                     )
 
+    # Enforce 1-to-1 consistency between share_class_figi and composite_figi per universe,
+    # and prevent overlapping [valid_from, valid_to) ranges on the same share_class_figi.
+    sc_to_figis: dict[tuple[str, str], set[str]] = defaultdict(set)
+    figi_to_scs: dict[tuple[str, str], set[str]] = defaultdict(set)
+    by_sc: dict[tuple[str, str], list[MembershipInterval]] = defaultdict(list)
+    for iv in intervals:
+        sc = (iv.share_class_figi or "").strip()
+        figi = (iv.composite_figi or "").strip()
+        if sc:
+            by_sc[(iv.universe_id, sc)].append(iv)
+        if sc and figi:
+            sc_to_figis[(iv.universe_id, sc)].add(figi)
+            figi_to_scs[(iv.universe_id, figi)].add(sc)
+
+    for (universe_id, sc), figis in sorted(sc_to_figis.items()):
+        if len(figis) > 1:
+            raise ValueError(
+                f"Inconsistent share_class_figi {sc} in {universe_id}: "
+                f"maps to multiple composite_figis {sorted(figis)}"
+            )
+
+    for (universe_id, figi), scs in sorted(figi_to_scs.items()):
+        if len(scs) > 1:
+            raise ValueError(
+                f"Inconsistent composite_figi {figi} in {universe_id}: "
+                f"maps to multiple share_class_figis {sorted(scs)}"
+            )
+
+    for (universe_id, sc), group in by_sc.items():
+        ordered = sorted(group, key=lambda x: x.valid_from)
+        for idx, iv in enumerate(ordered):
+            if idx + 1 < len(ordered):
+                nxt = ordered[idx + 1]
+                if iv.valid_to is None or iv.valid_to > nxt.valid_from:
+                    raise ValueError(
+                        f"Overlapping intervals for {universe_id}/share_class_figi={sc} "
+                        f"({iv.symbol} vs {nxt.symbol}): "
+                        f"[{iv.valid_from}, {iv.valid_to}) and [{nxt.valid_from}, {nxt.valid_to})"
+                    )
+
 
 def validate_count_bounds(
     universe_id: str,

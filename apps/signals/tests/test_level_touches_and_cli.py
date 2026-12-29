@@ -626,12 +626,14 @@ def test_nbbo_excludes_premarket_invalid_quotes_and_flags_stale(tmp_path: Path) 
 
     assert len(rows) == 2
     a_row, m_row = rows
+    # Under H1 tombstone semantics, the zero-bid quote at sec=10 supersedes sec=9 and
+    # blocks carry-forward, producing NULL quote fields and is_stale_quote=True.
     assert a_row[0] == "BBG_AAPL"
-    assert a_row[1] == t0 + 9 * NS_PER_SECOND
-    assert a_row[2] == pytest.approx(104.9)
-    assert a_row[3] == pytest.approx(105.1)
-    assert a_row[4] == pytest.approx(1500.0)
-    assert a_row[5] is False
+    assert a_row[1] is None
+    assert a_row[2] is None
+    assert a_row[3] is None
+    assert a_row[4] is None
+    assert a_row[5] is True
 
     assert m_row[0] == "BBG_MSFT"
     assert m_row[1] == t0 + 5 * NS_PER_SECOND
@@ -747,3 +749,238 @@ def test_tod_lerp_unscaled_opening_cum_rvol_and_event_id_parity(tmp_path: Path) 
     )
     assert not bad_report.ok
     assert any(i.rule == "event_id_parity" for i in bad_report.issues)
+
+
+def test_nbbo_enrichment_v4_tombstone_blocks_carry_forward_and_validates(tmp_path: Path) -> None:
+    _seed_refdata(tmp_path / "refdata")
+    massive = LocalStorage(tmp_path / "massive")
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 6, 14)
+    prior_day = dt.date(2024, 6, 13)
+    t0 = session_info(target_day).rth_open_ts_ns
+
+    _write_session_levels(
+        derived,
+        target_day,
+        [("BBG_AAPL", "AAPL", 105.0, prior_day, 105.0, prior_day, 95.0, prior_day, 100.0)],
+    )
+    _write_trades_1s(
+        derived,
+        target_day,
+        [("BBG_AAPL", "AAPL", 10, 105.0, 100, 0, 0, False)],
+    )
+
+    # Write a v4 quotes_v1 file with is_valid_nbbo: valid at sec=8, tombstone at sec=9.
+    rel = massive_dataset_rel_path("us_stocks_sip/quotes_v1", target_day)
+    q_path = Path(massive.uri_for(rel))
+    q_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE q (
+                ticker VARCHAR, bucket_end_ts BIGINT, last_sip_timestamp BIGINT,
+                bid_price DOUBLE, bid_size UINTEGER, ask_price DOUBLE, ask_size UINTEGER,
+                bid_exchange SMALLINT, ask_exchange SMALLINT, tape TINYINT,
+                quote_updates UINTEGER, is_locked BOOLEAN, is_valid_nbbo BOOLEAN
+            );
+            INSERT INTO q VALUES
+                ('AAPL', {t0 + 8 * NS_PER_SECOND}, {t0 + 8 * NS_PER_SECOND - 100_000_000},
+                 104.9, 10, 105.1, 10, 11, 12, 3, 2, false, true),
+                ('AAPL', {t0 + 9 * NS_PER_SECOND}, {t0 + 9 * NS_PER_SECOND - 100_000_000},
+                 NULL, NULL, NULL, NULL, NULL, NULL, 3, 0, false, false);
+            COPY q TO '{q_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+
+    config = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    runner = SignalsRunner(config)
+    summaries = runner.run_detectors(["level_touches", "level_touches_nbbo"], [target_day])
+    assert all(s.failed == 0 and s.built == 1 for s in summaries)
+
+    nbbo_path = runner.signals_storage.uri_for(nbbo_features_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        row = con.execute(
+            f"SELECT quote_bucket_end_ts, bid_price, ask_price, quote_age_ms, is_stale_quote "
+            f"FROM read_parquet('{nbbo_path}')"
+        ).fetchone()
+    finally:
+        con.close()
+    assert row == (None, None, None, None, True)
+
+    ok_report = validate_signals_dates(
+        [target_day], config=config, signals_storage=runner.signals_storage
+    )
+    assert ok_report.ok, ok_report.issues
+
+    # Corrupt bid_ask_imbalance & is_stale_quote -> validator must flag it (M2).
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE nb AS SELECT * FROM read_parquet('{nbbo_path}');
+            UPDATE nb SET bid_ask_imbalance = 2.0, is_stale_quote = false;
+            COPY nb TO '{nbbo_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+    bad_nbbo = validate_signals_dates(
+        [target_day], config=config, signals_storage=runner.signals_storage
+    )
+    assert any(i.rule == "strict_nbbo_causality" for i in bad_nbbo.issues)
+
+    # NULL is_stale_quote must also be caught via IS DISTINCT FROM (not silently skipped).
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE nb AS SELECT * FROM read_parquet('{nbbo_path}');
+            UPDATE nb SET bid_ask_imbalance = NULL, is_stale_quote = NULL;
+            COPY nb TO '{nbbo_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+    null_stale_nbbo = validate_signals_dates(
+        [target_day], config=config, signals_storage=runner.signals_storage
+    )
+    assert any(i.rule == "strict_nbbo_causality" for i in null_stale_nbbo.issues)
+
+    # Corrupt level_touches sec_since_open -> validator must flag it (M2).
+    cand_path = runner.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE cd AS SELECT * FROM read_parquet('{cand_path}');
+            UPDATE cd SET sec_since_open = 99999, odd_lot_vol_frac_60s = 1.5;
+            COPY cd TO '{cand_path}' (FORMAT PARQUET);
+            """
+        )
+    finally:
+        con.close()
+    bad_cand = validate_signals_dates(
+        [target_day], config=config, signals_storage=runner.signals_storage
+    )
+    assert any(i.rule == "structural_invariants" for i in bad_cand.issues)
+
+
+def test_cooldown_rearms_after_bar_and_checks_full_range(tmp_path: Path) -> None:
+    from signals.config import LevelTouchesConfig
+
+    _seed_refdata(tmp_path / "refdata")
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 6, 14)
+    prior_day = dt.date(2024, 6, 13)
+    t0 = session_info(target_day).rth_open_ts_ns
+    _write_session_levels(
+        derived,
+        target_day,
+        [("BBG_AAPL", "AAPL", 100.0, prior_day, 100.0, prior_day, 90.0, prior_day, 95.0)],
+    )
+
+    # Write trades_1s with explicit (open, high, low, close) bars:
+    # sec=1: touches 100.0 -> fires touch #1, disarms.
+    # sec=10: bar is [99.8, 99.9] (close away by 10 bps, wait: excursion=10 bps => 100*0.999=99.9)
+    #   actually make [99.95, 99.85] -> high=99.95 is only 5 bps away => MUST reset away_since!
+    # sec=20: bar is [98.0, 99.0] -> full range >= 100 bps away, starts away_since=20.
+    # sec=30: bar is [98.0, 100.0] -> touches 100.0 on the bar that WOULD complete cooldown=10s!
+    #   Because cooldown runs AFTER touch eval, MUST NOT fire on sec=30; re-arm resets.
+    # sec=31: [98.0, 99.0] -> starts away_since=31
+    # sec=41: [98.0, 99.0] -> completes cooldown=10s, arms at end of bar 41.
+    # sec=42: [99.5, 100.1] -> fires touch #2!
+    rel = trades_1s_rel_path(target_day)
+    path = Path(derived.uri_for(rel))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bars = [
+        (1, 99.5, 100.0, 99.5, 99.9),
+        (10, 99.85, 99.95, 99.85, 99.85),  # close >= 10bps away, high only 5bps away
+        (20, 98.5, 99.0, 98.0, 98.5),
+        (30, 98.5, 100.0, 98.0, 98.5),  # hits level before re-arm -> must NOT fire
+        (31, 98.5, 99.0, 98.0, 98.5),
+        (41, 98.5, 99.0, 98.0, 98.5),
+        (42, 99.5, 100.1, 99.5, 100.0),
+    ]
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE b (
+                composite_figi VARCHAR, ticker VARCHAR, bucket_end_ts BIGINT,
+                sec_since_open INTEGER, is_rth BOOLEAN, first_sip_offset_ns UINTEGER,
+                last_sip_offset_ns UINTEGER, open DOUBLE, high DOUBLE, low DOUBLE,
+                close DOUBLE, volume BIGINT, dollar_volume DOUBLE, stale_volume BIGINT,
+                trade_count UINTEGER, price_eligible_count UINTEGER, odd_lot_volume BIGINT,
+                iso_volume BIGINT, has_opening_print BOOLEAN, has_closing_print BOOLEAN,
+                settled_high_override DOUBLE, settled_low_override DOUBLE,
+                settled_close_override DOUBLE, settled_volume_override BIGINT,
+                settled_dollar_volume_override DOUBLE, has_later_corrected_trade BOOLEAN
+            )
+            """
+        )
+        con.executemany(
+            "INSERT INTO b VALUES (" + ", ".join("?" for _ in range(26)) + ")",
+            [
+                (
+                    "BBG_AAPL",
+                    "AAPL",
+                    t0 + sec * NS_PER_SECOND,
+                    sec,
+                    True,
+                    0,
+                    0,
+                    o,
+                    h,
+                    low,
+                    c,
+                    100,
+                    c * 100.0,
+                    0,
+                    1,
+                    1,
+                    0,
+                    0,
+                    sec == 1,
+                    False,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    False,
+                )
+                for sec, o, h, low, c in bars
+            ],
+        )
+        con.execute(f"COPY b TO '{path}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    cfg = SignalsConfig(
+        storage=StorageConfig(root_uri=str(tmp_path)),
+        level_touches=LevelTouchesConfig(
+            retouch_mode="cooldown",
+            retouch_excursion_bps=10.0,
+            retouch_cooldown_s=10,
+        ),
+    )
+    runner = SignalsRunner(cfg)
+    summaries = runner.run_detectors(["level_touches"], [target_day])
+    assert summaries[0].failed == 0
+    cand_path = runner.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        secs = [
+            r[0]
+            for r in con.sql(
+                f"SELECT sec_since_open FROM read_parquet('{cand_path}') ORDER BY sec_since_open"
+            ).fetchall()
+        ]
+    finally:
+        con.close()
+    assert secs == [1, 42]
+

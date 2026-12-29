@@ -63,7 +63,7 @@ class DerivedMarketDataConfig:
             payload = {
                 "universe_id": self.universe.universe_id,
                 "schema_version": 1,
-                "audit_schema": "corrected_and_step_guard_v3",
+                "audit_schema": "geometric_symmetric_clip_v4",
             }
         else:
             payload = asdict(self)

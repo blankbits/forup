@@ -47,6 +47,7 @@ NBBO_1S_OUTPUT_COLUMNS: tuple[str, ...] = (
     "tape",
     "quote_updates",
     "is_locked",
+    "is_valid_nbbo",
 )
 
 
@@ -144,7 +145,7 @@ DATASET_REGISTRY: dict[str, DatasetSpec] = {
         name="us_stocks_sip/quotes_v1",
         sort_columns=("ticker", "bucket_end_ts"),
         column_types=STOCK_QUOTES_COLUMNS,
-        schema_version=3,
+        schema_version=4,
         sampling_mode="nbbo_1s",
     ),
     "us_stocks_sip/minute_aggs_v1": DatasetSpec(

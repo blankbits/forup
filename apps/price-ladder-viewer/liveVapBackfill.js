@@ -455,7 +455,14 @@ export function createLiveVapBackfiller(options = {}) {
       for (let i = 0; i < results.length; i++) {
         const t = results[i];
         if (!t) continue;
-        if (t.correction !== null && t.correction !== undefined && t.correction !== 0) continue;
+        if (
+          t.correction !== null &&
+          t.correction !== undefined &&
+          t.correction !== 0 &&
+          t.correction !== 1
+        ) {
+          continue;
+        }
         const price = Number(t.price);
         const size = Number(t.size);
         if (!(price > 0) || !(size > 0)) continue;

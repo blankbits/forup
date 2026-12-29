@@ -310,7 +310,14 @@ async function handleBootstrap(req, res, url) {
         if (tsNs !== null && (latestRawTsNs === null || tsNs > latestRawTsNs)) {
           latestRawTsNs = tsNs;
         }
-        if (t.correction !== null && t.correction !== undefined && t.correction !== 0) continue;
+        if (
+          t.correction !== null &&
+          t.correction !== undefined &&
+          t.correction !== 0 &&
+          t.correction !== 1
+        ) {
+          continue;
+        }
         const price = Number(t.price) || 0;
         const size = Number(t.size) || 0;
         if (price <= 0 || size <= 0 || tsNs === null) continue;
