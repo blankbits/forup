@@ -1,0 +1,17 @@
+# Live multi-turn Vertex AI smoke test for PRs modifying the code review engine.
+# Runs the PR's OWN code against real Vertex AI (gemini-helium & gemini-4-neon)
+# with ZERO secrets so wire-format bugs are caught BEFORE merging to main.
+steps:
+  - id: review-smoke
+    name: us-east1-docker.pkg.dev/blankbits/forup/ci-review:3.12
+    entrypoint: bash
+    env:
+      - "GCP_PROJECT=$PROJECT_ID"
+      - "FORUP_REVIEW_LOCATION=global"
+    args:
+      - -ceu
+      - python3 checks/eval_code_review.py --smoke
+
+timeout: 240s
+options:
+  logging: CLOUD_LOGGING_ONLY
