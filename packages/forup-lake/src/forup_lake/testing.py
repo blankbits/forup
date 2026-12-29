@@ -139,7 +139,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         f"{px - 0.1}::DOUBLE, {px}::DOUBLE, 100::BIGINT, {px * 100.0}::DOUBLE, "
                         f"0::BIGINT, 1::UINTEGER, 1::UINTEGER, 0::BIGINT, 0::BIGINT, "
                         f"false, false, NULL::DOUBLE, NULL::DOUBLE, NULL::DOUBLE, "
-                        f"NULL::BIGINT, false)"
+                        f"NULL::BIGINT, NULL::DOUBLE, false)"
                     )
             con.execute(
                 f"""
@@ -151,7 +151,8 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         volume, dollar_volume, stale_volume, trade_count, price_eligible_count,
                         odd_lot_volume, iso_volume, has_opening_print, has_closing_print,
                         settled_high_override, settled_low_override, settled_close_override,
-                        settled_volume_override, has_later_corrected_trade
+                        settled_volume_override, settled_dollar_volume_override,
+                        has_later_corrected_trade
                     )
                 ) TO {quote_sql_str(str(t1s_path))} ({copy_opts})
                 """

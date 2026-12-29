@@ -17,7 +17,7 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `massive.bronze.reference.splits` | `raw` | `apps/massive-ingest` | `v=1` | `massive/bronze/reference/splits.json` | `vendor_envelope` | raw_vendor_snapshot |
 | `massive.bronze.reference.tickers` | `raw` | `apps/massive-ingest` | `v=1` | `massive/bronze/reference/tickers.json` | `vendor_envelope` | raw_vendor_snapshot |
 | `massive.silver.trades_v1` | `raw` | `apps/massive-ingest` | `v=2` | `massive/silver/us_stocks_sip/trades_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, sip_timestamp, sequence_number, id)` | raw_sip_events |
-| `massive.silver.quotes_v1` | `raw` | `apps/massive-ingest` | `v=3` | `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, bucket_end_ts)` | <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot) |
+| `massive.silver.quotes_v1` | `raw` | `apps/massive-ingest` | `v=4` | `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, bucket_end_ts)` | <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot with invalid-state tombstones) |
 | `massive.silver.minute_aggs_v1` | `raw` | `apps/massive-ingest` | `v=2` | `massive/silver/us_stocks_sip/minute_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `massive.silver.day_aggs_v1` | `raw` | `apps/massive-ingest` | `v=2` | `massive/silver/us_stocks_sip/day_aggs_v1/year={year}/month={month}/date={date}/data.parquet` | `(ticker, window_start)` | raw_sip_aggs |
 | `refdata.silver.universe_memberships` | `refdata` | `apps/refdata` | `v=1` | `refdata/silver/universe_memberships.parquet` | `(universe_id, ticker, valid_from)` | point_in_time_half_open |
@@ -89,13 +89,13 @@ Sorted ZSTD Silver Parquet SIP trades from Massive S3 flat files.
 
 ### `massive.silver.quotes_v1`
 
-Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Massive S3 SIP quotes flat files.
+Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Massive S3 SIP quotes flat files; emits tombstone rows (is_valid_nbbo = false, NULL bid/ask fields) when the latest quote in a bucket is halted, crossed, one-sided, non-firm, or stub so prior quotes never carry forward.
 
 - **Path:** `massive/silver/us_stocks_sip/quotes_v1/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/massive-ingest`
-- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=3`
+- **Tier:** `raw` | **Format:** `parquet` | **Version:** `v=4`
 - **Partitioning:** `year/month/date` | **Grain:** `(ticker, bucket_end_ts)`
-- **Causality:** <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot)
+- **Causality:** <= bucket_end_ts (causal right-closed 1s sparse NBBO snapshot with invalid-state tombstones)
 - **Upstream:** none
 
 | Column | Type | Description |
@@ -103,15 +103,16 @@ Sorted ZSTD Silver Parquet causal 1-second sparse NBBO snapshots derived from Ma
 | `ticker` | `VARCHAR` | Exchange ticker symbol |
 | `bucket_end_ts` | `BIGINT` | Right-closed 1s bucket end (UTC ns) |
 | `last_sip_timestamp` | `BIGINT` | Latest quote SIP timestamp inside bucket (UTC ns) |
-| `bid_price` | `DOUBLE` | National best bid price |
-| `bid_size` | `UINTEGER` | National best bid size |
-| `ask_price` | `DOUBLE` | National best ask price |
-| `ask_size` | `UINTEGER` | National best ask size |
-| `bid_exchange` | `SMALLINT` | National best bid exchange code |
-| `ask_exchange` | `SMALLINT` | National best ask exchange code |
+| `bid_price` | `DOUBLE` | National best bid price (NULL on tombstone rows) |
+| `bid_size` | `UINTEGER` | National best bid size in round lots (NULL on tombstone rows) |
+| `ask_price` | `DOUBLE` | National best ask price (NULL on tombstone rows) |
+| `ask_size` | `UINTEGER` | National best ask size in round lots (NULL on tombstone rows) |
+| `bid_exchange` | `SMALLINT` | National best bid exchange code (NULL on tombstone rows) |
+| `ask_exchange` | `SMALLINT` | National best ask exchange code (NULL on tombstone rows) |
 | `tape` | `TINYINT` | SIP tape identifier (1=A, 2=B, 3=C) |
 | `quote_updates` | `UINTEGER` | Eligible quote updates in bucket |
-| `is_locked` | `BOOLEAN` | True when bid_price == ask_price (locked quote; crossed quotes with bid_price > ask_price are excluded upstream) |
+| `is_locked` | `BOOLEAN` | True when bid_price == ask_price on a valid quote (false on tombstone rows; crossed quotes emit tombstones) |
+| `is_valid_nbbo` | `BOOLEAN` | True when the latest SIP quote in the 1s bucket is a valid firm two-sided uncrossed NBBO; false for tombstone rows superseding prior quotes during halts/crosses/one-sided markets |
 
 ### `massive.silver.minute_aggs_v1`
 
@@ -245,6 +246,7 @@ Cleaned, causal right-closed 1-second sparse trade bars scoped to PIT universe +
 | `settled_low_override` | `DOUBLE` | Populated only when has_later_corrected_trade is true |
 | `settled_close_override` | `DOUBLE` | Populated only when has_later_corrected_trade is true |
 | `settled_volume_override` | `BIGINT` | Populated only when has_later_corrected_trade is true |
+| `settled_dollar_volume_override` | `DOUBLE` | Nullable sparse settled dollar volume override when has_later_corrected_trade is true |
 | `has_later_corrected_trade` | `BOOLEAN` | True if bucket contains correction IN (1, 7, 8) |
 
 ### `derived.rollups.rth_daily_summary`
@@ -308,12 +310,12 @@ Dense RTH 1-second equal-weight SP500 return index built strictly from active PI
 | `active_constituents` | `UINTEGER` | Constituents with >=1 causal RTH print so far |
 | `traded_constituents` | `UINTEGER` | Constituents printing in this second |
 | `corrected_constituents` | `UINTEGER` | Constituents printing in this second with a later-corrected SIP print |
-| `outlier_step_constituents` | `UINTEGER` | Constituents whose 1s step return hit the outlier clip bound |
+| `outlier_step_constituents` | `UINTEGER` | Constituents whose 1s log-return exceeded the symmetric ±ln(2) ([0.5x, 2.0x]) clip bound |
 | `max_constituent_abs_ret_1s` | `DOUBLE` | Maximum absolute constituent 1s step return observed in second |
-| `ew_ret_1s` | `DOUBLE` | Equal-weight 1s simple return |
+| `ew_ret_1s` | `DOUBLE` | Equal-weight geometric 1s return: exp(mean(clipped constituent log-returns)) - 1 |
 | `ew_index` | `DOUBLE` | Cumulative intraday index starting at 1.0 |
 | `ew_cum_log_ret` | `DOUBLE` | Cumulative intraday log return |
-| `ew_dollar_volume_1s` | `DOUBLE` | Aggregate constituent dollar volume in second |
+| `ew_dollar_volume_1s` | `DOUBLE` | Aggregate RTH constituent dollar volume in second (odd-lot inclusive) |
 
 ### `derived.baselines.session_levels`
 

@@ -5,12 +5,15 @@ Key design choices for quant tick data:
   timestamps/sequences, `BYTE_STREAM_SPLIT` on floats) + ZSTD level 9 +
   compact integer column widths, preserving all raw columns, condition codes,
   and nanosecond UTC timestamps as `BIGINT` (never `DOUBLE`).
-- Optional sparse 1-second NBBO sampling (`sampling_mode="nbbo_1s"`):
-  cleans quote conditions, positive two-sided prices/sizes, crossed/stub
-  markets *before* bucketing; groups into right-closed causal buckets
+- Optional sparse 1-second NBBO sampling (`sampling_mode="nbbo_1s"`, `v=4`):
+  buckets all quotes into right-closed causal buckets
   `((sip_timestamp // 1e9) + 1) * 1e9` with deterministic
-  `(sip_timestamp, sequence_number)` tie-breaking, `quote_updates` count,
-  and `is_locked` flag.
+  `(sip_timestamp, sequence_number)` tie-breaking, counts only valid quotes in
+  `quote_updates`, and emits `is_valid_nbbo = false` tombstone rows (with
+  `NULL` bid/ask prices, sizes, and exchanges) when the latest quote in a
+  second is invalid so downstream `ASOF JOIN`s cannot carry forward stale
+  pre-halt or pre-crossed NBBOs; valid rows carry `is_valid_nbbo = true` and
+  `is_locked`.
 - Sorted by `(ticker, sip_timestamp, ...)` / `(ticker, bucket_end_ts)` so
   Parquet row-group min/max statistics skip 95-99%+ of data on single-ticker
   queries.
@@ -92,27 +95,26 @@ def _build_nbbo_1s_select_sql(
     ask_ex_expr = 'src."ask_exchange"' if "ask_exchange" in header_set else "NULL::SMALLINT"
     tape_expr = 'src."tape"' if "tape" in header_set else "NULL::TINYINT"
 
-    cond_filter = ""
+    cond_ok_expr = "true"
     if "conditions" in header_set:
         excluded_codes_sql = ", ".join(
             _quote_sql_str(code) for code in NBBO_EXCLUDED_QUOTE_CONDITIONS
         )
-        cond_filter = f"""
-              AND (
-                  src."conditions" IS NULL
-                  OR trim(src."conditions") = ''
-                  OR NOT list_bool_or(
-                      list_transform(
-                          string_split(trim(src."conditions"), ','),
-                          lambda c: trim(c, ' []') IN ({excluded_codes_sql})
-                      )
-                  )
-              )"""
+        cond_ok_expr = f"""(
+                    src."conditions" IS NULL
+                    OR trim(src."conditions") = ''
+                    OR NOT list_bool_or(
+                        list_transform(
+                            string_split(trim(src."conditions"), ','),
+                            lambda c: trim(c, ' []') IN ({excluded_codes_sql})
+                        )
+                    )
+                )"""
 
     order_clause = " ORDER BY ticker, bucket_end_ts" if sort_output else ""
 
     return f"""
-        WITH cleaned AS (
+        WITH tagged AS (
             SELECT
                 src."ticker" AS ticker,
                 ((src."sip_timestamp" // 1000000000) + 1) * 1000000000 AS bucket_end_ts,
@@ -124,7 +126,19 @@ def _build_nbbo_1s_select_sql(
                 src."ask_size" AS ask_size,
                 {bid_ex_expr} AS bid_exchange,
                 {ask_ex_expr} AS ask_exchange,
-                {tape_expr} AS tape
+                {tape_expr} AS tape,
+                (
+                    isfinite(src."bid_price")
+                    AND isfinite(src."ask_price")
+                    AND src."bid_price" > 0
+                    AND src."ask_price" > 0
+                    AND src."bid_size" > 0
+                    AND src."ask_size" > 0
+                    AND src."bid_price" <= src."ask_price"
+                    AND NOT (src."bid_price" <= 0.01 AND src."ask_price" >= 100.0)
+                    AND src."ask_price" <= src."bid_price" * 100.0
+                    AND {cond_ok_expr}
+                ) AS is_valid_quote
             FROM read_csv(
                 {_quote_sql_str(source_uri)},
                 header=true, compression='gzip', delim=',', quote='"', escape='"',
@@ -132,13 +146,6 @@ def _build_nbbo_1s_select_sql(
             ) AS src
             WHERE src."ticker" IS NOT NULL
               AND src."sip_timestamp" IS NOT NULL
-              AND src."bid_price" > 0
-              AND src."ask_price" > 0
-              AND src."bid_size" > 0
-              AND src."ask_size" > 0
-              AND src."bid_price" <= src."ask_price"
-              AND NOT (src."bid_price" <= 0.01 AND src."ask_price" >= 100.0)
-              AND src."ask_price" <= src."bid_price" * 100.0{cond_filter}
         ),
         sampled AS (
             SELECT
@@ -153,27 +160,32 @@ def _build_nbbo_1s_select_sql(
                         ask_size := ask_size,
                         bid_exchange := bid_exchange,
                         ask_exchange := ask_exchange,
-                        tape := tape
+                        tape := tape,
+                        is_valid_quote := COALESCE(is_valid_quote, false)
                     ),
                     struct_pack(ts := sip_timestamp, seq := seq_key)
                 ) AS snap,
-                count(*)::UINTEGER AS quote_updates
-            FROM cleaned
+                count(*) FILTER (WHERE COALESCE(is_valid_quote, false))::UINTEGER AS quote_updates
+            FROM tagged
             GROUP BY ticker, bucket_end_ts
         )
         SELECT
             ticker,
             bucket_end_ts,
             last_sip_timestamp,
-            snap.bid_price AS bid_price,
-            snap.bid_size AS bid_size,
-            snap.ask_price AS ask_price,
-            snap.ask_size AS ask_size,
-            snap.bid_exchange AS bid_exchange,
-            snap.ask_exchange AS ask_exchange,
+            CASE WHEN snap.is_valid_quote THEN snap.bid_price ELSE NULL::DOUBLE END AS bid_price,
+            CASE WHEN snap.is_valid_quote THEN snap.bid_size ELSE NULL::UINTEGER END AS bid_size,
+            CASE WHEN snap.is_valid_quote THEN snap.ask_price ELSE NULL::DOUBLE END AS ask_price,
+            CASE WHEN snap.is_valid_quote THEN snap.ask_size ELSE NULL::UINTEGER END AS ask_size,
+            CASE WHEN snap.is_valid_quote THEN snap.bid_exchange ELSE NULL::SMALLINT END
+                AS bid_exchange,
+            CASE WHEN snap.is_valid_quote THEN snap.ask_exchange ELSE NULL::SMALLINT END
+                AS ask_exchange,
             snap.tape AS tape,
             quote_updates,
-            (snap.bid_price = snap.ask_price) AS is_locked
+            CASE WHEN snap.is_valid_quote THEN (snap.bid_price = snap.ask_price) ELSE false END
+                AS is_locked,
+            snap.is_valid_quote AS is_valid_nbbo
         FROM sampled{order_clause}
     """
 

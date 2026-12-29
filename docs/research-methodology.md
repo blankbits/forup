@@ -210,8 +210,8 @@ def select_cpcv_params(
 
     # Right embargo clears indicator lookback and short-horizon volatility clustering after test;
     # left purge clears open training holds before test (0 for intraday-only exits).
-    embargo_td = max(int(max_lookback_td), int(vol_embargo_floor_td))
     purge_td = max(0, int(max_holding_td))
+    embargo_td = max(int(max_lookback_td), int(vol_embargo_floor_td), purge_td)
     seam_loss = embargo_td + purge_td
 
     default_max_splits, default_min_train_frac = _MODE_DEFAULTS[mode]

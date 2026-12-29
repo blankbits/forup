@@ -243,20 +243,86 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
 
     sum_path = Path(derived_storage.uri_for(rth_daily_summary_rel_path(day)))
     tod_path = Path(derived_storage.uri_for(tod_10s_daily_rel_path(day)))
+    bars_path = derived_storage.uri_for(trades_1s_rel_path(day))
     con = duckdb.connect(":memory:")
     try:
         s_row = con.execute(
-            f"SELECT settled_close, settled_rth_volume, settled_rth_dollar_volume "
+            f"SELECT settled_high, settled_low, settled_close, "
+            f"settled_rth_volume, settled_rth_dollar_volume "
             f"FROM read_parquet('{sum_path}')"
         ).fetchone()
+        bars_cols = {
+            str(r[0])
+            for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{bars_path}')").fetchall()
+        }
         max_bin = con.execute(f"SELECT MAX(bin_idx) FROM read_parquet('{tod_path}')").fetchone()
     finally:
         con.close()
 
+    assert "settled_dollar_volume_override" in bars_cols
     assert s_row is not None
-    assert s_row[0] == pytest.approx(103.5)
-    assert s_row[1] == 350  # 100 + 50 + 200 (excludes cancelled fat=10 and post-close prints)
-    assert s_row[2] == pytest.approx(100 * 100.0 + 50 * 101.0 + 200 * 102.0)
+    assert s_row[0] == pytest.approx(103.5)  # Clamped to include official closing auction!
+    assert s_row[1] == pytest.approx(100.0)
+    assert s_row[2] == pytest.approx(103.5)
+    assert s_row[3] == 350  # 100 + 50 + 200 (excludes cancelled fat=10 and post-close prints)
+    assert s_row[4] == pytest.approx(100 * 100.0 + 50 * 101.0 + 200 * 102.0)
     assert max_bin is not None
     assert max_bin[0] < sess.session_duration_s // 10
+
+
+def test_trades_1s_blocks_non_finite_mismatched_correction_pairs(tmp_path: Path) -> None:
+    day = dt.date(2024, 6, 14)
+    t0 = session_info(day).rth_open_ts_ns
+    massive_storage = LocalStorage(tmp_path / "massive")
+    derived_storage = LocalStorage(tmp_path / "derived")
+
+    rows = [
+        # Live corr=12 is NaN, settled corr=1 is finite 100.0 -> live OHLC must stay NULL.
+        ("AAPL", t0 + 100, 1, "nan_live", 1, 100.0, 50, ""),
+        ("AAPL", t0 + 100 * NS_PER_SECOND, 1, "nan_live", 12, float("nan"), 50, ""),
+        # Live corr=12 is finite 100.0, settled corr=1 is +Inf -> settled overrides must stay NULL.
+        ("AAPL", t0 + NS_PER_SECOND + 100, 2, "inf_set", 1, float("inf"), 50, ""),
+        ("AAPL", t0 + 101 * NS_PER_SECOND, 2, "inf_set", 12, 100.0, 50, ""),
+        # Clean print in sec 3 ensures valid output parquet.
+        ("AAPL", t0 + 2 * NS_PER_SECOND + 100, 3, "ok", 0, 101.0, 10, ""),
+    ]
+    _write_raw_trades(massive_storage, day, rows)
+
+    refdata = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[MembershipInterval("SP500", "AAPL", dt.date(2015, 1, 1), None, "BBG_AAPL")],
+        splits=[],
+        memberships_sha256="msha",
+        splits_sha256="ssha",
+    )
+    build_trades_1s_for_date(
+        day,
+        config=DerivedMarketDataConfig(),
+        massive_storage=massive_storage,
+        derived_storage=derived_storage,
+        refdata=refdata,
+    )
+    bars_path = derived_storage.uri_for(trades_1s_rel_path(day))
+    con = duckdb.connect(":memory:")
+    try:
+        bad_rows = con.execute(
+            f"""
+            SELECT sec_since_open, open, high, low, close, dollar_volume,
+                   settled_high_override, settled_low_override,
+                   settled_close_override, settled_dollar_volume_override
+            FROM read_parquet('{bars_path}')
+            ORDER BY sec_since_open
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    by_sec = {r[0]: r[1:] for r in bad_rows}
+    # sec=1: live price cols NULL (NaN filtered out), settled finite 100.0
+    assert by_sec[1][:4] == (None, None, None, None)
+    assert by_sec[1][5] == pytest.approx(100.0)
+    assert by_sec[1][8] == pytest.approx(5000.0)
+    # sec=2: live finite 100.0, settled price overrides NULL & dvol 0.0 (Inf filtered out)
+    assert by_sec[2][0] == pytest.approx(100.0)
+    assert by_sec[2][5:] == (None, None, None, 0.0)
 

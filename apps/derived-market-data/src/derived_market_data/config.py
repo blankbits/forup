@@ -51,7 +51,7 @@ class DerivedMarketDataConfig:
         if stage == "trades_1s":
             payload = {
                 "universe": asdict(self.universe),
-                "correction_mode": "hybrid_live_and_settled_v3",
+                "correction_mode": "hybrid_live_and_settled_v4",
             }
         elif stage == "session_levels":
             payload = {
@@ -63,7 +63,7 @@ class DerivedMarketDataConfig:
             payload = {
                 "universe_id": self.universe.universe_id,
                 "schema_version": 1,
-                "audit_schema": "corrected_and_step_guard_v2",
+                "audit_schema": "geometric_symmetric_clip_v4",
             }
         else:
             payload = asdict(self)

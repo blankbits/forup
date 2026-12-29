@@ -11,6 +11,7 @@ strictly from point-in-time active universe constituents in `derived/bars/trades
 from __future__ import annotations
 
 import datetime as dt
+import math
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,8 +34,7 @@ from derived_market_data.config import DerivedMarketDataConfig
 
 EW_BENCHMARK_STAGE = "ew_sp500_1s"
 EW_BENCHMARK_SCHEMA_VERSION = 1
-_MIN_CONSTITUENT_STEP_RET = -0.90
-_MAX_CONSTITUENT_STEP_RET = 4.0
+_MAX_ABS_CONSTITUENT_LOG_RET = math.log(2.0)  # Symmetric [0.5x, 2.0x] 1s step log-return clip
 
 
 @dataclass(frozen=True)
@@ -128,7 +128,6 @@ def build_ew_benchmark_1s_for_date(
                         b.composite_figi,
                         CAST(b.sec_since_open AS INTEGER) AS sec_since_open,
                         b.close::DOUBLE AS close,
-                        COALESCE(b.dollar_volume, 0.0)::DOUBLE AS dollar_volume,
                         COALESCE(b.has_later_corrected_trade, false) AS has_later_corrected_trade
                     FROM read_parquet({bars_sql}) AS b
                     SEMI JOIN active_members AS m
@@ -136,14 +135,28 @@ def build_ew_benchmark_1s_for_date(
                     WHERE b.is_rth = true
                       AND b.sec_since_open BETWEEN 1 AND {sess.session_duration_s}
                       AND b.close IS NOT NULL
+                      AND isfinite(b.close)
                       AND b.close > 0
                       AND b.price_eligible_count > 0
+                ),
+                rth_dollar_vol AS (
+                    SELECT
+                        CAST(b.sec_since_open AS INTEGER) AS sec_since_open,
+                        SUM(b.dollar_volume)::DOUBLE AS ew_dollar_volume_1s
+                    FROM read_parquet({bars_sql}) AS b
+                    SEMI JOIN active_members AS m
+                      ON b.composite_figi = m.composite_figi
+                    WHERE b.is_rth = true
+                      AND b.sec_since_open BETWEEN 1 AND {sess.session_duration_s}
+                      AND b.dollar_volume IS NOT NULL
+                      AND isfinite(b.dollar_volume)
+                      AND b.dollar_volume >= 0
+                    GROUP BY CAST(b.sec_since_open AS INTEGER)
                 ),
                 steps AS (
                     SELECT
                         composite_figi,
                         sec_since_open,
-                        dollar_volume,
                         has_later_corrected_trade,
                         LAG(close) OVER (
                             PARTITION BY composite_figi
@@ -156,14 +169,18 @@ def build_ew_benchmark_1s_for_date(
                     SELECT
                         composite_figi,
                         sec_since_open,
-                        dollar_volume,
                         has_later_corrected_trade,
                         prev_close,
                         CASE
                             WHEN prev_close IS NOT NULL AND prev_close > 0
                             THEN (close / prev_close) - 1.0
                             ELSE 0.0
-                        END AS raw_step_ret
+                        END AS raw_step_ret,
+                        CASE
+                            WHEN prev_close IS NOT NULL AND prev_close > 0
+                            THEN LN(close / prev_close)
+                            ELSE 0.0
+                        END AS raw_log_ret
                     FROM steps
                 ),
                 per_sec AS (
@@ -177,10 +194,7 @@ def build_ew_benchmark_1s_for_date(
                         )::UINTEGER AS corrected_constituents,
                         COUNT(DISTINCT composite_figi) FILTER (
                             WHERE prev_close IS NOT NULL AND prev_close > 0
-                              AND (
-                                raw_step_ret < {_MIN_CONSTITUENT_STEP_RET}
-                                OR raw_step_ret > {_MAX_CONSTITUENT_STEP_RET}
-                              )
+                              AND ABS(raw_log_ret) > {_MAX_ABS_CONSTITUENT_LOG_RET}
                         )::UINTEGER AS outlier_step_constituents,
                         COALESCE(MAX(ABS(raw_step_ret)), 0.0)::DOUBLE
                             AS max_constituent_abs_ret_1s,
@@ -188,13 +202,12 @@ def build_ew_benchmark_1s_for_date(
                             CASE
                                 WHEN prev_close IS NOT NULL AND prev_close > 0
                                 THEN LEAST(
-                                    {_MAX_CONSTITUENT_STEP_RET}::DOUBLE,
-                                    GREATEST({_MIN_CONSTITUENT_STEP_RET}::DOUBLE, raw_step_ret)
+                                    {_MAX_ABS_CONSTITUENT_LOG_RET}::DOUBLE,
+                                    GREATEST(-{_MAX_ABS_CONSTITUENT_LOG_RET}::DOUBLE, raw_log_ret)
                                 )
                                 ELSE 0.0
                             END
-                        )::DOUBLE AS sum_step_ret,
-                        SUM(dollar_volume)::DOUBLE AS ew_dollar_volume_1s
+                        )::DOUBLE AS sum_log_ret
                     FROM step_rets
                     GROUP BY sec_since_open
                 ),
@@ -213,11 +226,13 @@ def build_ew_benchmark_1s_for_date(
                             AS outlier_step_constituents,
                         COALESCE(p.max_constituent_abs_ret_1s, 0.0)::DOUBLE
                             AS max_constituent_abs_ret_1s,
-                        COALESCE(p.sum_step_ret, 0.0)::DOUBLE AS sum_step_ret,
-                        COALESCE(p.ew_dollar_volume_1s, 0.0)::DOUBLE AS ew_dollar_volume_1s
+                        COALESCE(p.sum_log_ret, 0.0)::DOUBLE AS sum_log_ret,
+                        COALESCE(dv.ew_dollar_volume_1s, 0.0)::DOUBLE AS ew_dollar_volume_1s
                     FROM grid AS g
                     LEFT JOIN per_sec AS p
                       ON g.sec_since_open = p.sec_since_open
+                    LEFT JOIN rth_dollar_vol AS dv
+                      ON g.sec_since_open = dv.sec_since_open
                 ),
                 with_active AS (
                     SELECT
@@ -226,11 +241,18 @@ def build_ew_benchmark_1s_for_date(
                             ORDER BY sec_since_open
                             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                         )::UINTEGER AS active_constituents,
+                        COALESCE(
+                            SUM(new_entrants) OVER (
+                                ORDER BY sec_since_open
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                            ),
+                            0
+                        )::UINTEGER AS prior_active_constituents,
                         traded_constituents,
                         corrected_constituents,
                         outlier_step_constituents,
                         max_constituent_abs_ret_1s,
-                        sum_step_ret,
+                        sum_log_ret,
                         ew_dollar_volume_1s
                     FROM dense
                 ),
@@ -243,15 +265,28 @@ def build_ew_benchmark_1s_for_date(
                         outlier_step_constituents,
                         max_constituent_abs_ret_1s,
                         CASE
-                            WHEN active_constituents > 0
-                            THEN GREATEST(
-                                -0.999999::DOUBLE,
-                                sum_step_ret / active_constituents::DOUBLE
-                            )
+                            WHEN prior_active_constituents > 0
+                            THEN sum_log_ret / prior_active_constituents::DOUBLE
                             ELSE 0.0::DOUBLE
-                        END AS ew_ret_1s,
+                        END AS ew_log_ret_1s,
                         ew_dollar_volume_1s
                     FROM with_active
+                ),
+                with_cum AS (
+                    SELECT
+                        sec_since_open,
+                        active_constituents,
+                        traded_constituents,
+                        corrected_constituents,
+                        outlier_step_constituents,
+                        max_constituent_abs_ret_1s,
+                        (EXP(ew_log_ret_1s) - 1.0)::DOUBLE AS ew_ret_1s,
+                        SUM(ew_log_ret_1s) OVER (
+                            ORDER BY sec_since_open
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                        )::DOUBLE AS ew_cum_log_ret,
+                        ew_dollar_volume_1s
+                    FROM with_ret
                 )
                 SELECT
                     DATE {day_sql} AS trading_date,
@@ -265,18 +300,10 @@ def build_ew_benchmark_1s_for_date(
                     outlier_step_constituents,
                     max_constituent_abs_ret_1s,
                     ew_ret_1s,
-                    EXP(
-                        SUM(LN(1.0 + ew_ret_1s)) OVER (
-                            ORDER BY sec_since_open
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        )
-                    )::DOUBLE AS ew_index,
-                    SUM(LN(1.0 + ew_ret_1s)) OVER (
-                        ORDER BY sec_since_open
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                    )::DOUBLE AS ew_cum_log_ret,
+                    EXP(ew_cum_log_ret)::DOUBLE AS ew_index,
+                    ew_cum_log_ret,
                     ew_dollar_volume_1s
-                FROM with_ret
+                FROM with_cum
                 ORDER BY bucket_end_ts
             """
             copy_opts = _parquet_copy_options(config)
