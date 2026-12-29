@@ -301,3 +301,15 @@ def test_cpcv_option_a_per_path_evaluation_and_artifacts(tmp_path: Path) -> None
         assert cv_count == (60,)
     finally:
         con.close()
+
+
+def test_select_cpcv_params_embargo_covers_max_holding_td() -> None:
+    plan = select_cpcv_params(
+        total_td=1004,
+        max_lookback_td=2,
+        max_holding_td=10,
+        vol_embargo_floor_td=5,
+    )
+    assert plan.left_purge_td == 10
+    assert plan.right_embargo_td == 10
+
