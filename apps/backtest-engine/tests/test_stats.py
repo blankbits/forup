@@ -148,13 +148,29 @@ def test_aggregate_path_stats_helpers() -> None:
         aggregate_path_romano_wolf(rws, ["only_one"])
 
 
-def test_dsr_rejects_non_finite_denominator(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dsr_handles_constant_returns_and_non_finite_moments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import backtest_engine.stats as stats_mod
+    from backtest_engine.metrics import compute_metric_bundle
+    from backtest_engine.runner import _series_sharpe
+
+    const = np.full(10, 0.001, dtype=float)
+    res_const = compute_deflated_sharpe_ratio(const, trial_count_m=1)
+    assert res_const.sharpe_annualized == 0.0
+    assert res_const.skewness == 0.0
+    assert res_const.kurtosis == 3.0
+    assert _series_sharpe(const) == 0.0
+    assert (
+        compute_metric_bundle([], [], view="raw", aggregation="trade_weighted").sharpe_annualized
+        is None
+    )
 
     monkeypatch.setattr(stats_mod.scipy_stats, "skew", lambda *_a, **_kw: float("nan"))
     sample = np.array([0.01, -0.02, 0.015, 0.005, -0.01], dtype=float)
-    with pytest.raises(ValueError, match="Non-finite DSR denominator"):
-        compute_deflated_sharpe_ratio(sample, trial_count_m=1)
+    res_fb = compute_deflated_sharpe_ratio(sample, trial_count_m=1)
+    assert res_fb.skewness == 0.0
+    assert res_fb.kurtosis == 3.0
 
 
 def test_dsr_clamps_negative_sr0_and_spa_rejects_non_finite() -> None:

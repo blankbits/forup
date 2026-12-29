@@ -14,18 +14,23 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import re
 import secrets
 import subprocess
 import tempfile
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import duckdb
 from forup_lake.catalog import validate_parquet_schema
-from forup_lake.duckdb_utils import parquet_copy_options_from_config
+from forup_lake.duckdb_utils import (
+    configure_duckdb_from_config,
+    parquet_copy_options_from_config,
+)
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import ledger_lockbox_rel_path, ledger_run_rel_path, run_artifact_rel_path
 from forup_lake.storage import StorageBackend, verify_local_parquet
@@ -33,6 +38,7 @@ from forup_lake.storage import StorageBackend, verify_local_parquet
 from backtest_engine.config import ParquetConfig
 from backtest_engine.metrics import sanitize_json
 
+LOGGER = logging.getLogger(__name__)
 LEDGER_SCHEMA_VERSION = 1
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -209,11 +215,15 @@ def _write_rows_parquet(
     parquet_cfg: ParquetConfig,
     columns: Sequence[tuple[str, str]],
     dataset_id: str,
+    duck_tmp: Path | None = None,
 ) -> None:
     """Write typed dict rows to a ZSTD Parquet V2 file via DuckDB."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(database=":memory:")
     try:
+        if duck_tmp is not None:
+            duck_tmp.mkdir(parents=True, exist_ok=True)
+            configure_duckdb_from_config(con, parquet_cfg, duck_tmp, preserve_insertion_order=False)
         ddl = ", ".join(f"{name} {dtype}" for name, dtype in columns)
         con.execute(f"CREATE TEMP TABLE out_tbl ({ddl})")
         if rows:
@@ -308,9 +318,11 @@ class ExperimentLedger:
         self,
         experiments_storage: StorageBackend,
         parquet_config: ParquetConfig | None = None,
+        scratch_dir: Path | str | None = None,
     ) -> None:
         self.storage = experiments_storage
         self.parquet_config = parquet_config or ParquetConfig()
+        self._scratch_dir = Path(scratch_dir) if scratch_dir else None
 
     def claim_lockbox_family(self, family_id: str, entry: LockboxAuditEntry) -> str:
         """Atomically claim single-use 2025 lockbox ownership for `family_id`."""
@@ -415,12 +427,27 @@ class ExperimentLedger:
             ):
                 candidates = candidates[:limit]
 
-        entries: list[LedgerEntry] = []
-        for _created, _rid, rel, _meta in candidates:
+        def _read_entry(rel: str) -> LedgerEntry | None:
             raw = self.storage.read_text(rel)
             if not raw:
+                return None
+            try:
+                return LedgerEntry.from_dict(json.loads(raw))
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                LOGGER.warning("Skipping corrupt ledger entry %s: %s", rel, exc)
+                return None
+
+        rels = [c[2] for c in candidates]
+        if len(rels) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(rels))) as pool:
+                loaded = list(pool.map(_read_entry, rels))
+        else:
+            loaded = [_read_entry(r) for r in rels]
+
+        entries: list[LedgerEntry] = []
+        for entry in loaded:
+            if entry is None:
                 continue
-            entry = LedgerEntry.from_dict(json.loads(raw))
             if family_id is not None and entry.family_id != family_id:
                 continue
             if strategy_id is not None and entry.strategy_id != strategy_id:
@@ -439,6 +466,7 @@ class ExperimentLedger:
         """Count existing recorded runs in `family_id` (for DSR trial count `M`)."""
         listed = self.storage.list_metadata("_ledger/runs/")
         count = 0
+        fallback_rels: list[str] = []
         for rel, meta in listed.items():
             if not rel.endswith(".json"):
                 continue
@@ -448,11 +476,24 @@ class ExperimentLedger:
                     count += 1
                 continue
             # LocalStorage or legacy object without metadata: fall back to reading JSON body.
+            fallback_rels.append(rel)
+
+        def _read_family(rel: str) -> str | None:
             raw = self.storage.read_text(rel)
             if not raw:
-                continue
-            if str(json.loads(raw).get("family_id", "")) == family_id:
-                count += 1
+                return None
+            try:
+                return str(json.loads(raw).get("family_id", ""))
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                LOGGER.warning("Skipping corrupt ledger entry %s during count_trials: %s", rel, exc)
+                return None
+
+        if len(fallback_rels) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(fallback_rels))) as pool:
+                families = list(pool.map(_read_family, fallback_rels))
+        else:
+            families = [_read_family(r) for r in fallback_rels]
+        count += sum(1 for fam in families if fam == family_id)
         return count
 
     def get_run(self, run_id: str) -> tuple[LedgerEntry, dict[str, Any] | None] | None:
@@ -513,8 +554,18 @@ class ExperimentLedger:
                     pass
 
         try:
-            with tempfile.TemporaryDirectory(prefix="be_ledger_") as tmpdir:
+            # Claim exclusive ownership of this run_id before writing any Parquet artifacts.
+            # Append to uploaded_rels only after write_text_exclusive succeeds so a colliding
+            # writer failing with FileExistsError never deletes the winner's report.json.
+            self.storage.write_text_exclusive(
+                report_rel,
+                json.dumps(sanitize_json(report_dict), indent=2, sort_keys=False) + "\n",
+            )
+            uploaded_rels.append(report_rel)
+
+            with tempfile.TemporaryDirectory(prefix="be_ledger_", dir=self._scratch_dir) as tmpdir:
                 tmp = Path(tmpdir)
+                duck_tmp = tmp / "ducktmp"
                 trades_local = tmp / "trades.parquet"
                 daily_local = tmp / "daily_returns.parquet"
                 _write_rows_parquet(
@@ -523,6 +574,7 @@ class ExperimentLedger:
                     self.parquet_config,
                     TRADE_COLUMNS,
                     "experiments.run_trades",
+                    duck_tmp=duck_tmp,
                 )
                 _write_rows_parquet(
                     daily_return_rows,
@@ -530,6 +582,7 @@ class ExperimentLedger:
                     self.parquet_config,
                     DAILY_RETURN_COLUMNS,
                     "experiments.run_daily_returns",
+                    duck_tmp=duck_tmp,
                 )
                 self.storage.upload_file(trades_local, trades_rel)
                 uploaded_rels.append(trades_rel)
@@ -544,15 +597,10 @@ class ExperimentLedger:
                         self.parquet_config,
                         CV_PATH_COLUMNS,
                         "experiments.run_cv_paths",
+                        duck_tmp=duck_tmp,
                     )
                     self.storage.upload_file(cv_local, cv_rel)
                     uploaded_rels.append(cv_rel)
-
-            self.storage.write_text_exclusive(
-                report_rel,
-                json.dumps(sanitize_json(report_dict), indent=2, sort_keys=False) + "\n",
-            )
-            uploaded_rels.append(report_rel)
 
             final_entry = LedgerEntry(
                 **{

@@ -25,7 +25,9 @@
   }
 
   function fmtNum(val, digits) {
-    if (val === null || val === undefined || Number.isNaN(Number(val))) return '—';
+    if (val === null || val === undefined || val === '' || !Number.isFinite(Number(val))) {
+      return '—';
+    }
     return Number(val).toFixed(digits === undefined ? 2 : digits);
   }
 
@@ -95,7 +97,7 @@
           const resSr = (tw.market_residual || {}).sharpe_annualized;
           const nTrades = raw.n_trades ?? tw.n_trades ?? r.trade_count;
           return (
-            '<tr class="clickable-row" data-run-id="' +
+            '<tr class="clickable-row" tabindex="0" role="button" data-run-id="' +
             esc(r.run_id) +
             '">' +
             '<td class="mono">' + esc(r.run_id) + '</td>' +
@@ -190,6 +192,7 @@
 
   let detailController = null;
   let detailSeq = 0;
+  let lastFocusedEl = null;
 
   function closeDetail() {
     if (detailController) {
@@ -198,6 +201,10 @@
     }
     detailSeq += 1;
     elBackdrop.classList.add('hidden');
+    if (lastFocusedEl && typeof lastFocusedEl.focus === 'function') {
+      lastFocusedEl.focus();
+      lastFocusedEl = null;
+    }
   }
 
   async function readErrorMessage(resp) {
@@ -217,9 +224,13 @@
     const seq = ++detailSeq;
     const controller = new AbortController();
     detailController = controller;
+    if (elBackdrop.classList.contains('hidden')) {
+      lastFocusedEl = document.activeElement;
+    }
     elDetailTitle.textContent = runId;
     elDetailBody.innerHTML = '<div class="muted">Loading…</div>';
     elBackdrop.classList.remove('hidden');
+    if (elDetailClose) elDetailClose.focus();
     try {
       const resp = await fetch('/api/runs/' + encodeURIComponent(runId), {
         signal: controller.signal,
@@ -299,6 +310,13 @@
   elRunsTbody.addEventListener('click', function (ev) {
     const tr = ev.target.closest('tr[data-run-id]');
     if (tr) openRunDetail(tr.getAttribute('data-run-id'));
+  });
+  elRunsTbody.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    const tr = ev.target.closest('tr[data-run-id]');
+    if (!tr) return;
+    ev.preventDefault();
+    openRunDetail(tr.getAttribute('data-run-id'));
   });
   elDetailClose.addEventListener('click', closeDetail);
   elBackdrop.addEventListener('click', function (ev) {

@@ -29,7 +29,3 @@ baselines:
   level_windows_td: [1, 5, 20, 60]
   # Time-of-day volume profile lookback windows (strictly < trading_date, excluding early closes).
   tod_windows_td: [5, 20, 60]
-  # Uniform 10-second TOD bin width across the full RTH session (bin_end_s = 10, 20, ..., 23400).
-  tod_bin_width_s: 10
-  # Local neighborhood radius (in 10s bins) pooled for v10s dispersion (clipped at open auction bin_end_s=10).
-  tod_v10s_pool_radius_bins: 2

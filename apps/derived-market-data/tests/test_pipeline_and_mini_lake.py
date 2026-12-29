@@ -340,3 +340,43 @@ def test_validate_catches_nan_inverted_levels_and_bad_is_rth(tmp_path: Path) -> 
     assert ("ew_sp500_1s", "benchmark_value_invariants") in rules
     assert ("session_levels", "level_value_bounds") in rules
 
+
+def test_cli_returns_143_when_cancelled(monkeypatch, tmp_path: Path) -> None:
+    import argparse
+
+    from derived_market_data import cli as dmd_cli
+    from derived_market_data.pipeline import StageRunSummary
+
+    monkeypatch.setattr(
+        dmd_cli.DerivedMarketDataPipeline,
+        "run_stages",
+        lambda self, *a, **kw: [
+            StageRunSummary(
+                stage="trades_1s",
+                shard_index=0,
+                shard_count=1,
+                total_dates=1,
+                shard_planned=1,
+                built=0,
+                skipped=0,
+                failed=0,
+                total_rows=0,
+                total_bytes=0,
+                failures=[],
+                cancelled=True,
+            )
+        ],
+    )
+    args = argparse.Namespace(
+        dates=["2024-06-13"],
+        start=None,
+        end=None,
+        include_warmup=False,
+        shard_index=0,
+        shard_count=1,
+        force=False,
+        dry_run=False,
+    )
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    assert dmd_cli._run_stages_cmd(["trades_1s"], args, cfg) == 143
+

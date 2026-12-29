@@ -225,7 +225,7 @@ def compute_metric_bundle(
     if len(daily) >= 2:
         d_mean = float(np.mean(daily))
         d_std = float(np.std(daily, ddof=1))
-        if d_std > 0.0:
+        if float(np.ptp(daily)) > 0.0 and d_std > 1e-12 * max(1.0, abs(d_mean)):
             sharpe = math.sqrt(TRADING_DAYS_PER_YEAR) * (d_mean / d_std)
         downside = np.minimum(0.0, daily)
         dd_rms = math.sqrt(float(np.mean(downside * downside)))

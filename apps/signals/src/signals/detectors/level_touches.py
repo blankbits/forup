@@ -1347,6 +1347,10 @@ def detect_level_touches_for_date(
 
     eps = float(config.level_touches.touch_epsilon_bps) / 10_000.0
     retouch_mode = config.level_touches.retouch_mode.strip().lower()
+    if retouch_mode not in {"none", "cooldown"}:
+        raise ValueError(
+            f"Unsupported retouch_mode={retouch_mode!r}; expected 'none' or 'cooldown'."
+        )
     excursion_frac = float(config.level_touches.retouch_excursion_bps) / 10_000.0
     cooldown_s = int(config.level_touches.retouch_cooldown_s)
     z_eps = float(config.level_touches.z_eps)
@@ -1514,6 +1518,8 @@ class LevelTouchesDetector:
                     f"Catalog schema drift: {'; '.join(schema_errs)}",
                 )
             )
+            if any(err.startswith("missing column ") for err in schema_errs):
+                return issues
         sql_path = _quote_sql_str(str(local))
 
         dup_row = con.execute(

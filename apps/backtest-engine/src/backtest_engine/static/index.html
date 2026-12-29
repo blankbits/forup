@@ -15,8 +15,8 @@
             <span>BACKTEST ENGINE</span>
           </div>
           <nav class="tab-group" role="tablist" aria-label="Ledger views">
-            <button id="tab-runs" class="tab-btn active" type="button" role="tab" aria-selected="true">RUNS</button>
-            <button id="tab-lockbox" class="tab-btn" type="button" role="tab" aria-selected="false">LOCKBOX</button>
+            <button id="tab-runs" class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-runs">RUNS</button>
+            <button id="tab-lockbox" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-lockbox">LOCKBOX</button>
           </nav>
         </div>
       </header>
@@ -24,7 +24,7 @@
       <div id="conn-alert-strip" class="forup-alert-strip hidden" role="alert"></div>
 
       <main class="workspace-main">
-        <section id="panel-runs" class="table-panel" aria-label="Backtest runs">
+        <section id="panel-runs" class="table-panel" role="tabpanel" aria-labelledby="tab-runs">
           <div class="table-scroll">
             <table class="data-table">
               <thead>
@@ -47,7 +47,7 @@
           </div>
         </section>
 
-        <section id="panel-lockbox" class="table-panel hidden" aria-label="2025 Holdout Lockbox Audit">
+        <section id="panel-lockbox" class="table-panel hidden" role="tabpanel" aria-labelledby="tab-lockbox">
           <div class="table-scroll">
             <table class="data-table">
               <thead>
