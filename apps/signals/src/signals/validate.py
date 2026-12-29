@@ -50,12 +50,12 @@ def validate_signals_dates(
     ordered_dates = sorted(set(dates))
     issues: list[ValidationIssue] = []
 
-    with tempfile.TemporaryDirectory(prefix="sig_val_") as tmpdir:
-        tmp = Path(tmpdir)
-        con = duckdb.connect(database=":memory:")
-        try:
-            for day in ordered_dates:
-                day_iso = day.isoformat()
+    con = duckdb.connect(database=":memory:")
+    try:
+        for day in ordered_dates:
+            day_iso = day.isoformat()
+            with tempfile.TemporaryDirectory(prefix="sig_val_") as tmpdir:
+                tmp = Path(tmpdir)
                 for det in resolved:
                     rel = det.output_rel_path(day, config)
                     if not signals_storage.exists(rel):
@@ -78,8 +78,8 @@ def validate_signals_dates(
                             tmp_dir=tmp,
                         )
                     )
-        finally:
-            con.close()
+    finally:
+        con.close()
 
     return SignalsValidationReport(
         dates_checked=len(ordered_dates),

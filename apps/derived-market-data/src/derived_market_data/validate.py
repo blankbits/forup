@@ -92,11 +92,11 @@ def validate_derived_dates(
     tables_checked = 0
     unique_dates = sorted(set(dates))
 
-    with tempfile.TemporaryDirectory(prefix="dmd_val_") as tmpdir:
-        tmp = Path(tmpdir)
-        con = duckdb.connect(database=":memory:")
-        try:
-            for day in unique_dates:
+    con = duckdb.connect(database=":memory:")
+    try:
+        for day in unique_dates:
+            with tempfile.TemporaryDirectory(prefix="dmd_val_") as tmpdir:
+                tmp = Path(tmpdir)
                 day_iso = day.isoformat()
                 sess = session_info(day)
                 sum_sql_valid: str | None = None
@@ -751,8 +751,8 @@ def validate_derived_dates(
                             "session_levels", day_iso, "missing_table", f"Missing {lv_rel}"
                         )
                     )
-        finally:
-            con.close()
+    finally:
+        con.close()
 
     if unique_dates and tables_checked == 0 and not allow_empty and not require_all:
         issues.append(

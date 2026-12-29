@@ -175,6 +175,36 @@ def test_validate_derived_dates_missing_outputs_unless_allow_empty(tmp_path: Pat
     assert report_ok.tables_checked == 0
 
 
+def test_validate_derived_dates_cleans_up_staged_files_per_day(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import derived_market_data.validate as val_mod
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
+    derived = LocalStorage(lake / "derived")
+    dates = [dt.date(2024, 6, 13), dt.date(2024, 6, 14)]
+    DerivedMarketDataPipeline(cfg).run_stages(["benchmark", "baselines"], dates, force=True)
+
+    orig_stage_unique = val_mod._stage_unique
+    seen_dirs: list[Path] = []
+    seen_dir_set: set[Path] = set()
+
+    def _tracking_stage_unique(derived_storage: LocalStorage, rel_path: str, tmp: Path) -> Path:
+        if tmp not in seen_dir_set:
+            for prev in seen_dirs:
+                assert not prev.exists(), f"Previous day's temp dir still exists: {prev}"
+            seen_dirs.append(tmp)
+            seen_dir_set.add(tmp)
+        return orig_stage_unique(derived_storage, rel_path, tmp)
+
+    monkeypatch.setattr(val_mod, "_stage_unique", _tracking_stage_unique)
+    report = validate_derived_dates(dates, config=cfg, derived_storage=derived, require_all=True)
+    assert report.ok, report.issues
+    assert len(seen_dirs) == len(dates)
+    assert all(not d.exists() for d in seen_dirs)
+
+
 def test_run_stages_rejects_sharded_trades_1s_with_downstream(tmp_path: Path) -> None:
     import pytest
 
