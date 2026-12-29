@@ -1,0 +1,73 @@
+{
+  "models": {
+    "fast": "gemini-helium",
+    "deep": "gemini-4-neon"
+  },
+  "size_caps": {
+    "max_added_lines": 1200,
+    "max_files": 30
+  },
+  "diff_limits": {
+    "max_diff_bytes": 250000,
+    "max_prepack_file_bytes": 120000,
+    "max_prepack_file_lines": 350
+  },
+  "delta_limits": {
+    "max_churn": 250,
+    "max_files": 10
+  },
+  "gate_globs": [
+    "checks/**",
+    ".agents/skills/code-review/**",
+    "biome.json",
+    "pyproject.toml",
+    ".agents/hooks.json",
+    "**/cloudbuild*.yaml"
+  ],
+  "high_risk_globs": [
+    "packages/**",
+    ".agents/**",
+    "deploy/**",
+    "**/deploy/**",
+    "**/Dockerfile",
+    "**/catalog/datasets.yaml"
+  ],
+  "generated_globs": [
+    "**/uv.lock",
+    "**/bun.lock",
+    "docs/data-catalog.md"
+  ],
+  "secret_globs": [
+    "**/.env",
+    "**/.env.*",
+    "**/.npmrc",
+    "**/.envrc",
+    "**/*.secrets.yaml",
+    "**/*.secrets.yml",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/service-account*.json",
+    "**/*credentials*.json"
+  ],
+  "secret_allow_globs": [
+    "**/.env.example"
+  ],
+  "lockbox_patterns": {
+    "path_regex": "(?:^|/)(?:year=2025|date=2025-\\d{2}-\\d{2}|lockbox_2025)(?:/|\\.|$)",
+    "year_file_regex": "(?:^|[/_-])2025(?:[-_/.]|$)",
+    "data_extensions": [
+      ".parquet",
+      ".csv",
+      ".csv.gz",
+      ".tsv",
+      ".tsv.gz",
+      ".jsonl",
+      ".jsonl.gz",
+      ".feather",
+      ".arrow",
+      ".duckdb",
+      ".duckdb.wal"
+    ]
+  }
+}

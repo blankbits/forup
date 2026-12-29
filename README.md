@@ -31,6 +31,8 @@ forup/
 │   └── forup-web/                  # Shared dark theme.css, canonical favicon.svg, HTTP/SIGTERM helpers
 ├── checks/
 │   ├── ci_code_review.py           # Mandatory server-side Vertex AI PR code review agent
+│   ├── review_policy.json          # Declarative models, size/delta caps, risk & lockbox globs
+│   ├── test_ci_code_review.py      # Unit & contract tests for the PR code review agent
 │   └── test_repo_invariants.py     # Mechanical CI guardrails (catalog sync, no dup storage, 2025 lint)
 ├── .agents/skills/
 │   ├── code-review/                # Canonical RUBRIC.md (CI) + SKILL.md (local) review guides

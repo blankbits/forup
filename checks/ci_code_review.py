@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import fnmatch
 import hashlib
 import hmac
 import http.client
@@ -72,24 +71,10 @@ _DATA_EXTENSIONS = (
     ".parquet", ".csv", ".csv.gz", ".tsv", ".tsv.gz",
     ".jsonl", ".jsonl.gz", ".feather", ".arrow", ".duckdb", ".duckdb.wal",
 )
-_SECRET_SUFFIXES = (".secrets.yaml", ".secrets.yml", ".pem", ".key", ".p12")
-_SECRET_EXACT_NAMES = frozenset({".env", ".npmrc", ".envrc"})
-_GATE_PREFIXES = ("checks/", ".agents/skills/code-review/")
-_GATE_EXACT = frozenset({"biome.json", "pyproject.toml", ".agents/hooks.json"})
-_HIGH_RISK_PREFIXES = ("packages/", ".agents/", "deploy/")
+_POLICY_REL_PATH = "checks/review_policy.json"
 _METADATA_TOKEN_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 )
-
-_CI_ENFORCED_SUMMARY = """\
-Already enforced by CI on every PR (do NOT re-report these):
-- Ruff (`E,F,I,W,UP,B`) on Python `src/`, `tests/`, and `checks/` (`E501` ignored on `checks/`).
-- Pyright (`basic`) on Python `src/` and `checks/` (Python `tests/` NOT checked).
-- Biome `--diagnostic-level=error` on `**/*.{ts,tsx,js,mjs}` (incl. vanilla static JS).
-  - Still in scope: `useExhaustiveDependencies` (warn-only), disabled `a11y/*`.
-- `tsc --noEmit` (`strict`, `noUnusedLocals`, `noUnusedParameters`) on Node TS `src/`.
-- `uv lock --check`, `bun install --frozen-lockfile`, and `checks/test_repo_invariants.py`.
-"""
 
 _TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
@@ -102,15 +87,6 @@ _TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "start_line": {"type": "INTEGER", "description": "1-indexed start line."},
                 "end_line": {"type": "INTEGER", "description": "1-indexed end line."},
             },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "get_file_diff",
-        "description": "Fetch unified git diff (base..head) for one file (use for Omitted Diff Files).",
-        "parameters": {
-            "type": "OBJECT",
-            "properties": {"path": {"type": "STRING", "description": "Repo-relative POSIX path."}},
             "required": ["path"],
         },
     },
@@ -173,6 +149,162 @@ _TOOL_DECLARATIONS: list[dict[str, Any]] = [
 ]
 
 
+def _glob_to_regex(pattern: str, *, ignore_case: bool = False) -> re.Pattern[str]:
+    norm = pattern.replace("\\", "/")
+    out: list[str] = ["^"]
+    i, n = 0, len(norm)
+    while i < n:
+        if norm.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif norm.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif norm[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif norm[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(norm[i]))
+            i += 1
+    out.append(r"\Z")
+    flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
+    return re.compile("".join(out), flags)
+
+
+_MODEL_ID_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_POLICY_TOP_KEYS = {
+    "models",
+    "size_caps",
+    "diff_limits",
+    "delta_limits",
+    "gate_globs",
+    "high_risk_globs",
+    "generated_globs",
+    "secret_globs",
+    "secret_allow_globs",
+    "lockbox_patterns",
+}
+
+
+@dataclass(frozen=True)
+class ReviewPolicy:
+    fast_model: str
+    deep_model: str
+    max_added_lines: int
+    max_files: int
+    max_diff_bytes: int
+    max_prepack_file_bytes: int
+    max_prepack_file_lines: int
+    delta_max_churn: int
+    delta_max_files: int
+    gate_res: tuple[re.Pattern[str], ...]
+    high_risk_res: tuple[re.Pattern[str], ...]
+    generated_res: tuple[re.Pattern[str], ...]
+    secret_res: tuple[re.Pattern[str], ...]
+    secret_allow_res: tuple[re.Pattern[str], ...]
+    lockbox_path_re: re.Pattern[str]
+    lockbox_year_file_re: re.Pattern[str]
+    data_extensions: tuple[str, ...]
+
+
+def _compile_policy(raw: dict[str, Any]) -> ReviewPolicy:
+    def _check_keys(obj: dict[str, Any], allowed: set[str], label: str) -> None:
+        extra = sorted(set(obj) - allowed)
+        if extra:
+            raise ValueError(f"Unexpected keys in {label}: {', '.join(extra)}")
+
+    def _req_dict(obj: dict[str, Any], key: str, allowed_keys: set[str]) -> dict[str, Any]:
+        val = obj.get(key)
+        if not isinstance(val, dict):
+            raise ValueError(f"review_policy.{key} must be an object.")
+        _check_keys(val, allowed_keys, f"review_policy.{key}")
+        return val
+
+    def _req_str(obj: dict[str, Any], key: str, label: str) -> str:
+        val = obj.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{label}.{key} must be a non-empty string.")
+        return val.strip()
+
+    def _req_model(obj: dict[str, Any], key: str) -> str:
+        val = _req_str(obj, key, "models")
+        if not _MODEL_ID_RE.match(val):
+            raise ValueError(f"models.{key} contains invalid characters: {val!r}")
+        return val
+
+    def _req_pos_int(obj: dict[str, Any], key: str, label: str) -> int:
+        val = obj.get(key)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(f"{label}.{key} must be a positive integer.")
+        return val
+
+    def _req_str_list(obj: dict[str, Any], key: str, *, allow_empty: bool = False) -> list[str]:
+        val = obj.get(key)
+        if not isinstance(val, list) or (not allow_empty and not val) or not all(isinstance(x, str) and x.strip() for x in val):
+            raise ValueError(f"review_policy.{key} must be a list of non-empty strings.")
+        return [x.strip() for x in val]
+
+    _check_keys(raw, _POLICY_TOP_KEYS, "review_policy")
+    models = _req_dict(raw, "models", {"fast", "deep"})
+    size_caps = _req_dict(raw, "size_caps", {"max_added_lines", "max_files"})
+    diff_limits = _req_dict(raw, "diff_limits", {"max_diff_bytes", "max_prepack_file_bytes", "max_prepack_file_lines"})
+    delta_limits = _req_dict(raw, "delta_limits", {"max_churn", "max_files"})
+    lockbox = _req_dict(raw, "lockbox_patterns", {"path_regex", "year_file_regex", "data_extensions"})
+    try:
+        lb_path_re = re.compile(_req_str(lockbox, "path_regex", "lockbox_patterns"), re.IGNORECASE)
+        lb_year_re = re.compile(_req_str(lockbox, "year_file_regex", "lockbox_patterns"))
+    except re.error as exc:
+        raise ValueError(f"Invalid regex in review_policy.lockbox_patterns: {exc}") from exc
+    data_exts = tuple(e.lower() for e in _req_str_list(lockbox, "data_extensions"))
+    return ReviewPolicy(
+        fast_model=_req_model(models, "fast"),
+        deep_model=_req_model(models, "deep"),
+        max_added_lines=_req_pos_int(size_caps, "max_added_lines", "size_caps"),
+        max_files=_req_pos_int(size_caps, "max_files", "size_caps"),
+        max_diff_bytes=_req_pos_int(diff_limits, "max_diff_bytes", "diff_limits"),
+        max_prepack_file_bytes=_req_pos_int(diff_limits, "max_prepack_file_bytes", "diff_limits"),
+        max_prepack_file_lines=_req_pos_int(diff_limits, "max_prepack_file_lines", "diff_limits"),
+        delta_max_churn=_req_pos_int(delta_limits, "max_churn", "delta_limits"),
+        delta_max_files=_req_pos_int(delta_limits, "max_files", "delta_limits"),
+        gate_res=tuple(_glob_to_regex(g) for g in _req_str_list(raw, "gate_globs")),
+        high_risk_res=tuple(_glob_to_regex(g) for g in _req_str_list(raw, "high_risk_globs")),
+        generated_res=tuple(_glob_to_regex(g) for g in _req_str_list(raw, "generated_globs", allow_empty=True)),
+        secret_res=tuple(_glob_to_regex(g, ignore_case=True) for g in _req_str_list(raw, "secret_globs")),
+        secret_allow_res=tuple(_glob_to_regex(g, ignore_case=True) for g in _req_str_list(raw, "secret_allow_globs", allow_empty=True)),
+        lockbox_path_re=lb_path_re,
+        lockbox_year_file_re=lb_year_re,
+        data_extensions=data_exts,
+    )
+
+
+_DEFAULT_POLICY = _compile_policy(
+    {
+        "models": {"fast": _FAST_MODEL, "deep": _DEEP_MODEL},
+        "size_caps": {"max_added_lines": _MAX_ADDED_LINES, "max_files": _MAX_CHANGED_FILES},
+        "diff_limits": {
+            "max_diff_bytes": _MAX_DIFF_BYTES,
+            "max_prepack_file_bytes": _MAX_PREPACK_FILE_BYTES,
+            "max_prepack_file_lines": _MAX_PREPACK_FILE_LINES,
+        },
+        "delta_limits": {"max_churn": _DELTA_MAX_CHURN, "max_files": _DELTA_MAX_FILES},
+        "gate_globs": ["checks/**", ".agents/skills/code-review/**", "biome.json", "pyproject.toml", ".agents/hooks.json", "**/cloudbuild*.yaml"],
+        "high_risk_globs": ["packages/**", ".agents/**", "deploy/**", "**/deploy/**", "**/Dockerfile", "**/catalog/datasets.yaml"],
+        "generated_globs": ["**/uv.lock", "**/bun.lock", "docs/data-catalog.md"],
+        "secret_globs": ["**/.env", "**/.env.*", "**/.npmrc", "**/.envrc", "**/*.secrets.yaml", "**/*.secrets.yml", "**/*.pem", "**/*.key", "**/*.p12", "**/service-account*.json", "**/*credentials*.json"],
+        "secret_allow_globs": ["**/.env.example"],
+        "lockbox_patterns": {
+            "path_regex": _LOCKBOX_PATH_RE.pattern,
+            "year_file_regex": _LOCKBOX_YEAR_FILE_RE.pattern,
+            "data_extensions": list(_DATA_EXTENSIONS),
+        },
+    }
+)
+_ACTIVE_POLICY: ReviewPolicy = _DEFAULT_POLICY
+
+
 @dataclass(frozen=True)
 class ReviewTier:
     name: str
@@ -205,7 +337,6 @@ class ReviewContext:
     head_sha: str
     user_prompt: str
     stats: DiffStatSummary
-    omitted_files: list[str]
     diff_bytes: int
     prepacked_files: int = 0
 
@@ -249,36 +380,6 @@ def _run_git_bytes(repo_root: Path, args: list[str], *, timeout: int = 30) -> tu
     return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", errors="replace").strip()
 
 
-def _is_lockbox_data_path(rel_posix: str) -> bool:
-    norm = rel_posix.replace("\\", "/")
-    if _LOCKBOX_PATH_RE.search(norm):
-        return True
-    return norm.lower().endswith(_DATA_EXTENSIONS) and bool(_LOCKBOX_YEAR_FILE_RE.search(norm))
-
-
-def _is_secret_path(rel_posix: str) -> bool:
-    name = Path(rel_posix.replace("\\", "/")).name.lower()
-    if name in _SECRET_EXACT_NAMES:
-        return True
-    if name.startswith(".env.") and name != ".env.example":
-        return True
-    if name.endswith(_SECRET_SUFFIXES):
-        return True
-    return fnmatch.fnmatch(name, "service-account*.json") or fnmatch.fnmatch(
-        name, "*credentials*.json"
-    )
-
-
-def _is_redacted_path(rel_posix: str) -> bool:
-    return _is_secret_path(rel_posix) or _is_lockbox_data_path(rel_posix)
-
-
-def _is_generated_or_lockfile(rel_posix: str) -> bool:
-    norm = rel_posix.replace("\\", "/").lstrip("/")
-    name = norm.rsplit("/", 1)[-1]
-    return name in {"uv.lock", "bun.lock"} or norm == "docs/data-catalog.md"
-
-
 def _strip_rel_prefix(rel_posix: str) -> str:
     norm = rel_posix.replace("\\", "/")
     while norm.startswith("./"):
@@ -286,28 +387,41 @@ def _strip_rel_prefix(rel_posix: str) -> str:
     return norm.lstrip("/")
 
 
+def _is_lockbox_data_path(rel_posix: str) -> bool:
+    norm = rel_posix.replace("\\", "/")
+    policy = _ACTIVE_POLICY
+    if policy.lockbox_path_re.search(norm):
+        return True
+    return norm.lower().endswith(policy.data_extensions) and bool(policy.lockbox_year_file_re.search(norm))
+
+
+def _is_secret_path(rel_posix: str) -> bool:
+    norm = _strip_rel_prefix(rel_posix)
+    policy = _ACTIVE_POLICY
+    if any(rx.match(norm) for rx in policy.secret_allow_res):
+        return False
+    return any(rx.match(norm) for rx in policy.secret_res)
+
+
+def _is_redacted_path(rel_posix: str) -> bool:
+    return _is_secret_path(rel_posix) or _is_lockbox_data_path(rel_posix)
+
+
+def _is_generated_or_lockfile(rel_posix: str) -> bool:
+    norm = _strip_rel_prefix(rel_posix)
+    return any(rx.match(norm) for rx in _ACTIVE_POLICY.generated_res)
+
+
 def _is_gate_path(rel_posix: str) -> bool:
     norm = _strip_rel_prefix(rel_posix)
-    if any(norm.startswith(prefix) for prefix in _GATE_PREFIXES):
-        return True
-    if norm in _GATE_EXACT:
-        return True
-    name = norm.rsplit("/", 1)[-1]
-    return name.startswith("cloudbuild") and name.endswith(".yaml")
+    return any(rx.match(norm) for rx in _ACTIVE_POLICY.gate_res)
 
 
 def _is_high_risk_path(rel_posix: str) -> bool:
     norm = _strip_rel_prefix(rel_posix)
     if _is_gate_path(norm):
         return True
-    if any(norm.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES):
-        return True
-    if "/deploy/" in f"/{norm}":
-        return True
-    if norm.endswith("catalog/datasets.yaml"):
-        return True
-    name = norm.rsplit("/", 1)[-1]
-    return name == "Dockerfile"
+    return any(rx.match(norm) for rx in _ACTIVE_POLICY.high_risk_res)
 
 
 def _normalize_repo_rel_path(raw_path: str, *, allow_empty: bool = False) -> str:
@@ -405,55 +519,6 @@ def _tool_read_file(repo_root: Path, head_sha: str, args: dict[str, Any]) -> dic
         "path": rel_path, "start_line": start_line, "end_line": min(end_line, total_lines),
         "total_lines": total_lines, "content": numbered, "truncated": byte_truncated,
     }
-
-
-def _safe_file_diff(
-    repo_root: Path, base_sha: str, head_sha: str, rel_path: str, old_path: str | None = None
-) -> tuple[str | None, str | None]:
-    targets = [old_path, rel_path] if old_path is not None else [rel_path]
-    if any(_is_redacted_path(p) for p in targets):
-        return None, "Diff redacted for secret or 2025 lockbox path."
-    lit_targets = [f":(literal){p}" for p in targets]
-    rc, names_z, stderr = _run_git(
-        repo_root, ["diff", "--name-only", "-z", "--no-renames", base_sha, head_sha, "--", *lit_targets], strip=False
-    )
-    if rc != 0:
-        return None, stderr or f"git diff failed with exit code {rc}"
-    matched = [p for p in names_z.split("\x00") if p]
-    if not matched:
-        return "", None
-    if rel_path not in matched:
-        return None, f"Path must match a single changed file, not a directory: {rel_path}"
-    target_set = set(targets)
-    extras = [f":(exclude,literal){p}" for p in matched if p not in target_set]
-    rc, diff_out, stderr = _run_git(
-        repo_root, ["diff", "-M", "-U5", base_sha, head_sha, "--", *lit_targets, *extras], strip=False
-    )
-    if rc != 0:
-        return None, stderr or f"git diff failed with exit code {rc}"
-    return diff_out, None
-
-
-def _tool_get_file_diff(
-    repo_root: Path, base_sha: str, head_sha: str, args: dict[str, Any],
-    rename_sources: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    raw_path = args.get("path")
-    if not isinstance(raw_path, str):
-        return {"error": "`path` must be a string."}
-    try:
-        rel_path = _normalize_repo_rel_path(raw_path)
-    except ValueError as exc:
-        return {"error": str(exc)}
-    diff_out, err = _safe_file_diff(repo_root, base_sha, head_sha, rel_path, (rename_sources or {}).get(rel_path))
-    if err is not None or diff_out is None:
-        return {"error": err or "git diff failed"}
-    if not diff_out:
-        return {"path": rel_path, "diff": "", "truncated": False}
-    clipped, truncated = _truncate_utf8(
-        diff_out, _MAX_TOOL_BYTES, f"... [diff truncated at {_MAX_TOOL_BYTES} bytes; use read_file for full context]"
-    )
-    return {"path": rel_path, "diff": clipped, "truncated": truncated}
 
 
 def _validate_path_glob(path_glob: str) -> str:
@@ -627,17 +692,17 @@ def _select_review_tier(stats: DiffStatSummary) -> ReviewTier:
     docs_only = bool(non_gen) and not has_high_risk and all(p.lower().endswith(".md") for p in risk_paths)
 
     if docs_only:
-        tier = ReviewTier("fast", _FAST_MODEL, "LOW", "LOW", 4)
+        tier = ReviewTier("fast", _ACTIVE_POLICY.fast_model, "LOW", "LOW", 4)
     elif not has_high_risk and file_count <= 5 and total_churn <= 150:
-        tier = ReviewTier("fast", _FAST_MODEL, "MEDIUM", "MEDIUM", 4)
+        tier = ReviewTier("fast", _ACTIVE_POLICY.fast_model, "MEDIUM", "MEDIUM", 4)
     elif (not has_high_risk and file_count <= 20 and total_churn <= 800) or (
         has_high_risk and not has_gate_change and file_count <= 4 and total_churn <= 120
     ):
-        tier = ReviewTier("standard", _FAST_MODEL, "MEDIUM", "HIGH", 6)
+        tier = ReviewTier("standard", _ACTIVE_POLICY.fast_model, "MEDIUM", "HIGH", 6)
     elif has_gate_change and file_count <= 3 and total_churn <= 60:
-        tier = ReviewTier("deep", _DEEP_MODEL, "MEDIUM", "HIGH", 5)
+        tier = ReviewTier("deep", _ACTIVE_POLICY.deep_model, "MEDIUM", "HIGH", 5)
     else:
-        tier = ReviewTier("deep", _DEEP_MODEL, "MEDIUM", "HIGH", 8)
+        tier = ReviewTier("deep", _ACTIVE_POLICY.deep_model, "MEDIUM", "HIGH", 8)
 
     return _apply_tier_env_overrides(tier)
 
@@ -653,7 +718,7 @@ def _select_delta_tier(delta_stats: DiffStatSummary) -> ReviewTier:
     use_deep = delta_has_gate or (delta_has_high_risk and delta_churn > 80)
     tier = ReviewTier(
         "delta",
-        _DEEP_MODEL if use_deep else _FAST_MODEL,
+        _ACTIVE_POLICY.deep_model if use_deep else _ACTIVE_POLICY.fast_model,
         "MEDIUM",
         "HIGH" if use_deep else "MEDIUM",
         4,
@@ -819,7 +884,7 @@ def _format_blocked_paths_report(
 
 def _compute_rubric_sha(repo_root: Path, rubric_ref: str) -> str:
     h = hashlib.sha256()
-    for rel_path in (".agents/skills/code-review/RUBRIC.md", "checks/ci_code_review.py"):
+    for rel_path in (".agents/skills/code-review/RUBRIC.md", "checks/ci_code_review.py", _POLICY_REL_PATH):
         if rubric_ref:
             rc, blob_sha, _ = _run_git(repo_root, ["rev-parse", f"{rubric_ref}:{rel_path}"])
             digest = blob_sha if rc == 0 and blob_sha else "MISSING"
@@ -845,38 +910,36 @@ def _encode_state_comment(state_body: dict[str, Any], secret: str) -> str:
 def _verify_and_parse_state(comment_body: str, secret: str) -> dict[str, Any] | None:
     if not secret or not comment_body:
         return None
-    match = _PR_STATE_RE.search(comment_body)
-    if match is None:
-        return None
-    try:
-        parsed = json.loads(match.group(1))
-    except (json.JSONDecodeError, ValueError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    sig = parsed.pop("sig", None)
-    if not isinstance(sig, str) or len(sig) != 24:
-        return None
-    expected = _sign_review_state(parsed, secret)
-    if not hmac.compare_digest(expected, sig):
-        return None
-    if parsed.get("v") != 1:
-        return None
-    if not all(
-        isinstance(parsed.get(k), str) and parsed[k]
-        for k in ("base_sha", "head_sha", "rubric_sha", "verdict")
-    ):
-        return None
-    blockers = parsed.get("blockers")
-    files = parsed.get("files")
-    if not isinstance(blockers, list) or not all(
-        isinstance(b, dict) and isinstance(b.get("location"), str) and isinstance(b.get("issue"), str)
-        for b in blockers
-    ):
-        return None
-    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
-        return None
-    return parsed
+    for match in reversed(list(_PR_STATE_RE.finditer(comment_body))):
+        try:
+            parsed = json.loads(match.group(1))
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        sig = parsed.pop("sig", None)
+        if not isinstance(sig, str) or len(sig) != 24:
+            continue
+        if not hmac.compare_digest(_sign_review_state(parsed, secret), sig):
+            continue
+        if parsed.get("v") != 1:
+            continue
+        if not all(
+            isinstance(parsed.get(k), str) and parsed[k]
+            for k in ("base_sha", "head_sha", "rubric_sha", "verdict")
+        ):
+            continue
+        blockers = parsed.get("blockers")
+        files = parsed.get("files")
+        if not isinstance(blockers, list) or not all(
+            isinstance(b, dict) and isinstance(b.get("location"), str) and isinstance(b.get("issue"), str)
+            for b in blockers
+        ):
+            continue
+        if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+            continue
+        return parsed
+    return None
 
 
 def _build_review_state(
@@ -1008,15 +1071,19 @@ def _try_load_delta_review(
     except RuntimeError:
         return None
     delta_churn = delta_stats.added_lines + delta_stats.deleted_lines
-    if delta_churn > _DELTA_MAX_CHURN or len(delta_stats.non_generated_files) > _DELTA_MAX_FILES:
+    if delta_churn > _ACTIVE_POLICY.delta_max_churn or len(delta_stats.non_generated_files) > _ACTIVE_POLICY.delta_max_files:
         return None
     prior_files = set(prior_state["files"])
+    all_delta = [
+        *delta_stats.changed_files,
+        *(delta_stats.rename_sources[p] for p in delta_stats.changed_files if p in delta_stats.rename_sources),
+    ]
+    if any(_is_redacted_path(p) for p in all_delta):
+        return None
     touched_delta = [
         *delta_stats.non_generated_files,
         *(delta_stats.rename_sources[p] for p in delta_stats.non_generated_files if p in delta_stats.rename_sources),
     ]
-    if any(_is_redacted_path(p) for p in touched_delta):
-        return None
     if any(_is_high_risk_path(p) and p not in prior_files for p in touched_delta):
         return None
     return DeltaReview(
@@ -1210,8 +1277,49 @@ def _read_trusted_file(repo_root: Path, rubric_ref: str, rel_path: str) -> str |
     if rubric_ref:
         rc, stdout, _ = _run_git(repo_root, ["show", f"{rubric_ref}:{rel_path}"], strip=False)
         return stdout if rc == 0 else None
-    full = repo_root / rel_path
-    return full.read_text(encoding="utf-8", errors="replace") if full.is_file() else None
+    parts = [p for p in _strip_rel_prefix(rel_path).split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    full = repo_root.joinpath(*parts)
+    if full.is_symlink() or not full.is_file():
+        return None
+    if not full.resolve().is_relative_to(repo_root.resolve()):
+        return None
+    return full.read_text(encoding="utf-8", errors="replace")
+
+
+def _load_review_policy(repo_root: Path, rubric_ref: str) -> ReviewPolicy:
+    if rubric_ref:
+        rc, stdout, stderr = _run_git(repo_root, ["show", f"{rubric_ref}:{_POLICY_REL_PATH}"], strip=False)
+        if rc != 0:
+            if "does not exist in" in stderr or "exists on disk, but not in" in stderr:
+                return _DEFAULT_POLICY
+            raise RuntimeError(f"Failed to read {_POLICY_REL_PATH} from {rubric_ref}: {stderr}")
+        raw_text: str | None = stdout
+    else:
+        raw_text = _read_trusted_file(repo_root, "", _POLICY_REL_PATH)
+    if raw_text is None:
+        return _DEFAULT_POLICY
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{_POLICY_REL_PATH} must contain a JSON object.")
+    return _compile_policy(parsed)
+
+
+def _discover_agents_files(repo_root: Path, rubric_ref: str, changed_files: list[str]) -> list[tuple[str, str]]:
+    candidate_paths: set[str] = {"AGENTS.md"}
+    for raw in changed_files:
+        parts = [p for p in _strip_rel_prefix(raw).split("/") if p and p != "."]
+        if any(p == ".." for p in parts):
+            continue
+        for depth in range(1, len(parts)):
+            candidate_paths.add("/".join(parts[:depth]) + "/AGENTS.md")
+    sections: list[tuple[str, str]] = []
+    for rel_path in sorted(candidate_paths, key=lambda p: (0 if p == "AGENTS.md" else 1, p)):
+        content = _read_trusted_file(repo_root, rubric_ref, rel_path)
+        if content:
+            sections.append((rel_path, content))
+    return sections
 
 
 def _build_system_instruction(repo_root: Path, rubric_ref: str) -> str:
@@ -1335,62 +1443,58 @@ def _load_review_context(
     candidates.sort(key=_priority)
 
     packed_chunks: list[str] = []
-    omitted_files: list[str] = []
-    used_bytes = 0
     if redacted:
         redacted_list = ", ".join(f"`{p}`" for p in redacted)
         note = "All changed file diffs redacted.\n" if not candidates else ""
-        header = (
+        packed_chunks.append(
             f"[DIFF REDACTED for secret/env or 2025 lockbox path(s): {redacted_list}]\n"
             f"{note}Do NOT attempt to read these files; a committed secret/lockbox file is a [Blocker].\n"
         )
-        packed_chunks.append(header)
-        used_bytes += len(header.encode("utf-8"))
     if skipped_gen:
         skipped_list = ", ".join(f"`{p}`" for p in skipped_gen)
-        header = f"[Lockfile/generated diff(s) omitted inline (verified by CI): {skipped_list}]\n"
-        packed_chunks.append(header)
-        used_bytes += len(header.encode("utf-8"))
+        packed_chunks.append(f"[Lockfile/generated diff(s) omitted inline (verified by CI): {skipped_list}]\n")
 
-    for path in candidates:
-        chunk, err = _safe_file_diff(repo_root, base_sha, head_sha, path, stats.rename_sources.get(path))
-        if err is not None or chunk is None:
-            raise RuntimeError(f"git diff failed for {path}: {err}")
-        chunk_bytes = len(chunk.encode("utf-8"))
-        if used_bytes + chunk_bytes <= _MAX_DIFF_BYTES:
-            packed_chunks.append(chunk)
-            used_bytes += chunk_bytes
-        else:
-            omitted_files.append(path)
+    if candidates:
+        exclude_paths = sorted(
+            {
+                *redacted,
+                *(stats.rename_sources[p] for p in redacted if p in stats.rename_sources),
+                *skipped_gen,
+            }
+        )
+        excludes = [f":(exclude,literal){p}" for p in exclude_paths]
+        rc, diff_out, stderr = _run_git(
+            repo_root, ["diff", "-M", "-U5", base_sha, head_sha, "--", ".", *excludes], strip=False
+        )
+        if rc != 0:
+            raise RuntimeError(f"git diff failed: {stderr}")
+        if diff_out:
+            diff_out, _ = _truncate_utf8(
+                diff_out,
+                _ACTIVE_POLICY.max_diff_bytes,
+                f"... [diff truncated at {_ACTIVE_POLICY.max_diff_bytes} bytes in alphabetical path order; use `read_file` for omitted/remaining files]",
+            )
+            packed_chunks.append(diff_out)
 
-    prepacked_sections, prepacked_count = _prepack_changed_files(repo_root, head_sha, candidates)
+    diff_body = "\n".join(packed_chunks) if packed_chunks else "[No inline diffs to display.]"
+    used_bytes = len(diff_body.encode("utf-8"))
+    prepacked_sections, prepacked_count = _prepack_changed_files(
+        repo_root,
+        head_sha,
+        candidates,
+        max_total_bytes=_ACTIVE_POLICY.max_prepack_file_bytes,
+        max_lines=_ACTIVE_POLICY.max_prepack_file_lines,
+    )
     commit_messages = _load_commit_messages(repo_root, base_sha, head_sha)
 
-    agents_sections: list[str] = []
-    root_agents = _read_trusted_file(repo_root, rubric_ref, "AGENTS.md")
-    if root_agents:
-        agents_sections.append("### AGENTS.md (from trusted base)\n" + root_agents)
-    touched_apps = sorted(
-        {
-            parts[1]
-            for f in changed_files
-            if (parts := f.replace("\\", "/").split("/")) and len(parts) >= 2 and parts[0] == "apps"
-        }
-    )
-    for app_name in touched_apps:
-        app_agents = _read_trusted_file(repo_root, rubric_ref, f"apps/{app_name}/AGENTS.md")
-        if app_agents:
-            agents_sections.append(
-                f"### apps/{app_name}/AGENTS.md (from trusted base)\n" + app_agents
-            )
+    agents_sections = [
+        f"### {rel_path} (from trusted base)\n{content}"
+        for rel_path, content in _discover_agents_files(
+            repo_root, rubric_ref, [*changed_files, *stats.rename_sources.values()]
+        )
+    ]
 
     nonce = secrets.token_hex(8)
-    omitted_section = ""
-    if omitted_files:
-        omitted_section = (
-            "\n\n### Omitted Diff Files (Call `get_file_diff` on each)\n"
-            + "\n".join(f"- `{p}`" for p in omitted_files)
-        )
     commit_section = ""
     if commit_messages:
         c_fence = _fence_for_content(commit_messages)
@@ -1407,19 +1511,15 @@ def _load_review_context(
             "Verify that all prior `[Blocker]` findings are resolved and check ONLY this delta for new regressions."
         )
         if prior_blockers:
-            items = "\n".join(
-                f"- `{b['location']}`: {b['issue']}" for b in prior_blockers
-            )
+            items = "\n".join(f"- `{b['location']}`: {b['issue']}" for b in prior_blockers)
             delta_header = f"\n\n### Prior [Blocker] Findings to Verify as Resolved\n{items}"
         else:
             delta_header = "\n\n### Prior [Blocker] Findings to Verify as Resolved\nNone."
     else:
         task_line = f"Review pull request changes from `{base_sha}` to `{head_sha}`."
 
-    diff_body = "\n".join(packed_chunks) if packed_chunks else "[No inline diffs to display.]"
     user_prompt = (
         f"{task_line}\n\n"
-        f"### {_CI_ENFORCED_SUMMARY}\n\n"
         + "\n\n".join(agents_sections)
         + f"\n\n<untrusted_pr_data nonce=\"{nonce}\">\n"
         + f"### Changed Files ({len(changed_files)})\n"
@@ -1429,21 +1529,19 @@ def _load_review_context(
         + "\n\n### Diff Stat\n```text\n"
         + stats.stat_text
         + "\n```"
-        + omitted_section
         + "\n\n### Unified Diff\n"
         + diff_body
         + prepacked_section
         + f"\n</untrusted_pr_data nonce=\"{nonce}\">\n\n"
         "Target 1–3 turns when pre-packed files and diffs provide sufficient evidence; batch "
-        "independent tool calls in parallel and only read additional files to verify a concrete "
-        "potential defect. When finished, call `submit_review` once."
+        "independent `read_file`/`search_repo`/`list_files` calls in parallel and only inspect "
+        "additional files to verify a concrete potential defect. When finished, call `submit_review` once."
     )
     return ReviewContext(
         base_sha=base_sha,
         head_sha=head_sha,
         user_prompt=user_prompt,
         stats=stats,
-        omitted_files=omitted_files,
         diff_bytes=used_bytes,
         prepacked_files=prepacked_count,
     )
@@ -1451,16 +1549,12 @@ def _load_review_context(
 
 def _execute_tool_call(
     repo_root: Path,
-    base_sha: str,
     head_sha: str,
     name: str,
     args: dict[str, Any],
-    rename_sources: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     if name == "read_file":
         return _tool_read_file(repo_root, head_sha, args), None
-    if name == "get_file_diff":
-        return _tool_get_file_diff(repo_root, base_sha, head_sha, args, rename_sources), None
     if name == "search_repo":
         return _tool_search_repo(repo_root, head_sha, args), None
     if name == "list_files":
@@ -1475,11 +1569,9 @@ def _execute_tool_call(
 
 def _execute_read_tools_parallel(
     repo_root: Path,
-    base_sha: str,
     head_sha: str,
     calls: list[tuple[str, dict[str, Any]]],
     cache: dict[tuple[str, str], dict[str, Any]],
-    rename_sources: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any] | None] = [None] * len(calls)
     in_batch: dict[tuple[str, str], list[int]] = {}
@@ -1501,14 +1593,12 @@ def _execute_read_tools_parallel(
 
     if len(unique_runs) == 1:
         key, name, args = unique_runs[0]
-        res, _ = _execute_tool_call(repo_root, base_sha, head_sha, name, args, rename_sources)
+        res, _ = _execute_tool_call(repo_root, head_sha, name, args)
         _assign(key, res)
     elif len(unique_runs) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(unique_runs))) as pool:
             futures = {
-                pool.submit(
-                    _execute_tool_call, repo_root, base_sha, head_sha, name, args, rename_sources
-                ): key
+                pool.submit(_execute_tool_call, repo_root, head_sha, name, args): key
                 for key, name, args in unique_runs
             }
             for fut in concurrent.futures.as_completed(futures):
@@ -1549,9 +1639,32 @@ def _maybe_post_comment(
 
 def run_review(
     *, repo_root: Path, base_ref: str, head_ref: str, rubric_ref: str, project: str, location: str,
-    max_added_lines: int = _MAX_ADDED_LINES, max_files: int = _MAX_CHANGED_FILES,
+    max_added_lines: int | None = None, max_files: int | None = None,
     max_turns_override: int | None = None, token: str | None = None, quota_project: str = "",
     pr_number: int = 0, repo_slug: str = _DEFAULT_REPO_SLUG,
+) -> int:
+    global _ACTIVE_POLICY
+    policy = _load_review_policy(repo_root, rubric_ref)
+    prev_policy = _ACTIVE_POLICY
+    _ACTIVE_POLICY = policy
+    try:
+        return _run_review_with_policy(
+            repo_root=repo_root, base_ref=base_ref, head_ref=head_ref, rubric_ref=rubric_ref,
+            project=project, location=location,
+            max_added_lines=policy.max_added_lines if max_added_lines is None else max_added_lines,
+            max_files=policy.max_files if max_files is None else max_files,
+            max_turns_override=max_turns_override, token=token, quota_project=quota_project,
+            pr_number=pr_number, repo_slug=repo_slug,
+        )
+    finally:
+        _ACTIVE_POLICY = prev_policy
+
+
+def _run_review_with_policy(
+    *, repo_root: Path, base_ref: str, head_ref: str, rubric_ref: str, project: str, location: str,
+    max_added_lines: int, max_files: int,
+    max_turns_override: int | None, token: str | None, quota_project: str,
+    pr_number: int, repo_slug: str,
 ) -> int:
     t_start = time.monotonic()
     base_sha, head_sha = _resolve_shas(repo_root, base_ref, head_ref)
@@ -1626,7 +1739,7 @@ def run_review(
         f"thinking={tier.explore_thinking_level}->{tier.verdict_thinking_level} "
         f"max_turns={tier.max_turns} files={len(ctx_stats.non_generated_files)} "
         f"+{ctx_stats.added_lines}/-{ctx_stats.deleted_lines} diff_bytes={ctx.diff_bytes} "
-        f"prepacked={ctx.prepacked_files} omitted={len(ctx.omitted_files)} "
+        f"prepacked={ctx.prepacked_files} "
         f"delta={delta_from_sha[:12] if delta_from_sha else 'none'}\n"
     )
 
@@ -1716,7 +1829,7 @@ def run_review(
         has_submit = any(fc.get("name") == "submit_review" for fc in function_calls)
         read_calls = [(str(fc.get("name") or ""), fc.get("args") if isinstance(fc.get("args"), dict) else {}) for fc in function_calls if fc.get("name") != "submit_review"]
         if has_submit and read_calls:
-            read_iter = iter(_execute_read_tools_parallel(repo_root, ctx_base_sha, head_sha, read_calls, read_cache, ctx_stats.rename_sources))
+            read_iter = iter(_execute_read_tools_parallel(repo_root, head_sha, read_calls, read_cache))
             mixed_err = {"error": "Cannot call `submit_review` in the same turn as read tools. Inspect the returned tool outputs first, then call `submit_review`."}
             contents.append({"role": "user", "parts": [_fn_part(fc, mixed_err if fc.get("name") == "submit_review" else next(read_iter)) for fc in function_calls]})
             continue
@@ -1727,7 +1840,7 @@ def run_review(
                 contents.append({"role": "user", "parts": [_fn_part(fc, {"error": "Call `submit_review` only once per turn."}) for fc in submit_calls]})
                 continue
             fc = submit_calls[0]
-            res, maybe_sub = _execute_tool_call(repo_root, ctx_base_sha, head_sha, "submit_review", fc.get("args") if isinstance(fc.get("args"), dict) else {})
+            res, maybe_sub = _execute_tool_call(repo_root, head_sha, "submit_review", fc.get("args") if isinstance(fc.get("args"), dict) else {})
             if maybe_sub is not None:
                 submission = maybe_sub
                 break
@@ -1736,7 +1849,7 @@ def run_review(
             contents.append({"role": "user", "parts": [_fn_part(fc, res)]})
             continue
 
-        read_results = _execute_read_tools_parallel(repo_root, ctx_base_sha, head_sha, read_calls, read_cache, ctx_stats.rename_sources)
+        read_results = _execute_read_tools_parallel(repo_root, head_sha, read_calls, read_cache)
         contents.append({"role": "user", "parts": [_fn_part(fc, res) for fc, res in zip(function_calls, read_results, strict=True)]})
 
     if submission is None:
@@ -1764,8 +1877,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rubric-ref", default="origin/main")
     parser.add_argument("--repo-root", default="")
     parser.add_argument("--max-turns", type=int, default=0)
-    parser.add_argument("--max-added-lines", type=int, default=_MAX_ADDED_LINES)
-    parser.add_argument("--max-files", type=int, default=_MAX_CHANGED_FILES)
+    parser.add_argument("--max-added-lines", type=int, default=0)
+    parser.add_argument("--max-files", type=int, default=0)
     parser.add_argument("--pr-number", default="")
     parser.add_argument("--repo-slug", default=_DEFAULT_REPO_SLUG)
     args = parser.parse_args(argv)
@@ -1780,7 +1893,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_review(
             repo_root=repo_root, base_ref=args.base_ref, head_ref=args.pr_sha,
             rubric_ref=args.rubric_ref, project=project, location=location,
-            max_added_lines=max(1, args.max_added_lines), max_files=max(1, args.max_files),
+            max_added_lines=args.max_added_lines if args.max_added_lines > 0 else None,
+            max_files=args.max_files if args.max_files > 0 else None,
             max_turns_override=args.max_turns if args.max_turns > 0 else None,
             quota_project=quota_project, pr_number=pr_number, repo_slug=args.repo_slug,
         )
