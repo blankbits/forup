@@ -370,3 +370,40 @@ def test_web_ingested_and_estimate_with_reference_datasets(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_paginate_massive_cycle_and_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import massive_ingest.reference as ref_mod
+
+    monkeypatch.setattr(
+        ref_mod,
+        "_http_get_json",
+        lambda url, *a, **kw: {"results": [{"id": "1"}], "next_url": url},
+    )
+    with pytest.raises(RuntimeError, match="repeated next_url"):
+        ref_mod._paginate_massive(
+            "https://api.massive.com/stocks/v1/splits",
+            {"limit": "10"},
+            "k",
+            base_url="https://api.massive.com",
+        )
+
+    counter = {"n": 0}
+
+    def _always_next(_url: str, *a, **kw):
+        counter["n"] += 1
+        return {
+            "results": [{"id": str(counter["n"])}],
+            "next_url": f"https://api.massive.com/stocks/v1/splits?cursor={counter['n']}",
+        }
+
+    monkeypatch.setattr(ref_mod, "_http_get_json", _always_next)
+    with pytest.raises(RuntimeError, match="max_pages=3"):
+        ref_mod._paginate_massive(
+            "https://api.massive.com/stocks/v1/splits",
+            {"limit": "10"},
+            "k",
+            base_url="https://api.massive.com",
+            max_pages=3,
+        )
+

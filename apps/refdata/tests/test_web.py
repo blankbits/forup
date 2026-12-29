@@ -400,3 +400,38 @@ def test_cli_storage_uri_lake_root_semantics(
     rc = main(["status", "--refdata-uri", str(refdata_dir)])
     assert rc == 0
     assert "SP500" in capsys.readouterr().out
+
+
+def test_compute_pit_summary_excludes_mismatch() -> None:
+    import datetime as dt
+
+    from refdata.web import _compute_pit_summary
+
+    splits = [
+        {
+            "execution_date": "2024-01-10",
+            "price_factor": 0.5,
+            "volume_factor": 2.0,
+            "validation_status": "verified",
+        },
+        {
+            "execution_date": "2024-02-10",
+            "price_factor": 0.1,
+            "volume_factor": 10.0,
+            "validation_status": "mismatch",
+        },
+        {
+            "execution_date": "2024-06-10",
+            "price_factor": 0.25,
+            "volume_factor": 4.0,
+            "validation_status": "verified",
+        },
+    ]
+    summary = _compute_pit_summary(splits, dt.date(2024, 3, 1))
+    assert summary is not None
+    assert summary["applied_count"] == 1
+    assert summary["future_count"] == 1
+    assert summary["excluded_mismatch_count"] == 1
+    assert summary["cumulative_price_factor"] == pytest.approx(0.5)
+    assert summary["cumulative_volume_factor"] == pytest.approx(2.0)
+

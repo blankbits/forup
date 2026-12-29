@@ -655,6 +655,7 @@ async function loadMembers(universeId, asOfDate) {
       asOfDate
     )}`;
     const result = await fetchJson(url, { signal: controller.signal });
+    if (state.membersAbort !== controller) return;
     if (!result.ok) {
       showBanner(
         result.error || `Failed to load ${universeId} constituents (${result.status})`,
@@ -680,7 +681,7 @@ async function loadMembers(universeId, asOfDate) {
     syncUrlParams();
     if (state.view === 'universes') renderUniversesTable();
   } catch (err) {
-    if (err.name === 'AbortError') return;
+    if (err.name === 'AbortError' || state.membersAbort !== controller) return;
     if (state.view === 'universes') el.filterCount.textContent = '—';
     showBanner(`Network error loading constituents: ${err.message}`, () =>
       loadMembers(universeId, asOfDate)
@@ -713,6 +714,7 @@ async function loadSplits({ append = false } = {}) {
 
   try {
     const result = await fetchJson(`/api/splits?${params.toString()}`, { signal: controller.signal });
+    if (state.splitsAbort !== controller) return;
     if (!result.ok) {
       showBanner(
         result.error || `Failed to load splits (${result.status})`,
@@ -739,7 +741,7 @@ async function loadSplits({ append = false } = {}) {
       renderHelpSplitsValidation();
     }
   } catch (err) {
-    if (err.name === 'AbortError') return;
+    if (err.name === 'AbortError' || state.splitsAbort !== controller) return;
     if (!append && state.view === 'splits') el.filterCount.textContent = '—';
     showBanner(`Network error loading splits: ${err.message}`, () => loadSplits({ append }));
   }
@@ -769,6 +771,7 @@ async function loadChanges() {
 
   try {
     const result = await fetchJson(url, { signal: controller.signal });
+    if (state.changesAbort !== controller) return;
     if (!result.ok) {
       showBanner(
         result.error || `Failed to load changes (${result.status})`,
@@ -791,7 +794,7 @@ async function loadChanges() {
     syncUrlParams();
     if (state.view === 'changes') renderChangesTable();
   } catch (err) {
-    if (err.name === 'AbortError') return;
+    if (err.name === 'AbortError' || state.changesAbort !== controller) return;
     if (state.view === 'changes') el.filterCount.textContent = '—';
     showBanner(`Network error loading changes: ${err.message}`, () => loadChanges());
   }
@@ -1015,6 +1018,7 @@ async function openSymbolHistory(symbol, explicitUniverseId) {
     if (state.asOfDate && state.view === 'universes') params.set('as_of', state.asOfDate);
     const url = `/api/universes/${encodeURIComponent(uid)}/history?${params.toString()}`;
     const result = await fetchJson(url, { signal: controller.signal });
+    if (state.historyAbort !== controller) return;
     if (!result.ok) {
       el.historyBody.replaceChildren(
         createEl('div', 'alert-banner', result.error || 'Failed to load history')
@@ -1028,7 +1032,7 @@ async function openSymbolHistory(symbol, explicitUniverseId) {
       buildSplitsSection(data.splits || [], data.pit_summary || null)
     );
   } catch (err) {
-    if (err.name === 'AbortError') return;
+    if (err.name === 'AbortError' || state.historyAbort !== controller) return;
     el.historyBody.replaceChildren(
       createEl('div', 'alert-banner', `Failed to fetch history: ${err.message}`)
     );
@@ -1052,6 +1056,7 @@ async function openInstrumentFromSplit(compositeFigi, ticker) {
     const result = await fetchJson(`/api/splits/instrument?${params.toString()}`, {
       signal: controller.signal,
     });
+    if (state.historyAbort !== controller) return;
     if (!result.ok) {
       el.historyBody.replaceChildren(
         createEl('div', 'alert-banner', result.error || 'Failed to load instrument details')
@@ -1068,7 +1073,7 @@ async function openInstrumentFromSplit(compositeFigi, ticker) {
       : buildIntervalsSection(data.intervals || []);
     el.historyBody.replaceChildren(first, second);
   } catch (err) {
-    if (err.name === 'AbortError') return;
+    if (err.name === 'AbortError' || state.historyAbort !== controller) return;
     el.historyBody.replaceChildren(
       createEl('div', 'alert-banner', `Failed to fetch instrument: ${err.message}`)
     );

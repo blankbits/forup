@@ -389,3 +389,14 @@ def test_convert_quotes_1s_filters_non_finite_prices(tmp_path: Path) -> None:
         assert row == (100.00, 100.10, 1)
     finally:
         con.close()
+
+
+def test_scale_memory_limit() -> None:
+    from massive_ingest.convert import scale_memory_limit
+
+    assert scale_memory_limit("20GB", 1) == "20GB"
+    assert scale_memory_limit("20GB", 2) == "10000MB"
+    assert scale_memory_limit("20GB", 4) == "5000MB"
+    assert scale_memory_limit("512MB", 8) == "256MB"
+    assert scale_memory_limit("2GiB", 2) == "1073MB"
+

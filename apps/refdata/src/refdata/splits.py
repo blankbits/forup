@@ -39,7 +39,7 @@ from forup_lake.paths import (
     refdata_splits_rel_path,
     resolve_lake_uris,
 )
-from forup_lake.storage import StorageBackend, create_storage_backend
+from forup_lake.storage import StorageBackend, create_storage_backend, verify_local_parquet
 
 from refdata._common import (
     DAY_AGGS_REL_PREFIX,
@@ -341,34 +341,71 @@ class _MembershipResolver:
                 return key
         return None
 
-    def is_ticker_in_scope(self, ticker: str, execution_date: dt.date) -> bool:
+    def is_ticker_in_scope(
+        self,
+        ticker: str,
+        execution_date: dt.date,
+        *,
+        resolved_figi: str | None = None,
+    ) -> bool:
         """True if `ticker` itself is active or in warm-up (no sibling-FIGI expansion)."""
-        for vf, vt, _key in self._by_symbol.get(ticker, ()):
+        for vf, vt, key in self._by_symbol.get(ticker, ()):
+            if resolved_figi and key and key != resolved_figi:
+                continue
             lo = vf - self.warmup_delta
             if lo <= execution_date and (vt is None or execution_date < vt):
                 return True
         return False
 
-    def is_in_scope(self, ticker: str, execution_date: dt.date) -> bool:
+    def is_in_scope(
+        self,
+        ticker: str,
+        execution_date: dt.date,
+        *,
+        resolved_figi: str | None = None,
+    ) -> bool:
         """True if `ticker` (or its unambiguous sibling FIGI) is active or in warm-up."""
-        if self.is_ticker_in_scope(ticker, execution_date):
-            return True
-        key = self._sibling_figi(ticker, execution_date)
-        if key:
-            for vf, vt in self._by_key.get(key, ()):
+        if resolved_figi:
+            for vf, vt in self._by_key.get(resolved_figi, ()):
                 if (vf - self.warmup_delta) <= execution_date and (
                     vt is None or execution_date < vt
                 ):
                     return True
+        if self.is_ticker_in_scope(ticker, execution_date, resolved_figi=resolved_figi):
+            return True
+        if not resolved_figi:
+            key = self._sibling_figi(ticker, execution_date)
+            if key:
+                for vf, vt in self._by_key.get(key, ()):
+                    if (vf - self.warmup_delta) <= execution_date and (
+                        vt is None or execution_date < vt
+                    ):
+                        return True
         return False
 
-    def is_in_any_universe_scope(self, ticker: str, execution_date: dt.date) -> bool:
+    def is_in_any_universe_scope(
+        self,
+        ticker: str,
+        execution_date: dt.date,
+        *,
+        resolved_figi: str | None = None,
+    ) -> bool:
         """True if `ticker` (or its unambiguous sibling FIGI) belongs to any loaded universe."""
-        for vf, vt, _key in self._by_symbol_all.get(ticker, ()):
+        if resolved_figi:
+            for vf, vt in self._by_key_all.get(resolved_figi, ()):
+                if (vf - self.warmup_delta) <= execution_date and (
+                    vt is None or execution_date < vt
+                ):
+                    return True
+        for vf, vt, key in self._by_symbol_all.get(ticker, ()):
+            if resolved_figi and key and key != resolved_figi:
+                continue
             lo = vf - self.warmup_delta
             if lo <= execution_date and (vt is None or execution_date < vt):
                 return True
-        return self._sibling_figi(ticker, execution_date) is not None
+        if not resolved_figi:
+            return self._sibling_figi(ticker, execution_date) is not None
+        return False
 
     def is_active_member(self, ticker: str, execution_date: dt.date) -> bool:
         for vf, vt, _key in self._by_symbol.get(ticker, ()):
@@ -398,6 +435,19 @@ class _MembershipResolver:
         if ticker in self._unambiguous:
             for vf, _vt, key in self._by_symbol.get(ticker, ()):
                 if key and (vf - self.warmup_delta) <= execution_date < vf:
+                    if bronze_tickers_index is not None:
+                        match = match_bronze_ticker(
+                            ticker,
+                            execution_date.isoformat(),
+                            "",
+                            bronze_tickers_index,
+                        )
+                        if match:
+                            m_figi = match.get("composite_figi") or (
+                                f"CIK:{match['cik']}" if match.get("cik") else None
+                            )
+                            if m_figi and m_figi != key:
+                                return m_figi, "massive_bronze_tickers"
                     return key, "universe_memberships_warmup"
             sib = self._sibling_figi(ticker, execution_date)
             if sib is not None:
@@ -481,8 +531,10 @@ def normalize_and_resolve_splits(
             exec_date,
             bronze_tickers_index=bronze_tickers_index,
         )
-        in_scope = resolver.is_in_scope(raw_ticker, exec_date)
-        in_any_scope = resolver.is_in_any_universe_scope(raw_ticker, exec_date)
+        in_scope = resolver.is_in_scope(raw_ticker, exec_date, resolved_figi=figi)
+        in_any_scope = resolver.is_in_any_universe_scope(
+            raw_ticker, exec_date, resolved_figi=figi
+        )
         if in_scope and figi is None:
             unresolved_in_scope.append(
                 SplitValidationFinding(
@@ -1135,7 +1187,7 @@ def sync_splits(
         1
         for r in records
         if r.validation_status != "out_of_scope"
-        and resolver.is_in_scope(r.ticker, r.execution_date)
+        and resolver.is_in_scope(r.ticker, r.execution_date, resolved_figi=r.composite_figi)
     )
 
     with tempfile.TemporaryDirectory(prefix="refdata_splits_out_") as tmpdir:
@@ -1144,6 +1196,9 @@ def sync_splits(
         schema_errors = validate_parquet_schema(local_parquet, "refdata.silver.splits")
         if schema_errors:
             raise RuntimeError(f"splits.parquet schema drift: {schema_errors}")
+        ok, v_reason = verify_local_parquet(local_parquet)
+        if not ok:
+            raise OSError(f"Local splits parquet failed verification: {v_reason}")
         silver_uri = refdata_storage.upload_file(local_parquet, SPLITS_SILVER_REL_PATH)
 
     manifest_uri = _update_manifest_with_splits(

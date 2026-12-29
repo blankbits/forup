@@ -358,3 +358,41 @@ def test_asof_join_trades_to_quotes_left_join_and_v4_columns(tmp_path: Path) -> 
     assert by_ts[300][cols.index("is_valid_nbbo")] is False
     assert by_ts[300][cols.index("bid_price")] is None
 
+
+def test_save_entry_does_not_mutate_on_write_error(tmp_path: Path) -> None:
+    import pytest
+    from forup_lake.storage import LocalStorage
+
+    class _FailingStorage(LocalStorage):
+        def write_text(
+            self,
+            relative_path: str,
+            content: str,
+            *,
+            content_type: str = "application/json",
+            metadata: dict[str, str] | None = None,
+        ) -> str:
+            raise OSError("receipt write failed")
+
+    manifest = DatasetManifest("us_stocks_sip/day_aggs_v1", _FailingStorage(tmp_path))
+    entry = ManifestEntry(
+        dataset="us_stocks_sip/day_aggs_v1",
+        trading_date="2024-01-02",
+        source_key="k",
+        source_etag="etag",
+        source_size_bytes=10,
+        source_last_modified="2024-01-02T20:00:00Z",
+        bronze_uri=None,
+        silver_uri="file:///tmp/x.parquet",
+        silver_size_bytes=20,
+        row_count=5,
+        distinct_tickers=1,
+        schema_version=1,
+        ingested_at_utc="2024-01-02T21:00:00Z",
+    )
+    with pytest.raises(OSError, match="receipt write failed"):
+        manifest.save_entry(entry)
+    assert "2024-01-02" not in manifest.entries
+    assert "2024-01-02" not in manifest.fingerprints
+
+

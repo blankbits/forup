@@ -1378,6 +1378,14 @@ def build_batch_plan(
         c1 = min(e, end_date)
         return (c0, c1) if c0 <= c1 else None
 
+    from massive_ingest.reference import is_reference_dataset
+
+    ref_ds = [d for d in clean_datasets if is_reference_dataset(d)]
+    if ref_ds:
+        raise ValueError(
+            f"Reference datasets {ref_ds} are not supported by batch planning; "
+            "use sync-reference or runs start."
+        )
     bar_ds = tuple(d for d in clean_datasets if d in _BAR_DATASETS)
     other_ds = tuple(d for d in clean_datasets if d not in _BAR_DATASETS)
 

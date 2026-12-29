@@ -662,3 +662,46 @@ def test_sibling_figi_active_ticker_bar_lookup_and_recycled_demotion(tmp_path: P
     by_id2 = {s.split_id: s for s in validated2}
     assert by_id2["fi-recycled-2021"].validation_status == "out_of_scope"
     assert by_id2["fi-recycled-2021"].composite_figi is None
+
+
+def test_recycled_ticker_warmup_respects_resolved_figi() -> None:
+    memberships = [
+        ("SP500", "FOO", dt.date(2022, 4, 1), None, "BBG_B", "0000000002"),
+    ]
+    bronze_index = {
+        "FOO": [
+            {
+                "ticker": "FOO",
+                "composite_figi": "BBG_A",
+                "active": False,
+                "delisted_utc": "2022-02-01T00:00:00Z",
+                "last_updated_utc": "2022-02-01T00:00:00Z",
+            }
+        ]
+    }
+    raw_splits = [
+        {
+            "id": "foo-old-issuer",
+            "ticker": "FOO",
+            "execution_date": "2022-01-15",
+            "split_from": 1,
+            "split_to": 2,
+        }
+    ]
+    records, findings = normalize_and_resolve_splits(
+        raw_splits,
+        memberships,
+        universe_id="SP500",
+        bronze_tickers_index=bronze_index,
+        strict_in_scope_figi=True,
+    )
+    assert not findings
+    assert len(records) == 1
+    assert records[0].composite_figi == "BBG_A"
+    # Confirm _MembershipResolver rejects BBG_A during BBG_B's 120d warm-up window.
+    from refdata.splits import _MembershipResolver
+
+    resolver = _MembershipResolver(memberships, universe_id="SP500")
+    assert resolver.is_in_scope("FOO", dt.date(2022, 1, 15), resolved_figi="BBG_A") is False
+    assert resolver.is_in_scope("FOO", dt.date(2022, 1, 15), resolved_figi="BBG_B") is True
+

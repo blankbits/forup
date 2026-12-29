@@ -124,13 +124,15 @@ def _compute_pit_summary(
     if as_of_date is None or not splits:
         return None
     as_of_iso = as_of_date.isoformat()
-    applied = [s for s in splits if str(s["execution_date"]) <= as_of_iso]
+    valid_splits = [s for s in splits if str(s.get("validation_status") or "") != "mismatch"]
+    applied = [s for s in valid_splits if str(s["execution_date"]) <= as_of_iso]
     price_factors = [_to_float(s["price_factor"]) for s in applied]
     volume_factors = [_to_float(s["volume_factor"]) for s in applied]
     return {
         "as_of_date": as_of_iso,
         "applied_count": len(applied),
-        "future_count": len(splits) - len(applied),
+        "future_count": len(valid_splits) - len(applied),
+        "excluded_mismatch_count": len(splits) - len(valid_splits),
         "cumulative_price_factor": math.prod(price_factors) if price_factors else 1.0,
         "cumulative_volume_factor": math.prod(volume_factors) if volume_factors else 1.0,
     }
