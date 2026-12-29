@@ -281,3 +281,106 @@ def test_normalize_company_name_preserves_interior_single_letter() -> None:
     assert normalize_company_name("J C PENNEY CO INC") == "J C PENNEY"
     assert normalize_company_name("Alphabet Inc Class A") == "ALPHABET"
     assert normalize_company_name("ACME CORP B") == "ACME"
+
+
+def test_match_bronze_ticker_prefers_tightest_delisted_date() -> None:
+    index = {
+        "XYZ": [
+            {
+                "ticker": "XYZ",
+                "name": "Acme Corp",
+                "composite_figi": "BBG_ACME",
+                "share_class_figi": "SC_LATER",
+                "cik": "0000000001",
+                "active": False,
+                "delisted_utc": "2023-06-01T00:00:00Z",
+            },
+            {
+                "ticker": "XYZ",
+                "name": "Acme Corp",
+                "composite_figi": "BBG_ACME",
+                "share_class_figi": "SC_TIGHTER",
+                "cik": "0000000001",
+                "active": False,
+                "delisted_utc": "2022-03-01T00:00:00Z",
+            },
+            {
+                "ticker": "XYZ",
+                "name": "Acme Corp",
+                "composite_figi": "BBG_ACME",
+                "share_class_figi": "SC_TOO_EARLY",
+                "cik": "0000000001",
+                "active": False,
+                "delisted_utc": "2020-01-01T00:00:00Z",
+            },
+        ]
+    }
+    match = match_bronze_ticker("XYZ", dt.date(2021, 6, 15), "Acme Corp", index)
+    assert match is not None
+    assert match["composite_figi"] == "BBG_ACME"
+    assert match["share_class_figi"] == "SC_TIGHTER"
+
+
+def test_select_best_openfigi_candidate_skips_non_us_exch_code() -> None:
+    cands = [
+        {
+            "compositeFIGI": "BBG007PXXS79",
+            "shareClassFIGI": "BBG001S5SWL1",
+            "exchCode": "EO",
+            "ticker": "LBEUR",
+            "name": "L BRANDS INC",
+            "marketSector": "Equity",
+            "securityType2": "Common Stock",
+        },
+        {
+            "compositeFIGI": "BBG00JPVTY24",
+            "exchCode": "X2",
+            "ticker": "BBTUSD",
+            "name": "L BRANDS INC",
+            "marketSector": "Equity",
+            "securityType2": "Common Stock",
+        },
+        {
+            "compositeFIGI": "BBG004BX3JR2",
+            "exchCode": "CI",
+            "ticker": "LB",
+            "name": "L BRANDS INC",
+            "marketSector": "Equity",
+            "securityType2": "Common Stock",
+        },
+    ]
+    assert select_best_openfigi_candidate("L Brands Inc.", cands) is None
+
+    with_us = [
+        *cands,
+        {
+            "compositeFIGI": "BBG000BNGTQ7",
+            "shareClassFIGI": "BBG001S5SWL1",
+            "exchCode": "US",
+            "ticker": "BBWI",
+            "name": "L BRANDS INC",
+            "marketSector": "Equity",
+            "securityType2": "Common Stock",
+        },
+    ]
+    match = select_best_openfigi_candidate("L Brands Inc.", with_us)
+    assert match is not None
+    assert match["compositeFIGI"] == "BBG000BNGTQ7"
+
+
+def test_match_bronze_ticker_rejects_out_of_window_candidate() -> None:
+    index = {
+        "SNDK": [
+            {
+                "ticker": "SNDK",
+                "name": "Sandisk",
+                "composite_figi": "BBG01R388JG1",
+                "share_class_figi": "BBG01R388JK6",
+                "active": True,
+                "list_date": "2025-02-24",
+            }
+        ]
+    }
+    assert match_bronze_ticker("SNDK", dt.date(2016, 2, 1), "SanDisk Corporation", index) is None
+    assert match_bronze_ticker("SNDK", dt.date(2025, 12, 1), "Sandisk", index) is not None
+

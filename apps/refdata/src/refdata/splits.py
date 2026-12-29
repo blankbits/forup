@@ -23,6 +23,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
 import tempfile
 from collections import defaultdict
@@ -55,6 +56,7 @@ from refdata.figi import (
 SPLITS_BRONZE_REL_PATH = massive_reference_splits_rel_path()
 SPLITS_SILVER_REL_PATH = refdata_splits_rel_path()
 SPLITS_SCHEMA_VERSION = 1
+LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "DAY_AGGS_REL_PREFIX",
@@ -338,11 +340,12 @@ class _MembershipResolver:
                     return key, "universe_memberships"
 
         # 2. Warm-up / unambiguous ticker match (never guesses on reused tickers like UA).
-        for vf, _vt, key in self._by_symbol.get(ticker, ()):
-            if key and (vf - self.warmup_delta) <= execution_date < vf:
-                return key, "universe_memberships_warmup"
-        if ticker in self._unambiguous and self.is_in_scope(ticker, execution_date):
-            return self._unambiguous[ticker], "universe_memberships_ticker"
+        if ticker in self._unambiguous:
+            for vf, _vt, key in self._by_symbol.get(ticker, ()):
+                if key and (vf - self.warmup_delta) <= execution_date < vf:
+                    return key, "universe_memberships_warmup"
+            if self.is_in_scope(ticker, execution_date):
+                return self._unambiguous[ticker], "universe_memberships_ticker"
 
         # 3. Offline Bronze Massive tickers reference fallback (for in-scope symbols only).
         if bronze_tickers_index is not None and self.is_in_scope(ticker, execution_date):
@@ -374,6 +377,7 @@ def normalize_and_resolve_splits(
     resolver = _MembershipResolver(membership_rows, universe_id=universe_id)
 
     seen_ids: set[str] = set()
+    seen_figi_splits: set[tuple[str, dt.date, float, str]] = set()
     records: list[NormalizedSplit] = []
     unresolved_in_scope: list[SplitValidationFinding] = []
 
@@ -436,6 +440,20 @@ def normalize_and_resolve_splits(
                     ),
                 )
             )
+        if figi is not None:
+            fg_key = (figi, exec_date, round(price_factor, 10), adj_type)
+            if fg_key in seen_figi_splits:
+                LOGGER.warning(
+                    "Skipping duplicate split record %s for %s (%s) on %s (%s, %.6g)",
+                    split_id,
+                    raw_ticker,
+                    figi,
+                    exec_date.isoformat(),
+                    adj_type,
+                    price_factor,
+                )
+                continue
+            seen_figi_splits.add(fg_key)
 
         rec = NormalizedSplit(
             split_id=split_id,
@@ -542,7 +560,7 @@ def validate_splits_against_day_aggs(
                        d.close
                 FROM read_parquet(?, filename=true) AS d
                 SEMI JOIN scope_syms AS s ON d.ticker = s.ticker
-                WHERE d.open > 0 AND d.close > 0
+                WHERE isfinite(d.open) AND isfinite(d.close) AND d.open > 0 AND d.close > 0
                 ORDER BY trading_date, ticker
                 """,
                 [local_paths],
@@ -687,14 +705,14 @@ def validate_splits_against_day_aggs(
             )
         )
 
-    # Reverse check: flag large unexplained overnight jumps for active universe constituents.
+    # Reverse check: flag large unexplained overnight jumps for in-scope names (incl. warmup).
     unexplained: list[SplitValidationFinding] = []
     allowlisted: list[SplitValidationFinding] = []
     for (ticker, day), obs in sorted(jump_ratio_map.items()):
-        if not resolver.is_active_member(ticker, day):
+        if not resolver.is_in_scope(ticker, day):
             continue
         prev_day, _next_day = date_neighbors.get((ticker, day), (None, None))
-        if prev_day is None or not resolver.is_active_member(ticker, prev_day):
+        if prev_day is None or not resolver.is_in_scope(ticker, prev_day):
             continue
         if obs > unexplained_drop_threshold and obs < unexplained_jump_threshold:
             continue

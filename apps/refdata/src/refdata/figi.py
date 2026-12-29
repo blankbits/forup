@@ -210,6 +210,9 @@ def select_best_openfigi_candidate(
     for cand in candidates:
         if cand.get("marketSector") != "Equity":
             continue
+        exch_code = str(cand.get("exchCode") or "").strip().upper()
+        if exch_code and exch_code != "US":
+            continue
         sec_type2 = cand.get("securityType2")
         if sec_type2 not in ALLOWED_SECURITY_TYPES:
             continue
@@ -348,7 +351,7 @@ def match_bronze_ticker(
         if not candidates:
             return None
 
-    def _rank(rec: dict[str, Any]) -> tuple[int, float, int, int, str]:
+    def _rank(rec: dict[str, Any]) -> tuple[int, float, int, int, int]:
         delisted_raw = str(rec.get("delisted_utc") or "").strip()
         delisted_date = delisted_raw[:10] if len(delisted_raw) >= 10 else ""
         list_raw = str(rec.get("list_date") or "").strip()
@@ -370,18 +373,25 @@ def match_bronze_ticker(
         has_figi = 1 if str(rec.get("composite_figi") or "").strip() else 0
         active_score = 1 if is_active else 0
         # Prefer tightest delisted_date >= as_of_iso (or active if no delisted_date).
-        recency = delisted_date or "9999-12-31"
+        delisted_digits = delisted_date.replace("-", "")
+        recency = (
+            -int(delisted_digits)
+            if (len(delisted_digits) == 8 and delisted_digits.isdigit())
+            else 0
+        )
         return (date_ok, round(name_score, 4), has_figi, active_score, recency)
 
     ranked = sorted(candidates, key=_rank, reverse=True)
     # Refuse to guess between distinct historical entities sharing a ticker symbol.
     best = ranked[0]
+    top_rank = _rank(best)
+    if top_rank[0] == 0:
+        return None
     best_figi = str(best.get("composite_figi") or "").strip()
     best_cik = str(best.get("cik") or "").strip()
     if not (best_figi or best_cik):
         return None
     if len(ranked) > 1:
-        top_rank = _rank(ranked[0])
         second_rank = _rank(ranked[1])
         if not company_name.strip():
             alive_ids = {

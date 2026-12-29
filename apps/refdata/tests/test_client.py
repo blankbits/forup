@@ -411,7 +411,7 @@ def test_universe_changes_and_export_tsv(built_refdata: Path) -> None:
     counts = {"ADDED": 0, "REMOVED": 0, "RENAMED": 0}
     for ev in all_events:
         counts[str(ev["action"])] += 1
-    assert counts == {"ADDED": 252, "REMOVED": 253, "RENAMED": 26}
+    assert counts == {"ADDED": 243, "REMOVED": 244, "RENAMED": 36}
 
     renames = meta.universe_changes_rows("sp500", action="renamed")
     pairs = {(ev["date"], ev["prev_symbol"], ev["symbol"]) for ev in renames}
@@ -435,7 +435,7 @@ def test_universe_changes_and_export_tsv(built_refdata: Path) -> None:
 
     tsv = meta.export_universe_changes_tsv("SP500", action="RENAMED")
     lines = tsv.strip().split("\n")
-    assert len(lines) == 27  # 1 header + 26 renames
+    assert len(lines) == 37  # 1 header + 36 renames
     assert lines[0] == (
         "date\tuniverse_id\taction\tsymbol\tprev_symbol\tname\t"
         "composite_figi\tshare_class_figi\tcik"

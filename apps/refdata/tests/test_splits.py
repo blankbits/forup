@@ -455,3 +455,58 @@ def test_out_of_scope_split_on_vacated_ticker_is_unresolved() -> None:
     assert records[0].composite_figi is None
     assert records[0].figi_resolution_source == "unresolved"
     assert records[0].validation_status == "out_of_scope"
+
+
+def test_splits_warmup_ambiguous_guard_and_figi_date_dedup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    # Reused ticker UA has two different FIGIs -> warmup branch must NOT guess UA's newer FIGI.
+    memberships = [
+        ("SP500", "UA", dt.date(2015, 1, 1), dt.date(2016, 12, 7), "BBG_OLD_UA", None),
+        ("SP500", "UA", dt.date(2017, 6, 1), None, "BBG_NEW_UA", None),
+        ("SP500", "AAPL", dt.date(2015, 1, 1), None, "BBG_AAPL", None),
+    ]
+    raw = [
+        # Gap day between UA intervals (within warmup window of 2017-06-01): must stay unresolved.
+        {
+            "id": "ua-gap-split",
+            "ticker": "UA",
+            "execution_date": "2017-05-15",
+            "split_from": 1,
+            "split_to": 2,
+            "adjustment_type": "forward_split",
+        },
+        # Two distinct split IDs for (BBG_AAPL, 2024-06-10) -> keep first, warn & drop second.
+        {
+            "id": "aapl-dup-1",
+            "ticker": "AAPL",
+            "execution_date": "2024-06-10",
+            "split_from": 1,
+            "split_to": 4,
+            "adjustment_type": "forward_split",
+        },
+        {
+            "id": "aapl-dup-2",
+            "ticker": "AAPL",
+            "execution_date": "2024-06-10",
+            "split_from": 1,
+            "split_to": 4,
+            "adjustment_type": "forward_split",
+        },
+    ]
+    # Default strict_in_scope_figi=True must fail closed on ambiguous warmup split.
+    with pytest.raises(ValueError, match=r"unresolved in-scope.*UA@2017-05-15"):
+        normalize_and_resolve_splits([raw[0]], memberships)
+
+    with caplog.at_level(logging.WARNING):
+        records, unresolved = normalize_and_resolve_splits(
+            raw, memberships, strict_in_scope_figi=False
+        )
+    assert any(f.ticker == "UA" and f.date == "2017-05-15" for f in unresolved)
+    by_id = {r.split_id: r for r in records}
+    assert by_id["ua-gap-split"].composite_figi is None
+    assert "aapl-dup-1" in by_id
+    assert "aapl-dup-2" not in by_id
+    assert any("aapl-dup-2" in m for m in caplog.messages)

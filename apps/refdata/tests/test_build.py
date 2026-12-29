@@ -26,7 +26,7 @@ def test_real_sp500_canonical_seed_loads_cleanly() -> None:
     assert cov_start == dt.date(2015, 12, 29)
     assert cov_end == dt.date(2026, 12, 22)
     assert sorted(p.name for p in sources) == ["coverage.json", "memberships.csv"]
-    assert len(intervals) == 782
+    assert len(intervals) == 783
 
     start_active = [
         iv
@@ -178,6 +178,130 @@ def test_validate_no_overlaps_detects_collision() -> None:
     with pytest.raises(ValueError, match="Overlapping"):
         validate_no_overlaps(overlapping)
 
+    figi_overlapping = [
+        MembershipInterval(
+            "SP500", "OLD", dt.date(2020, 1, 1), dt.date(2020, 6, 1), "OLD", composite_figi="BBG1"
+        ),
+        MembershipInterval(
+            "SP500", "NEW", dt.date(2020, 5, 1), None, "NEW", composite_figi="BBG1"
+        ),
+    ]
+    with pytest.raises(ValueError, match="Overlapping.*composite_figi|BBG1"):
+        validate_no_overlaps(figi_overlapping)
+
+    sc_mismatch = [
+        MembershipInterval(
+            "SP500",
+            "OLD",
+            dt.date(2020, 1, 1),
+            dt.date(2020, 6, 1),
+            "OLD",
+            composite_figi="BBG_EU",
+            share_class_figi="BBG_SC1",
+        ),
+        MembershipInterval(
+            "SP500",
+            "NEW",
+            dt.date(2020, 6, 1),
+            None,
+            "NEW",
+            composite_figi="BBG_US",
+            share_class_figi="BBG_SC1",
+        ),
+    ]
+    with pytest.raises(ValueError, match="Inconsistent share_class_figi BBG_SC1"):
+        validate_no_overlaps(sc_mismatch)
+
+    figi_sc_mismatch = [
+        MembershipInterval(
+            "SP500",
+            "OLD",
+            dt.date(2020, 1, 1),
+            dt.date(2020, 6, 1),
+            "OLD",
+            composite_figi="BBG_US1",
+            share_class_figi="BBG_SC1",
+        ),
+        MembershipInterval(
+            "SP500",
+            "NEW",
+            dt.date(2020, 6, 1),
+            None,
+            "NEW",
+            composite_figi="BBG_US1",
+            share_class_figi="BBG_SC2",
+        ),
+    ]
+    with pytest.raises(ValueError, match="Inconsistent composite_figi BBG_US1"):
+        validate_no_overlaps(figi_sc_mismatch)
+
+    sc_overlap = [
+        MembershipInterval(
+            "SP500",
+            "OLD",
+            dt.date(2020, 1, 1),
+            dt.date(2020, 7, 1),
+            "OLD",
+            composite_figi=None,
+            share_class_figi="BBG_SC1",
+        ),
+        MembershipInterval(
+            "SP500",
+            "NEW",
+            dt.date(2020, 6, 1),
+            None,
+            "NEW",
+            composite_figi=None,
+            share_class_figi="BBG_SC1",
+        ),
+    ]
+    with pytest.raises(ValueError, match="Overlapping.*share_class_figi=BBG_SC1"):
+        validate_no_overlaps(sc_overlap)
+
+
+def test_figi_us_composite_fixes_sndk_and_ir_split() -> None:
+    _uid, intervals, _start, _end, _sources = load_universe_seed(SEEDS_SP500)
+    by_sym: dict[str, list[MembershipInterval]] = {}
+    for iv in intervals:
+        by_sym.setdefault(iv.symbol, []).append(iv)
+
+    # IR split at 2020-03-03: old Ingersoll-Rand plc -> TT, Gardner Denver -> IR
+    ir = by_sym["IR"]
+    assert [(iv.valid_from, iv.valid_to, iv.composite_figi, iv.share_class_figi) for iv in ir] == [
+        (dt.date(2015, 12, 29), dt.date(2020, 3, 3), "BBG000BM6788", "BBG001S5SBV6"),
+        (dt.date(2020, 3, 3), None, "BBG002R1CW27", "BBG002R1CW36"),
+    ]
+    assert by_sym["TT"][0].composite_figi == "BBG000BM6788"
+    assert by_sym["TT"][0].share_class_figi == "BBG001S5SBV6"
+    assert by_sym["TT"][0].cik == "0001466258"
+
+    # SNDK 2015-2016 vs 2025 spin-off have distinct FIGIs
+    sndk = by_sym["SNDK"]
+    assert len(sndk) == 2
+    assert (sndk[0].composite_figi, sndk[0].share_class_figi) == (
+        "BBG000FG3C43",
+        "BBG001S60FD5",
+    )
+    assert (sndk[1].composite_figi, sndk[1].share_class_figi) == (
+        "BBG01R388JG1",
+        "BBG01R388JK6",
+    )
+
+    # Renamed chains share canonical US composite FIGIs
+    for old_sym, new_sym, expected_figi in (
+        ("LB", "BBWI", "BBG000BNGTQ7"),
+        ("BBT", "TFC", "BBG000BYYLS8"),
+        ("CBS", "VIAC", "BBG000C496P7"),
+        ("CTL", "LUMN", "BBG000BGLRN3"),
+        ("HCP", "PEAK", "BBG000BKYDP9"),
+        ("HRS", "LHX", "BBG000BLGFJ9"),
+        ("SYMC", "NLOK", "BBG000BH2JM1"),
+        ("TMK", "GL", "BBG000BVD6X4"),
+        ("UTX", "RTX", "BBG000BW8S60"),
+    ):
+        assert by_sym[old_sym][0].composite_figi == expected_figi
+        assert by_sym[new_sym][0].composite_figi == expected_figi
+
 
 def test_build_refdata_writes_parquet_and_manifest(tmp_path: Path) -> None:
     out_dir = tmp_path / "refdata"
@@ -187,5 +311,6 @@ def test_build_refdata_writes_parquet_and_manifest(tmp_path: Path) -> None:
     assert (out_dir / "_meta" / "manifest.json").is_file()
     st = result.universes["SP500"]
     assert st.active_count == 503
-    assert st.figi_resolved_rows == 750
-    assert st.figi_total_rows == 782
+    assert st.figi_resolved_rows == 752
+    assert st.figi_total_rows == 783
+
