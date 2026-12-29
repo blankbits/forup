@@ -806,6 +806,11 @@ class BacktestRunner:
             test_block_td=self.config.cv.walk_forward_test_block_td,
             expanding=self.config.cv.walk_forward_expanding,
         )
+        if not wf_splits:
+            raise ValueError(
+                "Walk-forward schedule produced zero splits for the requested "
+                "date range and purge window"
+            )
         oos_trades_by_strat: dict[str, list[EvaluatedTrade]] = {
             s.strategy_id: [] for s in strat_list
         }

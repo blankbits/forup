@@ -326,7 +326,9 @@ def compute_tape_correction_audit(
 ) -> TapeCorrectionAudit:
     """Compute complete multi-view metrics both including and excluding corrected prints."""
     all_report = compute_aggregation_report(trades, eval_dates)
-    clean_trades = [t for t in trades if not t.fill.has_later_corrected_trade]
+    clean_trades = [
+        t for t in trades if not t.fill.has_later_corrected_trade and not t.bench_has_anomaly
+    ]
     excl_report = compute_aggregation_report(clean_trades, eval_dates)
     n_total = len(trades)
     n_corr = n_total - len(clean_trades)

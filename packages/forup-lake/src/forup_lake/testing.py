@@ -219,7 +219,7 @@ def build_mini_lake(root_dir: Path | str) -> Path:
                         1.0::DOUBLE AS ew_index,
                         0.0::DOUBLE AS ew_cum_log_ret,
                         1000.0::DOUBLE AS ew_dollar_volume_1s
-                    FROM generate_series(1, 61) AS gs(s)
+                    FROM generate_series(1, 23400) AS gs(s)
                 ) TO {quote_sql_str(str(bm_path))} ({copy_opts})
                 """
             )

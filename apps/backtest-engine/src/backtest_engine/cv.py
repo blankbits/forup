@@ -311,6 +311,8 @@ def build_walk_forward_splits(
     purge = max(0, plan.left_purge_td)
     test_len = max(1, int(test_block_td))
     if min_train_td is None:
+        if total_td <= test_len + purge + 1:
+            test_len = max(1, (total_td - purge) // 2)
         min_train = max(1, min(total_td - test_len - purge, max(test_len, total_td // 2)))
     else:
         min_train = max(1, int(min_train_td))

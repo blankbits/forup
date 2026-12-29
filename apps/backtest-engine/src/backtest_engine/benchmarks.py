@@ -30,6 +30,7 @@ class EvaluatedTrade:
     residual_ret: float
     path_id: int | None = None
     split_id: int | None = None
+    bench_has_anomaly: bool = False
 
     def return_for_view(self, view: str) -> float:
         if view == "raw":
@@ -86,6 +87,9 @@ def attach_benchmark_returns(
             bench, fill.entry_sec_since_open, fill.exit_sec_since_open
         )
         resid_ret = raw_ret - (fill.side * bench_ret)
+        bench_anom = bench.has_interval_anomaly(
+            fill.entry_sec_since_open, fill.exit_sec_since_open
+        )
         evaluated.append(
             EvaluatedTrade(
                 fill=fill,
@@ -94,6 +98,7 @@ def attach_benchmark_returns(
                 ebta_ret=ebta_ret,
                 bench_interval_ret=bench_ret,
                 residual_ret=resid_ret,
+                bench_has_anomaly=bench_anom,
             )
         )
     return evaluated
