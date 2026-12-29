@@ -196,7 +196,7 @@ def test_plugin_extensibility_via_runner_and_validator(tmp_path: Path) -> None:
 
 def test_default_config_hashes_are_stable() -> None:
     cfg = SignalsConfig()
-    assert LevelTouchesDetector().config_hash(cfg) == "b4616eb2b92ac3c7"
+    assert LevelTouchesDetector().config_hash(cfg) == "4f28f3419368faf2"
     assert LevelTouchesNbboDetector().config_hash(cfg) == "1874ee115c3243d6"
 
 
@@ -540,3 +540,89 @@ def test_tod_dual_anchor_early_close_smooth_blend(tmp_path: Path) -> None:
     assert stats["v300s_mean_5td"] == pytest.approx(1500.0)
     # Cumulative stays 100% open-anchored: 3 bins * 100 = 300.0.
     assert stats["vcum_mean_5td"] == pytest.approx(300.0)
+
+
+def test_tod_fallback_excludes_odd_lot_only_days_and_keeps_valid_days_odd_lot_bins(
+    tmp_path: Path,
+) -> None:
+    from forup_lake.paths import trades_1s_rel_path
+
+    derived = LocalStorage(tmp_path / "derived")
+    target_day = dt.date(2024, 6, 14)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=False)
+    figi_valid = "BBG_VALID"
+    figi_odd_only = "BBG_ODD"
+
+    con = duckdb.connect(":memory:")
+    try:
+        for i, d in enumerate(prior5):
+            sess = session_info(d)
+            bar_path = Path(derived.uri_for(trades_1s_rel_path(d)))
+            bar_path.parent.mkdir(parents=True, exist_ok=True)
+            rows: list[tuple[object, ...]] = [
+                # Valid instrument: bin 0 (sec 5) odd-lot only (high/low NULL),
+                # bin 1 (sec 15) has a price-eligible print so the day is valid.
+                (figi_valid, "VLD", sess.rth_open_ts_ns + 5_000_000_000, 5, True,
+                 None, None, None, None, 50, None, None, None, None, None, False),
+                (figi_valid, "VLD", sess.rth_open_ts_ns + 15_000_000_000, 15, True,
+                 100.0, 100.0, 100.0, 100.0, 200, None, None, None, None, None, False),
+            ]
+            if i == 0:
+                # Day 0: odd-only instrument has NO price-eligible RTH print -> excluded!
+                rows.append(
+                    (figi_odd_only, "ODD", sess.rth_open_ts_ns + 5_000_000_000, 5, True,
+                     None, None, None, None, 999, None, None, None, None, None, False)
+                )
+            else:
+                rows.append(
+                    (figi_odd_only, "ODD", sess.rth_open_ts_ns + 5_000_000_000, 5, True,
+                     50.0, 50.0, 50.0, 50.0, 100, None, None, None, None, None, False)
+                )
+            con.execute(
+                """
+                CREATE OR REPLACE TEMP TABLE fb_bars (
+                    composite_figi VARCHAR, ticker VARCHAR, bucket_end_ts BIGINT,
+                    sec_since_open INTEGER, is_rth BOOLEAN,
+                    open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE,
+                    volume BIGINT,
+                    settled_high_override DOUBLE, settled_low_override DOUBLE,
+                    settled_close_override DOUBLE, settled_volume_override BIGINT,
+                    settled_dollar_volume_override DOUBLE,
+                    has_later_corrected_trade BOOLEAN
+                )
+                """
+            )
+            con.executemany(
+                "INSERT INTO fb_bars VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            con.execute(f"COPY fb_bars TO '{bar_path}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    ref = RefdataSnapshot(
+        universe_id="SP500",
+        memberships=[
+            MembershipInterval("SP500", "VLD", dt.date(2020, 1, 1), None, figi_valid),
+            MembershipInterval("SP500", "ODD", dt.date(2020, 1, 1), None, figi_odd_only),
+        ],
+        splits=[],
+        memberships_sha256="m" * 64,
+        splits_sha256="s" * 64,
+    )
+    cfg = SignalsConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    lookup, hist_days = compute_tod_baselines_for_points(
+        target_day,
+        {(figi_valid, 10), (figi_odd_only, 10)},
+        config=cfg,
+        derived_storage=derived,
+        refdata=ref,
+    )
+    assert hist_days == 5
+    # Valid instrument keeps its odd-lot-only bin 0 on all 5 days.
+    assert lookup[(figi_valid, 10)]["sample_days_5td"] == pytest.approx(5.0)
+    assert lookup[(figi_valid, 10)]["v10s_mean_5td"] == pytest.approx(50.0)
+    # Odd-only instrument drops day 0 (999 shares) -> only 4 valid days with mean 100.
+    assert lookup[(figi_odd_only, 10)]["sample_days_5td"] == pytest.approx(4.0)
+    assert lookup[(figi_odd_only, 10)]["v10s_mean_5td"] == pytest.approx(100.0)
+
