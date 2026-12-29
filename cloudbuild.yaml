@@ -17,7 +17,7 @@ steps:
         uv sync --frozen --package forup-lake --extra dev
         .venv/bin/ruff check --select E,F,I,W,UP,B --ignore E501 checks
         .venv/bin/pyright --pythonpath .venv/bin/python checks
-        .venv/bin/pytest -v checks/test_repo_invariants.py
+        .venv/bin/pytest -v checks
 
   - id: biome-lint
     name: oven/bun:1

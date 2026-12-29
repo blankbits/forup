@@ -1,6 +1,6 @@
 # Server-side mandatory PR code review fallback/reference config.
-# Live trigger `forup-pr-code-review` uses an inline build spec executing
-# `checks/ci_code_review.py` and `.agents/skills/code-review/RUBRIC.md` from `origin/main`
+# Live trigger `forup-pr-code-review` uses an inline build spec archiving
+# `checks/` (incl. `ci_code_review.py` and `review_policy.json`) and `.agents/` from `origin/main`
 # as least-privilege SA `forup-code-reviewer@blankbits.iam.gserviceaccount.com`.
 steps:
   - id: code-review
@@ -17,14 +17,15 @@ steps:
       - -ceu
       - |
         target_sha="$${COMMIT_SHA:-HEAD}"
-        git fetch --no-tags --depth=100 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
+        git fetch --no-tags --depth=20 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
         if ! git merge-base origin/main "$${target_sha}" >/dev/null 2>&1; then
           git fetch --no-tags --deepen=200 https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main || true
           git fetch --no-tags --unshallow origin 2>/dev/null || git fetch --no-tags --unshallow https://github.com/blankbits/forup.git "$${target_sha}" 2>/dev/null || true
           git fetch --no-tags https://github.com/blankbits/forup.git +refs/heads/main:refs/remotes/origin/main
         fi
-        git show origin/main:checks/ci_code_review.py > /tmp/ci_code_review.py
-        python3 /tmp/ci_code_review.py \
+        rm -rf /tmp/trusted && mkdir -p /tmp/trusted
+        git archive origin/main checks .agents | tar -x -C /tmp/trusted
+        python3 /tmp/trusted/checks/ci_code_review.py \
           --repo-root . \
           --base-ref origin/main \
           --rubric-ref origin/main \

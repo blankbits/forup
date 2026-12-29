@@ -8,35 +8,22 @@ description: >-
 
 # `forup` Local Code Review Wrapper
 
-Use this skill to run an optional fresh-context pre-PR review locally (to catch `[Blocker]` issues before waiting on CI).
+Optional fresh-context pre-PR review locally (CI review is fast on most PRs; run locally for large or high-risk changes).
 
-> **Server-side enforcement:** [`.agents/skills/code-review/RUBRIC.md`](RUBRIC.md) is loaded from `origin/main` and enforced on **every** PR targeting `main` by Cloud Build trigger `forup-pr-code-review` (`checks/ci_code_review.py`). Only `[Blocker]` findings block merge; `[Warning]` and `[Cleanup]` are advisory.
+> **Server-side enforcement:** [`.agents/skills/code-review/RUBRIC.md`](RUBRIC.md) and [`checks/review_policy.json`](../../../checks/review_policy.json) are loaded from `origin/main` and enforced on **every** PR targeting `main` by Cloud Build `forup-pr-code-review` (`checks/ci_code_review.py`). Only `[Blocker]` findings block merge.
 
 ## How to Invoke Locally
 
-Spawn one or more fresh, read-only `research` subagents via `invoke_subagent`:
-- **Small / single-app (`<= ~400 LOC`)**: 1 `research` subagent.
-- **Large or cross-cutting (`> ~500 LOC`, or `packages/*` + multiple `apps/*`)**: split into parallel `research` subagents by domain (e.g., *Python / Data / Infra* and *Node / TS / Web UI*).
+Spawn 1 fresh, read-only `research` subagent via `invoke_subagent` (or split into 2 parallel subagents for cross-cutting Python + JS/TS PRs). Pass:
+1. **Intent** (1–2 sentences) and what must not break.
+2. **Diff & untracked scope**: `git diff $(git merge-base origin/main HEAD)...HEAD` (or staged + unstaged diff) plus `git status --short`.
+3. **Verification already run**: exact lint, typecheck, invariant, and test commands executed.
+4. The full contents of [`RUBRIC.md`](RUBRIC.md).
 
-Pass each subagent:
-1. **Intent** (1–2 sentences): what the change is supposed to do and what it must not break.
-2. **Diff & untracked scope**: `git diff $(git merge-base origin/main HEAD)...HEAD` (or `git diff --cached` plus `git diff`) **and** explicit instruction to run `git status --short` and inspect untracked files.
-3. **Verification already run**: exact lint, typecheck, invariant, and test commands already executed.
-4. **Consumer fan-out flag**: state explicitly if `packages/*`, `catalog/datasets.yaml`, or any Parquet writer in `apps/*` changed columns, semantics, or config hashes.
-5. The full contents of [`RUBRIC.md`](RUBRIC.md).
+## Output Format
 
-## Local Output Format
-
-Begin with a compact **Coverage Summary** (3–5 lines: files/domains inspected, `AGENTS.md`/docs read, verification commands checked), then return only verified diff-introduced findings:
-
-| Severity | Lens | Location | Issue & Concrete Fix |
-| :--- | :--- | :--- | :--- |
-| `[Blocker]` | ... | `path:line` | ... |
-| `[Warning]` | ... | `path:line` | ... |
-| `[Cleanup]` | ... | `path:line` | ... |
-
-Add an optional `[Pre-existing Note]` bullet list (max 3) outside the table. If clean, write: `No findings — safe to proceed.`
+Start with a 3–5 line **Coverage Summary**, then return verified diff-introduced findings in a `| Severity | Lens | Location | Issue & Concrete Fix |` table (`[Blocker]`, `[Warning]`, `[Cleanup]`), plus optional `[Pre-existing Note]` bullets (max 3). If clean, write: `No findings — safe to proceed.`
 
 ## Maintenance: Graduate & Prune
 
-When the reviewer flags the same deterministic defect class twice, encode it in `checks/test_repo_invariants.py`, Ruff/Biome, or a shared contract test—and prune the redundant prose from [`RUBRIC.md`](RUBRIC.md).
+When a deterministic defect class shows up twice, encode it in `checks/test_repo_invariants.py`, Ruff/Biome, or a shared contract test—and prune the redundant prose from [`RUBRIC.md`](RUBRIC.md).

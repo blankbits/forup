@@ -1,0 +1,417 @@
+"""Unit and contract tests for checks/ci_code_review.py and checks/review_policy.json."""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from email.message import Message
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import patch
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_mod() -> ModuleType:
+    script_path = REPO_ROOT / "checks" / "ci_code_review.py"
+    spec = importlib.util.spec_from_file_location("ci_code_review", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+    return mod
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=str(repo), check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _mk_resp(parts: list[dict[str, object]]) -> dict[str, object]:
+    return {"candidates": [{"content": {"role": "model", "parts": parts}}]}
+
+
+def _init_repo(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET\n", encoding="utf-8")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    (repo / ".agents" / "skills" / "code-review").mkdir(parents=True)
+    (repo / ".agents" / "skills" / "code-review" / "RUBRIC.md").write_text(
+        "# Trusted Rubric\nTRUSTED_RUBRIC_MARKER\n", encoding="utf-8"
+    )
+    (repo / "AGENTS.md").write_text("# Trusted Agents\nTRUSTED_AGENTS_MARKER\n", encoding="utf-8")
+    (repo / "apps" / "demo").mkdir(parents=True)
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "long.py").write_text("".join(f"v{i} = {i}\n" for i in range(1, 451)), encoding="utf-8")
+    (repo / "apps" / "demo" / "AGENTS.md").write_text("# Demo rules\n", encoding="utf-8")
+    (repo / "packages" / "core").mkdir(parents=True)
+    (repo / "packages" / "core" / "AGENTS.md").write_text("# Core pkg rules\n", encoding="utf-8")
+    (repo / "packages" / "core" / "util.py").write_text("U = 1\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "escape.txt").symlink_to(outside)
+    (repo / "apps" / "demo" / ".env.example").write_text("FOO=bar\n", encoding="utf-8")
+    lock_dir = repo / "data" / "year=2025" / "month=01"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "data.parquet").write_bytes(b"PAR1")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def test_ci_configs_and_py311_ast() -> None:
+    assert not (REPO_ROOT / ".agents" / "hooks.json").exists()
+    assert not (REPO_ROOT / "checks" / "pre_push_guard.py").exists()
+    assert (REPO_ROOT / ".agents" / "skills" / "code-review" / "RUBRIC.md").is_file()
+    assert (REPO_ROOT / "checks" / "review_policy.json").is_file()
+    cb_root = (REPO_ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
+    assert "ci-python:3.12" in cb_root
+    assert "ruff check --select E,F,I,W,UP,B --ignore E501 checks" in cb_root
+    assert "pyright" in cb_root and "pytest -v checks" in cb_root
+    cb_rev = (REPO_ROOT / "cloudbuild.code-review.yaml").read_text(encoding="utf-8")
+    for token in ("checks/ci_code_review.py", "forup-code-reviewer", "ci-python:3.12", "git archive origin/main checks .agents"):
+        assert token in cb_rev
+    script_path = REPO_ROOT / "checks" / "ci_code_review.py"
+    ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path), feature_version=(3, 11))
+
+
+def test_policy_loading_globs_and_fail_closed(tmp_path: Path) -> None:
+    mod = _load_mod()
+    policy = mod._load_review_policy(REPO_ROOT, "")
+    assert policy == mod._DEFAULT_POLICY
+    assert policy == mod._load_review_policy(REPO_ROOT, "origin/main")
+    assert policy.fast_model == "gemini-helium" and policy.deep_model == "gemini-4-neon"
+    assert policy.max_added_lines == 1200 and policy.max_files == 30
+    assert mod._glob_to_regex("**/bun.lock").match("bun.lock")
+    assert mod._glob_to_regex("**/bun.lock").match("apps/price-chart/bun.lock")
+    assert not mod._glob_to_regex("**/bun.lock").match("mybun.lock")
+    assert not mod._glob_to_regex("**/bun.lock").match("bun.lock\n")
+    assert mod._glob_to_regex("checks/**").match("checks/sub/a.py")
+    assert not mod._glob_to_regex("checks/**").match("checks2/a.py")
+    assert mod._glob_to_regex("**/deploy/**").match("deploy/run.sh")
+    assert mod._glob_to_regex("**/deploy/**").match("apps/a/deploy/run.sh")
+    assert mod._is_secret_path(".env.local") and not mod._is_secret_path("apps/demo/.env.example")
+    assert mod._is_secret_path("apps/demo/.env.example\n")
+    assert mod._is_secret_path("apps/demo/deploy.secrets.yml") and mod._is_secret_path("service-account-prod.json")
+    # Missing policy falls back to defaults; malformed/invalid policy fails closed.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert mod._load_review_policy(empty, "") == mod._DEFAULT_POLICY
+    bad = tmp_path / "bad"
+    (bad / "checks").mkdir(parents=True)
+    (bad / "checks" / "review_policy.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        mod._load_review_policy(bad, "")
+    base_raw = json.loads((REPO_ROOT / "checks" / "review_policy.json").read_text(encoding="utf-8"))
+    for mutate in (
+        lambda r: r["lockbox_patterns"].__setitem__("path_regex", "[invalid"),
+        lambda r: r.__setitem__("unknown_key", 1),
+        lambda r: r["models"].__setitem__("fast", "../bad?x=1"),
+        lambda r: r["size_caps"].__setitem__("max_files", 0),
+        lambda r: r["size_caps"].__setitem__("max_added_lines", True),
+        lambda r: r.pop("gate_globs"),
+    ):
+        cand = json.loads(json.dumps(base_raw))
+        mutate(cand)
+        (bad / "checks" / "review_policy.json").write_text(json.dumps(cand), encoding="utf-8")
+        with pytest.raises(ValueError):
+            mod._load_review_policy(bad, "")
+
+
+def test_tool_confinement_and_search_list(tmp_path: Path) -> None:
+    mod = _load_mod()
+    repo, init_sha = _init_repo(tmp_path)
+    for bad_path in (
+        "../secret.txt", "apps/demo/escape.txt", ".git/config",
+        "data/year=2025/month=01/data.parquet", "data/YEAR=2025/data.parquet",
+        "data/trades_2025.parquet", "experiments/_ledger/LOCKBOX_2025/run-1.json",
+        "data/2025-01-02.csv.gz", "data/date=2025-01-02.csv.gz", "data/2025.duckdb",
+        ".env", "apps/demo/.env.local", "apps/demo/deploy.secrets.yaml",
+        "certs/server.pem", "service-account-prod.json", ".npmrc",
+    ):
+        assert "error" in mod._tool_read_file(repo, init_sha, {"path": bad_path}), bad_path
+    assert "1: FOO=bar" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/.env.example"})["content"]
+    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2})["total_lines"] == 2
+    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": 420})["end_line"] == 450
+    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": None, "end_line": None})["end_line"] == 400
+    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 99})["content"] == ""
+    assert "error" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": True})
+    assert mod._tool_search_repo(repo, init_sha, {"pattern": "add(a: int", "literal": True})["match_count"] == 1
+    assert mod._tool_search_repo(repo, init_sha, {"pattern": "zzz_no_such_symbol"})["match_count"] == 0
+    with patch.object(mod, "_MAX_TOOL_BYTES", 20):
+        assert mod._tool_search_repo(repo, init_sha, {"pattern": "v10"})["truncated"] is True
+    with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git", "grep"], 20)):
+        assert "error" in mod._tool_search_repo(repo, init_sha, {"pattern": "def add"})
+    assert "error" in mod._tool_search_repo(repo, init_sha, {"pattern": "x", "path_glob": ":(top)apps"})
+    assert "apps/demo/app.py" in mod._tool_list_files(repo, init_sha, {"directory": "apps/demo"})["files"]
+    assert "error" in mod._tool_list_files(repo, init_sha, {"directory": ".."})
+
+
+def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
+    mod = _load_mod()
+    repo, init_sha = _init_repo(tmp_path)
+
+    def mk(files: list[str], add: int, dele: int = 0, ren: dict[str, str] | None = None) -> object:
+        return mod.DiffStatSummary(files, files, add, dele, "", ren or {})
+
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}):
+        t_docs = mod._select_review_tier(mk(["README.md"], 10))
+        t_small = mod._select_review_tier(mk(["apps/demo/app.py"], 30))
+        t_std = mod._select_review_tier(mk([f"apps/demo/f{i}.py" for i in range(6)], 200))
+        t_small_hr = mod._select_review_tier(mk(["packages/forup-lake/x.py"], 20))
+        t_small_gate = mod._select_review_tier(mk(["cloudbuild.yaml"], 10))
+        t_deep_risk = mod._select_review_tier(mk(["packages/forup-lake/x.py"], 200))
+        t_deep_ren = mod._select_review_tier(mk(["apps/demo/foo.py"], 1, 0, {"apps/demo/foo.py": "checks/foo.py"}))
+        t_hooks = mod._select_review_tier(mk([".agents/hooks.json"], 5))
+        t_hr_to_md = mod._select_review_tier(mk(["docs/storage.md"], 200, 0, {"docs/storage.md": "packages/forup-lake/storage.py"}))
+        t_delta_app = mod._select_delta_tier(mk(["apps/demo/app.py"], 10))
+        t_delta_gate = mod._select_delta_tier(mk(["checks/foo.py"], 10))
+    assert (t_docs.name, t_docs.model, t_docs.explore_thinking_level, t_docs.verdict_thinking_level, t_docs.max_turns) == ("fast", "gemini-helium", "LOW", "LOW", 4)
+    assert (t_small.name, t_small.explore_thinking_level, t_small.verdict_thinking_level, t_small.max_turns) == ("fast", "MEDIUM", "MEDIUM", 4)
+    assert (t_std.name, t_std.model, t_std.explore_thinking_level, t_std.verdict_thinking_level, t_std.max_turns) == ("standard", "gemini-helium", "MEDIUM", "HIGH", 6)
+    assert (t_small_hr.name, t_small_gate.name, t_small_gate.max_turns) == ("standard", "deep", 5)
+    assert (t_deep_risk.name, t_deep_risk.max_turns, t_deep_ren.name, t_hooks.name, t_hr_to_md.name) == ("deep", 8, "deep", "deep", "deep")
+    assert (t_delta_app.model, t_delta_gate.model) == ("gemini-helium", "gemini-4-neon")
+
+    _git(repo, "checkout", "-b", "feat/dyn")
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "noop")
+    (repo / ".agents" / "skills" / "code-review" / "RUBRIC.md").write_text("EVIL\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "tamper")
+    seen_levels: list[str] = []
+    resps = [
+        _mk_resp([{"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}}]),
+        _mk_resp([{"functionCall": {"id": "r2", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]),
+    ]
+    def _cap(**kw: object) -> tuple[object, str]:
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        seen_levels.append(p["generationConfig"]["thinkingConfig"]["thinkingLevel"])
+        return resps[len(seen_levels) - 1], "t"
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}), patch.object(mod, "_call_vertex_ai", side_effect=_cap):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=2, token="t") == 0
+    assert seen_levels == ["MEDIUM", "HIGH"]
+    head_sha = _git(repo, "rev-parse", "HEAD")
+    rendered = mod._format_report({"verdict": "PASS", "coverage_summary": "ok", "pre_existing_notes": [], "findings": []}, True, [], tier=t_std, base_sha=init_sha, head_sha=head_sha, elapsed_s=1.0, turns_used=1, executed_levels=["MEDIUM"])
+    assert "`thinkingLevel=MEDIUM`" in rendered and "MEDIUM->HIGH" not in rendered
+
+
+def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Path) -> None:
+    mod = _load_mod()
+    repo, init_sha = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/ctx")
+    (repo / ".agents" / "skills" / "code-review" / "RUBRIC.md").write_text("EVIL_RUBRIC\n", encoding="utf-8")
+    (repo / "AGENTS.md").write_text("EVIL_AGENTS\n", encoding="utf-8")
+    (repo / "packages" / "core" / "util.py").write_text("U = 2\n", encoding="utf-8")
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "touch app and pkg")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+    assert "TRUSTED_RUBRIC_MARKER" in mod._build_system_instruction(repo, "origin/main")
+    assert "EVIL_RUBRIC" not in mod._build_system_instruction(repo, "origin/main")
+    ctx = mod._load_review_context(repo, init_sha, head_sha, mod._collect_diff_stats(repo, init_sha, head_sha), "origin/main")
+    trusted_hdr, untrusted = ctx.user_prompt.split('<untrusted_pr_data nonce="', 1)
+    assert "TRUSTED_AGENTS_MARKER" in trusted_hdr and "EVIL_AGENTS" not in trusted_hdr
+    assert "packages/core/AGENTS.md" in trusted_hdr and "apps/demo/AGENTS.md" in trusted_hdr
+    assert "### Pre-Packed Changed Files (Head)" in untrusted and "### PR Commit Messages (Intent)" in untrusted
+    assert mod._prepack_changed_files(repo, init_sha, ["apps/demo/long.py"])[1] == 0
+    assert mod._prepack_changed_files(repo, init_sha, ["apps/demo/.env"])[1] == 0
+
+    # Non-ASCII, colon paths, and all-redacted / partial-redacted diffs.
+    _git(repo, "checkout", "-b", "feat/paths", "main")
+    cafe = repo / "apps" / "café"
+    cafe.mkdir(parents=True)
+    (cafe / ".env").write_text("NON_ASCII_SECRET=1\n", encoding="utf-8")
+    (cafe / "trades_2025.csv").write_text("NON_ASCII_LOCKBOX=1\n", encoding="utf-8")
+    _git(repo, "add", "-f", "apps/café/.env", "apps/café/trades_2025.csv")
+    _git(repo, "commit", "-m", "all redacted")
+    all_red = _git(repo, "rev-parse", "HEAD")
+    ctx_all = mod._load_review_context(repo, init_sha, all_red, mod._collect_diff_stats(repo, init_sha, all_red), "origin/main")
+    assert "All changed file diffs redacted." in ctx_all.user_prompt and "NON_ASCII_SECRET" not in ctx_all.user_prompt
+    (cafe / "notes.py").write_text("NON_ASCII_OK = 1\n", encoding="utf-8")
+    colon = repo / "apps" / "a:b"
+    colon.mkdir(parents=True)
+    (colon / ".env").write_text("COLON_SECRET=1\n", encoding="utf-8")
+    _git(repo, "add", "-f", "apps/café/notes.py", "apps/a:b/.env")
+    _git(repo, "commit", "-m", "mixed")
+    paths_sha = _git(repo, "rev-parse", "HEAD")
+    assert "apps/café/notes.py" in mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
+    assert "apps/café/.env" not in mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
+    assert mod._tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_SECRET|NON_ASCII_LOCKBOX|COLON_SECRET"})["match_count"] == 0
+    ctx_red = mod._load_review_context(repo, init_sha, paths_sha, mod._collect_diff_stats(repo, init_sha, paths_sha), "origin/main")
+    assert "NON_ASCII_SECRET" not in ctx_red.user_prompt and "COLON_SECRET" not in ctx_red.user_prompt and "NON_ASCII_OK" in ctx_red.user_prompt
+
+    # File-to-dir replacement and rename + dir must not leak.
+    _git(repo, "checkout", "-b", "feat/f2d", "main")
+    (repo / "apps" / "demo" / "cfg").write_text("OLD_CFG=1\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/cfg")
+    _git(repo, "commit", "-m", "base cfg")
+    f2d_base = _git(repo, "rev-parse", "HEAD")
+    (repo / "apps" / "demo" / "cfg").rename(repo / "apps" / "demo" / "cfg_moved.py")
+    (repo / "apps" / "demo" / "cfg").mkdir()
+    (repo / "apps" / "demo" / "cfg" / ".env").write_text("F2D_SECRET=1\n", encoding="utf-8")
+    _git(repo, "add", "-A", "-f")
+    _git(repo, "commit", "-m", "rename + dir secret")
+    f2d_sha = _git(repo, "rev-parse", "HEAD")
+    ctx_f2d = mod._load_review_context(repo, f2d_base, f2d_sha, mod._collect_diff_stats(repo, f2d_base, f2d_sha), "origin/main")
+    assert "rename from apps/demo/cfg" in ctx_f2d.user_prompt and "F2D_SECRET" not in ctx_f2d.user_prompt
+
+    # Pre-LLM deterministic fail-closed blocking on secret/2025 paths.
+    _git(repo, "checkout", "feat/paths")
+    with patch.object(mod, "_call_vertex_ai") as mock_v:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
+        mock_v.assert_not_called()
+
+
+def test_sse_streaming_and_vertex_retries() -> None:
+    import http.client
+
+    mod = _load_mod()
+    sse_lines = [
+        b'data: {"candidates":[{"content":{"parts":[{"text":"Think ","thought":true}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":"hard.","thought":true}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":"Check "}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":"ok."}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"submit_review","id":"c9","args":{"verdict":"PASS","coverage_summary":"ok","findings":[]}},"thoughtSignature":"sig9"}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"thoughtsTokenCount":12}}\n',
+        b'data: [DONE]\n',
+    ]
+    parsed = mod._parse_sse_response(sse_lines)
+    parts = parsed["candidates"][0]["content"]["parts"]
+    assert parts[0] == {"text": "Think hard.", "thought": True} and parts[1] == {"text": "Check ok."}
+    assert parts[2]["thoughtSignature"] == "sig9" and parsed["usageMetadata"]["thoughtsTokenCount"] == 12
+    assert mod._parse_sse_response([b'{"candidates": []}']) == {"candidates": []}
+    safety = mod._parse_sse_response([b'data: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"SAFETY"}],"promptFeedback":{"blockReason":"NONE"}}\n'])
+    assert "content" not in safety["candidates"][0] and safety["candidates"][0]["finishReason"] == "SAFETY"
+    with pytest.raises(mod._RetryableSSEError):
+        mod._parse_sse_response([b'data: {"error":{"code":503,"message":"overloaded"}}\n'])
+    for trunc in ([], [b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'], [b'data: {"candidates":[{"content":{"parts":[{"text":"p"}]}}],"promptFeedback":{"blockReason":"OTHER"}}\n']):
+        with pytest.raises(http.client.IncompleteRead):
+            mod._parse_sse_response(trunc)
+
+    # Retry SSE 503 + truncated stream, fail fast on 400 SSE error.
+    streams = [
+        io.BytesIO(b'data: {"error":{"code":503,"message":"temp"}}\n'),
+        io.BytesIO(b'data: {"candidates":[{"content":{"parts":[{"text":"half"}]}}]}\n'),
+        io.BytesIO(b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n'),
+    ]
+    with patch.object(urllib.request, "urlopen", side_effect=lambda *a, **k: streams.pop(0)), patch.object(mod.time, "sleep"):
+        ok, _ = mod._call_vertex_ai(endpoint="https://x", token="t", payload={})
+    assert ok["candidates"][0]["finishReason"] == "STOP" and not streams
+    bad_calls = 0
+    def _bad_400(*a: object, **k: object) -> io.BytesIO:
+        nonlocal bad_calls
+        bad_calls += 1
+        return io.BytesIO(b'data: {"error":{"code":400,"message":"invalid"}}\n')
+    with patch.object(urllib.request, "urlopen", side_effect=_bad_400), patch.object(mod.time, "sleep"):
+        with pytest.raises(RuntimeError, match="invalid"):
+            mod._call_vertex_ai(endpoint="https://x", token="t", payload={})
+    assert bad_calls == 1
+
+    # 401 refresh still runs after _MAX_API_RETRIES - 1 retryable 429s.
+    seen_auth: list[str] = []
+    seq = [429] * (mod._MAX_API_RETRIES - 1) + [401, 200]
+    def _http(req: urllib.request.Request, timeout: int = 240) -> io.BytesIO:
+        seen_auth.append(req.get_header("Authorization") or "")
+        code = seq.pop(0)
+        if code != 200:
+            raise urllib.error.HTTPError(req.full_url, code, "err", Message(), io.BytesIO(b"err"))
+        return io.BytesIO(b'{"ok": true}')
+    with patch.object(urllib.request, "urlopen", side_effect=_http), patch.object(mod, "_get_access_token", return_value="new-tok"), patch.object(mod.time, "sleep"):
+        res_ok, final_tok = mod._call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
+    assert res_ok == {"ok": True} and final_tok == "new-tok" and seen_auth[-1] == "Bearer new-tok"
+
+
+def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
+    mod = _load_mod()
+    repo, init_sha = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/delta")
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 0\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "first")
+    head1 = _git(repo, "rev-parse", "HEAD")
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "fix")
+    head2 = _git(repo, "rev-parse", "HEAD")
+    rubric_sha = mod._compute_rubric_sha(repo, "origin/main")
+    full_stats = mod._collect_diff_stats(repo, init_sha, head2)
+    assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[], full_stats=full_stats) is None
+    assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[{"location": f"a:{i}", "issue": "x"} for i in range(mod._MAX_STATE_BLOCKERS + 1)], full_stats=full_stats) is None
+    valid_state = {"v": 1, "base_sha": init_sha, "head_sha": head1, "rubric_sha": rubric_sha, "verdict": "FAIL", "blockers": [{"location": "apps/demo/app.py:2", "issue": "bad"}], "files": ["apps/demo/app.py"]}
+    # Quoted literal example earlier in comment body must NOT shadow valid trailing signed state.
+    signed = f"{mod._PR_COMMENT_MARKER}\nQuoted: <!-- forup-code-review-state: {{\"fake\":1}} -->\n{mod._encode_state_comment(valid_state, 'secret-tok')}"
+    assert mod._verify_and_parse_state(signed, "secret-tok") == valid_state
+    assert mod._verify_and_parse_state(signed.replace("bad", "tampered"), "secret-tok") is None
+    owner_c = {"id": 1, "body": signed, "author_association": "OWNER"}
+    untrusted_c = {"id": 99, "body": signed, "author_association": "NONE"}
+    assert mod._find_sticky_comment_id([owner_c, untrusted_c], "secret-tok") == 1
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[untrusted_c], github_token="secret-tok") is None
+    assert mod._try_load_delta_review(repo_root=repo, base_sha="0" * 40, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha="0" * 64, existing_comments=[owner_c], github_token="secret-tok") is None
+    delta_ok = mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok")
+    assert delta_ok is not None and delta_ok.prior_head_sha == head1
+    with patch.object(mod, "_ACTIVE_POLICY", dataclasses.replace(mod._ACTIVE_POLICY, delta_max_churn=1)):
+        assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    # Diverged branch (non-ancestor) and new high-risk file both fall back to full review.
+    _git(repo, "checkout", "-b", "feat/diverged", init_sha)
+    (repo / "apps" / "demo" / "alt.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "alt")
+    alt_head = _git(repo, "rev-parse", "HEAD")
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=alt_head, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    _git(repo, "checkout", "-b", "feat/highrisk-delta", head1)
+    (repo / "packages" / "core").mkdir(parents=True, exist_ok=True)
+    (repo / "packages" / "core" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "new pkg")
+    hr_head = _git(repo, "rev-parse", "HEAD")
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=hr_head, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    _git(repo, "checkout", "feat/delta")
+
+    # End-to-end delta run_review + sticky comment PATCH.
+    posted: list[dict[str, object]] = []
+    def _gh(req: urllib.request.Request, timeout: int = 15) -> io.BytesIO:
+        if req.get_method() == "GET":
+            return io.BytesIO(json.dumps([owner_c]).encode())
+        assert isinstance(req.data, bytes)
+        posted.append(json.loads(req.data.decode("utf-8")))
+        return io.BytesIO(b'{"id": 1}')
+    good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]), "t")
+    with patch.dict("os.environ", {"GITHUB_REVIEW_TOKEN": "secret-tok"}), patch.object(urllib.request, "urlopen", side_effect=_gh), patch.object(mod, "_call_vertex_ai", return_value=good_sub):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", pr_number=7, token="t") == 0
+    assert posted and "incremental delta" in str(posted[0]["body"])
+    # Deterministic Blocker override, empty FAIL, schema grace, exhaustion, and CLI fail-closed paths.
+    blocker_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "x", "findings": [{"severity": "Blocker", "lens": "Sec", "location": "a:1", "issue": "B", "fix": "F"}]}}}]), "t")
+    bad_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "MAYBE"}}}]), "t")
+    text_only = (_mk_resp([{"text": "thinking"}]), "t")
+    with patch.object(mod, "_call_vertex_ai", return_value=blocker_sub):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
+    with patch.object(mod, "_call_vertex_ai", side_effect=[bad_sub, good_sub]) as mg:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0 and mg.call_count == 2
+    with pytest.raises(RuntimeError, match="submit_review"), patch.object(mod, "_call_vertex_ai", return_value=text_only):
+        mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t")
+    cli_args = ["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}), patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
+        assert mod.main(cli_args) == 1
+    _git(repo, "checkout", "main")
+    assert mod.main(cli_args) == 1
