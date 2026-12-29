@@ -134,13 +134,20 @@ def _invoke_cli_runs(
         cmd.extend(["--backend", backend_override])
     cmd.append("--json")
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return int(HTTPStatus.GATEWAY_TIMEOUT), {"error": "CLI command timed out"}
+    except ValueError as exc:
+        return int(HTTPStatus.BAD_REQUEST), {"error": str(exc)}
+    except OSError as exc:
+        return int(HTTPStatus.SERVICE_UNAVAILABLE), {"error": str(exc)}
     if proc.returncode != 0:
         err_msg = (proc.stderr or proc.stdout or f"CLI exited {proc.returncode}").strip()
         if err_msg.startswith("ERROR:"):
@@ -747,6 +754,11 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
         allowed_datasets = set(DATASET_REGISTRY) | set(REFERENCE_DATASETS)
 
         name = str(body.get("name") or "").strip()
+        if any(ord(ch) < 32 for ch in name):
+            self._send_error_json(
+                HTTPStatus.BAD_REQUEST, "Run name contains invalid control characters"
+            )
+            return
         if name:
             cli_args.append(f"--name={name}")
 
@@ -754,7 +766,7 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
         start_date = str(body.get("start_date") or "").strip()
         end_date = str(body.get("end_date") or "").strip()
         if isinstance(dates, str) and dates.strip():
-            tokens = [part.strip() for part in dates.split(",") if part.strip()]
+            tokens = [part.strip() for part in re.split(r"[\s,;]+", dates) if part.strip()]
             for tok in tokens:
                 if tok.startswith("-") or not date_token_re.match(tok):
                     self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid date token: {tok}")
@@ -762,14 +774,15 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
             if tokens:
                 cli_args.extend(["--dates", *tokens])
         elif isinstance(dates, list) and dates:
-            cleaned_d = [str(d).strip() for d in dates if str(d).strip()]
-            for tok in cleaned_d:
-                parts = [p.strip() for p in tok.split(",") if p.strip()]
+            tokens: list[str] = []
+            for raw_item in dates:
+                parts = [p.strip() for p in re.split(r"[\s,;]+", str(raw_item)) if p.strip()]
                 if not parts or any(p.startswith("-") or not date_token_re.match(p) for p in parts):
-                    self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid date token: {tok}")
+                    self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid date token: {raw_item}")
                     return
-            if cleaned_d:
-                cli_args.extend(["--dates", *cleaned_d])
+                tokens.extend(parts)
+            if tokens:
+                cli_args.extend(["--dates", *tokens])
         elif start_date or end_date:
             if start_date:
                 if not iso_date_re.match(start_date):
@@ -959,6 +972,15 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
                 self._send_json(status, payload)
                 return
 
+        if path in {
+            "/",
+            "/favicon.svg",
+            "/api/health",
+            "/api/meta",
+            "/api/ingested",
+        } or path.startswith("/assets/"):
+            method_not_allowed(self, "GET, HEAD")
+            return
         self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_DELETE(self) -> None:  # noqa: N802
@@ -998,6 +1020,15 @@ class MassiveIngestHandler(BaseHTTPRequestHandler):
                 self._send_json(status, payload)
                 return
 
+        if path in {
+            "/",
+            "/favicon.svg",
+            "/api/health",
+            "/api/meta",
+            "/api/ingested",
+        } or path.startswith("/assets/"):
+            method_not_allowed(self, "GET, HEAD")
+            return
         self._send_error_json(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_PUT(self) -> None:  # noqa: N802

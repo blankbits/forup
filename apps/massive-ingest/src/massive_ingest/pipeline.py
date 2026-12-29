@@ -46,6 +46,7 @@ from massive_ingest.convert import (
     ConversionStats,
     convert_csv_gz_to_parquet,
     convert_s3_csv_gz_to_parquet,
+    scale_memory_limit,
 )
 from massive_ingest.datasets import DatasetSpec, get_dataset_spec
 from massive_ingest.manifest import DatasetManifest, ManifestEntry
@@ -289,6 +290,9 @@ class IngestionPipeline:
             )
 
         duckdb_threads_per_worker = max(1, self._config.parquet.duckdb_threads // effective_workers)
+        duckdb_memory_per_worker = scale_memory_limit(
+            self._config.parquet.duckdb_memory_limit, effective_workers
+        )
         manifest_lock = threading.Lock()
         max_passes = 1 + max(0, int(self._config.sync.end_of_run_retries))
 
@@ -471,12 +475,14 @@ class IngestionPipeline:
                                 spec=item.spec,
                                 reason=item.reason,
                                 duckdb_threads=duckdb_threads_per_worker,
+                                duckdb_memory_limit=duckdb_memory_per_worker,
                                 keep_bronze=effective_keep_bronze,
                                 run_tracker=run_tracker,
                                 should_cancel=should_cancel,
                             )
                         except RunCancelledError:
-                            summary.cancelled = True
+                            with manifest_lock:
+                                summary.cancelled = True
                             logger.info(
                                 "Cancelled file cleanly | dataset=%s date=%s",
                                 item.spec.prefix,
@@ -502,7 +508,9 @@ class IngestionPipeline:
                         # Drain previous upload first (at most 1 Parquet in /tmp).
                         _drain_upload(in_flight)
                         in_flight = None
-                        if summary.cancelled or summary.paused:
+                        with manifest_lock:
+                            stop_now = summary.cancelled or summary.paused
+                        if stop_now:
                             shutil.rmtree(prepared[1], ignore_errors=True)
                             break
                         if run_tracker is not None:
@@ -542,15 +550,18 @@ class IngestionPipeline:
                     _pass_idx: int = pass_idx,
                 ) -> ManifestEntry | None:
                     if cancel_event is not None and cancel_event.is_set():
-                        summary.cancelled = True
+                        with manifest_lock:
+                            summary.cancelled = True
                         return None
                     if run_tracker is not None:
                         ctrl = run_tracker.check_control()
                         if ctrl == "pause":
-                            summary.paused = True
+                            with manifest_lock:
+                                summary.paused = True
                             return None
                         if ctrl == "cancel":
-                            summary.cancelled = True
+                            with manifest_lock:
+                                summary.cancelled = True
                             return None
                         if _pass_idx > 0:
                             run_tracker.record_retry(
@@ -563,6 +574,7 @@ class IngestionPipeline:
                         spec=item.spec,
                         reason=item.reason,
                         duckdb_threads=duckdb_threads_per_worker,
+                        duckdb_memory_limit=duckdb_memory_per_worker,
                         keep_bronze=effective_keep_bronze,
                         run_tracker=run_tracker,
                         should_cancel=should_cancel,
@@ -831,6 +843,7 @@ class IngestionPipeline:
         keep_bronze: bool,
         run_tracker: RunShardTracker | None,
         should_cancel: Callable[[], bool] | None = None,
+        duckdb_memory_limit: str | None = None,
     ) -> tuple[Path, Path, ManifestEntry, dict[str, str], str, str, float, float]:
         """Download (or stream) and convert full-market file to local Silver Parquet."""
         if should_cancel is not None and should_cancel():
@@ -894,6 +907,7 @@ class IngestionPipeline:
                         parquet_config=self._config.parquet,
                         temp_dir=duckdb_tmp,
                         duckdb_threads=duckdb_threads,
+                        duckdb_memory_limit=duckdb_memory_limit,
                         skip_sort=skip_sort,
                         should_cancel=should_cancel,
                     )
@@ -946,6 +960,7 @@ class IngestionPipeline:
                         parquet_config=self._config.parquet,
                         temp_dir=duckdb_tmp,
                         duckdb_threads=duckdb_threads,
+                        duckdb_memory_limit=duckdb_memory_limit,
                         skip_sort=skip_sort,
                         should_cancel=should_cancel,
                     )
@@ -1071,7 +1086,14 @@ class IngestionPipeline:
                     exc,
                     sleep_s,
                 )
-                time.sleep(sleep_s)
+                deadline = time.monotonic() + sleep_s
+                while True:
+                    if should_cancel is not None and should_cancel():
+                        raise RunCancelledError("Download retry cancelled") from None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.25, remaining))
 
         assert last_exc is not None
         raise last_exc

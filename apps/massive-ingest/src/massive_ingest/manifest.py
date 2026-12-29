@@ -338,13 +338,14 @@ class DatasetManifest:
 
     def save_entry(self, entry: ManifestEntry) -> str:
         """Atomically persist a single per-day receipt (safe across parallel shards/workers)."""
-        self.record(entry)
         rel_path = receipt_relative_path(self.dataset, entry.trading_date)
-        return self._storage.write_text(
+        uri = self._storage.write_text(
             rel_path,
             json.dumps(entry.to_dict(), indent=2, sort_keys=False) + "\n",
             metadata=entry.to_blob_metadata(),
         )
+        self.record(entry)
+        return uri
 
     def save(self) -> list[str]:
         """Persist per-day receipts for all full `ManifestEntry` records held in memory."""

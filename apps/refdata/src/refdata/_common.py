@@ -9,8 +9,8 @@ from pathlib import Path
 from forup_lake.paths import massive_dataset_rel_path
 from forup_lake.storage import StorageBackend, stage_local_inputs_parallel
 
-DAY_AGGS_REL_PREFIX = "silver/us_stocks_sip/day_aggs_v1"
-MINUTE_AGGS_REL_PREFIX = "silver/us_stocks_sip/minute_aggs_v1"
+DAY_AGGS_REL_PREFIX = "silver/us_stocks_sip/day_aggs_v1/"
+MINUTE_AGGS_REL_PREFIX = "silver/us_stocks_sip/minute_aggs_v1/"
 _DATE_IN_PATH_RE = re.compile(r"date=(\d{4}-\d{2}-\d{2})(?:/|__|$)")
 
 

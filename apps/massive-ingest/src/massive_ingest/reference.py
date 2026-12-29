@@ -152,7 +152,7 @@ def _http_get_json(
                 sleep_s = min(60.0, 2.0 * (attempt + 1))
                 if retry_after:
                     try:
-                        sleep_s = max(1.0, float(retry_after))
+                        sleep_s = min(120.0, max(1.0, float(retry_after)))
                     except ValueError:
                         pass
                 logger.warning(
@@ -217,13 +217,20 @@ def _paginate_massive(
     base_url: str,
     timeout: float = 30.0,
     max_retries: int = 5,
+    max_pages: int = 1000,
     cancel_event: threading.Event | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     url = f"{endpoint}?{urllib.parse.urlencode(params)}"
     results: list[dict[str, Any]] = []
+    seen_urls: set[str] = {url}
     page_count = 0
 
     while url:
+        if page_count >= max_pages:
+            safe_ep = _sanitize_url_for_log(endpoint)
+            raise RuntimeError(
+                f"Massive REST pagination exceeded max_pages={max_pages} for {safe_ep}"
+            )
         payload = _http_get_json(
             url,
             api_key,
@@ -238,7 +245,17 @@ def _paginate_massive(
                     results.append(item)
         page_count += 1
         raw_next = payload.get("next_url")
-        url = _resolve_next_url(base_url, str(raw_next)) if raw_next else ""
+        if raw_next:
+            next_url = _resolve_next_url(base_url, str(raw_next))
+            if next_url in seen_urls:
+                safe_ep = _sanitize_url_for_log(endpoint)
+                raise RuntimeError(
+                    f"Massive REST pagination returned repeated next_url for {safe_ep}"
+                )
+            seen_urls.add(next_url)
+            url = next_url
+        else:
+            url = ""
         if page_count % 25 == 0:
             logger.info(
                 "Paginating Massive REST | endpoint=%s pages=%d records=%d",

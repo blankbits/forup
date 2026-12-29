@@ -32,7 +32,7 @@ from typing import Literal
 
 import duckdb
 from forup_lake.paths import resolve_lake_uris
-from forup_lake.storage import StorageBackend, create_storage_backend
+from forup_lake.storage import StorageBackend, create_storage_backend, stage_local_input
 
 from refdata._common import (
     DAY_AGGS_REL_PREFIX,
@@ -250,28 +250,43 @@ def _count_minute_bars_in_lake(
     massive_storage: StorageBackend,
     symbol: str,
     iso_date: str,
+    *,
+    stage_dir: Path | None = None,
+    staged_day_cache: dict[str, Path | None] | None = None,
 ) -> int | None:
     """Return minute bar count for `(symbol, iso_date)` from Silver Parquet, or `None`."""
     rel = _minute_aggs_rel_path(iso_date)
-    if not massive_storage.exists(rel):
-        return None
-    is_gcs = massive_storage.root_uri.startswith("gs://")
-    with tempfile.TemporaryDirectory(prefix="refdata_min_chk_") as tmpdir:
-        if is_gcs:
-            local_path = Path(tmpdir) / "data.parquet"
-            massive_storage.download_file(rel, local_path)
-            target = str(local_path)
-        else:
-            target = massive_storage.uri_for(rel)
+    def _query(target_path: Path) -> int:
         con = duckdb.connect(database=":memory:")
         try:
             row = con.execute(
                 "SELECT COUNT(*) FROM read_parquet(?) WHERE ticker = ?",
-                [target, symbol],
+                [str(target_path), symbol],
             ).fetchone()
             return int(row[0]) if row is not None else 0
         finally:
             con.close()
+
+    if staged_day_cache is not None and iso_date in staged_day_cache:
+        local_path = staged_day_cache[iso_date]
+        if local_path is None:
+            return None
+        return _query(local_path)
+
+    if not massive_storage.exists(rel):
+        if staged_day_cache is not None:
+            staged_day_cache[iso_date] = None
+        return None
+
+    if stage_dir is not None:
+        local_path = stage_local_input(massive_storage, rel, stage_dir, reuse_cached=True)
+        if staged_day_cache is not None:
+            staged_day_cache[iso_date] = local_path
+        return _query(local_path)
+
+    with tempfile.TemporaryDirectory(prefix="refdata_min_chk_") as tmpdir:
+        local_path = stage_local_input(massive_storage, rel, Path(tmpdir), reuse_cached=True)
+        return _query(local_path)
 
 
 def _load_symbol_dates_from_lake(
@@ -371,59 +386,65 @@ def validate_universe(
     exceptions: list[IntervalFinding] = []
     clean_intervals = 0
     minute_cache: dict[tuple[str, str], int | None] = {}
+    staged_day_cache: dict[str, Path | None] = {}
 
-    for sym, valid_from, valid_to, name in rows:
-        sym_str = str(sym).upper()
-        actual_dates = sym_dates.get(sym_str, set())
-        findings = classify_interval_gaps(
-            symbol=sym_str,
-            valid_from=valid_from,
-            valid_to=valid_to,
-            name=str(name),
-            trading_calendar=trading_calendar,
-            actual_dates=actual_dates,
-            max_halt_days=max_halt_days,
-            max_delist_lag_days=max_delist_lag_days,
-        )
-        if not findings:
-            clean_intervals += 1
-            continue
+    with tempfile.TemporaryDirectory(prefix="refdata_min_chk_") as min_stage_dir:
+        min_stage_path = Path(min_stage_dir)
+        for sym, valid_from, valid_to, name in rows:
+            sym_str = str(sym).upper()
+            actual_dates = sym_dates.get(sym_str, set())
+            findings = classify_interval_gaps(
+                symbol=sym_str,
+                valid_from=valid_from,
+                valid_to=valid_to,
+                name=str(name),
+                trading_calendar=trading_calendar,
+                actual_dates=actual_dates,
+                max_halt_days=max_halt_days,
+                max_delist_lag_days=max_delist_lag_days,
+            )
+            if not findings:
+                clean_intervals += 1
+                continue
 
-        for finding in findings:
-            if finding.kind == "short_halt" and check_intraday:
-                halt_days = [
-                    d
-                    for d in trading_calendar
-                    if finding.gap_start <= d <= finding.gap_end
-                ]
-                counts: list[int | None] = []
-                for halt_day in halt_days:
-                    ck = (sym_str, halt_day)
-                    if ck not in minute_cache:
-                        minute_cache[ck] = _count_minute_bars_in_lake(
-                            massive_storage, sym_str, halt_day
+            for finding in findings:
+                if finding.kind == "short_halt" and check_intraday:
+                    halt_days = [
+                        d
+                        for d in trading_calendar
+                        if finding.gap_start <= d <= finding.gap_end
+                    ]
+                    counts: list[int | None] = []
+                    for halt_day in halt_days:
+                        ck = (sym_str, halt_day)
+                        if ck not in minute_cache:
+                            minute_cache[ck] = _count_minute_bars_in_lake(
+                                massive_storage,
+                                sym_str,
+                                halt_day,
+                                stage_dir=min_stage_path,
+                                staged_day_cache=staged_day_cache,
+                            )
+                        counts.append(minute_cache[ck])
+                    if any(c is None for c in counts):
+                        finding = replace(
+                            finding,
+                            detail=f"{finding.detail} Minute bars not ingested for halt date.",
                         )
-                    counts.append(minute_cache[ck])
-                if any(c is None for c in counts):
-                    finding = replace(
-                        finding,
-                        detail=f"{finding.detail} Minute bars not ingested for halt date.",
-                    )
-                elif all((c or 0) > 0 for c in counts):
-                    finding = replace(
-                        finding,
-                        detail=f"{finding.detail} Verified present in Massive minute bars.",
-                    )
+                    elif all((c or 0) > 0 for c in counts):
+                        finding = replace(
+                            finding,
+                            detail=f"{finding.detail} Verified present in Massive minute bars.",
+                        )
+                    else:
+                        finding = replace(
+                            finding,
+                            detail=f"{finding.detail} No Massive minute bars found on halt date.",
+                        )
+                if finding.is_error:
+                    errors.append(finding)
                 else:
-                    finding = replace(
-                        finding,
-                        detail=f"{finding.detail} No Massive minute bars found on halt date.",
-                    )
-
-            if finding.is_error:
-                errors.append(finding)
-            else:
-                exceptions.append(finding)
+                    exceptions.append(finding)
 
     return ValidationReport(
         universe_id=uid,

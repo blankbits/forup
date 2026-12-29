@@ -89,7 +89,7 @@ PROJECT_ID=blankbits ./apps/massive-ingest/deploy/gcp/setup_daily_job.sh
 
 ```bash
 cd apps/massive-ingest
-.venv/bin/ruff check src tests examples
-.venv/bin/pytest -v
+../../.venv/bin/ruff check src tests examples
+../../.venv/bin/pytest -v
 node --check src/massive_ingest/static/app.js
 ```

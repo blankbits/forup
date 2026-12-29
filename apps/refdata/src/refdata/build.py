@@ -25,7 +25,7 @@ from forup_lake.catalog import validate_parquet_schema
 from forup_lake.duckdb_utils import parquet_copy_options, quote_sql_str
 from forup_lake.paths import refdata_memberships_rel_path, resolve_lake_uris
 from forup_lake.refdata import sha256_file as _sha256_file
-from forup_lake.storage import create_storage_backend
+from forup_lake.storage import create_storage_backend, verify_local_parquet
 
 FORMAT_VERSION = 2
 SCHEMA_VERSION = 1
@@ -418,6 +418,9 @@ def build_refdata(
             raise RuntimeError(
                 f"universe_memberships schema drift: {schema_errors}"
             )
+        ok, v_reason = verify_local_parquet(local_parquet)
+        if not ok:
+            raise OSError(f"Local memberships parquet failed verification: {v_reason}")
         parquet_uri = storage.upload_file(local_parquet, MEMBERSHIPS_REL_PATH)
 
     existing_manifest_raw = storage.read_text(MANIFEST_REL_PATH)

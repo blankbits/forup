@@ -21,6 +21,9 @@ try:
     from google.api_core.exceptions import (  # pyright: ignore[reportMissingImports]
         GoogleAPIError,
     )
+    from google.auth.exceptions import (  # pyright: ignore[reportMissingImports]
+        GoogleAuthError,
+    )
 
     STORAGE_ERRORS: tuple[type[BaseException], ...] = (
         OSError,
@@ -28,6 +31,7 @@ try:
         KeyError,
         RuntimeError,
         GoogleAPIError,
+        GoogleAuthError,
     )
 except ImportError:
     STORAGE_ERRORS = (OSError, ValueError, KeyError, RuntimeError)
@@ -149,15 +153,19 @@ class CloudRunJobBackend:
         if not cleaned:
             return BackendStatus(state="unknown")
         url = f"https://run.googleapis.com/v2/{cleaned}"
-        resp = self._get_session().get(url, timeout=15)
-        if resp.status_code == 404:
-            return BackendStatus(state="unknown")
-        if resp.status_code >= 400:
-            return BackendStatus(
-                state="unknown",
-                error=f"status check HTTP {resp.status_code}",
-            )
-        data = resp.json()
+        try:
+            resp = self._get_session().get(url, timeout=15)
+            if resp.status_code == 404:
+                return BackendStatus(state="unknown")
+            if resp.status_code >= 400:
+                return BackendStatus(
+                    state="unknown",
+                    error=f"status check HTTP {resp.status_code}",
+                )
+            data = resp.json()
+        except STORAGE_ERRORS as exc:
+            logger.warning("Cloud Run status check failed for %s: %s", cleaned, exc)
+            return BackendStatus(state="unknown", error=str(exc))
         if data.get("cancelledCount", 0) > 0:
             return BackendStatus(state="cancelled")
         if data.get("completionTime"):

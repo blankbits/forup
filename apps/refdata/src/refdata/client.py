@@ -448,7 +448,18 @@ class RefdataClient:
                     SELECT 1
                     FROM read_parquet($memberships_path) m
                     WHERE m.universe_id = $universe_id
-                      AND upper(m.ticker) = upper(s.ticker)
+                      AND (
+                          (
+                              m.composite_figi IS NOT NULL
+                              AND s.composite_figi IS NOT NULL
+                              AND m.composite_figi = s.composite_figi
+                          )
+                          OR (
+                              (m.composite_figi IS NULL OR s.composite_figi IS NULL)
+                              AND upper(m.ticker) = upper(s.ticker)
+                              AND s.execution_date >= m.valid_from
+                          )
+                      )
                       AND s.execution_date >= (m.valid_from - INTERVAL 120 DAY)
                       AND (m.valid_to IS NULL OR s.execution_date < m.valid_to)
                 )

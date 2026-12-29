@@ -27,6 +27,7 @@ from __future__ import annotations
 import csv
 import gzip
 import os
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -190,6 +191,33 @@ def _build_nbbo_1s_select_sql(
     """
 
 
+_MEMORY_LIMIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)\s*$", re.I)
+_MEMORY_UNIT_BYTES = {
+    "B": 1,
+    "KB": 1_000,
+    "KIB": 1024,
+    "MB": 1_000_000,
+    "MIB": 1024**2,
+    "GB": 1_000_000_000,
+    "GIB": 1024**3,
+    "TB": 1_000_000_000_000,
+    "TIB": 1024**4,
+}
+
+
+def scale_memory_limit(limit: str, workers: int, *, min_mb: int = 256) -> str:
+    """Divide a DuckDB memory limit string across concurrent workers with a floor."""
+    eff = max(1, int(workers))
+    if eff == 1:
+        return limit
+    m = _MEMORY_LIMIT_RE.match(limit)
+    if not m:
+        return limit
+    total_bytes = float(m.group(1)) * _MEMORY_UNIT_BYTES[m.group(2).upper()]
+    per_worker_mb = max(min_mb, int(total_bytes // (eff * 1_000_000)))
+    return f"{per_worker_mb}MB"
+
+
 def _run_duckdb_conversion(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -200,6 +228,7 @@ def _run_duckdb_conversion(
     parquet_config: ParquetConfig,
     temp_dir: Path,
     duckdb_threads: int | None,
+    duckdb_memory_limit: str | None = None,
     skip_sort: bool = False,
     should_cancel: Callable[[], bool] | None = None,
 ) -> ConversionStats:
@@ -226,10 +255,11 @@ def _run_duckdb_conversion(
     tmp_parquet.unlink(missing_ok=True)
 
     threads = int(duckdb_threads if duckdb_threads is not None else parquet_config.duckdb_threads)
+    memory_limit = duckdb_memory_limit or parquet_config.duckdb_memory_limit
     preserve_order = skip_sort and not use_nbbo_1s
     configure_duckdb(
         con,
-        memory_limit=parquet_config.duckdb_memory_limit,
+        memory_limit=memory_limit,
         threads=max(threads, 1),
         temp_dir=temp_dir,
         preserve_insertion_order=preserve_order,
@@ -356,6 +386,7 @@ def convert_csv_gz_to_parquet(
     temp_dir: Path,
     *,
     duckdb_threads: int | None = None,
+    duckdb_memory_limit: str | None = None,
     skip_sort: bool = False,
     should_cancel: Callable[[], bool] | None = None,
 ) -> ConversionStats:
@@ -372,6 +403,7 @@ def convert_csv_gz_to_parquet(
             parquet_config=parquet_config,
             temp_dir=temp_dir,
             duckdb_threads=duckdb_threads,
+            duckdb_memory_limit=duckdb_memory_limit,
             skip_sort=skip_sort,
             should_cancel=should_cancel,
         )
@@ -389,6 +421,7 @@ def convert_s3_csv_gz_to_parquet(
     temp_dir: Path,
     *,
     duckdb_threads: int | None = None,
+    duckdb_memory_limit: str | None = None,
     skip_sort: bool = False,
     should_cancel: Callable[[], bool] | None = None,
 ) -> ConversionStats:
@@ -420,6 +453,7 @@ def convert_s3_csv_gz_to_parquet(
             parquet_config=parquet_config,
             temp_dir=temp_dir,
             duckdb_threads=duckdb_threads,
+            duckdb_memory_limit=duckdb_memory_limit,
             skip_sort=skip_sort,
             should_cancel=should_cancel,
         )

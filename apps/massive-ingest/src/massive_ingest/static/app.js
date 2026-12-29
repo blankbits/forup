@@ -1058,6 +1058,7 @@ async function fetchEstimate() {
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
+    if (state.estimateAbort !== controller) return;
     if (!resp.ok) {
       let errMsg = `HTTP ${resp.status}`;
       try {
@@ -1066,9 +1067,11 @@ async function fetchEstimate() {
       } catch {
         // non-JSON error body
       }
+      if (state.estimateAbort !== controller) return;
       throw new Error(errMsg);
     }
     const data = await resp.json();
+    if (state.estimateAbort !== controller) return;
     const total = Number(data.total_files || 0);
     const skipped = Number(data.skipped_files || 0);
     const legacy = Number(data.legacy_upgrade_files || 0);
@@ -1120,7 +1123,7 @@ async function fetchEstimate() {
       })
       .join('');
   } catch (err) {
-    if (err.name === 'AbortError') return;
+    if (err.name === 'AbortError' || state.estimateAbort !== controller) return;
     els.estimateHeadline.className = 'estimate-headline error';
     els.estimateHeadline.textContent = `Estimate unavailable: ${err.message}`;
     els.estimateSource.textContent = '';

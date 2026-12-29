@@ -1065,3 +1065,93 @@ def test_estimate_endpoint_validates_datasets_and_handles_storage_errors(
     assert status_err == 503
     assert "disk offline" not in json.loads(raw_err)["error"]
 
+
+def test_web_runs_newlines_control_chars_timeout_405_and_batch_ref(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import datetime as dt
+    import subprocess
+    from http.server import ThreadingHTTPServer
+
+    from massive_ingest.runs import build_batch_plan
+    from massive_ingest.runs_backends import CloudRunJobBackend
+    from massive_ingest.web import _invoke_cli_runs, _make_handler
+
+    # 1. _invoke_cli_runs catches TimeoutExpired -> 504 JSON.
+    def _timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd="massive-ingest", timeout=60)
+
+    monkeypatch.setattr(subprocess, "run", _timeout)
+    st, payload = _invoke_cli_runs(["list"], config_path=None, backend_override=None)
+    assert st == 504 and "timed out" in payload["error"]
+
+    # 2. CloudRunJobBackend.get_status returns unknown instead of raising on transient OSError.
+    backend = CloudRunJobBackend(project_id="blankbits", region="us-east1", job_name="j")
+
+    class _ErrSession:
+        def get(self, *_a, **_kw):
+            raise OSError("network timeout")
+
+    monkeypatch.setattr(backend, "_get_session", lambda: _ErrSession())
+    bstat = backend.get_status(
+        execution_name="projects/blankbits/locations/us-east1/jobs/j/executions/e1",
+        pid=None,
+    )
+    assert bstat.state == "unknown" and "network timeout" in (bstat.error or "")
+
+    # 3. build_batch_plan rejects REST reference datasets.
+    with pytest.raises(ValueError, match="Reference datasets"):
+        build_batch_plan(
+            start_date=dt.date(2024, 1, 1),
+            end_date=dt.date(2024, 3, 31),
+            datasets=("reference/splits_v1",),
+        )
+
+    # 4. Web handler: newline dates, control chars in name, and 405 on POST /api/health.
+    cfg = PipelineConfig(
+        storage=StorageConfig(root_uri=str(tmp_path / "massive")),
+        run_control=RunControlConfig(backend="local"),
+    )
+    handler = _make_handler(cfg, config_path=None, backend_override="local")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        captured: dict[str, list[str]] = {}
+
+        def _fake_cli(args, **_kw):
+            captured["args"] = list(args)
+            return 200, {"ok": True}
+
+        monkeypatch.setattr("massive_ingest.web._invoke_cli_runs", _fake_cli)
+        st_nl, _h, _b = _http_req(
+            f"{base_url}/api/runs",
+            method="POST",
+            payload={"datasets": ["us_stocks_sip/day_aggs_v1"], "dates": "2024-01-02\n2024-01-03"},
+        )
+        assert st_nl == 201
+        d_idx = captured["args"].index("--dates")
+        assert captured["args"][d_idx + 1 : d_idx + 3] == ["2024-01-02", "2024-01-03"]
+
+        st_ctrl, _h, raw_ctrl = _http_req(
+            f"{base_url}/api/runs",
+            method="POST",
+            payload={
+                "name": "bad\x00name",
+                "datasets": ["us_stocks_sip/day_aggs_v1"],
+                "dates": "2024-01-02",
+            },
+        )
+        assert st_ctrl == 400 and "control" in json.loads(raw_ctrl)["error"]
+
+        st_405, hdrs_405, _b = _http_req(f"{base_url}/api/health", method="POST", payload={})
+        assert st_405 == 405 and "GET" in hdrs_405.get("allow", "")
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=5)
+
+
