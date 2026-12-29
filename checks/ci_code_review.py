@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import fnmatch
+import http.client
 import json
 import os
 import random
@@ -31,7 +32,7 @@ from typing import Any
 _DEFAULT_PROJECT = "blankbits"
 _DEFAULT_LOCATION = "global"
 _DEFAULT_REPO_SLUG = "blankbits/forup"
-_FAST_MODEL = "gemini-3.8-flash"
+_FAST_MODEL = "gemini-helium"
 _DEEP_MODEL = "gemini-4-neon"
 _MAX_ADDED_LINES = 1200
 _MAX_CHANGED_FILES = 30
@@ -42,11 +43,11 @@ _MAX_SEARCH_LINES = 200
 _MAX_LIST_ENTRIES = 500
 _MAX_CLEANUP_DISPLAY = 3
 _SOFT_DEADLINE_SECONDS = 450.0
-_API_TIMEOUT_SECONDS = 120
+_API_TIMEOUT_SECONDS = 240
 _MAX_API_RETRIES = 5
 _RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 _VALID_SEVERITIES = frozenset({"Blocker", "Warning", "Cleanup"})
-_VALID_THINKING_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH"})
+_VALID_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"})
 _REGULAR_BLOB_MODES = frozenset({"100644", "100755"})
 _PR_COMMENT_MARKER = "<!-- forup-code-review-report -->"
 _LOCKBOX_PATH_RE = re.compile(
@@ -60,6 +61,8 @@ _DATA_EXTENSIONS = (
 )
 _SECRET_SUFFIXES = (".secrets.yaml", ".secrets.yml", ".pem", ".key", ".p12")
 _SECRET_EXACT_NAMES = frozenset({".env", ".npmrc", ".envrc"})
+_GATE_PREFIXES = ("checks/", ".agents/skills/code-review/")
+_GATE_EXACT = frozenset({"biome.json", "pyproject.toml", ".agents/hooks.json"})
 _HIGH_RISK_PREFIXES = ("packages/", "checks/", ".agents/", "deploy/")
 _HIGH_RISK_EXACT = frozenset({"biome.json", "pyproject.toml"})
 _METADATA_TOKEN_URL = (
@@ -162,7 +165,8 @@ _TOOL_DECLARATIONS: list[dict[str, Any]] = [
 class ReviewTier:
     name: str
     model: str
-    thinking_level: str
+    explore_thinking_level: str
+    verdict_thinking_level: str
     max_turns: int
 
 
@@ -254,11 +258,27 @@ def _is_generated_or_lockfile(rel_posix: str) -> bool:
     return name in {"uv.lock", "bun.lock"} or norm == "docs/data-catalog.md"
 
 
-def _is_high_risk_path(rel_posix: str) -> bool:
+def _strip_rel_prefix(rel_posix: str) -> str:
     norm = rel_posix.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
-    norm = norm.lstrip("/")
+    return norm.lstrip("/")
+
+
+def _is_gate_path(rel_posix: str) -> bool:
+    norm = _strip_rel_prefix(rel_posix)
+    if any(norm.startswith(prefix) for prefix in _GATE_PREFIXES):
+        return True
+    if norm in _GATE_EXACT:
+        return True
+    name = norm.rsplit("/", 1)[-1]
+    return name.startswith("cloudbuild") and name.endswith(".yaml")
+
+
+def _is_high_risk_path(rel_posix: str) -> bool:
+    norm = _strip_rel_prefix(rel_posix)
+    if _is_gate_path(norm):
+        return True
     if any(norm.startswith(prefix) for prefix in _HIGH_RISK_PREFIXES):
         return True
     if "/deploy/" in f"/{norm}":
@@ -266,7 +286,7 @@ def _is_high_risk_path(rel_posix: str) -> bool:
     if norm in _HIGH_RISK_EXACT or norm.endswith("catalog/datasets.yaml"):
         return True
     name = norm.rsplit("/", 1)[-1]
-    return name == "Dockerfile" or (name.startswith("cloudbuild") and name.endswith(".yaml"))
+    return name == "Dockerfile"
 
 
 def _normalize_repo_rel_path(raw_path: str, *, allow_empty: bool = False) -> str:
@@ -567,26 +587,38 @@ def _collect_diff_stats(repo_root: Path, base_sha: str, head_sha: str) -> DiffSt
     return DiffStatSummary(changed_files, non_gen, added_lines, deleted_lines, stat_text, rename_sources)
 
 
+def _apply_tier_env_overrides(tier: ReviewTier) -> ReviewTier:
+    env_model = os.environ.get("FORUP_REVIEW_MODEL", "").strip()
+    env_thinking = os.environ.get("FORUP_REVIEW_THINKING_LEVEL", "").strip().upper()
+    model = env_model or tier.model
+    if env_thinking in _VALID_THINKING_LEVELS:
+        return ReviewTier(tier.name, model, env_thinking, env_thinking, tier.max_turns)
+    return ReviewTier(tier.name, model, tier.explore_thinking_level, tier.verdict_thinking_level, tier.max_turns)
+
+
 def _select_review_tier(stats: DiffStatSummary) -> ReviewTier:
     non_gen = stats.non_generated_files
     file_count = len(non_gen)
     total_churn = stats.added_lines + stats.deleted_lines
     risk_paths = [*non_gen, *(stats.rename_sources[p] for p in non_gen if p in stats.rename_sources)]
+    has_gate_change = any(_is_gate_path(p) for p in risk_paths)
     has_high_risk = any(_is_high_risk_path(p) for p in risk_paths)
-    docs_only = bool(non_gen) and all(p.lower().endswith(".md") for p in non_gen)
+    docs_only = bool(non_gen) and not has_gate_change and all(p.lower().endswith(".md") for p in non_gen)
 
-    if not has_high_risk and file_count <= 5 and total_churn <= 150:
-        tier = ReviewTier("fast", _FAST_MODEL, "LOW" if docs_only else "MEDIUM", 6)
-    elif not has_high_risk and file_count <= 20 and total_churn <= 800:
-        tier = ReviewTier("standard", _FAST_MODEL, "HIGH", 10)
+    if docs_only:
+        tier = ReviewTier("fast", _FAST_MODEL, "LOW", "LOW", 4)
+    elif not has_high_risk and file_count <= 5 and total_churn <= 150:
+        tier = ReviewTier("fast", _FAST_MODEL, "MEDIUM", "MEDIUM", 4)
+    elif (not has_high_risk and file_count <= 20 and total_churn <= 800) or (
+        has_high_risk and not has_gate_change and file_count <= 4 and total_churn <= 120
+    ):
+        tier = ReviewTier("standard", _FAST_MODEL, "MEDIUM", "HIGH", 6)
+    elif has_gate_change and file_count <= 3 and total_churn <= 60:
+        tier = ReviewTier("deep", _DEEP_MODEL, "MEDIUM", "HIGH", 5)
     else:
-        tier = ReviewTier("deep", _DEEP_MODEL, "HIGH", 14)
+        tier = ReviewTier("deep", _DEEP_MODEL, "MEDIUM", "HIGH", 8)
 
-    env_model = os.environ.get("FORUP_REVIEW_MODEL", "").strip()
-    env_thinking = os.environ.get("FORUP_REVIEW_THINKING_LEVEL", "").strip().upper()
-    model = env_model or tier.model
-    thinking = env_thinking if env_thinking in _VALID_THINKING_LEVELS else tier.thinking_level
-    return ReviewTier(tier.name, model, thinking, tier.max_turns)
+    return _apply_tier_env_overrides(tier)
 
 
 def _validate_submission(args: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -643,11 +675,15 @@ def _format_report(
     submission: dict[str, Any], passed: bool, blockers: list[dict[str, str]],
     *, tier: ReviewTier, base_sha: str, head_sha: str, elapsed_s: float, turns_used: int,
 ) -> str:
+    if tier.explore_thinking_level == tier.verdict_thinking_level:
+        thinking_label = f"`thinkingLevel={tier.verdict_thinking_level}`"
+    else:
+        thinking_label = f"`thinkingLevel={tier.explore_thinking_level}->{tier.verdict_thinking_level}`"
     lines = [
         _PR_COMMENT_MARKER,
         f"## `forup` Server-Side Code Review: **{'PASS' if passed else 'FAIL'}**",
         "",
-        f"- **Tier:** `{tier.name}` | **Model:** `{tier.model}` (`thinkingLevel={tier.thinking_level}`)",
+        f"- **Tier:** `{tier.name}` | **Model:** `{tier.model}` ({thinking_label})",
         f"- **Range:** `{base_sha[:12]}..{head_sha[:12]}`",
         f"- **Telemetry:** `{turns_used}/{tier.max_turns}` turns in `{elapsed_s:.1f}s`",
         "",
@@ -760,7 +796,100 @@ def _get_access_token() -> str:
 
 def _vertex_endpoint(project: str, location: str, model: str) -> str:
     host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
-    return f"https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+    return f"https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse"
+
+
+def _parse_sse_response(raw_stream: Any) -> dict[str, Any]:
+    merged_parts: list[dict[str, Any]] = []
+    finish_reason: Any = None
+    usage_metadata: dict[str, Any] | None = None
+    prompt_feedback: Any = None
+    is_sse: bool | None = None
+    raw_lines: list[bytes] = []
+    saw_chunk = False
+
+    for raw_line in raw_stream:
+        line_bytes = raw_line if isinstance(raw_line, bytes) else bytes(raw_line) if isinstance(raw_line, bytearray) else str(raw_line).encode("utf-8")
+        stripped = line_bytes.strip()
+        if not stripped:
+            continue
+        if is_sse is None:
+            is_sse = stripped.startswith((b"data:", b"event:", b":"))
+        if not is_sse:
+            raw_lines.append(line_bytes)
+            continue
+        if not stripped.startswith(b"data:"):
+            continue
+        data_bytes = stripped[5:].strip()
+        if not data_bytes or data_bytes == b"[DONE]":
+            continue
+        chunk = json.loads(data_bytes.decode("utf-8"))
+        if not isinstance(chunk, dict):
+            raise TypeError("Vertex AI SSE chunk must be a JSON object.")
+        if chunk.get("error"):
+            raise RuntimeError(f"Vertex AI SSE error: {chunk['error']!r}")
+        saw_chunk = True
+        if "promptFeedback" in chunk and chunk["promptFeedback"] is not None:
+            prompt_feedback = chunk["promptFeedback"]
+        raw_usage = chunk.get("usageMetadata")
+        if isinstance(raw_usage, dict):
+            usage_metadata = raw_usage
+        candidates = chunk.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            continue
+        first = candidates[0]
+        if not isinstance(first, dict):
+            raise TypeError("Vertex AI candidate must be an object.")
+        if first.get("finishReason"):
+            finish_reason = first["finishReason"]
+        content = first.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            keys = set(part.keys())
+            if keys == {"text"} and isinstance(part["text"], str):
+                text_val = part["text"]
+                if not text_val:
+                    continue
+                if merged_parts and set(merged_parts[-1].keys()) == {"text"} and isinstance(merged_parts[-1]["text"], str):
+                    merged_parts[-1]["text"] += text_val
+                else:
+                    merged_parts.append({"text": text_val})
+            elif keys == {"text", "thought"} and isinstance(part["text"], str) and isinstance(part["thought"], bool):
+                text_val = part["text"]
+                if not text_val:
+                    continue
+                if (
+                    merged_parts
+                    and set(merged_parts[-1].keys()) == {"text", "thought"}
+                    and merged_parts[-1]["thought"] == part["thought"]
+                ):
+                    merged_parts[-1]["text"] += text_val
+                else:
+                    merged_parts.append({"text": text_val, "thought": part["thought"]})
+            else:
+                merged_parts.append(part)
+
+    if is_sse is False:
+        return json.loads(b"".join(raw_lines).decode("utf-8"))
+    if not saw_chunk:
+        raise RuntimeError("Empty SSE response from Vertex AI.")
+    if not merged_parts and prompt_feedback is not None:
+        return {"candidates": [], "promptFeedback": prompt_feedback}
+    if finish_reason is None and prompt_feedback is None:
+        raise http.client.IncompleteRead(b"")
+    candidate: dict[str, Any] = {"content": {"role": "model", "parts": merged_parts}}
+    if finish_reason is not None:
+        candidate["finishReason"] = finish_reason
+    result: dict[str, Any] = {"candidates": [candidate]}
+    if usage_metadata is not None:
+        result["usageMetadata"] = usage_metadata
+    if prompt_feedback is not None:
+        result["promptFeedback"] = prompt_feedback
+    return result
 
 
 def _retry_sleep_seconds(attempt: int, retry_after: str | None) -> float:
@@ -785,7 +914,7 @@ def _call_vertex_ai(
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=_API_TIMEOUT_SECONDS) as resp:
-                return json.loads(resp.read().decode("utf-8")), current_token
+                return _parse_sse_response(resp), current_token
         except urllib.error.HTTPError as exc:
             err_detail = exc.read().decode("utf-8", errors="replace")[:500]
             if exc.code == 401 and allow_token_refresh and not refreshed:
@@ -800,7 +929,7 @@ def _call_vertex_ai(
                 time.sleep(delay)
                 continue
             raise RuntimeError(f"Vertex AI HTTP {exc.code}: {err_detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             if attempt < _MAX_API_RETRIES:
                 delay = _retry_sleep_seconds(attempt, None)
                 sys.stderr.write(f"[ci-review] transient API error (attempt {attempt}): {exc}, sleeping {delay:.1f}s\n")
@@ -1048,11 +1177,22 @@ def run_review(
         return 1
 
     base_tier = _select_review_tier(stats)
-    tier = ReviewTier(base_tier.name, base_tier.model, base_tier.thinking_level, max(1, max_turns_override)) if max_turns_override is not None else base_tier
+    tier = (
+        ReviewTier(
+            base_tier.name,
+            base_tier.model,
+            base_tier.explore_thinking_level,
+            base_tier.verdict_thinking_level,
+            max(1, max_turns_override),
+        )
+        if max_turns_override is not None
+        else base_tier
+    )
     system_instruction = _build_system_instruction(repo_root, rubric_ref)
     ctx = _load_review_context(repo_root, base_sha, head_sha, stats, rubric_ref)
     sys.stderr.write(
-        f"[ci-review] start tier={tier.name} model={tier.model} thinking={tier.thinking_level} "
+        f"[ci-review] start tier={tier.name} model={tier.model} "
+        f"thinking={tier.explore_thinking_level}->{tier.verdict_thinking_level} "
         f"max_turns={tier.max_turns} files={len(stats.non_generated_files)} "
         f"+{stats.added_lines}/-{stats.deleted_lines} diff_bytes={ctx.diff_bytes} omitted={len(ctx.omitted_files)}\n"
     )
@@ -1072,11 +1212,12 @@ def run_review(
         if turn == tier.max_turns and not schema_grace_used:
             break
         turns_used = turn + 1
+        thinking_level = tier.verdict_thinking_level if force_submit else tier.explore_thinking_level
 
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
             "contents": contents, "tools": tools_payload,
-            "generationConfig": {"thinkingConfig": {"thinkingLevel": tier.thinking_level}},
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": thinking_level}},
         }
         if force_submit:
             payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["submit_review"]}}
@@ -1113,7 +1254,7 @@ def run_review(
         ]
         tool_names = [str(fc.get("name") or "") for fc in function_calls]
         sys.stderr.write(
-            f"[ci-review] turn={turns_used}/{tier.max_turns} "
+            f"[ci-review] turn={turns_used}/{tier.max_turns} thinking={thinking_level} "
             f"elapsed={time.monotonic() - t_start:.1f}s api={api_s:.1f}s tools={tool_names} "
             f"tokens={usage.get('promptTokenCount', '?')}/{usage.get('thoughtsTokenCount', 0)}/"
             f"{usage.get('candidatesTokenCount', '?')}/{usage.get('cachedContentTokenCount', 0)} "
@@ -1200,7 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
             max_turns_override=args.max_turns if args.max_turns > 0 else None,
             quota_project=quota_project, pr_number=pr_number, repo_slug=args.repo_slug,
         )
-    except (RuntimeError, OSError, ValueError, TypeError) as exc:
+    except (RuntimeError, OSError, ValueError, TypeError, http.client.HTTPException) as exc:
         sys.stderr.write(f"ERROR: server-side code review failed (failing closed): {exc}\n")
         return 1
 

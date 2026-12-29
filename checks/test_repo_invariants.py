@@ -417,13 +417,19 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
         t_docs = mod._select_review_tier(mk_stats(["README.md"], 10))
         t_small = mod._select_review_tier(mk_stats(["apps/demo/app.py"], 30))
         t_std = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(6)], 200))
-        t_deep_risk = mod._select_review_tier(mk_stats(["packages/forup-lake/x.py"], 5))
+        t_small_hr = mod._select_review_tier(mk_stats(["packages/forup-lake/x.py"], 20))
+        t_small_gate = mod._select_review_tier(mk_stats(["cloudbuild.yaml"], 10))
+        t_deep_risk = mod._select_review_tier(mk_stats(["packages/forup-lake/x.py"], 200))
         t_deep_big = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(21)], 100))
         t_deep_ren = mod._select_review_tier(mk_stats(["apps/demo/foo.py"], 1, 0, {"apps/demo/foo.py": "checks/foo.py"}))
-    assert (t_docs.name, t_docs.thinking_level, t_docs.model) == ("fast", "LOW", mod._FAST_MODEL)
-    assert (t_small.name, t_small.thinking_level) == ("fast", "MEDIUM")
-    assert (t_std.name, t_std.thinking_level, t_std.model) == ("standard", "HIGH", mod._FAST_MODEL)
-    assert (t_deep_risk.name, t_deep_risk.model, t_deep_big.name, t_deep_ren.name) == ("deep", mod._DEEP_MODEL, "deep", "deep")
+        t_hooks = mod._select_review_tier(mk_stats([".agents/hooks.json"], 5))
+    assert (t_docs.name, t_docs.model, t_docs.explore_thinking_level, t_docs.verdict_thinking_level, t_docs.max_turns) == ("fast", mod._FAST_MODEL, "LOW", "LOW", 4)
+    assert (t_small.name, t_small.explore_thinking_level, t_small.verdict_thinking_level, t_small.max_turns) == ("fast", "MEDIUM", "MEDIUM", 4)
+    assert (t_std.name, t_std.model, t_std.explore_thinking_level, t_std.verdict_thinking_level, t_std.max_turns) == ("standard", mod._FAST_MODEL, "MEDIUM", "HIGH", 6)
+    assert (t_small_hr.name, t_small_hr.model, t_small_hr.max_turns) == ("standard", mod._FAST_MODEL, 6)
+    assert (t_small_gate.name, t_small_gate.model, t_small_gate.explore_thinking_level, t_small_gate.verdict_thinking_level, t_small_gate.max_turns) == ("deep", mod._DEEP_MODEL, "MEDIUM", "HIGH", 5)
+    assert (t_deep_risk.name, t_deep_risk.model, t_deep_risk.explore_thinking_level, t_deep_risk.verdict_thinking_level, t_deep_risk.max_turns) == ("deep", mod._DEEP_MODEL, "MEDIUM", "HIGH", 8)
+    assert (t_deep_big.name, t_deep_ren.name, t_hooks.name) == ("deep", "deep", "deep")
 
     # Tampered PR HEAD RUBRIC.md/AGENTS.md must be ignored when rubric_ref="origin/main".
     _git("checkout", "-b", "feat/change")
@@ -624,6 +630,49 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     with patch.object(urllib.request, "urlopen", side_effect=_fake_vertex_open), patch.object(mod, "_get_access_token", return_value="new-tok"), patch.object(mod.time, "sleep"):
         res_ok, final_tok = mod._call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
     assert res_ok == {"ok": True} and final_tok == "new-tok" and seen_auth[-1] == "Bearer new-tok"
+
+    # SSE streaming parser: merges text/thought, preserves functionCall+thoughtSignature, captures usage, JSON fallback, error chunk, IncompleteRead.
+    import http.client
+    sse_lines = [
+        b'data: {"candidates":[{"content":{"parts":[{"text":"Checking "}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":"diff."}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"submit_review","id":"c9","args":{"verdict":"PASS","coverage_summary":"ok","findings":[]}},"thoughtSignature":"sig9"}]}}]}\n',
+        b'data: {"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"thoughtsTokenCount":12,"candidatesTokenCount":20}}\n',
+        b'data: [DONE]\n',
+    ]
+    parsed_sse = mod._parse_sse_response(sse_lines)
+    sse_parts = parsed_sse["candidates"][0]["content"]["parts"]
+    assert sse_parts[0] == {"text": "Checking diff."}
+    assert sse_parts[1]["thoughtSignature"] == "sig9" and sse_parts[1]["functionCall"]["id"] == "c9"
+    assert parsed_sse["candidates"][0]["finishReason"] == "STOP"
+    assert parsed_sse["usageMetadata"]["thoughtsTokenCount"] == 12
+    assert mod._parse_sse_response([b'{"candidates": []}']) == {"candidates": []}
+    try:
+        mod._parse_sse_response([b'data: {"error":{"code":500,"message":"boom"}}\n'])
+        raise AssertionError("Expected RuntimeError for SSE error chunk")
+    except RuntimeError as exc:
+        assert "boom" in str(exc)
+    try:
+        mod._parse_sse_response([b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'])
+        raise AssertionError("Expected IncompleteRead for truncated SSE")
+    except http.client.IncompleteRead:
+        pass
+
+    # Dynamic per-turn thinkingLevel (MEDIUM explore -> HIGH forced verdict).
+    _git("checkout", "feat/change")
+    seen_levels: list[str] = []
+    dyn_resps = [
+        _mk_resp([{"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}}]),
+        _mk_resp([{"functionCall": {"id": "r2", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]),
+    ]
+    def _capture_levels(**kwargs: object) -> tuple[object, str]:
+        p = kwargs["payload"]
+        assert isinstance(p, dict)
+        seen_levels.append(p["generationConfig"]["thinkingConfig"]["thinkingLevel"])
+        return dyn_resps[len(seen_levels) - 1], "t"
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}), patch.object(mod, "_call_vertex_ai", side_effect=_capture_levels):
+        assert _run(max_turns_override=2) == 0
+    assert seen_levels == ["MEDIUM", "HIGH"]
 
     # Fail-closed CLI paths: API error, missing submit_review exhaustion, empty diff.
     cli_args = ["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]
