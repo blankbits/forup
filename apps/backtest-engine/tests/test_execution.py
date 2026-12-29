@@ -606,3 +606,46 @@ def test_load_day_trades_close_uses_settled_override_and_filters_nan(tmp_path: P
     assert tc._closes["BBG_AAA"] == [pytest.approx(102.5), pytest.approx(103.0)]
 
 
+def test_populate_synthetic_day_trades_1s_loads_cleanly(tmp_path: Path) -> None:
+    from conftest import populate_synthetic_day
+    from forup_lake.storage import LocalStorage
+
+    from backtest_engine.config import EngineConfig, StorageConfig
+    from backtest_engine.data import MarketDataLoader
+
+    day = dt.date(2024, 6, 14)
+    sess = session_info(day)
+    sig_ts = sess.rth_open_ts_ns + 60 * NS_PER_SECOND
+    populate_synthetic_day(
+        tmp_path,
+        day,
+        candidates=[
+            {
+                "event_id": f"{day.isoformat()}-AAA-1",
+                "composite_figi": "BBG_AAA",
+                "ticker": "AAA",
+                "signal_ts_ns": sig_ts,
+                "sec_since_open": 60,
+            }
+        ],
+        trades_1s_rows=[("BBG_AAA", 10, 101.5, True)],
+    )
+    cfg = EngineConfig(
+        storage=StorageConfig(
+            root_uri=str(tmp_path),
+            massive_uri=str(tmp_path / "massive"),
+            derived_uri=str(tmp_path / "derived"),
+            signals_uri=str(tmp_path / "signals"),
+            experiments_uri=str(tmp_path / "experiments"),
+        )
+    )
+    loader = MarketDataLoader(
+        cfg,
+        massive_storage=LocalStorage(tmp_path / "massive"),
+        derived_storage=LocalStorage(tmp_path / "derived"),
+        signals_storage=LocalStorage(tmp_path / "signals"),
+    )
+    tc = loader.load_day_trades_close(day, figis=["BBG_AAA"])
+    assert tc is not None
+    assert tc._secs["BBG_AAA"] == [10]
+    assert tc._closes["BBG_AAA"] == [pytest.approx(101.5)]

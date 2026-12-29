@@ -158,7 +158,7 @@ export function createHistoricalStore(options = {}) {
   /** @type {{ expiresAtMs: number; days: Map<string, string>; minutes: Map<string, string>; dayDates: string[]; minuteDates: string[] } | null} */
   let availabilityCache = null;
 
-  /** @type {{ expiresAtMs: number; byTicker: Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>; byFigi: Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>; membershipsByTicker: Map<string, Array<{ validFrom: string; validTo: string | null; figi: string }>>; degraded?: boolean } | null} */
+  /** @type {{ expiresAtMs: number; byTicker: Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>; byFigi: Map<string, Array<{ executionDate: string; priceFactor: number; volumeFactor: number }>>; membershipsByTicker: Map<string, Array<{ validFrom: string; validTo: string | null; figi: string }>>; hasFigi?: boolean; degraded?: boolean } | null} */
   let splitsCache = null;
 
   /** @type {Map<string, { expiresAtMs: number; payload: Record<string, unknown> }>} */
@@ -404,10 +404,12 @@ export function createHistoricalStore(options = {}) {
           return applySplitAdjustments(bars, figiSplits, windowEndDate);
         }
         // Reused ticker: apply targetFigi splits only to bars matching targetFigi's interval.
+        const relevant = figiSplits.filter((s) => s.executionDate <= windowEndDate);
+        if (relevant.length === 0) return bars;
         return bars.map((bar) => {
           const barFigi = resolveMemberFigiAtDate(intervals, bar.tradingDate);
           if (barFigi !== targetFigi) return bar;
-          return applySplitAdjustments([bar], figiSplits, windowEndDate)[0];
+          return adjustBarWithRelevantSplits(bar, relevant);
         });
       }
     }
@@ -415,31 +417,33 @@ export function createHistoricalStore(options = {}) {
     return tickerSplits ? applySplitAdjustments(bars, tickerSplits, windowEndDate) : bars;
   }
 
+  function adjustBarWithRelevantSplits(bar, relevant) {
+    let priceMult = 1;
+    let volMult = 1;
+    for (let i = 0; i < relevant.length; i++) {
+      const sp = relevant[i];
+      if (bar.tradingDate < sp.executionDate) {
+        priceMult *= sp.priceFactor;
+        volMult *= sp.volumeFactor;
+      }
+    }
+    if (priceMult === 1 && volMult === 1) return bar;
+    return {
+      ...bar,
+      o: bar.o * priceMult,
+      h: bar.h * priceMult,
+      l: bar.l * priceMult,
+      c: bar.c * priceMult,
+      v: Math.round(bar.v * volMult),
+    };
+  }
+
   function applySplitAdjustments(bars, splitsForTicker, windowEndDate) {
     if (!splitsForTicker || splitsForTicker.length === 0 || bars.length === 0) return bars;
     const relevant = splitsForTicker.filter((s) => s.executionDate <= windowEndDate);
     if (relevant.length === 0) return bars;
 
-    return bars.map((bar) => {
-      let priceMult = 1;
-      let volMult = 1;
-      for (let i = 0; i < relevant.length; i++) {
-        const sp = relevant[i];
-        if (bar.tradingDate < sp.executionDate) {
-          priceMult *= sp.priceFactor;
-          volMult *= sp.volumeFactor;
-        }
-      }
-      if (priceMult === 1 && volMult === 1) return bar;
-      return {
-        ...bar,
-        o: bar.o * priceMult,
-        h: bar.h * priceMult,
-        l: bar.l * priceMult,
-        c: bar.c * priceMult,
-        v: Math.round(bar.v * volMult),
-      };
-    });
+    return bars.map((bar) => adjustBarWithRelevantSplits(bar, relevant));
   }
 
   function cacheGet(key) {
