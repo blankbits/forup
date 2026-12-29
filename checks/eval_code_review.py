@@ -22,7 +22,7 @@ _PARENT_DIR = str(Path(__file__).resolve().parent.parent)
 if _PARENT_DIR not in sys.path:
     sys.path.insert(0, _PARENT_DIR)
 
-from checks.review.agent import run_review, select_review_tier  # noqa: E402
+from checks.review.agent import VALID_LENSES, run_review, select_review_tier  # noqa: E402
 from checks.review.context import load_review_context  # noqa: E402
 from checks.review.git_tools import (  # noqa: E402
     collect_diff_stats,
@@ -80,6 +80,9 @@ def _materialize_case_repo(root: Path, case: dict[str, Any]) -> Path:
 def evaluate_case_offline(case: dict[str, Any], tmp_root: Path) -> list[str]:
     failures: list[str] = []
     cid = str(case["id"])
+    exp_lens = case.get("expected_lens")
+    if exp_lens is not None and (not isinstance(exp_lens, str) or exp_lens not in VALID_LENSES):
+        failures.append(f"{cid}: invalid expected_lens {exp_lens!r}")
     repo = _materialize_case_repo(tmp_root, case)
     policy = load_review_policy(repo, "origin/main")
     base_sha, head_sha = resolve_shas(repo, "origin/main", "HEAD")
@@ -126,6 +129,9 @@ def run_offline_eval(cases_path: Path = DEFAULT_CASES_PATH, case_id: str = "") -
 
 def run_live_eval(cases_path: Path = DEFAULT_CASES_PATH, case_id: str = "") -> int:
     cases = [c for c in load_eval_cases(cases_path) if not case_id or c["id"] == case_id]
+    if not cases:
+        sys.stderr.write(f"FAIL: No eval case matched {case_id!r}\n")
+        return 1
     project = os.environ.get("GCP_PROJECT", "blankbits").strip() or "blankbits"
     location = os.environ.get("FORUP_REVIEW_LOCATION", "global").strip() or "global"
     tp = fp = fn = tn = 0

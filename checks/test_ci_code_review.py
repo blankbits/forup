@@ -1011,8 +1011,9 @@ def test_audit_edge_cases(tmp_path: Path) -> None:
     assert len(patched_bodies[0]) <= 60_000 and "… *(report truncated)*" in patched_bodies[0]
     assert verify_and_parse_state(patched_bodies[0], "sec") == st
 
-    # 6. Multi-turn text-only nudging: 1st nudges, 2nd forces submit_review (mode=ANY).
+    # 6. Multi-turn text-only nudging keeps toolConfig absent (preserves prefix cache) and nudges final turn.
     seen_cfgs: list[object] = []
+    seen_last_user: list[str] = []
     t_resp = _mk_resp([{"text": "still thinking"}])
     ok_resp = _mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "done", "findings": []}}}])
 
@@ -1020,13 +1021,35 @@ def test_audit_edge_cases(tmp_path: Path) -> None:
         p = kw["payload"]
         assert isinstance(p, dict)
         seen_cfgs.append(p.get("toolConfig"))
+        last_parts = p["contents"][-1]["parts"]
+        seen_last_user.append(" ".join(str(part.get("text", "")) for part in last_parts))
         if len(seen_cfgs) <= 2:
             return t_resp, "t"
         return ok_resp, "t"
 
     with patch("checks.review.agent.call_vertex_ai", side_effect=_nudge_ai):
         assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=4, token="t") == 0
-    assert seen_cfgs[0] is None and seen_cfgs[1] is None and seen_cfgs[2] is not None
+    assert all(cfg is None for cfg in seen_cfgs) and "submit_review" in seen_last_user[2]
+
+    # Calling read_file on a force_submit turn disables reads and recovers on the grace turn.
+    fs_turn = 0
+    fs_seen_err: list[str] = []
+
+    def _fs_read_ai(**kw: object) -> tuple[dict[str, object], str]:
+        nonlocal fs_turn
+        fs_turn += 1
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        assert p.get("toolConfig") is None
+        if fs_turn == 1:
+            return _mk_resp([{"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "README.md"}}}]), "t"
+        resp_obj = p["contents"][-1]["parts"][0]["functionResponse"]["response"]
+        fs_seen_err.append(str(resp_obj.get("error", "")))
+        return ok_resp, "t"
+
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_fs_read_ai):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0
+    assert fs_turn == 2 and "read tools are disabled" in fs_seen_err[0]
 
     # 7. get_access_token fallback chain: env -> metadata -> gcloud -> RuntimeError.
     with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "env-tok"}, clear=False):
@@ -1050,8 +1073,9 @@ def test_audit_edge_cases(tmp_path: Path) -> None:
 
 
 def test_eval_harness_offline() -> None:
-    from checks.eval_code_review import load_eval_cases, run_offline_eval
+    from checks.eval_code_review import load_eval_cases, run_live_eval, run_offline_eval
 
     cases = load_eval_cases()
     assert len(cases) == 10
     assert run_offline_eval() == []
+    assert run_live_eval(case_id="no_such_case") == 1

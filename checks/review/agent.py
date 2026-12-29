@@ -556,7 +556,7 @@ def run_review(
     endpoint = vertex_endpoint(project, location, tier.model)
     contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": judge_prompt}]}]
     tools_payload = [{"functionDeclarations": TOOL_DECLARATIONS}]
-    text_only_count, force_submit, schema_grace_used, turns_used = 0, False, False, 0
+    text_only_count, force_submit, final_nudge_sent, schema_grace_used, turns_used = 0, False, False, False, 0
     executed_levels: list[str] = []
     submission: dict[str, Any] | None = None
 
@@ -565,6 +565,12 @@ def run_review(
             force_submit = True
         if turn == tier.max_turns and not schema_grace_used:
             break
+        if force_submit and not final_nudge_sent:
+            # Append to the trailing user message to keep alternating roles and preserve the implicit prefix cache.
+            contents[-1]["parts"].append({
+                "text": "This is your final turn. Do NOT call read tools; call `submit_review` now with your complete `coverage_summary` and `findings`.",
+            })
+            final_nudge_sent = True
         turns_used = turn + 1
         thinking_level = tier.verdict_thinking_level if force_submit else tier.explore_thinking_level
         executed_levels.append(thinking_level)
@@ -573,8 +579,6 @@ def run_review(
             "contents": contents, "tools": tools_payload,
             "generationConfig": {"thinkingConfig": {"thinkingLevel": thinking_level}},
         }
-        if force_submit:
-            payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["submit_review"]}}
         t_api = time.monotonic()
         response, access_token = call_vertex_ai(
             endpoint=endpoint, token=access_token, payload=payload,
@@ -612,7 +616,8 @@ def run_review(
                 continue
             if not force_submit and turn < tier.max_turns - 1:
                 force_submit = True
-                contents.append({"role": "user", "parts": [{"text": "Call `submit_review` now with your findings and verdict."}]})
+                contents.append({"role": "user", "parts": [{"text": "Call `submit_review` now with your complete `coverage_summary` and `findings`."}]})
+                final_nudge_sent = True
                 continue
             raise RuntimeError("Reviewer model finished without calling `submit_review`.")
         has_submit = any(fc.get("name") == "submit_review" for fc in function_calls)
@@ -632,9 +637,16 @@ def run_review(
             if maybe_sub is not None:
                 submission = maybe_sub
                 break
+            log_event("submit_validation_error", severity="WARNING", turn=turns_used, error=str(res.get("error") or ""))
             if turn == tier.max_turns - 1 and not schema_grace_used:
                 schema_grace_used, force_submit = True, True
             contents.append({"role": "user", "parts": [_fn_part(fc, res)]})
+            continue
+        if force_submit:
+            read_err = {"error": "Final turn budget reached; read tools are disabled. Call `submit_review` now."}
+            if turn == tier.max_turns - 1 and not schema_grace_used:
+                schema_grace_used = True
+            contents.append({"role": "user", "parts": [_fn_part(fc, read_err) for fc in function_calls]})
             continue
         read_results = execute_read_batch(repo_root, head_sha, read_calls, read_cache, policy)
         contents.append({"role": "user", "parts": [_fn_part(fc, res) for fc, res in zip(function_calls, read_results, strict=True)]})
