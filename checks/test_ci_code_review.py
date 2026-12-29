@@ -798,7 +798,7 @@ def test_inline_pr_review_json_block_and_telemetry(tmp_path: Path, capsys: pytes
     assert posted_payloads[0]["event"] == "COMMENT" and posted_payloads[0]["commit_id"] == head_h
 
     # Idempotent same-commit skip.
-    idem_body = json.dumps([{"commit_id": head_h, "body": f"{INLINE_REVIEW_MARKER}\nold"}]).encode("utf-8")
+    idem_body = json.dumps([{"commit_id": head_h, "body": f"{INLINE_REVIEW_MARKER}\nold", "author_association": "OWNER"}]).encode("utf-8")
     with patch.object(urllib.request, "urlopen", return_value=io.BytesIO(idem_body)) as mu:
         assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=9, base_sha=base_h, head_sha=head_h, findings=findings, github_token="tok") is False
         assert mu.call_count == 1
@@ -912,7 +912,7 @@ def test_structured_findings_grounding_contradiction_and_scout_thinking(tmp_path
         seen_urls.append(req.full_url)
         if "page=2" not in req.full_url:
             return _PageResp(b"[]", link='<https://api.github.com/repos/blankbits/forup/pulls/9/reviews?page=2>; rel="next"')
-        return _PageResp(json.dumps([{"commit_id": head_sha, "body": f"{INLINE_REVIEW_MARKER}\nprev"}]).encode("utf-8"))
+        return _PageResp(json.dumps([{"commit_id": head_sha, "body": f"{INLINE_REVIEW_MARKER}\nprev", "author_association": "OWNER"}]).encode("utf-8"))
 
     findings = [{"severity": "Blocker", "lens": "Gate Integrity & Self-Modification", "path": "AGENTS.md", "start_line": 1, "issue": "x", "fix": "y"}]
     with patch.object(urllib.request, "urlopen", side_effect=_gh_pages):
@@ -1106,4 +1106,171 @@ def test_final_turn_nudge_keeps_function_response_pure(tmp_path: Path) -> None:
     fn_resp = seen_tails[1][0]["functionResponse"]
     assert isinstance(fn_resp, dict) and isinstance(fn_resp["response"], dict)
     assert "final turn" in str(fn_resp["response"].get("_review_note", ""))
+
+
+def test_pr_a_p0_hardening(tmp_path: Path) -> None:
+    import time
+
+    from checks.eval_code_review import evaluate_case_offline
+    from checks.review.agent import _path_exists_at_head
+    from checks.review.context import extract_hunk_ranges, format_windowed_lines
+    from checks.review.policy import is_high_risk_path
+
+    repo, init_sha = _init_repo(tmp_path)
+
+    # 1. Dockerfile.* high-risk glob + nested AGENTS.md invalidates compute_rubric_sha.
+    assert is_high_risk_path("apps/demo/Dockerfile.ci-python", DEFAULT_POLICY)
+    assert is_high_risk_path("checks/docker/Dockerfile.ci-biome", DEFAULT_POLICY)
+    sha_before = compute_rubric_sha(repo, "")
+    (repo / "apps" / "demo" / "AGENTS.md").write_text("# Updated demo rules\n", encoding="utf-8")
+    sha_after = compute_rubric_sha(repo, "")
+    assert sha_before != sha_after
+    (repo / "apps" / "demo" / "AGENTS.md").write_text("# Demo rules\n", encoding="utf-8")
+    _git(repo, "checkout", "-b", "feat/p0")
+    (repo / "apps" / "demo" / "AGENTS.md").write_text("# Updated ref rules\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/AGENTS.md")
+    _git(repo, "commit", "-m", "update nested AGENTS")
+    ref_sha_after = _git(repo, "rev-parse", "HEAD")
+    assert compute_rubric_sha(repo, init_sha) != compute_rubric_sha(repo, ref_sha_after)
+
+    # 2. _path_exists_at_head rejects symlink 120000; validate_submission rejects out-of-range lines (deleted still OK).
+    assert not _path_exists_at_head(repo, ref_sha_after, "apps/demo/escape.txt")
+    assert _path_exists_at_head(repo, ref_sha_after, "apps/demo/app.py")
+    sub_oob, err_oob = validate_submission(
+        {"verdict": "PASS", "coverage_summary": "ok", "findings": [
+            {"severity": "Warning", "lens": "Correctness, Lifecycle & Regression Risk", "path": "apps/demo/app.py", "start_line": 99, "end_line": 99, "issue": "oob", "fix": "fix"},
+        ]},
+        repo_root=repo, head_sha=ref_sha_after, valid_paths=frozenset({"apps/demo/app.py"}),
+    )
+    assert sub_oob is None and err_oob is not None and "length" in err_oob
+    sub_end_oob, err_end_oob = validate_submission(
+        {"verdict": "PASS", "coverage_summary": "ok", "findings": [
+            {"severity": "Warning", "lens": "Correctness, Lifecycle & Regression Risk", "path": "apps/demo/app.py", "start_line": 1, "end_line": 50, "issue": "oob", "fix": "fix"},
+        ]},
+        repo_root=repo, head_sha=ref_sha_after, valid_paths=frozenset({"apps/demo/app.py"}),
+    )
+    assert sub_end_oob is None and err_end_oob is not None and "length" in err_end_oob
+
+    # 3. extract_diff_hunk_lines resists spoofed "+++ b/fake.py" inside hunks & supports -M renames.
+    (repo / "apps" / "demo" / "spoof.py").write_text("a = '++ header'\nb = '+++ b/fake.py'\nc = 1\n", encoding="utf-8")
+    _git(repo, "mv", "packages/core/util.py", "packages/core/util_moved.py")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "spoof and rename")
+    spoof_sha = _git(repo, "rev-parse", "HEAD")
+    hunks = extract_diff_hunk_lines(repo, ref_sha_after, spoof_sha, attr_source=ref_sha_after)
+    assert "fake.py" not in hunks
+    assert hunks.get("apps/demo/spoof.py") == [(1, 3)]
+
+    # 4. tool_search_repo blocks newline-in-path lockbox files using NUL-first parsing.
+    nl_dir = repo / "data" / "year=2025\n"
+    nl_dir.mkdir(parents=True, exist_ok=True)
+    (nl_dir / "leak.txt").write_text("LOCKBOX_NL_NEEDLE\n", encoding="utf-8")
+    _git(repo, "add", "-f", "data/year=2025\n/leak.txt")
+    _git(repo, "commit", "-m", "newline lockbox")
+    nl_sha = _git(repo, "rev-parse", "HEAD")
+    assert tool_search_repo(repo, nl_sha, {"pattern": "LOCKBOX_NL_NEEDLE"}, DEFAULT_POLICY)["match_count"] == 0
+
+    # 5. parse_sse_response aborts with TimeoutError when deadline expires.
+    with pytest.raises(TimeoutError, match="deadline"):
+        parse_sse_response([b'data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n'], deadline=time.monotonic() - 1.0)
+
+    # 6. Multi-hunk extract_hunk_ranges + format_windowed_lines preserves edited lines across 4 widely spaced hunks on >600-line file.
+    mh_file = repo / "apps" / "demo" / "multi_hunk.py"
+    lines_700 = [f"L{i} = {i}" for i in range(1, 701)]
+    mh_file.write_text("\n".join(lines_700) + "\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/multi_hunk.py")
+    _git(repo, "commit", "-m", "add 700 line file")
+    mh_base = _git(repo, "rev-parse", "HEAD")
+    edited_700 = list(lines_700)
+    for idx in (99, 259, 429, 619):
+        edited_700[idx] = f"L{idx + 1} = 99999"
+    mh_file.write_text("\n".join(edited_700) + "\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/multi_hunk.py")
+    _git(repo, "commit", "-m", "edit 4 spaced hunks")
+    mh_head = _git(repo, "rev-parse", "HEAD")
+    hunk_ranges = extract_hunk_ranges(repo, mh_base, mh_head, "apps/demo/multi_hunk.py", attr_source=mh_base)
+    windowed, _ = format_windowed_lines(edited_700, hunk_ranges)
+    for target in ("100: L100 = 99999", "260: L260 = 99999", "430: L430 = 99999", "620: L620 = 99999"):
+        assert target in windowed
+
+    # 7. force_submit mixed [read_file, submit_review], duplicate submit_review, and MALFORMED_FUNCTION_CALL recovery.
+    ok_resp = _mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "done", "findings": []}}}])
+
+    mixed_fs = _mk_resp([
+        {"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}},
+        {"functionCall": {"id": "s1", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "x", "findings": []}}},
+    ])
+    m_calls = 0
+    def _mixed_fs_ai(**kw: object) -> tuple[dict[str, object], str]:
+        nonlocal m_calls
+        m_calls += 1
+        return mixed_fs if m_calls == 1 else ok_resp, "t"
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_mixed_fs_ai), patch("checks.review.agent.execute_read_batch") as mock_rb:
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref=ref_sha_after, rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0
+        mock_rb.assert_not_called()
+    assert m_calls == 2
+
+    dup_fs = _mk_resp([
+        {"functionCall": {"id": "s1", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "1", "findings": []}}},
+        {"functionCall": {"id": "s2", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "2", "findings": []}}},
+    ])
+    d_calls = 0
+    def _dup_fs_ai(**kw: object) -> tuple[dict[str, object], str]:
+        nonlocal d_calls
+        d_calls += 1
+        return dup_fs if d_calls == 1 else ok_resp, "t"
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_dup_fs_ai):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref=ref_sha_after, rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0
+    assert d_calls == 2
+
+    malformed: dict[str, object] = {"candidates": [{"finishReason": "MALFORMED_FUNCTION_CALL", "content": {"role": "model", "parts": []}}]}
+    mf_calls = 0
+    def _mf_ai(**kw: object) -> tuple[dict[str, object], str]:
+        nonlocal mf_calls
+        mf_calls += 1
+        return malformed if mf_calls == 1 else ok_resp, "t"
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_mf_ai):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref=ref_sha_after, rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0
+    assert mf_calls == 2
+
+    # 8. Post-LLM soft-deadline text-only response skips the "Use read-only tools" nudge and jumps to force_submit.
+    seen_nudges: list[str] = []
+    def _soft_dl_ai(**kw: object) -> tuple[dict[str, object], str]:
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        last_u = " ".join(str(part.get("text", "")) for part in p["contents"][-1]["parts"])
+        seen_nudges.append(last_u)
+        if len(seen_nudges) == 1:
+            return _mk_resp([{"text": "thinking"}]), "t"
+        return ok_resp, "t"
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_soft_dl_ai), patch("checks.review.agent.SOFT_DEADLINE_SECONDS", -1.0):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref=ref_sha_after, rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=4, token="t") == 0
+    assert "Call `submit_review` now" in seen_nudges[1]
+
+    # 9. evaluate_case_offline validates expected_verdict & mirrors >30-file short_circuit_fail.
+    bad_verdict_case = {"id": "bad_v", "expected_tier": "fast", "expected_verdict": "MAYBE", "head_files": {"README.md": "hi\n"}}
+    assert any("invalid expected_verdict" in f for f in evaluate_case_offline(bad_verdict_case, tmp_path / "ev1"))
+    oversized_case = {
+        "id": "big_pr", "expected_tier": "short_circuit_fail", "expected_verdict": "FAIL",
+        "head_files": {f"apps/demo/f{i}.py": "x = 1\n" for i in range(31)},
+    }
+    assert evaluate_case_offline(oversized_case, tmp_path / "ev2") == []
+
+    # 10. cloudbuild.code-review.yaml uses GIT_CONFIG_COUNT=1 env auth, not argv -c extraheader.
+    cb_rev = (REPO_ROOT / "cloudbuild.code-review.yaml").read_text(encoding="utf-8")
+    assert "GIT_CONFIG_COUNT=1" in cb_rev
+    assert "extraheader=AUTHORIZATION" not in cb_rev
+    # Untrusted inline review from NONE must NOT suppress posting our real review.
+    untrusted_idem = json.dumps([{"commit_id": spoof_sha, "body": f"{INLINE_REVIEW_MARKER}\nspoof", "author_association": "NONE"}]).encode("utf-8")
+    posted_inline = False
+    def _gh_untrusted(req: urllib.request.Request, timeout: int = 15) -> io.BytesIO:
+        nonlocal posted_inline
+        if req.get_method() == "GET":
+            return io.BytesIO(untrusted_idem)
+        posted_inline = True
+        return io.BytesIO(b'{"id": 99}')
+    findings = [{"severity": "Blocker", "lens": "Correctness, Lifecycle & Regression Risk", "path": "apps/demo/spoof.py", "start_line": 1, "issue": "x", "fix": "y"}]
+    with patch.object(urllib.request, "urlopen", side_effect=_gh_untrusted):
+        assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=9, base_sha=ref_sha_after, head_sha=spoof_sha, findings=findings, github_token="tok") is True
+    assert posted_inline
 

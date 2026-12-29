@@ -205,15 +205,23 @@ def tool_search_repo(
         return {"error": stderr or f"git grep failed with exit code {rc}"}
     sha_prefix = f"{head_sha}:"
     filtered: list[str] = []
-    for line in stdout.split("\n"):
-        line = line.rstrip("\r")
-        if "\x00" not in line:
-            continue
-        raw_path, rest = line.split("\x00", 1)
-        path_part = raw_path.removeprefix(sha_prefix)
+    pos, total_len = 0, len(stdout)
+    while pos < total_len:
+        nul1 = stdout.find("\x00", pos)
+        if nul1 < 0:
+            break
+        nul2 = stdout.find("\x00", nul1 + 1)
+        if nul2 < 0:
+            break
+        nl = stdout.find("\n", nul2 + 1)
+        end = total_len if nl < 0 else nl
+        path_part = stdout[pos:nul1].removeprefix(sha_prefix)
+        lineno = stdout[nul1 + 1 : nul2]
+        content = stdout[nul2 + 1 : end].rstrip("\r")
+        pos = end + 1
         if is_redacted_path(path_part, policy):
             continue
-        filtered.append(f"{path_part}:{rest.replace(chr(0), ':', 1)}")
+        filtered.append(f"{path_part}:{lineno}:{content}")
     line_truncated = len(filtered) > MAX_SEARCH_LINES
     shown, byte_truncated = truncate_utf8(
         "\n".join(filtered[:MAX_SEARCH_LINES]), limit, f"... [truncated at {limit} bytes]"

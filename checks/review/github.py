@@ -314,16 +314,22 @@ def try_load_delta_review(
 
 def extract_diff_hunk_lines(repo_root: Path, base_sha: str, head_sha: str, *, attr_source: str = "") -> dict[str, list[tuple[int, int]]]:
     attr_ref = attr_source or base_sha
-    rc, out, _ = run_git(repo_root, ["-c", "core.quotepath=false", f"--attr-source={attr_ref}", "diff", "--no-renames", "-U0", base_sha, head_sha], strip=False)
+    rc, out, _ = run_git(repo_root, ["-c", "core.quotepath=false", f"--attr-source={attr_ref}", "diff", "-M", "-U3", base_sha, head_sha], strip=False)
     if rc != 0 or not out:
         return {}
     hunks: dict[str, list[tuple[int, int]]] = {}
     cur_path: str | None = None
+    in_header = False
     for line in out.split("\n"):
-        if line.startswith("+++ "):
+        if line.startswith("diff --git "):
+            cur_path, in_header = None, True
+        elif in_header and line.startswith("+++ "):
             m = _DIFF_FILE_RE.match(line)
             cur_path = m.group(1) if m else None
-        elif cur_path and line.startswith("@@ "):
+        elif line.startswith("@@ "):
+            in_header = False
+            if not cur_path:
+                continue
             mh = _DIFF_HUNK_RE.match(line)
             if not mh:
                 continue
@@ -396,7 +402,10 @@ def post_inline_pr_review(
                 existing = json.loads(resp.read().decode("utf-8"))
                 link_hdr = resp.headers.get("Link") or "" if hasattr(resp, "headers") else ""
             if isinstance(existing, list) and any(
-                isinstance(r, dict) and r.get("commit_id") == head_sha and INLINE_REVIEW_MARKER in str(r.get("body") or "")
+                isinstance(r, dict)
+                and r.get("commit_id") == head_sha
+                and INLINE_REVIEW_MARKER in str(r.get("body") or "")
+                and r.get("author_association") in TRUSTED_COMMENT_ASSOC
                 for r in existing
             ):
                 return False

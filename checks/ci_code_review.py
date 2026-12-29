@@ -12,7 +12,6 @@ API error, or unsubmitted verdict.
 from __future__ import annotations
 
 import argparse
-import http.client
 import os
 import sys
 from pathlib import Path
@@ -58,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             max_turns_override=args.max_turns if args.max_turns > 0 else None,
             quota_project=quota_project, pr_number=pr_number, repo_slug=args.repo_slug,
         )
-    except (RuntimeError, OSError, ValueError, TypeError, http.client.HTTPException) as exc:
+    except Exception as exc:  # noqa: BLE001 - fail closed and overwrite stale PASS comment on any crash
         log_event("review_error", severity="ERROR", pr_number=pr_number, error=str(exc))
         head_sha = ""
         rc, sha_out, _ = run_git(repo_root, ["rev-parse", args.pr_sha])
