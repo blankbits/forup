@@ -18,6 +18,15 @@ export function parseRequestUrl(req) {
   }
 }
 
+function safeSend(ws, raw, openState = 1) {
+  if (!ws || ws.readyState !== openState) return;
+  try {
+    ws.send(raw);
+  } catch {
+    // ignore send errors on closing/disconnected sockets
+  }
+}
+
 export const IDLE_CLOSE_MS = 15_000;
 export const WS_HEARTBEAT_MS = 30_000;
 export const AUTH_TIMEOUT_MS = 15_000;
@@ -177,9 +186,7 @@ export function createUpstreamHubFactory({
   maxTopicsPerClient = 64,
   maxHubs = 16,
   sendJsonToClient = (ws, payload) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
-    }
+    safeSend(ws, JSON.stringify(payload), WebSocket.OPEN);
   },
 }) {
   const hubs = new Map();
@@ -294,16 +301,12 @@ export function createUpstreamHubFactory({
     broadcastAll(payload) {
       const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
       for (const client of this.clients) {
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(raw);
-        }
+        safeSend(client, raw, WebSocket.OPEN);
       }
     }
 
     sendUpstream(payload) {
-      if (this.upstream && this.upstream.readyState === WebSocket.OPEN) {
-        this.upstream.send(JSON.stringify(payload));
-      }
+      safeSend(this.upstream, JSON.stringify(payload), WebSocket.OPEN);
     }
 
     clearIdleTimer() {
@@ -493,7 +496,11 @@ export function createUpstreamHubFactory({
         const ws = this.upstream;
         this.upstream = null;
         try {
-          ws.close();
+          if (ws.readyState === WebSocket.CONNECTING && typeof ws.terminate === 'function') {
+            ws.terminate();
+          } else {
+            ws.close();
+          }
         } catch {
           // ignore close errors
         }
@@ -556,13 +563,17 @@ export function installGracefulShutdown({
     shuttingDown = true;
     console.log(`[${label}] Received ${sig}, shutting down...`);
     if (heartbeatInterval) clearInterval(heartbeatInterval);
-    if (typeof onCleanup === 'function') {
-      try {
-        await Promise.resolve(onCleanup());
-      } catch {
-        // ignore cleanup errors
-      }
+
+    let resolveClosed;
+    const serverClosed = new Promise((resolve) => {
+      resolveClosed = resolve;
+    });
+    try {
+      server.close(() => resolveClosed());
+    } catch {
+      resolveClosed();
     }
+
     if (wss) {
       for (const client of wss.clients) {
         try {
@@ -575,14 +586,26 @@ export function installGracefulShutdown({
     if (typeof server.closeIdleConnections === 'function') {
       server.closeIdleConnections();
     }
+
     const forceTimer = setTimeout(() => {
       if (typeof server.closeAllConnections === 'function') {
         server.closeAllConnections();
       }
-      process.exit(0);
+      resolveClosed();
     }, 5_000);
     if (typeof forceTimer.unref === 'function') forceTimer.unref();
-    server.close(() => process.exit(0));
+
+    await serverClosed;
+    clearTimeout(forceTimer);
+
+    if (typeof onCleanup === 'function') {
+      try {
+        await Promise.resolve(onCleanup());
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    process.exit(0);
   };
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -647,8 +670,10 @@ export function attachRelayWebSocketServer({
         }
       }, authTimeoutMs);
 
-      clientWs.send(
-        JSON.stringify([{ ev: 'status', status: 'connected', message: connectedMessage }])
+      safeSend(
+        clientWs,
+        JSON.stringify([{ ev: 'status', status: 'connected', message: connectedMessage }]),
+        WebSocket.OPEN
       );
 
       clientWs.on('message', (data) => {
@@ -664,28 +689,32 @@ export function attachRelayWebSocketServer({
           const providedKey = typeof msg.params === 'string' ? msg.params.trim() : '';
           const effectiveKey = allowClientApiKey && providedKey ? providedKey : serverApiKey;
           if (!effectiveKey) {
-            clientWs.send(
+            safeSend(
+              clientWs,
               JSON.stringify([
                 {
                   ev: 'status',
                   status: 'auth_failed',
                   message: missingKeyMessage,
                 },
-              ])
+              ]),
+              WebSocket.OPEN
             );
             return;
           }
 
           const nextHub = getOrCreateHub(upstreamUrl, effectiveKey);
           if (!nextHub) {
-            clientWs.send(
+            safeSend(
+              clientWs,
               JSON.stringify([
                 {
                   ev: 'status',
                   status: 'error',
                   message: 'Relay upstream connection capacity reached',
                 },
-              ])
+              ]),
+              WebSocket.OPEN
             );
             clientWs.close(1013, 'Relay upstream connection capacity reached');
             return;
@@ -699,16 +728,20 @@ export function attachRelayWebSocketServer({
             attachedHub = nextHub;
             attachedHub.addClient(clientWs);
           } else if (attachedHub.authenticated) {
-            clientWs.send(
+            safeSend(
+              clientWs,
               JSON.stringify([
                 { ev: 'status', status: 'auth_success', message: 'Authenticated' },
-              ])
+              ]),
+              WebSocket.OPEN
             );
           } else if (attachedHub.authFailed) {
-            clientWs.send(
+            safeSend(
+              clientWs,
               JSON.stringify([
                 { ev: 'status', status: 'auth_failed', message: 'Upstream authentication failed' },
-              ])
+              ]),
+              WebSocket.OPEN
             );
           }
           return;

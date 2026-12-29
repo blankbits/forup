@@ -1,9 +1,18 @@
+import fs from 'node:fs';
 import { DATE_PATH_RE, sqlString } from './utils.js';
 
 const TOKEN_REFRESH_BUFFER_MS = 60 * 1000;
 const TOKEN_FALLBACK_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_GCS_SCOPE = 'https://storage.googleapis.com';
 const DEFAULT_LIST_TIMEOUT_MS = 15_000;
+const DEFAULT_DUCKDB_TEMP_DIR = '/tmp/duckdb_tmp';
+
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error('Operation aborted');
+  err.name = 'AbortError';
+  return err;
+}
 
 /**
  * Create a serialized DuckDB + GCS JSON API client with cached OAuth bearer tokens
@@ -23,6 +32,7 @@ const DEFAULT_LIST_TIMEOUT_MS = 15_000;
  *   threads?: number;
  *   duckdbHomeDir?: string;
  *   duckdbExtensionDir?: string;
+ *   duckdbTempDir?: string;
  *   fetchImpl?: typeof globalThis.fetch;
  *   listTimeoutMs?: number;
  * }} options
@@ -37,6 +47,7 @@ export function createDuckDbLakeClient({
   threads = 2,
   duckdbHomeDir = '/tmp',
   duckdbExtensionDir = process.env.DUCKDB_EXTENSION_DIR || '/tmp/duckdb_ext',
+  duckdbTempDir = process.env.DUCKDB_TEMP_DIR || DEFAULT_DUCKDB_TEMP_DIR,
   fetchImpl = globalThis.fetch,
   listTimeoutMs = DEFAULT_LIST_TIMEOUT_MS,
 }) {
@@ -54,6 +65,7 @@ export function createDuckDbLakeClient({
   let httpfsReady = false;
   let activeSecretToken = '';
   let activeSecretScope = '';
+  let closed = false;
   let queryChain = Promise.resolve();
 
   function invalidateAuthToken() {
@@ -243,6 +255,9 @@ export function createDuckDbLakeClient({
 
   async function ensureDuckDb() {
     if (!instancePromise) {
+      if (duckdbTempDir) {
+        fs.mkdirSync(duckdbTempDir, { recursive: true });
+      }
       instancePromise = DuckDBInstance.create(':memory:').catch((err) => {
         instancePromise = null;
         throw err;
@@ -251,7 +266,14 @@ export function createDuckDbLakeClient({
     return instancePromise;
   }
 
-  async function withDuckDb(fn) {
+  async function withDuckDb(fn, { signal } = {}) {
+    if (closed) {
+      throw new Error('DuckDB lake client is closed');
+    }
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+
     const prev = queryChain;
     let release;
     queryChain = new Promise((resolve) => {
@@ -259,6 +281,14 @@ export function createDuckDbLakeClient({
     });
     await prev;
 
+    if (closed) {
+      release();
+      throw new Error('DuckDB lake client is closed');
+    }
+    if (signal?.aborted) {
+      release();
+      throw createAbortError(signal);
+    }
     if (!Number.isInteger(threads) || threads <= 0) {
       release();
       throw new Error(`Invalid DuckDB threads value: ${String(threads)}`);
@@ -270,11 +300,18 @@ export function createDuckDbLakeClient({
       conn = await instance.connect();
       await conn.run(`SET home_directory = ${sqlString(duckdbHomeDir)};`);
       await conn.run(`SET extension_directory = ${sqlString(duckdbExtensionDir)};`);
+      if (duckdbTempDir) {
+        await conn.run(`SET temp_directory = ${sqlString(duckdbTempDir)};`);
+      }
       await conn.run(`SET memory_limit = ${sqlString(memoryLimit)};`);
       await conn.run(`SET threads = ${threads};`);
 
       if (isRemoteHttp) {
         await applyHttpSecret(conn);
+      }
+
+      if (signal?.aborted) {
+        throw createAbortError(signal);
       }
 
       try {
@@ -300,6 +337,7 @@ export function createDuckDbLakeClient({
   }
 
   async function close() {
+    closed = true;
     const prev = queryChain;
     let release;
     queryChain = new Promise((resolve) => {
