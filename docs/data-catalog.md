@@ -269,8 +269,10 @@ Lightweight settled RTH daily OHLCV rollup emitted alongside trades_1s for fast 
 | `settled_high` | `DOUBLE` | Settled RTH high |
 | `settled_low` | `DOUBLE` | Settled RTH low |
 | `settled_close` | `DOUBLE` | Settled RTH close |
-| `settled_rth_volume` | `BIGINT` | Settled RTH share volume |
-| `settled_rth_dollar_volume` | `DOUBLE` | Settled RTH dollar volume |
+| `settled_rth_volume` | `BIGINT` | Settled RTH share volume including official closing-auction prints (SUM(tod_10s_daily.settled_volume) == settled_rth_volume - settled_closing_auction_volume) |
+| `settled_rth_dollar_volume` | `DOUBLE` | Settled RTH dollar volume including official closing-auction prints |
+| `settled_closing_auction_volume` | `BIGINT` | Settled official closing-auction share volume in [rth_open, rth_close + 300s] (already included in settled_rth_volume) |
+| `settled_closing_auction_dollar_volume` | `DOUBLE` | Settled official closing-auction dollar volume in [rth_open, rth_close + 300s] (already included in settled_rth_dollar_volume) |
 
 ### `derived.rollups.tod_10s_daily`
 
@@ -292,7 +294,7 @@ Sparse 10s RTH settled volume rollup enabling lossless on-demand TOD volume base
 
 ### `derived.benchmarks.ew_sp500_1s`
 
-Dense RTH 1-second equal-weight SP500 return index built strictly from active PIT constituents.
+Dense RTH 1-second causal intraday buy-and-hold equal-weight SP500 basket index built strictly from active PIT constituents.
 
 - **Path:** `derived/benchmarks/ew_sp500_1s/v={version}/year={year}/month={month}/date={date}/data.parquet`
 - **Owner:** `apps/derived-market-data`
@@ -310,11 +312,11 @@ Dense RTH 1-second equal-weight SP500 return index built strictly from active PI
 | `active_constituents` | `UINTEGER` | Constituents with >=1 causal RTH print so far |
 | `traded_constituents` | `UINTEGER` | Constituents printing in this second |
 | `corrected_constituents` | `UINTEGER` | Constituents printing in this second with a later-corrected SIP print |
-| `outlier_step_constituents` | `UINTEGER` | Constituents whose 1s log-return exceeded the symmetric ±ln(2) ([0.5x, 2.0x]) clip bound |
+| `outlier_step_constituents` | `UINTEGER` | Constituents whose 1s print hit the self-healing symmetric [0.5x, 2.0x] outlier clamp |
 | `max_constituent_abs_ret_1s` | `DOUBLE` | Maximum absolute constituent 1s step return observed in second |
-| `ew_ret_1s` | `DOUBLE` | Equal-weight geometric 1s return: exp(mean(clipped constituent log-returns)) - 1 |
-| `ew_index` | `DOUBLE` | Cumulative intraday index starting at 1.0 |
-| `ew_cum_log_ret` | `DOUBLE` | Cumulative intraday log return |
+| `ew_ret_1s` | `DOUBLE` | 1s simple return of the causal intraday buy-and-hold equal-weight basket: ew_index[t] / ew_index[t-1] - 1 |
+| `ew_index` | `DOUBLE` | Cumulative intraday buy-and-hold basket level starting at 1.0 (fixed shares q_i = I_{s_i-1} / P_{i,s_i} on first RTH print) |
+| `ew_cum_log_ret` | `DOUBLE` | Cumulative intraday log return: ln(ew_index) |
 | `ew_dollar_volume_1s` | `DOUBLE` | Aggregate RTH constituent dollar volume in second (odd-lot inclusive) |
 
 ### `derived.baselines.session_levels`

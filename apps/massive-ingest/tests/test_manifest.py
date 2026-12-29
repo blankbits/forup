@@ -271,3 +271,77 @@ def test_load_uses_blob_metadata_fast_path(tmp_path: Path) -> None:
         silver_sizes={rel_silver: size},
     ) == (False, "up_to_date")
     assert storage.read_calls == [f"_meta/{dataset}/manifest.json"]
+
+
+def test_load_skips_corrupt_receipts_and_malformed_blob_metadata(tmp_path: Path) -> None:
+    dataset = "us_stocks_sip/trades_v1"
+    good_day = dt.date(2024, 6, 13)
+    bad_day = dt.date(2024, 6, 14)
+    storage = LocalStorage(tmp_path)
+    good_entry = _sample_entry(dataset, good_day.isoformat(), etag="good")
+    storage.write_text(receipt_relative_path(dataset, good_day), json.dumps(asdict(good_entry)))
+    storage.write_text(receipt_relative_path(dataset, bad_day), "{not valid json")
+    storage.write_text(f"_meta/{dataset}/manifest.json", "{corrupt legacy")
+
+    meta_map = {
+        receipt_relative_path(dataset, good_day): {
+            "trading_date": good_day.isoformat(),
+            "source_etag": "good",
+            "schema_version": "not-an-int",
+        },
+        receipt_relative_path(dataset, bad_day): {},
+    }
+    meta_storage = _MetadataOnlyStorage(tmp_path, meta_map)
+    loaded = DatasetManifest.load(dataset, meta_storage)
+    # Good day fell back to JSON after malformed blob metadata; bad day was skipped cleanly.
+    assert good_day.isoformat() in loaded.fingerprints
+    assert bad_day.isoformat() not in loaded.fingerprints
+
+
+def test_asof_join_trades_to_quotes_left_join_and_v4_columns(tmp_path: Path) -> None:
+    import duckdb
+
+    from massive_ingest.query import asof_join_trades_to_quotes
+
+    day = dt.date(2024, 6, 14)
+    t_dir = tmp_path / "silver/us_stocks_sip/trades_v1/year=2024/month=06/date=2024-06-14"
+    q_dir = tmp_path / "silver/us_stocks_sip/quotes_v1/year=2024/month=06/date=2024-06-14"
+    t_dir.mkdir(parents=True)
+    q_dir.mkdir(parents=True)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            COPY (
+                SELECT * FROM (VALUES
+                    ('AAPL', 100::BIGINT, 99::BIGINT, 100.0::DOUBLE, 10::UINTEGER,
+                     11::SMALLINT, ''::VARCHAR, 0::TINYINT),
+                    ('AAPL', 300::BIGINT, 299::BIGINT, 101.0::DOUBLE, 20::UINTEGER,
+                     11::SMALLINT, ''::VARCHAR, 7::TINYINT)
+                ) AS t(ticker, sip_timestamp, participant_timestamp, price, size,
+                       exchange, conditions, correction)
+            ) TO '{t_dir / "data.parquet"}' (FORMAT PARQUET);
+            COPY (
+                SELECT * FROM (VALUES
+                    ('AAPL', 200::BIGINT, 190::BIGINT, NULL::DOUBLE, NULL::UINTEGER,
+                     NULL::DOUBLE, NULL::UINTEGER, 0::UINTEGER, false, false)
+                ) AS q(ticker, bucket_end_ts, last_sip_timestamp, bid_price, bid_size,
+                       ask_price, ask_size, quote_updates, is_locked, is_valid_nbbo)
+            ) TO '{q_dir / "data.parquet"}' (FORMAT PARQUET);
+            """
+        )
+        rows = asof_join_trades_to_quotes(con, tmp_path, "AAPL", day).fetchall()
+        cols = asof_join_trades_to_quotes(con, tmp_path, "AAPL", day).columns
+    finally:
+        con.close()
+
+    assert "correction" in cols
+    assert "is_valid_nbbo" in cols
+    assert len(rows) == 2  # Left join preserves pre-quote trade at sip_timestamp=100
+    by_ts = {r[cols.index("sip_timestamp")]: r for r in rows}
+    assert by_ts[100][cols.index("quote_bucket_end_ts")] is None
+    assert by_ts[300][cols.index("correction")] == 7
+    assert by_ts[300][cols.index("is_valid_nbbo")] is False
+    assert by_ts[300][cols.index("bid_price")] is None
+

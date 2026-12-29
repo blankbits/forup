@@ -255,12 +255,12 @@ class RefdataSnapshot:
         if warmup_td > 0 and future_days_fn is not None:
             future = future_days_fn(trading_date, warmup_td)
             horizon = future[-1] if future else trading_date
-            for iv in self.memberships:
-                if (
-                    trading_date < iv.valid_from <= horizon
-                    and iv.ticker not in by_ticker
-                    and iv.composite_figi not in seen_figis
-                ):
+            candidates = sorted(
+                (iv for iv in self.memberships if trading_date < iv.valid_from <= horizon),
+                key=lambda iv: (iv.valid_from, iv.ticker, iv.composite_figi),
+            )
+            for iv in candidates:
+                if iv.ticker not in by_ticker and iv.composite_figi not in seen_figis:
                     reused = any(
                         other.composite_figi != iv.composite_figi
                         and other.ticker == iv.ticker

@@ -11,6 +11,7 @@ import datetime as dt
 from pathlib import Path
 
 import duckdb
+from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.paths import refdata_memberships_rel_path
 
 from massive_ingest.config import resolve_refdata_uri
@@ -112,10 +113,19 @@ def asof_join_trades_to_quotes(
     """Align each trade causally with the latest completed 1s NBBO snapshot."""
     trades_glob = silver_glob(storage_root, trades_dataset)
     quotes_glob = silver_glob(storage_root, quotes_dataset)
+    q_cols = {
+        str(r[0])
+        for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet({_quote_sql_str(quotes_glob)}, "
+            "hive_partitioning=true) LIMIT 0"
+        ).fetchall()
+    }
+    valid_col = "is_valid_nbbo" if "is_valid_nbbo" in q_cols else "TRUE AS is_valid_nbbo"
     return con.sql(
-        """
+        f"""
         WITH t AS (
-            SELECT ticker, sip_timestamp, participant_timestamp, price, size, exchange, conditions
+            SELECT ticker, sip_timestamp, participant_timestamp, price, size,
+                   exchange, conditions, correction
             FROM read_parquet($trades_glob, hive_partitioning=true)
             WHERE date = $trading_date AND ticker = $ticker
         ),
@@ -124,7 +134,7 @@ def asof_join_trades_to_quotes(
                    bucket_end_ts AS quote_bucket_end_ts,
                    last_sip_timestamp AS quote_sip_timestamp,
                    bid_price, bid_size, ask_price, ask_size,
-                   quote_updates, is_locked
+                   quote_updates, is_locked, {valid_col}
             FROM read_parquet($quotes_glob, hive_partitioning=true)
             WHERE date = $trading_date AND ticker = $ticker
         )
@@ -138,9 +148,10 @@ def asof_join_trades_to_quotes(
             q.ask_size,
             (q.bid_price + q.ask_price) / 2.0 AS mid_price,
             q.quote_updates,
-            q.is_locked
+            q.is_locked,
+            q.is_valid_nbbo
         FROM t
-        ASOF JOIN q
+        ASOF LEFT JOIN q
           ON t.ticker = q.ticker
          AND t.sip_timestamp >= q.quote_bucket_end_ts
         ORDER BY t.sip_timestamp

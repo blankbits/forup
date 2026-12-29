@@ -114,9 +114,13 @@ def prior_trading_days(
     if count <= 0:
         return []
     cal = _xnys()
+    first_day = cal.first_session.date()
+    last_day = cal.last_session.date()
     lookback_cal_days = max(count * 3, 60)
-    start_probe = trading_date - dt.timedelta(days=lookback_cal_days)
-    end_probe = trading_date - dt.timedelta(days=1)
+    start_probe = max(first_day, trading_date - dt.timedelta(days=lookback_cal_days))
+    end_probe = min(last_day, trading_date - dt.timedelta(days=1))
+    if start_probe > end_probe:
+        return []
     sessions = cal.sessions_in_range(start_probe.isoformat(), end_probe.isoformat())
     days = [ts.date() for ts in sessions]
     if exclude_early_close:
@@ -129,8 +133,12 @@ def future_trading_days(trading_date: dt.date, count: int) -> list[dt.date]:
     if count <= 0:
         return []
     cal = _xnys()
-    end_probe = trading_date + dt.timedelta(days=max(count * 3, 60))
-    start_probe = trading_date + dt.timedelta(days=1)
+    first_day = cal.first_session.date()
+    last_day = cal.last_session.date()
+    start_probe = max(first_day, trading_date + dt.timedelta(days=1))
+    end_probe = min(last_day, trading_date + dt.timedelta(days=max(count * 3, 60)))
+    if start_probe > end_probe:
+        return []
     sessions = cal.sessions_in_range(start_probe.isoformat(), end_probe.isoformat())
     return [ts.date() for ts in sessions[:count]]
 
