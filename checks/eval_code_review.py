@@ -204,6 +204,9 @@ def _run_wire_nudge_smoke(
         (repo / ".agents" / "skills" / "code-review" / "RUBRIC.md").write_text(rubric_src.read_text(encoding="utf-8"), encoding="utf-8")
         agents_src = REPO_ROOT / "AGENTS.md"
         (repo / "AGENTS.md").write_text(agents_src.read_text(encoding="utf-8"), encoding="utf-8")
+        policy_src = REPO_ROOT / "checks" / "review_policy.json"
+        (repo / "checks").mkdir(parents=True, exist_ok=True)
+        (repo / "checks" / "review_policy.json").write_text(policy_src.read_text(encoding="utf-8"), encoding="utf-8")
         (repo / "apps" / "demo").mkdir(parents=True, exist_ok=True)
         (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
         _git(repo, "add", ".")
