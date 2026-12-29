@@ -511,12 +511,21 @@ def compute_tod_baselines_for_points(
 
                 for h_day, local_bar in fallback_entries:
                     bar_sql = _quote_sql_str(str(local_bar))
-                    _sh, _sl, _sc, sv_expr, _sdv = settled_bar_exprs(
+                    sh_expr, sl_expr, _sc, sv_expr, _sdv = settled_bar_exprs(
                         con, bar_sql, table_alias="b"
                     )
                     con.execute(
                         f"""
                         INSERT INTO sparse_bins
+                        WITH valid_figis AS (
+                            SELECT b.composite_figi
+                            FROM read_parquet({bar_sql}) AS b
+                            SEMI JOIN batch_figis AS bf
+                              ON b.composite_figi = bf.composite_figi
+                            WHERE b.is_rth
+                            GROUP BY b.composite_figi
+                            HAVING max({sh_expr}) IS NOT NULL AND min({sl_expr}) IS NOT NULL
+                        )
                         SELECT
                             b.composite_figi,
                             DATE '{h_day.isoformat()}' AS hist_date,
@@ -524,8 +533,8 @@ def compute_tod_baselines_for_points(
                             COALESCE(SUM({sv_expr}), 0)::DOUBLE
                                 * COALESCE(sf.vol_adj, 1.0) AS adj_vol
                         FROM read_parquet({bar_sql}) AS b
-                        SEMI JOIN batch_figis AS bf
-                          ON b.composite_figi = bf.composite_figi
+                        SEMI JOIN valid_figis AS vf
+                          ON b.composite_figi = vf.composite_figi
                         INNER JOIN calendar_window AS cw
                           ON cw.hist_date = DATE '{h_day.isoformat()}'
                          AND NOT cw.is_early_close

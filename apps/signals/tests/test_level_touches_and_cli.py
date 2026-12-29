@@ -984,3 +984,66 @@ def test_cooldown_rearms_after_bar_and_checks_full_range(tmp_path: Path) -> None
         con.close()
     assert secs == [1, 42]
 
+
+def test_cooldown_resets_away_since_on_cross_level_jump(tmp_path: Path) -> None:
+    _seed_refdata(tmp_path / "refdata")
+    derived = LocalStorage(tmp_path / "derived")
+
+    target_day = dt.date(2024, 6, 14)
+    prior5 = prior_trading_days(target_day, 5, exclude_early_close=True)
+    for d in prior5:
+        _write_tod_10s(derived, d, [("BBG_AAPL", 0, 100)])
+
+    _write_session_levels(
+        derived,
+        target_day,
+        [("BBG_AAPL", "AAPL", 100.0, prior5[-1], 100.0, prior5[-1], 90.0, prior5[0], 99.0)],
+    )
+    # Cooldown=10s, excursion=10bps (0.10).
+    # sec 1: touch high=100.0 (disarmed)
+    # sec 2: away BELOW at 99.0 -> away_since=2, away_side="below"
+    # sec 15: jumps ABOVE at 101.0 without trading inside band -> must reset away_since=15,
+    #         away_side="above" (NOT re-arm at sec 15!)
+    # sec 16: returns to 100.0 -> still disarmed!
+    # sec 20: away ABOVE at 101.0 -> away_since=20, away_side="above"
+    # sec 30: still away ABOVE at 101.0 -> re-arms!
+    # sec 31: touches 100.0 -> second touch emitted!
+    _write_trades_1s(
+        derived,
+        target_day,
+        [
+            ("BBG_AAPL", "AAPL", 1, 100.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 2, 99.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 15, 101.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 16, 100.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 20, 101.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 30, 101.0, 100, 0, 0, False),
+            ("BBG_AAPL", "AAPL", 31, 100.0, 100, 0, 0, False),
+        ],
+    )
+
+    cfg = SignalsConfig(
+        storage=StorageConfig(root_uri=str(tmp_path)),
+        level_touches=LevelTouchesConfig(
+            retouch_mode="cooldown",
+            retouch_excursion_bps=10.0,
+            retouch_cooldown_s=10,
+        ),
+    )
+    runner = SignalsRunner(cfg)
+    summaries = runner.run_detectors(["level_touches"], [target_day])
+    assert summaries[0].failed == 0
+    cand_path = runner.signals_storage.uri_for(level_touches_rel_path(target_day, version=1))
+    con = duckdb.connect(":memory:")
+    try:
+        secs = [
+            r[0]
+            for r in con.sql(
+                f"SELECT sec_since_open FROM read_parquet('{cand_path}') ORDER BY sec_since_open"
+            ).fetchall()
+        ]
+    finally:
+        con.close()
+    assert secs == [1, 31]
+
+

@@ -207,7 +207,7 @@ def level_touches_config_hash(config: SignalsConfig) -> str:
             "retouch_mode": config.level_touches.retouch_mode,
             "retouch_excursion_bps": config.level_touches.retouch_excursion_bps,
             "retouch_cooldown_s": config.level_touches.retouch_cooldown_s,
-            "cooldown_spec": "end_of_bar_full_range_v2",
+            "cooldown_spec": "end_of_bar_full_range_side_v3",
             "z_eps": config.level_touches.z_eps,
         },
     }
@@ -683,6 +683,7 @@ def _compute_first_touch_events(
         touch_count: dict[tuple[str, int], int] = defaultdict(int)
         armed: dict[tuple[str, int], bool] = {k: True for k in active_levels}
         away_since: dict[tuple[str, int], int | None] = {k: None for k in active_levels}
+        away_side: dict[tuple[str, int], str | None] = {k: None for k in active_levels}
 
         for row in inst_bars:
             sec = int(row[col_idx["sec_since_open"]])
@@ -726,6 +727,7 @@ def _compute_first_touch_events(
                     touch_count[key] += 1
                     armed[key] = False
                     away_since[key] = None
+                    away_side[key] = None
                     touched_this_bar.add(key)
 
                 hits.sort(key=lambda h: h[0])
@@ -850,14 +852,18 @@ def _compute_first_touch_events(
                     else:
                         dist_away = min(abs(b_low - l_px), abs(b_high - l_px)) / l_px
                     if dist_away >= excursion_frac:
+                        cur_side = "above" if b_low > l_px else "below"
                         started = away_since[key]
-                        if started is None:
+                        if started is None or away_side[key] != cur_side:
                             away_since[key] = sec
+                            away_side[key] = cur_side
                         elif (sec - started) >= cooldown_s:
                             armed[key] = True
                             away_since[key] = None
+                            away_side[key] = None
                     else:
                         away_since[key] = None
+                        away_side[key] = None
 
     del bar_rows, bars_by_figi
     return raw_candidates
