@@ -121,13 +121,15 @@ function toEpochMs(ts) {
 
 const EXACT_INT_TIMESTAMP_KEYS = new Set(['sip_timestamp', 'participant_timestamp', 't']);
 
-async function fetchMassiveJson(url, apiKey) {
+async function fetchMassiveJson(url, apiKey, signal) {
+  const timeoutSig = AbortSignal.timeout(6000);
+  const fetchSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
   const res = await fetch(url, {
     headers: {
       Authorization: `Bearer ${apiKey}`,
       Accept: 'application/json',
     },
-    signal: AbortSignal.timeout(6000),
+    signal: fetchSignal,
   });
   let body = null;
   try {
@@ -195,17 +197,20 @@ async function handleBootstrap(req, res, url) {
     return;
   }
 
-  const rawHeaderKey = req.headers['x-feed-api-key'];
-  const headerKey = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
-  const apiKey = headerKey || SERVER_MASSIVE_API_KEY;
+  const apiKey = SERVER_MASSIVE_API_KEY;
   if (!apiKey) {
     sendJson(res, 401, {
       ok: false,
       status: 401,
-      message: 'No market data API key configured on server or provided by client.',
+      message: 'MASSIVE_API_KEY is not configured on the server.',
     });
     return;
   }
+
+  const abortCtrl = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abortCtrl.abort();
+  });
 
   const encSym = encodeURIComponent(rawSymbol);
 
@@ -214,17 +219,21 @@ async function handleBootstrap(req, res, url) {
       const [snapRes, quoteRes, tradeRes] = await Promise.all([
         fetchMassiveJson(
           `${MASSIVE_API_BASE_URL}/v2/snapshot/locale/us/markets/stocks/tickers/${encSym}`,
-          apiKey
+          apiKey,
+          abortCtrl.signal
         ),
         fetchMassiveJson(
           `${MASSIVE_API_BASE_URL}/v3/quotes/${encSym}?limit=1&order=desc`,
-          apiKey
+          apiKey,
+          abortCtrl.signal
         ),
         fetchMassiveJson(
           `${MASSIVE_API_BASE_URL}/v3/trades/${encSym}?limit=100&order=desc`,
-          apiKey
+          apiKey,
+          abortCtrl.signal
         ),
       ]);
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
 
       const statuses = [snapRes.status, quoteRes.status, tradeRes.status];
       if (statuses.includes(401)) {
@@ -446,13 +455,16 @@ async function handleBootstrap(req, res, url) {
       const [quoteRes, tradeRes] = await Promise.all([
         fetchMassiveJson(
           `${MASSIVE_API_BASE_URL}/futures/v1/quotes/${encSym}?limit=1&order=desc`,
-          apiKey
+          apiKey,
+          abortCtrl.signal
         ),
         fetchMassiveJson(
           `${MASSIVE_API_BASE_URL}/futures/v1/trades/${encSym}?limit=100&order=desc`,
-          apiKey
+          apiKey,
+          abortCtrl.signal
         ),
       ]);
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
 
       const futStatuses = [quoteRes.status, tradeRes.status];
       if (futStatuses.includes(401)) {
@@ -547,6 +559,7 @@ async function handleBootstrap(req, res, url) {
       message: `REST bootstrap not implemented for ${assetClass}.`,
     });
   } catch (err) {
+    if (abortCtrl.signal.aborted || res.writableEnded) return;
     console.error('[bootstrap]', rawSymbol, err?.message || err);
     sendJson(res, 502, {
       ok: false,
@@ -557,10 +570,15 @@ async function handleBootstrap(req, res, url) {
 }
 
 async function handleHistoricalRequest(url, res) {
+  const abortCtrl = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abortCtrl.abort();
+  });
   try {
     if (url.pathname === '/api/historical/availability') {
       const refresh = url.searchParams.get('refresh') === '1';
       const data = await historicalStore.getAvailability(refresh);
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       sendJson(res, 200, data);
       return;
     }
@@ -571,7 +589,9 @@ async function handleHistoricalRequest(url, res) {
         date: url.searchParams.get('date') || '',
         startTimeMs: url.searchParams.get('startTimeMs'),
         assetClass: url.searchParams.get('assetClass') || 'stocks',
+        signal: abortCtrl.signal,
       });
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       sendJson(res, 200, data);
       return;
     }
@@ -584,7 +604,9 @@ async function handleHistoricalRequest(url, res) {
         startTimeMs: url.searchParams.get('startTimeMs'),
         assetClass: url.searchParams.get('assetClass') || 'stocks',
         windowSec: Number.isFinite(windowSec) ? windowSec : 60,
+        signal: abortCtrl.signal,
       });
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       sendJson(res, 200, data);
       return;
     }
@@ -596,13 +618,16 @@ async function handleHistoricalRequest(url, res) {
         date: url.searchParams.get('date') || '',
         fromNs: url.searchParams.get('fromNs'),
         windowSec: Number.isFinite(windowSec) ? windowSec : 60,
+        signal: abortCtrl.signal,
       });
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       sendJson(res, data.ok ? 200 : data.status || 400, data);
       return;
     }
 
     sendJson(res, 404, { ok: false, message: 'Unknown historical endpoint' });
   } catch (err) {
+    if (abortCtrl.signal.aborted || res.writableEnded) return;
     console.error('[historical]', url.pathname, err?.message || err);
     sendJson(res, 502, {
       ok: false,
@@ -652,14 +677,12 @@ async function handleVapBackfill(req, res, url) {
     return;
   }
 
-  const rawHeaderKey = req.headers['x-feed-api-key'];
-  const headerKey = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
-  const apiKey = headerKey || SERVER_MASSIVE_API_KEY;
+  const apiKey = SERVER_MASSIVE_API_KEY;
   if (!apiKey) {
     sendJson(res, 401, {
       ok: false,
       status: 401,
-      message: 'No market data API key configured on server or provided by client.',
+      message: 'MASSIVE_API_KEY is not configured on the server.',
     });
     return;
   }

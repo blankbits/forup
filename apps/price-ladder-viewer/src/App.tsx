@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ConnectionAlertStrip } from './components/ConnectionAlertStrip';
 import { ConnectionModal } from './components/ConnectionModal';
 import { HelpModal } from './components/HelpModal';
@@ -206,12 +206,15 @@ export const App: React.FC = () => {
     feedHub.setPaused(true, pauseMessageForReason(reason));
   }, []);
 
+  const idleCtrlRef = useRef<ReturnType<typeof createIdleController> | null>(null);
+
   const resumeFeed = useCallback(() => {
     if (pauseReasonRef.current !== null) {
       pauseReasonRef.current = null;
       setPauseReason(null);
       feedHub.setPaused(false);
       setResumeEpoch((n) => n + 1);
+      idleCtrlRef.current?.manualResume();
     }
   }, []);
 
@@ -229,7 +232,9 @@ export const App: React.FC = () => {
         resumeFeed();
       },
     });
+    idleCtrlRef.current = ctrl;
     return () => {
+      idleCtrlRef.current = null;
       ctrl.destroy();
       if (alertRetryTimerRef.current !== null) {
         window.clearTimeout(alertRetryTimerRef.current);
@@ -602,7 +607,10 @@ export const App: React.FC = () => {
     });
   };
 
-  const supportedAssetOptions = getSupportedAssetClassOptions(appMode, config.mode);
+  const supportedAssetOptions = useMemo(
+    () => getSupportedAssetClassOptions(appMode, config.mode),
+    [appMode, config.mode]
+  );
 
   useEffect(() => {
     if (!supportedAssetOptions.some((o) => o.value === newAssetClass)) {
@@ -955,6 +963,7 @@ export const App: React.FC = () => {
                 key={slot.id}
                 type="button"
                 className={`mobile-tab-pill ${slot.id === activeId ? 'active' : ''}`}
+                aria-current={slot.id === activeId ? 'page' : undefined}
                 onClick={() => setFocusedId(slot.id)}
                 title={slot.spec.symbol}
               >

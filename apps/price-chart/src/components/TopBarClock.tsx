@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_TIME_ZONE,
   isValidTimeZone,
@@ -75,7 +75,7 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({ timeZone, onChangeTime
     return () => window.clearInterval(timer);
   }, []);
 
-  const computePos = () => {
+  const computePos = useCallback(() => {
     const btn = btnRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
@@ -84,7 +84,7 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({ timeZone, onChangeTime
       top: Math.round(rect.bottom + 5),
       left: Math.round(Math.min(Math.max(8, rect.left), maxLeft)),
     });
-  };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -98,6 +98,22 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({ timeZone, onChangeTime
         e.stopPropagation();
         setOpen(false);
         btnRef.current?.focus();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const items = Array.from(
+          menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? (curIdx + 1) % items.length
+            : curIdx <= 0
+              ? items.length - 1
+              : curIdx - 1;
+        items[nextIdx]?.focus();
       }
     };
     const onResize = () => setOpen(false);
@@ -110,7 +126,7 @@ export const TopBarClock: React.FC<TopBarClockProps> = ({ timeZone, onChangeTime
       document.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', onResize);
     };
-  }, [open]);
+  }, [open, computePos]);
 
   return (
     <>

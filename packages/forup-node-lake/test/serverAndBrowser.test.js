@@ -509,6 +509,9 @@ describe('forup-node-lake extra helpers', () => {
         sigtermHandler = fn;
         return process;
       }
+      if (ev === 'SIGINT') {
+        return process;
+      }
       return origOn(ev, fn);
     };
     let exitCode = null;

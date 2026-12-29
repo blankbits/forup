@@ -4,7 +4,7 @@ Minimal app index Web UX for deployed `forup` services on Google Cloud Run (`bla
 
 - **Zero external runtime dependencies:** Pure Python 3 stdlib HTTP server (`forup-hub`).
 - **Matches the `forup` dark trading-desk visual style:** Shares the exact palette, typography, compact top toolbar, and dense table layout used by `apps/refdata` and `apps/massive-ingest`.
-- **Clean scale-to-zero:** Server-side rendered HTML with zero client JS, zero background polling, and graceful `SIGTERM` shutdown.
+- **Clean scale-to-zero:** Server-side rendered HTML with a minimal row-click helper (`app.js`), zero background polling, and graceful `SIGTERM` shutdown.
 
 ## Adding or Updating Apps
 
@@ -40,6 +40,8 @@ pytest -v
 | :--- | :--- |
 | `GET /` | Server-rendered app index (`APP` and `DESCRIPTION` columns) |
 | `GET /assets/app.css` | Stylesheet |
+| `GET /assets/app.js` | Minimal row-click navigation helper |
+| `GET /favicon.svg` | Shared `forup` SVG favicon |
 | `GET /api/apps` | JSON list of indexed apps |
 | `GET /api/health` | Health check (`status`, `service`, `app_count`) |
 

@@ -234,6 +234,8 @@ export const App: React.FC = () => {
     setPauseReason(reason);
   }, []);
 
+  const idleCtrlRef = useRef<ReturnType<typeof createIdleController> | null>(null);
+
   const resumeFeed = useCallback(() => {
     if (pauseReasonRef.current !== null) {
       pauseReasonRef.current = null;
@@ -241,6 +243,7 @@ export const App: React.FC = () => {
       if (modeRef.current === 'live') {
         setResumeEpoch((n) => n + 1);
       }
+      idleCtrlRef.current?.manualResume();
     }
   }, []);
 
@@ -256,7 +259,11 @@ export const App: React.FC = () => {
         resumeFeed();
       },
     });
-    return () => ctrl.destroy();
+    idleCtrlRef.current = ctrl;
+    return () => {
+      idleCtrlRef.current = null;
+      ctrl.destroy();
+    };
   }, [pauseFeed, resumeFeed]);
 
   // Fetch Historical GCS availability when entering Historical mode

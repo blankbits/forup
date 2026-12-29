@@ -419,6 +419,34 @@ describe('createDuckDbLakeClient', () => {
 
       await client.close();
       await assert.rejects(() => client.withDuckDb(async () => 'nope'), /closed/i);
+
+      // Remote 401 must not trigger token refresh/retry if caller aborted.
+      let tokenCalls = 0;
+      let attempts = 0;
+      const remoteClient = createDuckDbLakeClient({
+        DuckDBInstance: mockDb.DuckDBInstance,
+        isRemoteHttp: true,
+        getBearerToken: async () => {
+          tokenCalls += 1;
+          return { token: `tok-${tokenCalls}`, expiresAtMs: Date.now() + 60_000 };
+        },
+      });
+      const ac2 = new AbortController();
+      await assert.rejects(
+        () =>
+          remoteClient.withDuckDb(
+            async () => {
+              attempts += 1;
+              ac2.abort(new Error('gone mid-query'));
+              throw new Error('HTTP 401 Unauthorized');
+            },
+            { signal: ac2.signal }
+          ),
+        /gone mid-query/
+      );
+      assert.equal(attempts, 1);
+      assert.equal(tokenCalls, 1);
+      await remoteClient.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

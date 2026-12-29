@@ -115,7 +115,6 @@ class FeedHub {
 
   unregisterLadder(ladderId: string): void {
     this.frameListeners.delete(ladderId);
-    this.chunkListeners.delete(ladderId);
     this.post({ type: 'unregister-ladder', ladderId });
   }
 
