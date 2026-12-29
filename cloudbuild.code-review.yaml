@@ -23,6 +23,7 @@ steps:
         fi
         git show origin/main:checks/ci_code_review.py > /tmp/ci_code_review.py
         python3 /tmp/ci_code_review.py \
+          --repo-root . \
           --base-ref origin/main \
           --rubric-ref origin/main \
           --pr-sha "$${target_sha}" \
