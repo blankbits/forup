@@ -194,6 +194,47 @@ def test_plugin_extensibility_via_runner_and_validator(tmp_path: Path) -> None:
     assert report.ok, f"Unexpected issues: {report.issues}"
 
 
+def test_validate_signals_dates_cleans_up_tmp_dir_per_day(tmp_path: Path) -> None:
+    seen_dirs: list[Path] = []
+
+    class _TrackingOrbDetector(_MockOrbDetector):
+        def validate_date(
+            self,
+            trading_date: dt.date,
+            *,
+            config: SignalsConfig,
+            signals_storage: LocalStorage,
+            con: duckdb.DuckDBPyConnection,
+            tmp_dir: Path,
+        ) -> list[ValidationIssue]:
+            for prev in seen_dirs:
+                assert not prev.exists(), f"Previous day's temp dir still exists: {prev}"
+            marker = tmp_dir / f"{trading_date.isoformat()}.parquet"
+            marker.write_bytes(b"ok")
+            seen_dirs.append(tmp_dir)
+            return []
+
+    lake = build_mini_lake(tmp_path / "lake")
+    reg = DetectorRegistry()
+    reg.register(_TrackingOrbDetector())
+    cfg = SignalsConfig(storage=StorageConfig(root_uri=str(lake)))
+    runner = SignalsRunner(cfg, registry=reg)
+    target_days = [dt.date(2024, 6, 13), dt.date(2024, 6, 14)]
+    runner.run_detectors(["orb"], target_days)
+
+    report = validate_signals_dates(
+        target_days,
+        config=cfg,
+        signals_storage=runner.signals_storage,
+        detectors=["orb"],
+        registry=reg,
+    )
+    assert report.ok, report.issues
+    assert len(seen_dirs) == len(target_days)
+    assert len(set(seen_dirs)) == len(target_days)
+    assert all(not d.exists() for d in seen_dirs)
+
+
 def test_default_config_hashes_are_stable() -> None:
     cfg = SignalsConfig()
     assert LevelTouchesDetector().config_hash(cfg) == "4f28f3419368faf2"

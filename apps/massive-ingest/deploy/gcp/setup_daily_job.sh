@@ -124,6 +124,7 @@ CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run jobs deploy "${QUEUE_JOB_NAME}
   --memory=1Gi \
   --task-timeout=86400s \
   --max-retries=0 \
+  --args="--config,/workspace/apps/massive-ingest/config/pipeline.yaml,runs,batch,--start,2021-01-01,--end,2024-12-31,--tasks,20,--poll-seconds,25" \
   --set-env-vars="FORUP_STORAGE_URI=gs://${BUCKET_NAME},FORUP_RUN_BACKEND=cloud_run,FORUP_GCP_PROJECT=${PROJECT_ID},FORUP_GCP_REGION=${REGION},FORUP_CLOUD_RUN_JOB=${JOB_NAME},FORUP_KEEP_BRONZE=false" \
   --set-secrets="MASSIVE_API_KEY=massive-api-key:latest,MASSIVE_S3_ACCESS_KEY_ID=massive-s3-access-key-id:latest,MASSIVE_S3_SECRET_ACCESS_KEY=massive-s3-secret-access-key:latest" \
   --quiet
