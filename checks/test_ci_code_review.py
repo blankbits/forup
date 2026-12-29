@@ -463,8 +463,8 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha="0" * 64, existing_comments=[owner_c], github_token="secret-tok") is None
     # Tier escalation (full_tier="deep" > prior "fast") must fall back to full review.
-    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="deep") is None
-    delta_ok = try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="fast")
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_tier="deep") is None
+    delta_ok = try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_tier="fast")
     assert delta_ok is not None and delta_ok.prior_head_sha == head1 and delta_ok.cumulative_churn > 10
     tight_policy = dataclasses.replace(DEFAULT_POLICY, delta_max_churn=1)
     assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", policy=tight_policy) is None
@@ -651,11 +651,10 @@ def test_weighted_churn_windowed_prepack_and_no_rebase_delta(tmp_path: Path) -> 
     _git(repo, "commit", "-m", "rb2 on new main")
     rb_head2 = _git(repo, "rev-parse", "HEAD")
     r_sha = compute_rubric_sha(repo, "origin/main")
-    rb_full = collect_diff_stats(repo, new_base, rb_head2, DEFAULT_POLICY)
     rb_state = build_review_state(base_sha=init_sha, head_sha=rb_head1, rubric_sha=r_sha, passed=True, blockers=[], full_stats=collect_diff_stats(repo, init_sha, rb_head1, DEFAULT_POLICY), full_tier="fast", cumulative_churn=2)
     assert rb_state is not None
     rb_comment = {"id": 10, "body": f"{PR_COMMENT_MARKER}\n{encode_state_comment(rb_state, 'tok')}", "author_association": "OWNER"}
-    assert try_load_delta_review(repo_root=repo, base_sha=new_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast") is None
+    assert try_load_delta_review(repo_root=repo, base_sha=new_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_tier="fast") is None
 
 
 
@@ -1259,7 +1258,7 @@ def test_pr_b_speedups(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
         patch("checks.review.agent.get_access_token", side_effect=RuntimeError("should not await")),
         patch("checks.review.agent.call_vertex_ai") as mock_ai,
     ):
-        assert run_review(repo_root=repo, base_ref=base_sha, head_ref=sib_sha, rubric_ref="origin/main", project="blankbits", location="global", pr_number=12) == 0
+        assert run_review(repo_root=repo, base_ref=base_sha, head_ref=sib_sha, rubric_ref="origin/main", project="blankbits", location="global", pr_number=12) == 1
         mock_ai.assert_not_called()
     assert '"event": "review_superseded"' in capsys.readouterr().err
 
@@ -1272,14 +1271,16 @@ def test_pr_b_speedups(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> No
     pf = json.loads(capsys.readouterr().out)
     assert pf["ok"] is True and pf["tier"] == "deep" and pf["thinking_level"] == "HIGH" and pf["est_prompt_tokens"] > 0 and pf["prepacked_files"] >= 2
     rc_big = mod.main(["--preflight", "--repo-root", str(repo), "--base-ref", base_sha, "--pr-sha", sib_sha, "--rubric-ref", "origin/main", "--max-files", "1"])
-    assert rc_big == 1 and json.loads(capsys.readouterr().out)["reason"] == "size_cap_exceeded"
+    pf_big = json.loads(capsys.readouterr().out)
+    assert rc_big == 1 and pf_big["reason"] == "size_cap_exceeded" and pf_big["max_turns"] == 0
     _git(repo, "checkout", "-b", "feat/pf-gen", base_sha)
     (repo / "uv.lock").write_text("v=2\n", encoding="utf-8")
     _git(repo, "add", "uv.lock")
     _git(repo, "commit", "-m", "lock only")
     gen_sha = _git(repo, "rev-parse", "HEAD")
     rc_gen = mod.main(["--preflight", "--repo-root", str(repo), "--base-ref", base_sha, "--pr-sha", gen_sha, "--rubric-ref", "origin/main"])
-    assert rc_gen == 0 and json.loads(capsys.readouterr().out)["tier"] == "short_circuit_pass"
+    pf_gen = json.loads(capsys.readouterr().out)
+    assert rc_gen == 0 and pf_gen["tier"] == "short_circuit_pass" and pf_gen["max_turns"] == 0
 
     # 5. _blob_line_count enforces MAX_BLOB_READ_BYTES before calling git show.
     oversize_tree = f"100644 blob {'a' * 40} {MAX_BLOB_READ_BYTES + 1}\tapps/demo/big.txt\x00"

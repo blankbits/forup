@@ -219,7 +219,7 @@ def _is_catalog_trigger_source(rel_path: str) -> bool:
 
 
 def _list_added_files(repo_root: Path, base_sha: str, head_sha: str, attr_ref: str) -> set[str]:
-    rc, out, _ = run_git(repo_root, [f"--attr-source={attr_ref}", "diff", "--diff-filter=A", "--name-only", "-z", base_sha, head_sha], strip=False)
+    rc, out, _ = run_git(repo_root, [f"--attr-source={attr_ref}", "diff", "-M", "--diff-filter=A", "--name-only", "-z", base_sha, head_sha], strip=False)
     if rc != 0 or not out:
         return set()
     return {p for p in out.split("\x00") if p}

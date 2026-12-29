@@ -402,11 +402,11 @@ def preflight_review(
         "weighted_churn": stats.weighted_churn, "blocked_paths": blocked,
     }
     if stats.added_lines > max_lines or len(stats.non_generated_files) > max_f:
-        return {**common, "ok": False, "reason": "size_cap_exceeded", "tier": "short_circuit_fail", "model": "", "thinking_level": "", "diff_bytes": 0, "prepacked_files": 0, "est_prompt_tokens": 0}
+        return {**common, "ok": False, "reason": "size_cap_exceeded", "tier": "short_circuit_fail", "model": "", "thinking_level": "", "max_turns": 0, "diff_bytes": 0, "prepacked_files": 0, "est_prompt_tokens": 0}
     if blocked:
-        return {**common, "ok": False, "reason": "blocked_paths", "tier": "short_circuit_fail", "model": "", "thinking_level": "", "diff_bytes": 0, "prepacked_files": 0, "est_prompt_tokens": 0}
+        return {**common, "ok": False, "reason": "blocked_paths", "tier": "short_circuit_fail", "model": "", "thinking_level": "", "max_turns": 0, "diff_bytes": 0, "prepacked_files": 0, "est_prompt_tokens": 0}
     if not stats.non_generated_files:
-        return {**common, "ok": True, "reason": "generated_only", "tier": "short_circuit_pass", "model": "", "thinking_level": "", "diff_bytes": 0, "prepacked_files": 0, "est_prompt_tokens": 0}
+        return {**common, "ok": True, "reason": "generated_only", "tier": "short_circuit_pass", "model": "", "thinking_level": "", "max_turns": 0, "diff_bytes": 0, "prepacked_files": 0, "est_prompt_tokens": 0}
     tier = select_review_tier(stats, policy, weighted_churn=stats.weighted_churn)
     sys_inst = build_system_instruction(repo_root, rubric_ref)
     ctx = load_review_context(repo_root, base_sha, head_sha, stats, rubric_ref, policy, attr_source=base_sha)
@@ -422,16 +422,21 @@ def preflight_review(
 def _fetch_pre_llm_io(
     *, repo_slug: str, pr_number: int, gh_token: str, need_gcp_token: bool, expected_head_sha: str,
 ) -> tuple[dict[str, str] | None, list[dict[str, Any]] | None, str | None]:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        f_meta = pool.submit(fetch_pr_metadata, repo_slug=repo_slug, pr_number=pr_number, github_token=gh_token)
-        f_comments = pool.submit(fetch_pr_comments, repo_slug=repo_slug, pr_number=pr_number, github_token=gh_token)
-        f_tok = pool.submit(get_access_token) if need_gcp_token else None
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    f_meta = pool.submit(fetch_pr_metadata, repo_slug=repo_slug, pr_number=pr_number, github_token=gh_token)
+    f_comments = pool.submit(fetch_pr_comments, repo_slug=repo_slug, pr_number=pr_number, github_token=gh_token)
+    f_tok = pool.submit(get_access_token) if need_gcp_token else None
+    superseded = False
+    try:
         pr_meta = f_meta.result()
-        comments = f_comments.result()
         if pr_meta and pr_meta.get("head_sha") and pr_meta["head_sha"] != expected_head_sha:
-            return pr_meta, comments, None
+            superseded = True
+            return pr_meta, None, None
+        comments = f_comments.result()
         gcp_tok = f_tok.result() if f_tok is not None else None
-    return pr_meta, comments, gcp_tok
+        return pr_meta, comments, gcp_tok
+    finally:
+        pool.shutdown(wait=not superseded, cancel_futures=superseded)
 
 
 def run_review(
@@ -481,12 +486,13 @@ def run_review(
         if allow_refresh and fetched_tok is not None:
             access_token = fetched_tok
         if pr_metadata and pr_metadata.get("head_sha") and pr_metadata["head_sha"] != head_sha:
+            # Fail closed so an unreviewed superseded commit SHA never receives a passing required check.
             log_event("review_superseded", pr_number=pr_number, head_sha=head_sha[:12], latest_head_sha=pr_metadata["head_sha"][:12])
-            return 0
+            return 1
         delta = try_load_delta_review(
             repo_root=repo_root, base_sha=base_sha, head_sha=head_sha, rubric_sha=rubric_sha,
             existing_comments=existing_comments or [], github_token=gh_token,
-            full_stats=stats, full_tier=full_tier_obj.name, policy=policy,
+            full_tier=full_tier_obj.name, policy=policy,
         )
 
     if delta is not None:

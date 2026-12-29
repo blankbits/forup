@@ -255,7 +255,7 @@ def try_load_delta_review(
     *, repo_root: Path, base_sha: str, head_sha: str, rubric_sha: str,
     existing_comments: list[dict[str, Any]], github_token: str,
     policy: ReviewPolicy = DEFAULT_POLICY,
-    full_stats: DiffStatSummary | None = None, full_tier: str = "",
+    full_tier: str = "",
 ) -> DeltaReview | None:
     if not existing_comments or not github_token:
         return None
