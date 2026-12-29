@@ -362,6 +362,7 @@ class DeltaReview:
     delta_stats: DiffStatSummary
     cumulative_churn: int = 0
     rebased: bool = False
+    diff_pathspecs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -695,9 +696,13 @@ def _parse_numstat_z(numstat_z: str) -> tuple[list[str], int, int, dict[str, str
     return changed, added_total, deleted_total, rename_sources
 
 
-def _collect_diff_stats(repo_root: Path, base_sha: str, head_sha: str) -> DiffStatSummary:
+def _collect_diff_stats(
+    repo_root: Path, base_sha: str, head_sha: str, *, pathspecs: tuple[str, ...] = (), attr_source: str = "",
+) -> DiffStatSummary:
+    attr_ref = attr_source or base_sha
+    tail = ["--", *(f":(literal){p}" for p in pathspecs)] if pathspecs else []
     rc, numstat_z, stderr = _run_git(
-        repo_root, [f"--attr-source={base_sha}", "diff", "--numstat", "-z", "-M", base_sha, head_sha], strip=False
+        repo_root, [f"--attr-source={attr_ref}", "diff", "--numstat", "-z", "-M", base_sha, head_sha, *tail], strip=False
     )
     if rc != 0:
         raise RuntimeError(f"git diff --numstat failed: {stderr}")
@@ -706,7 +711,7 @@ def _collect_diff_stats(repo_root: Path, base_sha: str, head_sha: str) -> DiffSt
         raise RuntimeError(f"Empty diff between {base_sha[:12]} and {head_sha[:12]}.")
 
     rc, stat_text, stderr = _run_git(
-        repo_root, [f"--attr-source={base_sha}", "diff", "--stat", "-M", base_sha, head_sha]
+        repo_root, [f"--attr-source={attr_ref}", "diff", "--stat", "-M", base_sha, head_sha, *tail]
     )
     if rc != 0:
         raise RuntimeError(f"git diff --stat failed: {stderr}")
@@ -1225,24 +1230,32 @@ def _try_load_delta_review(
         return None
     prior_files = set(prior_state["files"])
     rebased = False
+    scope_paths: tuple[str, ...] = ()
     if prior_base == base_sha:
         rc, _, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", prior_head, head_sha])
         if rc != 0:
             return None
     else:
+        if full_stats is None:
+            return None
         rc_anc, _, _ = _run_git(repo_root, ["merge-base", "--is-ancestor", prior_base, base_sha])
         if rc_anc != 0:
             return None
-        rc_ov, main_diff_z, _ = _run_git(repo_root, ["diff", "--name-only", "-z", prior_base, base_sha], strip=False)
+        rc_ov, main_diff_z, _ = _run_git(
+            repo_root, ["diff", "--no-renames", "--name-only", "-z", prior_base, base_sha], strip=False
+        )
         if rc_ov != 0:
             return None
         main_touched = {p for p in main_diff_z.split("\x00") if p}
-        pr_paths = set(full_stats.changed_files) if full_stats is not None else set()
+        pr_paths = {*full_stats.changed_files, *full_stats.rename_sources.values()}
         if main_touched & (pr_paths | prior_files):
+            return None
+        scope_paths = tuple(sorted(pr_paths | prior_files))
+        if not scope_paths:
             return None
         rebased = True
     try:
-        delta_stats = _collect_diff_stats(repo_root, prior_head, head_sha)
+        delta_stats = _collect_diff_stats(repo_root, prior_head, head_sha, pathspecs=scope_paths, attr_source=base_sha)
     except RuntimeError:
         return None
     delta_churn = delta_stats.added_lines + delta_stats.deleted_lines
@@ -1271,6 +1284,7 @@ def _try_load_delta_review(
         delta_stats=delta_stats,
         cumulative_churn=cum_churn,
         rebased=rebased,
+        diff_pathspecs=scope_paths,
     )
 
 
@@ -1626,9 +1640,12 @@ def _batch_read_blobs(repo_root: Path, head_sha: str, paths: list[str], max_sing
     return blobs
 
 
-def _extract_hunk_ranges(repo_root: Path, base_sha: str, head_sha: str, rel_path: str) -> list[tuple[int, int]]:
+def _extract_hunk_ranges(
+    repo_root: Path, base_sha: str, head_sha: str, rel_path: str, *, attr_source: str = "",
+) -> list[tuple[int, int]]:
+    attr_ref = attr_source or base_sha
     rc, out, _ = _run_git(
-        repo_root, [f"--attr-source={base_sha}", "diff", "-U0", base_sha, head_sha, "--", rel_path], strip=False
+        repo_root, [f"--attr-source={attr_ref}", "diff", "-U0", base_sha, head_sha, "--", rel_path], strip=False
     )
     if rc != 0 or not out:
         return []
@@ -1680,6 +1697,7 @@ def _prepack_changed_files(
     candidates: list[str],
     *,
     base_sha: str = "",
+    attr_source: str = "",
     max_total_bytes: int = _MAX_PREPACK_FILE_BYTES,
     max_lines: int = _MAX_PREPACK_FILE_LINES,
 ) -> tuple[list[str], int]:
@@ -1703,7 +1721,7 @@ def _prepack_changed_files(
             numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines, start=1))
             header = f"#### `{rel_path}` ({len(lines)} lines)"
         elif base_sha:
-            hunks = _extract_hunk_ranges(repo_root, base_sha, head_sha, rel_path)
+            hunks = _extract_hunk_ranges(repo_root, base_sha, head_sha, rel_path, attr_source=attr_source)
             if not hunks:
                 continue
             numbered, shown = _format_windowed_lines(lines, hunks)
@@ -1731,9 +1749,12 @@ def _load_review_context(
     full_base_sha: str | None = None,
     pr_metadata: dict[str, str] | None = None,
     rebased: bool = False,
+    diff_pathspecs: tuple[str, ...] = (),
+    attr_source: str = "",
 ) -> ReviewContext:
     import tempfile
 
+    attr_ref = attr_source or full_base_sha or base_sha
     changed_files = stats.changed_files
     skipped_gen = [p for p in changed_files if _is_generated_or_lockfile(p)]
     candidates = [p for p in changed_files if not _is_generated_or_lockfile(p)]
@@ -1756,13 +1777,14 @@ def _load_review_context(
 
     diff_out = ""
     if candidates:
+        base_specs = [f":(literal){p}" for p in diff_pathspecs] if diff_pathspecs else ["."]
         excludes = [f":(exclude,literal){p}" for p in sorted(set(skipped_gen))]
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=True) as order_f:
             order_f.write("\n".join(candidates) + "\n")
             order_f.flush()
             rc, diff_out, stderr = _run_git(
                 repo_root,
-                [f"--attr-source={base_sha}", "diff", "-M", "-U5", f"-O{order_f.name}", base_sha, head_sha, "--", ".", *excludes],
+                [f"--attr-source={attr_ref}", "diff", "-M", "-U5", f"-O{order_f.name}", base_sha, head_sha, "--", *base_specs, *excludes],
                 strip=False,
             )
         if rc != 0:
@@ -1785,6 +1807,7 @@ def _load_review_context(
         head_sha,
         prepack_list,
         base_sha=base_sha,
+        attr_source=attr_ref,
         max_total_bytes=_ACTIVE_POLICY.max_prepack_file_bytes,
         max_lines=_ACTIVE_POLICY.max_prepack_file_lines,
     )
@@ -2035,14 +2058,27 @@ def _run_scout(
             for (nm, args), res in zip(read_calls, results, strict=True):
                 if "error" in res:
                     continue
-                entry = f"#### `{nm}` `{json.dumps(args, sort_keys=True)}`\n```json\n{json.dumps(res, ensure_ascii=False)}\n```"
+                res_json = json.dumps(res, ensure_ascii=False)
+                r_fence = _fence_for_content(res_json)
+                entry = f"#### `{nm}` `{json.dumps(args, sort_keys=True)}`\n{r_fence}json\n{res_json}\n{r_fence}"
                 entry_bytes = len(entry.encode("utf-8"))
                 if used_bytes + entry_bytes <= 100_000:
                     gathered.append(entry)
                     used_bytes += entry_bytes
             res_iter = iter(results)
+            resp_parts: list[dict[str, Any]] = []
+            for fc in fcs:
+                nm = str(fc.get("name") or "")
+                if nm == "finish_scout":
+                    resp_parts.append(_fn_part(fc, {"done": True}))
+                elif nm in {"read_file", "search_repo", "list_files"}:
+                    resp_parts.append(_fn_part(fc, next(res_iter)))
+                else:
+                    resp_parts.append(_fn_part(fc, {"error": f"Unknown tool: {nm}"}))
+            contents.append({"role": "user", "parts": resp_parts})
+        elif fcs:
             resp_parts = [
-                _fn_part(fc, {"done": True} if fc.get("name") == "finish_scout" else next(res_iter, {"ignored": True}))
+                _fn_part(fc, {"done": True} if str(fc.get("name") or "") == "finish_scout" else {"error": f"Unknown tool: {fc.get('name')}"})
                 for fc in fcs
             ]
             contents.append({"role": "user", "parts": resp_parts})
@@ -2051,10 +2087,16 @@ def _run_scout(
 
     if not gathered and not scout_summary:
         return "", access_token, turns_done
-    parts_out = ["### Scout-Gathered Context (Untrusted Head Tool Outputs)"]
+    scout_nonce = secrets.token_hex(8)
+    parts_out = [
+        f'<untrusted_pr_data nonce="{scout_nonce}">',
+        "### Scout-Gathered Context (Untrusted Head Tool Outputs & Scout Summary)",
+    ]
     if scout_summary:
-        parts_out.append(f"Scout summary: {scout_summary}")
+        s_fence = _fence_for_content(scout_summary)
+        parts_out.append(f"Scout summary:\n{s_fence}text\n{scout_summary}\n{s_fence}")
     parts_out.extend(gathered)
+    parts_out.append(f"</untrusted_pr_data nonce=\"{scout_nonce}\">")
     return "\n\n".join(parts_out), access_token, turns_done
 
 
@@ -2181,6 +2223,8 @@ def _run_review_with_policy(
         full_base_sha=base_sha if delta is not None else None,
         pr_metadata=pr_metadata,
         rebased=delta.rebased if delta is not None else False,
+        diff_pathspecs=delta.diff_pathspecs if delta is not None else (),
+        attr_source=base_sha,
     )
     sys.stderr.write(
         f"[ci-review] start tier={tier.name} model={tier.model} "

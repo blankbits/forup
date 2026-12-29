@@ -531,3 +531,143 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
         r2 = mod._execute_read_tools_parallel(repo, head_sha, calls[:1], cache)
     assert spy.call_count == 1 and r1[0] == r1[1] == r2[0]
 
+
+def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: Path) -> None:
+    import time
+
+    mod = _load_mod()
+    repo, init_sha = _init_repo(tmp_path)
+
+    # 1. Windowed pre-packing for a file > 600 lines.
+    _git(repo, "checkout", "-b", "feat/huge")
+    huge = repo / "apps" / "demo" / "huge.py"
+    huge.write_text("".join(f"x_{i} = {i}\n" for i in range(1, 701)), encoding="utf-8")
+    _git(repo, "add", "apps/demo/huge.py")
+    _git(repo, "commit", "-m", "add huge")
+    huge_base = _git(repo, "rev-parse", "HEAD")
+    lines = huge.read_text(encoding="utf-8").splitlines()
+    lines[399] = "x_400 = 999999"
+    huge.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/huge.py")
+    _git(repo, "commit", "-m", "edit middle")
+    huge_head = _git(repo, "rev-parse", "HEAD")
+    secs, cnt = mod._prepack_changed_files(repo, huge_head, ["apps/demo/huge.py"], base_sha=huge_base, attr_source=huge_base)
+    assert cnt == 1 and "imports + hunk windows" in secs[0] and "x_400 = 999999" in secs[0] and "1: x_1 = 1" in secs[0]
+
+    # 2. _weighted_routing_churn weights tests/docs at 0.25x and deletions at 0.5x.
+    _git(repo, "checkout", "-b", "feat/wchurn", "main")
+    (repo / "apps" / "demo" / "tests").mkdir(parents=True)
+    (repo / "apps" / "demo" / "tests" / "test_x.py").write_text("".join(f"a{i}=1\n" for i in range(40)), encoding="utf-8")
+    (repo / "README.md").write_text("".join(f"doc {i}\n" for i in range(40)), encoding="utf-8")
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a - b\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "wchurn")
+    wc_sha = _git(repo, "rev-parse", "HEAD")
+    # 40*0.25 (test) + 40*0.25 (doc) + (1 + 0.5*1) (app.py) = 21.5 -> 22
+    assert 20 <= mod._weighted_routing_churn(repo, init_sha, wc_sha) <= 24
+
+    # 3. Scout-Judge: untrusted nonce wrapper, dynamic fence, unknown-tool alignment, and failure fallback.
+    scout_calls: list[dict[str, object]] = []
+    scout_t1 = _mk_resp([
+        {"functionCall": {"id": "u1", "name": "bogus_tool", "args": {}}},
+        {"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}},
+        {"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "```triple backtick``` notes"}}},
+    ])
+    judge_ok = _mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}])
+
+    def _scout_ai(**kw: object) -> tuple[dict[str, object], str]:
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        scout_calls.append(json.loads(json.dumps(p)))
+        return scout_t1, "t"
+
+    with patch.object(mod, "_call_vertex_ai", side_effect=_scout_ai):
+        sc_out, _, sc_turns = mod._run_scout(
+            repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
+            project="blankbits", location="global", access_token="t", quota_project="",
+            allow_refresh=False, read_cache={}, deadline=time.monotonic() + 120.0, t_start=time.monotonic(),
+        )
+    assert sc_turns == 1 and sc_out.startswith('<untrusted_pr_data nonce="') and sc_out.endswith(">")
+    assert "````text" in sc_out and "Scout-Gathered Context" in sc_out
+    # Check scout failure degrades gracefully.
+    with patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("scout boom")):
+        sc_fail, _, _ = mod._run_scout(
+            repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
+            project="blankbits", location="global", access_token="t", quota_project="",
+            allow_refresh=False, read_cache={}, deadline=time.monotonic() + 120.0, t_start=time.monotonic(),
+        )
+    assert sc_fail == ""
+    # Unknown tool before read_file must get error, not read_file's output.
+    _s2_seen: list[dict[str, object]] = []
+    def _scout_align(**kw: object) -> tuple[dict[str, object], str]:
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        _s2_seen.append(json.loads(json.dumps(p)))
+        if len(_s2_seen) == 1:
+            return _mk_resp([
+                {"functionCall": {"id": "u1", "name": "bogus_tool", "args": {}}},
+                {"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}},
+            ]), "t"
+        return _mk_resp([{"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "done"}}}]), "t"
+    with patch.object(mod, "_call_vertex_ai", side_effect=_scout_align):
+        mod._run_scout(
+            repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
+            project="blankbits", location="global", access_token="t", quota_project="",
+            allow_refresh=False, read_cache={}, deadline=time.monotonic() + 120.0, t_start=time.monotonic(),
+        )
+    t2_parts = _s2_seen[1]["contents"][2]["parts"]  # type: ignore[index]
+    assert "error" in t2_parts[0]["functionResponse"]["response"]
+    assert "content" in t2_parts[1]["functionResponse"]["response"]
+
+    # End-to-end deep PR exercises Scout-Judge and passes verdict_thinking_level on Judge Turn 1.
+    _git(repo, "checkout", "-b", "feat/deep-sj", "main")
+    (repo / "AGENTS.md").write_text("# Updated\n", encoding="utf-8")
+    _git(repo, "add", "AGENTS.md")
+    _git(repo, "commit", "-m", "edit AGENTS")
+    sj_levels: list[str] = []
+    def _sj_ai(**kw: object) -> tuple[dict[str, object], str]:
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        ep = str(kw["endpoint"])
+        sj_levels.append(f"{'scout' if 'helium' in ep else 'judge'}:{p['generationConfig']['thinkingConfig']['thinkingLevel']}")
+        if "helium" in ep:
+            return _mk_resp([{"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "ok"}}}]), "t"
+        return judge_ok, "t"
+    with patch.object(mod, "_call_vertex_ai", side_effect=_sj_ai):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 0
+    assert sj_levels == ["scout:LOW", "judge:HIGH"]
+
+    # 4. Rebased delta excludes unrelated main commits, and rejects overlapping main rename.
+    _git(repo, "checkout", "-b", "feat/rb", "main")
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/app.py")
+    _git(repo, "commit", "-m", "rb1")
+    rb_head1 = _git(repo, "rev-parse", "HEAD")
+    # Advance main with an unrelated file.
+    _git(repo, "checkout", "main")
+    (repo / "unrelated.txt").write_text("MAIN_CHANGE\n", encoding="utf-8")
+    _git(repo, "add", "unrelated.txt")
+    _git(repo, "commit", "-m", "unrelated main")
+    new_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-b", "feat/rb2", new_base)
+    (repo / "apps" / "demo" / "app.py").write_text("def add(a: int, b: int) -> int:\n    return a + b + 2\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/app.py")
+    _git(repo, "commit", "-m", "rb2 on new main")
+    rb_head2 = _git(repo, "rev-parse", "HEAD")
+    r_sha = mod._compute_rubric_sha(repo, "origin/main")
+    rb_full = mod._collect_diff_stats(repo, new_base, rb_head2)
+    rb_state = mod._build_review_state(base_sha=init_sha, head_sha=rb_head1, rubric_sha=r_sha, passed=True, blockers=[], full_stats=mod._collect_diff_stats(repo, init_sha, rb_head1), full_tier="fast", cumulative_churn=2)
+    assert rb_state is not None
+    rb_comment = {"id": 10, "body": f"{mod._PR_COMMENT_MARKER}\n{mod._encode_state_comment(rb_state, 'tok')}", "author_association": "OWNER"}
+    rb_delta = mod._try_load_delta_review(repo_root=repo, base_sha=new_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast")
+    assert rb_delta is not None and rb_delta.rebased is True and rb_delta.delta_stats.changed_files == ["apps/demo/app.py"]
+    rb_ctx = mod._load_review_context(repo, rb_delta.prior_head_sha, rb_head2, rb_delta.delta_stats, "origin/main", full_base_sha=new_base, rebased=True, diff_pathspecs=rb_delta.diff_pathspecs, attr_source=new_base)
+    assert "MAIN_CHANGE" not in rb_ctx.user_prompt and "unrelated.txt" not in rb_ctx.user_prompt
+    # Overlapping rename on main must fall back to full review (caught by --no-renames).
+    _git(repo, "checkout", "main")
+    _git(repo, "mv", "apps/demo/app.py", "apps/demo/app_moved.py")
+    _git(repo, "commit", "-m", "main renames app.py")
+    ov_base = _git(repo, "rev-parse", "HEAD")
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=ov_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast") is None
+
+

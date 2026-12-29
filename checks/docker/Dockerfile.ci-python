@@ -5,7 +5,7 @@ RUN mkdir -p /tmp/biome && cd /tmp/biome && bun init -y >/dev/null 2>&1 && bun a
     && cp "$BIOME_BIN" /usr/local/bin/biome \
     && chmod 0755 /usr/local/bin/biome
 
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.12-trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=biome-src /usr/local/bin/biome /usr/local/bin/biome
