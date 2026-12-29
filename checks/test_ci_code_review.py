@@ -1079,3 +1079,31 @@ def test_eval_harness_offline() -> None:
     assert len(cases) == 10
     assert run_offline_eval() == []
     assert run_live_eval(case_id="no_such_case") == 1
+
+
+def test_final_turn_nudge_keeps_function_response_pure(tmp_path: Path) -> None:
+    repo, _ = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/nudge")
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "readme")
+    seen_tails: list[list[dict[str, object]]] = []
+    resps = [
+        _mk_resp([{"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "README.md"}}}]),
+        _mk_resp([{"functionCall": {"id": "s1", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]),
+    ]
+
+    def _cap(**kw: object) -> tuple[dict[str, object], str]:
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        seen_tails.append(json.loads(json.dumps(p["contents"][-1]["parts"])))
+        return resps[len(seen_tails) - 1], "t"
+
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_cap):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=2, token="t") == 0
+    assert len(seen_tails) == 2
+    assert all("text" not in part for part in seen_tails[1])
+    fn_resp = seen_tails[1][0]["functionResponse"]
+    assert isinstance(fn_resp, dict) and isinstance(fn_resp["response"], dict)
+    assert "final turn" in str(fn_resp["response"].get("_review_note", ""))
+
