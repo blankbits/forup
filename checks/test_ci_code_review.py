@@ -18,6 +18,27 @@ from unittest.mock import patch
 
 import pytest
 
+from checks.review.context import (
+    CATALOG_PATH,
+    build_system_instruction,
+    load_review_context,
+    prepack_changed_files,
+)
+from checks.review.git_tools import (
+    collect_diff_stats,
+    tool_list_files,
+    tool_read_file,
+    tool_search_repo,
+    weighted_routing_churn,
+)
+from checks.review.policy import (
+    DEFAULT_POLICY,
+    compute_rubric_sha,
+    glob_to_regex,
+    is_secret_path,
+    load_review_policy,
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -88,32 +109,38 @@ def test_ci_configs_and_py311_ast() -> None:
     cb_rev = (REPO_ROOT / "cloudbuild.code-review.yaml").read_text(encoding="utf-8")
     for token in ("checks/ci_code_review.py", "forup-code-reviewer", "ci-review:3.12", "git archive origin/main checks .agents"):
         assert token in cb_rev
-    script_path = REPO_ROOT / "checks" / "ci_code_review.py"
-    ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path), feature_version=(3, 11))
+    allowed_roots = sys.stdlib_module_names | {"checks"}
+    for py_path in [REPO_ROOT / "checks" / "ci_code_review.py", *sorted((REPO_ROOT / "checks" / "review").glob("*.py"))]:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path), feature_version=(3, 11))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".", 1)[0] in allowed_roots, f"{py_path}: non-stdlib import {alias.name}"
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                assert node.module.split(".", 1)[0] in allowed_roots, f"{py_path}: non-stdlib import {node.module}"
 
 
 def test_policy_loading_globs_and_fail_closed(tmp_path: Path) -> None:
-    mod = _load_mod()
-    policy = mod._load_review_policy(REPO_ROOT, "")
-    assert policy == mod._DEFAULT_POLICY
+    policy = load_review_policy(REPO_ROOT, "")
+    assert policy == DEFAULT_POLICY
     assert policy.fast_model == "gemini-helium" and policy.deep_model == "gemini-4-neon"
     assert policy.max_added_lines == 1200 and policy.max_files == 30
-    assert mod._glob_to_regex("**/bun.lock").match("bun.lock")
-    assert mod._glob_to_regex("**/bun.lock").match("apps/price-chart/bun.lock")
-    assert not mod._glob_to_regex("**/bun.lock").match("mybun.lock")
-    assert not mod._glob_to_regex("**/bun.lock").match("bun.lock\n")
-    assert mod._glob_to_regex("checks/**").match("checks/sub/a.py")
-    assert mod._glob_to_regex("checks/**").match("checks/a\nb.py")
-    assert not mod._glob_to_regex("checks/**").match("checks2/a.py")
-    assert mod._glob_to_regex("**/deploy/**").match("deploy/run.sh")
-    assert mod._glob_to_regex("**/deploy/**").match("apps/a/deploy/run.sh")
-    assert mod._is_secret_path(".env.local") and not mod._is_secret_path("apps/demo/.env.example")
-    assert mod._is_secret_path("foo\n/.env")
-    assert mod._is_secret_path("apps/demo/.env.example\n")
-    assert mod._is_secret_path("apps/demo/deploy.secrets.yml") and mod._is_secret_path("service-account-prod.json")
+    assert glob_to_regex("**/bun.lock").match("bun.lock")
+    assert glob_to_regex("**/bun.lock").match("apps/price-chart/bun.lock")
+    assert not glob_to_regex("**/bun.lock").match("mybun.lock")
+    assert not glob_to_regex("**/bun.lock").match("bun.lock\n")
+    assert glob_to_regex("checks/**").match("checks/sub/a.py")
+    assert glob_to_regex("checks/**").match("checks/a\nb.py")
+    assert not glob_to_regex("checks/**").match("checks2/a.py")
+    assert glob_to_regex("**/deploy/**").match("deploy/run.sh")
+    assert glob_to_regex("**/deploy/**").match("apps/a/deploy/run.sh")
+    assert is_secret_path(".env.local", DEFAULT_POLICY) and not is_secret_path("apps/demo/.env.example", DEFAULT_POLICY)
+    assert is_secret_path("foo\n/.env", DEFAULT_POLICY)
+    assert is_secret_path("apps/demo/.env.example\n", DEFAULT_POLICY)
+    assert is_secret_path("apps/demo/deploy.secrets.yml", DEFAULT_POLICY) and is_secret_path("service-account-prod.json", DEFAULT_POLICY)
     # Hermetic origin/main loading: absent falls back to defaults; present ignores tampered PR HEAD.
     repo, _ = _init_repo(tmp_path)
-    assert mod._load_review_policy(repo, "origin/main") == mod._DEFAULT_POLICY
+    assert load_review_policy(repo, "origin/main") == DEFAULT_POLICY
     base_raw = json.loads((REPO_ROOT / "checks" / "review_policy.json").read_text(encoding="utf-8"))
     trusted_raw = json.loads(json.dumps(base_raw))
     trusted_raw["size_caps"]["max_files"] = 12
@@ -126,16 +153,16 @@ def test_policy_loading_globs_and_fail_closed(tmp_path: Path) -> None:
     tampered_raw = json.loads(json.dumps(base_raw))
     tampered_raw["size_caps"]["max_files"] = 999
     (repo / "checks" / "review_policy.json").write_text(json.dumps(tampered_raw), encoding="utf-8")
-    assert mod._load_review_policy(repo, "origin/main").max_files == 12
+    assert load_review_policy(repo, "origin/main").max_files == 12
     # Missing local policy falls back to defaults; malformed/invalid policy fails closed.
     empty = tmp_path / "empty"
     empty.mkdir()
-    assert mod._load_review_policy(empty, "") == mod._DEFAULT_POLICY
+    assert load_review_policy(empty, "") == DEFAULT_POLICY
     bad = tmp_path / "bad"
     (bad / "checks").mkdir(parents=True)
     (bad / "checks" / "review_policy.json").write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError):
-        mod._load_review_policy(bad, "")
+        load_review_policy(bad, "")
     for mutate in (
         lambda r: r["lockbox_patterns"].__setitem__("path_regex", "[invalid"),
         lambda r: r.__setitem__("unknown_key", 1),
@@ -148,11 +175,10 @@ def test_policy_loading_globs_and_fail_closed(tmp_path: Path) -> None:
         mutate(cand)
         (bad / "checks" / "review_policy.json").write_text(json.dumps(cand), encoding="utf-8")
         with pytest.raises(ValueError):
-            mod._load_review_policy(bad, "")
+            load_review_policy(bad, "")
 
 
 def test_tool_confinement_and_search_list(tmp_path: Path) -> None:
-    mod = _load_mod()
     repo, init_sha = _init_repo(tmp_path)
     for bad_path in (
         "../secret.txt", "apps/demo/escape.txt", ".git/config",
@@ -162,22 +188,21 @@ def test_tool_confinement_and_search_list(tmp_path: Path) -> None:
         ".env", "apps/demo/.env.local", "apps/demo/deploy.secrets.yaml",
         "certs/server.pem", "service-account-prod.json", ".npmrc",
     ):
-        assert "error" in mod._tool_read_file(repo, init_sha, {"path": bad_path}), bad_path
-    assert "1: FOO=bar" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/.env.example"})["content"]
-    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2})["total_lines"] == 2
-    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": 420})["end_line"] == 450
-    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": None, "end_line": None})["end_line"] == 450
-    assert mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 99})["content"] == ""
-    assert "error" in mod._tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": True})
-    assert mod._tool_search_repo(repo, init_sha, {"pattern": "add(a: int", "literal": True})["match_count"] == 1
-    assert mod._tool_search_repo(repo, init_sha, {"pattern": "zzz_no_such_symbol"})["match_count"] == 0
-    with patch.object(mod, "_MAX_TOOL_BYTES", 20):
-        assert mod._tool_search_repo(repo, init_sha, {"pattern": "v10"})["truncated"] is True
+        assert "error" in tool_read_file(repo, init_sha, {"path": bad_path}, DEFAULT_POLICY), bad_path
+    assert "1: FOO=bar" in tool_read_file(repo, init_sha, {"path": "apps/demo/.env.example"}, DEFAULT_POLICY)["content"]
+    assert tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 1, "end_line": 2}, DEFAULT_POLICY)["total_lines"] == 2
+    assert tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": 420}, DEFAULT_POLICY)["end_line"] == 450
+    assert tool_read_file(repo, init_sha, {"path": "apps/demo/long.py", "start_line": None, "end_line": None}, DEFAULT_POLICY)["end_line"] == 450
+    assert tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": 99}, DEFAULT_POLICY)["content"] == ""
+    assert "error" in tool_read_file(repo, init_sha, {"path": "apps/demo/app.py", "start_line": True}, DEFAULT_POLICY)
+    assert tool_search_repo(repo, init_sha, {"pattern": "add(a: int", "literal": True}, DEFAULT_POLICY)["match_count"] == 1
+    assert tool_search_repo(repo, init_sha, {"pattern": "zzz_no_such_symbol"}, DEFAULT_POLICY)["match_count"] == 0
+    assert tool_search_repo(repo, init_sha, {"pattern": "v10"}, DEFAULT_POLICY, max_tool_bytes=20)["truncated"] is True
     with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["git", "grep"], 20)):
-        assert "error" in mod._tool_search_repo(repo, init_sha, {"pattern": "def add"})
-    assert "error" in mod._tool_search_repo(repo, init_sha, {"pattern": "x", "path_glob": ":(top)apps"})
-    assert "apps/demo/app.py" in mod._tool_list_files(repo, init_sha, {"directory": "apps/demo"})["files"]
-    assert "error" in mod._tool_list_files(repo, init_sha, {"directory": ".."})
+        assert "error" in tool_search_repo(repo, init_sha, {"pattern": "def add"}, DEFAULT_POLICY)
+    assert "error" in tool_search_repo(repo, init_sha, {"pattern": "x", "path_glob": ":(top)apps"}, DEFAULT_POLICY)
+    assert "apps/demo/app.py" in tool_list_files(repo, init_sha, {"directory": "apps/demo"}, DEFAULT_POLICY)["files"]
+    assert "error" in tool_list_files(repo, init_sha, {"directory": ".."}, DEFAULT_POLICY)
 
 
 def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
@@ -243,16 +268,31 @@ def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Pat
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "touch app and pkg")
     head_sha = _git(repo, "rev-parse", "HEAD")
-    sys_inst = mod._build_system_instruction(repo, "origin/main")
+    sys_inst = build_system_instruction(repo, "origin/main")
     assert "TRUSTED_RUBRIC_MARKER" in sys_inst and "TRUSTED_AGENTS_MARKER" in sys_inst
     assert "EVIL_RUBRIC" not in sys_inst and "EVIL_AGENTS" not in sys_inst
-    ctx = mod._load_review_context(repo, init_sha, head_sha, mod._collect_diff_stats(repo, init_sha, head_sha), "origin/main")
+    ctx = load_review_context(repo, init_sha, head_sha, collect_diff_stats(repo, init_sha, head_sha, DEFAULT_POLICY), "origin/main", DEFAULT_POLICY)
     trusted_hdr, untrusted = ctx.user_prompt.split('<untrusted_pr_data nonce="', 1)
     assert "TRUSTED_AGENTS_MARKER" not in trusted_hdr and "EVIL_AGENTS" not in trusted_hdr
     assert "packages/core/AGENTS.md" in trusted_hdr and "apps/demo/AGENTS.md" in trusted_hdr
     assert "### Pre-Packed Changed Files (Head)" in untrusted and "### PR Commit Messages (Intent)" in untrusted
-    assert mod._prepack_changed_files(repo, init_sha, ["apps/demo/long.py"])[1] == 1
-    assert mod._prepack_changed_files(repo, init_sha, ["apps/demo/.env"])[1] == 0
+    assert prepack_changed_files(repo, init_sha, ["apps/demo/long.py"], DEFAULT_POLICY)[1] == 1
+    assert prepack_changed_files(repo, init_sha, ["apps/demo/.env"], DEFAULT_POLICY)[1] == 0
+
+    # Unchanged datasets.yaml > 600 lines gets auto-prepacked when diff mentions datasets.yaml.
+    _git(repo, "checkout", "-b", "feat/catalog-ref", "main")
+    cat_file = repo / CATALOG_PATH
+    cat_file.parent.mkdir(parents=True, exist_ok=True)
+    cat_file.write_text("".join(f"dataset_{i}: v1\n" for i in range(650)), encoding="utf-8")
+    _git(repo, "add", CATALOG_PATH)
+    _git(repo, "commit", "-m", "add large datasets.yaml")
+    cat_base = _git(repo, "rev-parse", "HEAD")
+    (repo / "apps" / "demo" / "app.py").write_text("REF = 'datasets.yaml'\n", encoding="utf-8")
+    _git(repo, "add", "apps/demo/app.py")
+    _git(repo, "commit", "-m", "reference catalog")
+    cat_head = _git(repo, "rev-parse", "HEAD")
+    cat_ctx = load_review_context(repo, cat_base, cat_head, collect_diff_stats(repo, cat_base, cat_head, DEFAULT_POLICY), "origin/main", DEFAULT_POLICY)
+    assert CATALOG_PATH in cat_ctx.user_prompt and "dataset_649: v1" in cat_ctx.user_prompt
 
     # .gitattributes binary tamper must NOT zero out numstat added lines or hide diff.
     _git(repo, "checkout", "-b", "feat/gitattr", "main")
@@ -261,9 +301,9 @@ def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Pat
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "tamper gitattributes")
     ga_sha = _git(repo, "rev-parse", "HEAD")
-    ga_stats = mod._collect_diff_stats(repo, init_sha, ga_sha)
+    ga_stats = collect_diff_stats(repo, init_sha, ga_sha, DEFAULT_POLICY)
     assert ga_stats.added_lines >= 2
-    ga_ctx = mod._load_review_context(repo, init_sha, ga_sha, ga_stats, "origin/main")
+    ga_ctx = load_review_context(repo, init_sha, ga_sha, ga_stats, "origin/main", DEFAULT_POLICY)
     assert "Binary files" not in ga_ctx.user_prompt and "a + b + 42" in ga_ctx.user_prompt
 
     # Pre-LLM deterministic fail-closed blocking on non-ASCII/colon secret and 2025 lockbox paths.
@@ -279,9 +319,9 @@ def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Pat
     _git(repo, "add", "-f", "apps/café/.env", "apps/café/trades_2025.csv", "apps/café/notes.py", "apps/a:b/.env")
     _git(repo, "commit", "-m", "mixed secrets and lockbox")
     paths_sha = _git(repo, "rev-parse", "HEAD")
-    assert "apps/café/notes.py" in mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
-    assert "apps/café/.env" not in mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
-    assert mod._tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_SECRET|NON_ASCII_LOCKBOX|COLON_SECRET"})["match_count"] == 0
+    assert "apps/café/notes.py" in tool_list_files(repo, paths_sha, {"directory": "apps"}, DEFAULT_POLICY)["files"]
+    assert "apps/café/.env" not in tool_list_files(repo, paths_sha, {"directory": "apps"}, DEFAULT_POLICY)["files"]
+    assert tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_SECRET|NON_ASCII_LOCKBOX|COLON_SECRET"}, DEFAULT_POLICY)["match_count"] == 0
     with patch.object(mod, "_call_vertex_ai") as mock_v:
         assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
         mock_v.assert_not_called()
@@ -358,8 +398,8 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "fix")
     head2 = _git(repo, "rev-parse", "HEAD")
-    rubric_sha = mod._compute_rubric_sha(repo, "origin/main")
-    full_stats = mod._collect_diff_stats(repo, init_sha, head2)
+    rubric_sha = compute_rubric_sha(repo, "origin/main")
+    full_stats = collect_diff_stats(repo, init_sha, head2, DEFAULT_POLICY)
     assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[], full_stats=full_stats) is None
     assert mod._build_review_state(base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, passed=False, blockers=[{"location": f"a:{i}", "issue": "x"} for i in range(mod._MAX_STATE_BLOCKERS + 1)], full_stats=full_stats) is None
     valid_state = {
@@ -395,8 +435,8 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="deep") is None
     delta_ok = mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", full_stats=full_stats, full_tier="fast")
     assert delta_ok is not None and delta_ok.prior_head_sha == head1 and delta_ok.cumulative_churn > 10
-    with patch.object(mod, "_ACTIVE_POLICY", dataclasses.replace(mod._ACTIVE_POLICY, delta_max_churn=1)):
-        assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
+    tight_policy = dataclasses.replace(DEFAULT_POLICY, delta_max_churn=1)
+    assert mod._try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok", policy=tight_policy) is None
     # Diverged branch (non-ancestor) and new high-risk file both fall back to full review.
     _git(repo, "checkout", "-b", "feat/diverged", init_sha)
     (repo / "apps" / "demo" / "alt.py").write_text("x = 1\n", encoding="utf-8")
@@ -551,10 +591,10 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
     _git(repo, "add", "apps/demo/huge.py")
     _git(repo, "commit", "-m", "edit middle")
     huge_head = _git(repo, "rev-parse", "HEAD")
-    secs, cnt = mod._prepack_changed_files(repo, huge_head, ["apps/demo/huge.py"], base_sha=huge_base, attr_source=huge_base)
+    secs, cnt = prepack_changed_files(repo, huge_head, ["apps/demo/huge.py"], DEFAULT_POLICY, base_sha=huge_base, attr_source=huge_base)
     assert cnt == 1 and "imports + hunk windows" in secs[0] and "x_400 = 999999" in secs[0] and "1: x_1 = 1" in secs[0]
 
-    # 2. _weighted_routing_churn weights tests/docs at 0.25x and deletions at 0.5x.
+    # 2. weighted_routing_churn weights tests/docs at 0.25x and deletions at 0.5x.
     _git(repo, "checkout", "-b", "feat/wchurn", "main")
     (repo / "apps" / "demo" / "tests").mkdir(parents=True)
     (repo / "apps" / "demo" / "tests" / "test_x.py").write_text("".join(f"a{i}=1\n" for i in range(40)), encoding="utf-8")
@@ -564,7 +604,7 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
     _git(repo, "commit", "-m", "wchurn")
     wc_sha = _git(repo, "rev-parse", "HEAD")
     # 40*0.25 (test) + 40*0.25 (doc) + (1 + 0.5*1) (app.py) = 21.5 -> 22
-    assert 20 <= mod._weighted_routing_churn(repo, init_sha, wc_sha) <= 24
+    assert 20 <= weighted_routing_churn(repo, init_sha, wc_sha, DEFAULT_POLICY) <= 24
 
     # 3. Scout-Judge: untrusted nonce wrapper, dynamic fence, unknown-tool alignment, and failure fallback.
     scout_calls: list[dict[str, object]] = []
@@ -654,14 +694,14 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
     _git(repo, "add", "apps/demo/app.py")
     _git(repo, "commit", "-m", "rb2 on new main")
     rb_head2 = _git(repo, "rev-parse", "HEAD")
-    r_sha = mod._compute_rubric_sha(repo, "origin/main")
-    rb_full = mod._collect_diff_stats(repo, new_base, rb_head2)
-    rb_state = mod._build_review_state(base_sha=init_sha, head_sha=rb_head1, rubric_sha=r_sha, passed=True, blockers=[], full_stats=mod._collect_diff_stats(repo, init_sha, rb_head1), full_tier="fast", cumulative_churn=2)
+    r_sha = compute_rubric_sha(repo, "origin/main")
+    rb_full = collect_diff_stats(repo, new_base, rb_head2, DEFAULT_POLICY)
+    rb_state = mod._build_review_state(base_sha=init_sha, head_sha=rb_head1, rubric_sha=r_sha, passed=True, blockers=[], full_stats=collect_diff_stats(repo, init_sha, rb_head1, DEFAULT_POLICY), full_tier="fast", cumulative_churn=2)
     assert rb_state is not None
     rb_comment = {"id": 10, "body": f"{mod._PR_COMMENT_MARKER}\n{mod._encode_state_comment(rb_state, 'tok')}", "author_association": "OWNER"}
     rb_delta = mod._try_load_delta_review(repo_root=repo, base_sha=new_base, head_sha=rb_head2, rubric_sha=r_sha, existing_comments=[rb_comment], github_token="tok", full_stats=rb_full, full_tier="fast")
     assert rb_delta is not None and rb_delta.rebased is True and rb_delta.delta_stats.changed_files == ["apps/demo/app.py"]
-    rb_ctx = mod._load_review_context(repo, rb_delta.prior_head_sha, rb_head2, rb_delta.delta_stats, "origin/main", full_base_sha=new_base, rebased=True, diff_pathspecs=rb_delta.diff_pathspecs, attr_source=new_base)
+    rb_ctx = load_review_context(repo, rb_delta.prior_head_sha, rb_head2, rb_delta.delta_stats, "origin/main", DEFAULT_POLICY, full_base_sha=new_base, rebased=True, diff_pathspecs=rb_delta.diff_pathspecs, attr_source=new_base)
     assert "MAIN_CHANGE" not in rb_ctx.user_prompt and "unrelated.txt" not in rb_ctx.user_prompt
     # Overlapping rename on main must fall back to full review (caught by --no-renames).
     _git(repo, "checkout", "main")
