@@ -34,7 +34,7 @@ forup/
 │   ├── review/                     # Modular review engine (policy, git_tools, context, vertex, github, render, agent)
 │   ├── review_policy.json          # Declarative models, size/delta caps, risk & lockbox globs
 │   ├── eval_code_review.py         # Offline + --live golden-diff eval harness (Py3.11+ stdlib-only)
-│   ├── eval_cases.json             # 10 synthetic forup PR evaluation fixtures
+│   ├── eval_cases.json             # 14 synthetic forup PR evaluation fixtures
 │   ├── test_ci_code_review.py      # Unit, contract & offline eval tests for the review agent
 │   └── test_repo_invariants.py     # Mechanical CI guardrails (catalog sync, no dup storage, 2025 lint)
 ├── .agents/skills/
@@ -46,7 +46,7 @@ forup/
 │   └── research-methodology.md     # Backtesting, execution, detrending, CPCV, and lockbox rules
 ├── AGENTS.md                       # Lean repo-wide invariants & parallel-agent rules
 ├── cloudbuild.code-review.yaml     # Fallback reference config matching inline `forup-pr-code-review` trigger
-├── cloudbuild.yaml                 # Root Cloud Build CI (ci-python:3.12: ruff, pyright, invariants, Biome)
+├── cloudbuild.yaml                 # Root Cloud Build CI (ci-python:3.12 /opt/ci-venv + ci-biome:2.6.12)
 ├── .dockerignore
 ├── .gcloudignore
 ├── .gitignore

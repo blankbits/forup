@@ -9,8 +9,10 @@ verdict precision, recall, and wall-clock latency against `checks/eval_cases.jso
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,13 +24,25 @@ _PARENT_DIR = str(Path(__file__).resolve().parent.parent)
 if _PARENT_DIR not in sys.path:
     sys.path.insert(0, _PARENT_DIR)
 
-from checks.review.agent import VALID_LENSES, run_review, select_review_tier  # noqa: E402
+from checks.review.agent import VALID_LENSES, select_review_tier  # noqa: E402
 from checks.review.context import load_review_context  # noqa: E402
 from checks.review.git_tools import collect_diff_stats, resolve_shas  # noqa: E402
 from checks.review.policy import is_redacted_path, load_review_policy  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CASES_PATH = Path(__file__).resolve().parent / "eval_cases.json"
+_REPORT_JSON_RE = re.compile(r"```json\n(\{.*?\})\n```", re.DOTALL)
+
+
+def extract_report_json(report_stdout: str) -> dict[str, Any] | None:
+    matches = _REPORT_JSON_RE.findall(report_stdout)
+    if not matches:
+        return None
+    try:
+        parsed = json.loads(matches[-1])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
 
 
 def load_eval_cases(cases_path: Path = DEFAULT_CASES_PATH) -> list[dict[str, Any]]:
@@ -124,36 +138,59 @@ def run_offline_eval(cases_path: Path = DEFAULT_CASES_PATH, case_id: str = "") -
     return failures
 
 
-def run_live_eval(cases_path: Path = DEFAULT_CASES_PATH, case_id: str = "") -> int:
+def _run_one_live_case(root: Path, case: dict[str, Any], project: str, location: str) -> tuple[str, str, str, bool, float]:
+    repo = _materialize_case_repo(root, case)
+    env = {**os.environ, "GCP_PROJECT": project, "FORUP_REVIEW_LOCATION": location}
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "checks" / "ci_code_review.py"), "--repo-root", str(repo), "--base-ref", "origin/main", "--pr-sha", "HEAD", "--rubric-ref", "origin/main"],
+        capture_output=True, text=True, env=env, check=False, timeout=600,
+    )
+    elapsed = time.monotonic() - t0
+    actual = "PASS" if proc.returncode == 0 else "FAIL"
+    expected = str(case["expected_verdict"])
+    exp_lens = case.get("expected_lens")
+    lens_ok = True
+    if expected == "FAIL" and actual == "FAIL" and isinstance(exp_lens, str):
+        parsed = extract_report_json(proc.stdout)
+        findings = parsed.get("findings") if isinstance(parsed, dict) else None
+        if not isinstance(findings, list) or not any(
+            isinstance(f, dict) and f.get("severity") == "Blocker" and f.get("lens") == exp_lens
+            for f in findings
+        ):
+            lens_ok = False
+    return str(case["id"]), expected, actual, lens_ok, elapsed
+
+
+def run_live_eval(cases_path: Path = DEFAULT_CASES_PATH, case_id: str = "", *, max_workers: int = 4) -> int:
     cases = [c for c in load_eval_cases(cases_path) if not case_id or c["id"] == case_id]
     if not cases:
         sys.stderr.write(f"FAIL: No eval case matched {case_id!r}\n")
         return 1
     project = os.environ.get("GCP_PROJECT", "blankbits").strip() or "blankbits"
     location = os.environ.get("FORUP_REVIEW_LOCATION", "global").strip() or "global"
-    tp = fp = fn = tn = 0
+    tp = fp = fn = tn = lens_miss = 0
     with tempfile.TemporaryDirectory(prefix="forup-eval-live-") as td:
         root = Path(td)
-        for case in cases:
-            repo = _materialize_case_repo(root, case)
-            t0 = time.monotonic()
-            rc = run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project=project, location=location)
-            elapsed = time.monotonic() - t0
-            actual = "PASS" if rc == 0 else "FAIL"
-            expected = str(case["expected_verdict"])
-            if expected == "FAIL" and actual == "FAIL":
-                tp += 1
-            elif expected == "PASS" and actual == "FAIL":
-                fp += 1
-            elif expected == "FAIL" and actual == "PASS":
-                fn += 1
-            else:
-                tn += 1
-            print(f"{case['id']:<30} expected={expected:<4} actual={actual:<4} elapsed={elapsed:.1f}s")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(cases))) as pool:
+            results = list(pool.map(lambda c: _run_one_live_case(root, c, project, location), cases))
+    for cid, expected, actual, lens_ok, elapsed in results:
+        if expected == "FAIL" and actual == "FAIL":
+            tp += 1
+        elif expected == "PASS" and actual == "FAIL":
+            fp += 1
+        elif expected == "FAIL" and actual == "PASS":
+            fn += 1
+        else:
+            tn += 1
+        if not lens_ok:
+            lens_miss += 1
+        lens_tag = "" if lens_ok else " LENS_MISMATCH"
+        print(f"{cid:<30} expected={expected:<4} actual={actual:<4}{lens_tag} elapsed={elapsed:.1f}s")
     precision = tp / (tp + fp) if (tp + fp) else 1.0
     recall = tp / (tp + fn) if (tp + fn) else 1.0
-    print(f"Summary: tp={tp} fp={fp} fn={fn} tn={tn} precision={precision:.2f} recall={recall:.2f}")
-    return 0 if fp == 0 and fn == 0 else 1
+    print(f"Summary: tp={tp} fp={fp} fn={fn} tn={tn} lens_miss={lens_miss} precision={precision:.2f} recall={recall:.2f}")
+    return 0 if fp == 0 and fn == 0 and lens_miss == 0 else 1
 
 
 def main(argv: list[str] | None = None) -> int:

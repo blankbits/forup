@@ -189,11 +189,9 @@ def find_sticky_comment_id(comments: list[dict[str, Any]], github_token: str) ->
         cid, body = item.get("id"), item.get("body")
         if not isinstance(cid, int) or not isinstance(body, str) or PR_COMMENT_MARKER not in body:
             continue
-        if item.get("author_association") not in TRUSTED_COMMENT_ASSOC:
-            continue
         if verify_and_parse_state(body, github_token) is not None:
             hmac_match = cid
-        else:
+        elif item.get("author_association") in TRUSTED_COMMENT_ASSOC:
             trusted_match = cid
     return hmac_match if hmac_match is not None else trusted_match
 
@@ -262,8 +260,9 @@ def try_load_delta_review(
     prior_state: dict[str, Any] | None = None
     for item in reversed(existing_comments):
         body = item.get("body")
-        if not isinstance(body, str) or PR_COMMENT_MARKER not in body or item.get("author_association") not in TRUSTED_COMMENT_ASSOC:
+        if not isinstance(body, str) or PR_COMMENT_MARKER not in body:
             continue
+        # Valid HMAC-v2 proves possession of GITHUB_REVIEW_TOKEN (supports future GitHub App bots with assoc=NONE).
         if (parsed := verify_and_parse_state(body, github_token)) is not None:
             prior_state = parsed
             break

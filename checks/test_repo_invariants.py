@@ -509,3 +509,32 @@ def test_parquet_writers_use_validate_parquet_schema() -> None:
         if any(writer_re.search(t) for t in texts) and not any("validate_parquet_schema(" in t for t in texts):
             missing.append(app_dir.name)
     assert not missing, f"Python apps writing Parquet without validate_parquet_schema(): {missing}"
+
+
+def test_node_dockerfiles_run_as_non_root() -> None:
+    user_re = re.compile(r"^\s*USER\s+(\S+)", re.MULTILINE)
+    violations: list[str] = []
+    for app_dir in _app_dirs():
+        dockerfile = app_dir / "Dockerfile"
+        if not dockerfile.is_file() or not ((app_dir / "package.json").is_file() or (app_dir / "server.js").is_file()):
+            continue
+        matches = user_re.findall(dockerfile.read_text(encoding="utf-8"))
+        if not matches or matches[-1].lower().split(":", 1)[0] in {"root", "0"}:
+            violations.append(str(dockerfile.relative_to(REPO_ROOT)))
+    assert not violations, f"Node Dockerfiles must run as non-root USER: {violations}"
+
+
+def test_web_servers_install_graceful_sigterm_shutdown() -> None:
+    py_helper = (REPO_ROOT / "packages/forup-web/src/forup_web/server.py").read_text(encoding="utf-8")
+    assert "signal.SIGTERM" in py_helper, "forup_web.server must register signal.SIGTERM"
+    node_helper = (REPO_ROOT / "packages/forup-node-lake/src/httpServer.js").read_text(encoding="utf-8")
+    assert "'SIGTERM'" in node_helper or '"SIGTERM"' in node_helper, "forup-node-lake httpServer.js must register SIGTERM"
+
+    missing: list[str] = []
+    for web_py in sorted(APPS_DIR.glob("*/src/*/web.py")):
+        if "serve_http_with_graceful_shutdown(" not in web_py.read_text(encoding="utf-8"):
+            missing.append(str(web_py.relative_to(REPO_ROOT)))
+    for server_js in sorted(APPS_DIR.glob("*/server.js")):
+        if "installGracefulShutdown(" not in server_js.read_text(encoding="utf-8"):
+            missing.append(str(server_js.relative_to(REPO_ROOT)))
+    assert not missing, f"Web servers missing graceful SIGTERM shutdown helper: {missing}"

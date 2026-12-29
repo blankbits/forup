@@ -132,10 +132,11 @@ def test_ci_configs_and_py311_ast() -> None:
     assert (REPO_ROOT / ".agents" / "skills" / "code-review" / "RUBRIC.md").is_file()
     assert (REPO_ROOT / "checks" / "review_policy.json").is_file()
     cb_root = (REPO_ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
-    assert "ci-python:3.12" in cb_root
+    assert "ci-python:3.12" in cb_root and "ci-biome:2.6.12" in cb_root and "/opt/ci-venv" in cb_root
     assert 'waitFor: ["-"]' in cb_root and "entrypoint: biome" in cb_root
-    assert "ruff check --select E,F,I,W,UP,B --ignore E501 checks" in cb_root
+    assert "ruff check --select E,F,I,W,UP,B --ignore E501 apps packages checks" in cb_root
     assert "pyright" in cb_root and "pytest -v checks" in cb_root
+    assert (REPO_ROOT / "checks" / "docker" / "Dockerfile.ci-biome").is_file()
     cb_rev = (REPO_ROOT / "cloudbuild.code-review.yaml").read_text(encoding="utf-8")
     for token in ("checks/ci_code_review.py", "forup-code-reviewer", "ci-review:3.12", "git archive origin/main checks .agents"):
         assert token in cb_rev
@@ -456,9 +457,14 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
     assert verify_and_parse_state(signed, "secret-tok") == valid_state
     assert verify_and_parse_state(signed.replace("bad", "tampered"), "secret-tok") is None
     owner_c = {"id": 1, "body": signed, "author_association": "OWNER"}
-    untrusted_c = {"id": 99, "body": signed, "author_association": "NONE"}
-    assert find_sticky_comment_id([owner_c, untrusted_c], "secret-tok") == 1
-    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[untrusted_c], github_token="secret-tok") is None
+    bot_signed_c = {"id": 42, "body": signed, "author_association": "NONE"}
+    unsigned_none_c = {"id": 98, "body": f"{PR_COMMENT_MARKER}\nspoof", "author_association": "NONE"}
+    tampered_none_c = {"id": 99, "body": signed.replace("bad", "tampered"), "author_association": "NONE"}
+    assert find_sticky_comment_id([owner_c, unsigned_none_c, tampered_none_c], "secret-tok") == 1
+    assert find_sticky_comment_id([unsigned_none_c, tampered_none_c], "secret-tok") is None
+    assert find_sticky_comment_id([bot_signed_c], "secret-tok") == 42
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[unsigned_none_c, tampered_none_c], github_token="secret-tok") is None
+    assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[bot_signed_c], github_token="secret-tok", full_tier="fast") is not None
     assert try_load_delta_review(repo_root=repo, base_sha="0" * 40, head_sha=head2, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head1, rubric_sha=rubric_sha, existing_comments=[owner_c], github_token="secret-tok") is None
     assert try_load_delta_review(repo_root=repo, base_sha=init_sha, head_sha=head2, rubric_sha="0" * 64, existing_comments=[owner_c], github_token="secret-tok") is None
@@ -992,12 +998,20 @@ def test_audit_edge_cases(tmp_path: Path) -> None:
 
 
 def test_eval_harness_offline() -> None:
-    from checks.eval_code_review import load_eval_cases, run_live_eval, run_offline_eval
+    from checks.eval_code_review import (
+        extract_report_json,
+        load_eval_cases,
+        run_live_eval,
+        run_offline_eval,
+    )
 
     cases = load_eval_cases()
-    assert len(cases) == 10
+    assert len(cases) == 14
     assert run_offline_eval() == []
     assert run_live_eval(case_id="no_such_case") == 1
+    parsed = extract_report_json('header\n```json\n{"verdict": "FAIL", "findings": []}\n```\n')
+    assert parsed == {"verdict": "FAIL", "findings": []}
+    assert extract_report_json("no json block here") is None
 
 
 def test_final_turn_nudge_keeps_function_response_pure(tmp_path: Path) -> None:
