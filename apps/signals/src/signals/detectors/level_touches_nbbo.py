@@ -57,7 +57,7 @@ def nbbo_features_config_hash(config: SignalsConfig) -> str:
             "warmup_td": config.universe.warmup_td,
         },
         "candidates_version": config.level_touches.version,
-        "quote_policy": "rth_valid_nbbo_v2",
+        "quote_policy": "rth_valid_nbbo_v4",
         "max_nbbo_quote_age_ms": config.level_touches.max_nbbo_quote_age_ms,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -136,6 +136,18 @@ def enrich_level_touches_nbbo_for_date(
             cand_sql = _quote_sql_str(str(cand_local))
             quotes_sql = _quote_sql_str(str(quotes_local))
 
+            q_cols = {
+                str(r[0])
+                for r in con.execute(
+                    f"DESCRIBE SELECT * FROM read_parquet({quotes_sql})"
+                ).fetchall()
+            }
+            valid_nbbo_prefix = (
+                "COALESCE(q.is_valid_nbbo, false) AND "
+                if "is_valid_nbbo" in q_cols
+                else ""
+            )
+
             select_sql = f"""
                 WITH c AS (
                     SELECT
@@ -158,14 +170,18 @@ def enrich_level_touches_nbbo_for_date(
                         q.ask_price,
                         q.ask_size,
                         q.quote_updates,
-                        q.is_locked
+                        q.is_locked,
+                        (
+                            {valid_nbbo_prefix}isfinite(q.bid_price)
+                            AND isfinite(q.ask_price)
+                            AND q.bid_price > 0
+                            AND q.ask_price > 0
+                            AND q.bid_price <= q.ask_price
+                        ) AS is_valid_row
                     FROM read_parquet({quotes_sql}) AS q
                     SEMI JOIN (SELECT DISTINCT ticker FROM c) AS ct
                       ON upper(q.ticker) = ct.ticker
                     WHERE q.bucket_end_ts > {sess.rth_open_ts_ns}
-                      AND q.bid_price > 0
-                      AND q.ask_price > 0
-                      AND q.bid_price <= q.ask_price
                 ),
                 joined AS (
                     SELECT
@@ -174,25 +190,28 @@ def enrich_level_touches_nbbo_for_date(
                         c.composite_figi,
                         c.ticker,
                         c.signal_ts_ns,
-                        q.quote_bucket_end_ts,
-                        q.quote_last_sip_ts,
+                        CASE WHEN q.is_valid_row THEN q.quote_bucket_end_ts END
+                            AS quote_bucket_end_ts,
+                        CASE WHEN q.is_valid_row THEN q.quote_last_sip_ts END
+                            AS quote_last_sip_ts,
                         CASE
-                            WHEN q.quote_last_sip_ts IS NOT NULL
+                            WHEN q.is_valid_row AND q.quote_last_sip_ts IS NOT NULL
                             THEN (c.signal_ts_ns - q.quote_last_sip_ts)::DOUBLE / 1000000.0
                         END AS quote_age_ms,
-                        q.bid_price,
-                        q.ask_price,
+                        CASE WHEN q.is_valid_row THEN q.bid_price END AS bid_price,
+                        CASE WHEN q.is_valid_row THEN q.ask_price END AS ask_price,
                         CASE
-                            WHEN q.bid_price > 0
+                            WHEN q.is_valid_row
+                             AND q.bid_price > 0
                              AND q.ask_price > 0
                              AND q.bid_price <= q.ask_price
                             THEN (q.bid_price + q.ask_price) / 2.0
                         END AS mid_price,
-                        q.bid_size,
-                        q.ask_size,
-                        q.quote_updates,
+                        CASE WHEN q.is_valid_row THEN q.bid_size END AS bid_size,
+                        CASE WHEN q.is_valid_row THEN q.ask_size END AS ask_size,
+                        CASE WHEN q.is_valid_row THEN q.quote_updates END AS quote_updates,
                         CASE
-                            WHEN q.quote_bucket_end_ts IS NOT NULL
+                            WHEN q.is_valid_row AND q.quote_bucket_end_ts IS NOT NULL
                             THEN (COALESCE(q.is_locked, false) OR q.bid_price >= q.ask_price)
                         END AS is_locked,
                         c.trigger_close,
@@ -386,6 +405,32 @@ class LevelTouchesNbboDetector:
             if "quote_last_sip_ts" in nbbo_cols
             else ""
         )
+        max_age_ms = float(config.level_touches.max_nbbo_quote_age_ms)
+        float_checks = [
+            f"({col} IS NOT NULL AND NOT isfinite({col}))"
+            for col in (
+                "bid_price",
+                "ask_price",
+                "mid_price",
+                "spread_bps",
+                "bid_ask_imbalance",
+                "trade_vs_mid_bps",
+                "level_vs_mid_bps",
+                "quote_age_ms",
+            )
+            if col in nbbo_cols
+        ]
+        extra_preds = list(float_checks)
+        if "bid_ask_imbalance" in nbbo_cols:
+            extra_preds.append(
+                "(bid_ask_imbalance IS NOT NULL AND ABS(bid_ask_imbalance) > 1.0 + 1e-9)"
+            )
+        if {"is_stale_quote", "quote_age_ms"}.issubset(nbbo_cols):
+            extra_preds.append(
+                "(is_stale_quote IS DISTINCT FROM "
+                f"(quote_age_ms IS NULL OR quote_age_ms > {max_age_ms}))"
+            )
+        extra_sql = ("OR " + " OR ".join(extra_preds)) if extra_preds else ""
         bad_row = con.execute(
             f"""
             SELECT COUNT(*)
@@ -397,6 +442,7 @@ class LevelTouchesNbboDetector:
                OR (bid_price IS NOT NULL AND ask_price IS NOT NULL AND bid_price > ask_price)
                OR (spread_bps IS NOT NULL AND spread_bps < 0)
                OR (quote_age_ms IS NOT NULL AND quote_age_ms < 0)
+               {extra_sql}
             """
         ).fetchone()
         assert bad_row is not None
@@ -407,8 +453,33 @@ class LevelTouchesNbboDetector:
                     self.name,
                     day_iso,
                     "strict_nbbo_causality",
-                    f"Found {bad_nbbo} rows with future/negative quote timestamps, "
-                    "non-positive prices, negative spreads, or crossed quotes.",
+                    f"Found {bad_nbbo} rows failing NBBO causality/finite/spread/imbalance/stale "
+                    "invariants.",
                 )
             )
+
+        cand_rel = level_touches_rel_path(trading_date, version=config.level_touches.version)
+        if signals_storage.exists(cand_rel):
+            cand_local = stage_local_input(signals_storage, cand_rel, tmp_dir)
+            cand_sql = _quote_sql_str(str(cand_local))
+            mismatch_row = con.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM (SELECT DISTINCT event_id FROM read_parquet({cand_sql})) AS c
+                FULL OUTER JOIN (SELECT DISTINCT event_id FROM read_parquet({sql_path})) AS n
+                  ON c.event_id = n.event_id
+                WHERE c.event_id IS NULL OR n.event_id IS NULL
+                """
+            ).fetchone()
+            assert mismatch_row is not None
+            (unmatched_ev,) = mismatch_row
+            if unmatched_ev > 0:
+                issues.append(
+                    ValidationIssue(
+                        self.name,
+                        day_iso,
+                        "event_id_parity",
+                        f"Found {unmatched_ev} unmatched event_id rows vs level_touches.",
+                    )
+                )
         return issues
