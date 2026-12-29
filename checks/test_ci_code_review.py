@@ -1060,12 +1060,20 @@ def test_eval_harness_offline() -> None:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         return real_subproc(cmd, *a, **kw)  # type: ignore[arg-type]
 
+    seen_policy_files: list[bool] = []
+
+    def _spy_exec(repo_root: Path, *a: object, **kw: object) -> tuple[dict[str, object], dict[str, object] | None]:
+        seen_policy_files.append((repo_root / "checks" / "review_policy.json").is_file())
+        return execute_tool_call(repo_root, *a, **kw)  # type: ignore[arg-type]
+
     with (
         patch("checks.eval_code_review.get_access_token", return_value="tok"),
         patch("checks.eval_code_review.call_vertex_ai", side_effect=_mock_vertex),
         patch("checks.eval_code_review.subprocess.run", side_effect=_mock_subproc),
+        patch("checks.eval_code_review.execute_tool_call", side_effect=_spy_exec),
     ):
         assert run_smoke_eval(max_workers=2) == 0
+    assert len(seen_policy_files) == 2 and all(seen_policy_files)
 
     def _mock_subproc_fail(cmd: list[str], *a: object, **kw: object) -> object:
         if any("ci_code_review.py" in str(arg) for arg in cmd):
