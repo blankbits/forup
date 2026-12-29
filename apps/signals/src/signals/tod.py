@@ -187,9 +187,23 @@ def _build_v10s_blend_pool_rows(
             for sb in base_map.get(c_bin, [c_bin]):
                 rows.append((t_bin, c_bin, c_wt, sb, sb))
         else:
-            for k in range(-pool_radius, pool_radius + 1):
-                open_src = min(max(1, t_bin + k), interior_hi)
-                close_src = min(max(1, c_bin + k), interior_hi)
+            r = (
+                min(1, pool_radius)
+                if (t_bin <= 5 or t_bin >= last_bin - 5 or c_bin <= 5 or c_bin >= last_bin - 5)
+                else pool_radius
+            )
+            open_lo = max(1, last_bin - 5) if t_bin >= last_bin - 5 else 1
+            open_hi = min(5, interior_hi) if t_bin <= 5 else interior_hi
+            close_lo = max(1, last_bin - 5) if c_bin >= last_bin - 5 else 1
+            close_hi = min(5, interior_hi) if c_bin <= 5 else interior_hi
+            seen_pairs: set[tuple[int, int]] = set()
+            for k in range(-r, r + 1):
+                open_src = min(max(open_lo, t_bin + k), open_hi)
+                close_src = min(max(close_lo, c_bin + k), close_hi)
+                pair = (open_src, close_src)
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
                 rows.append((t_bin, c_bin, c_wt, open_src, close_src))
     return rows
 
@@ -297,11 +311,13 @@ def compute_tod_baselines_for_points(
         fallback_rels = [rel for _d, rel, _sz, is_r in full_prior_available if not is_r]
         rollup_stage_dir = rollup_cache_dir or (tmp / "in")
 
+        rollup_expected_sizes = {rel: sz for _d, rel, sz, is_r in full_prior_available if is_r}
         staged_rollups = stage_local_inputs_parallel(
             derived_storage,
             rollup_rels,
             rollup_stage_dir,
             reuse_cached=(rollup_cache_dir is not None),
+            expected_sizes=rollup_expected_sizes,
         )
         staged_fallbacks = stage_local_inputs_parallel(
             derived_storage, fallback_rels, tmp / "in"
