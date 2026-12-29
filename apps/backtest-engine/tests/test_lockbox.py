@@ -89,9 +89,7 @@ def test_runner_records_audit_before_2025_and_blocks_repeat_family(
 
     monkeypatch.setenv(LOCKBOX_ENV_VAR, LOCKBOX_ENV_ACK)
     auth = LockboxAuthorization.authorize("one-shot final eval", authorized_by="qa")
-    report = runner.run_single(
-        stub, dt.date(2025, 1, 2), dt.date(2025, 1, 2), lockbox_auth=auth
-    )
+    report = runner.run_single(stub, dt.date(2025, 1, 2), dt.date(2025, 1, 2), lockbox_auth=auth)
     assert report.is_lockbox_2025 is True
     audits = ledger.list_lockbox_audits(family_id="lb_family")
     assert len(audits) == 1
@@ -101,17 +99,13 @@ def test_runner_records_audit_before_2025_and_blocks_repeat_family(
     # Second run on same family_id is blocked under single-use lockbox policy.
     auth2 = LockboxAuthorization.authorize("accidental rerun", authorized_by="qa")
     with pytest.raises(LockboxViolationError):
-        runner.run_single(
-            stub, dt.date(2025, 1, 2), dt.date(2025, 1, 2), lockbox_auth=auth2
-        )
+        runner.run_single(stub, dt.date(2025, 1, 2), dt.date(2025, 1, 2), lockbox_auth=auth2)
 
     # Explicit allow_reuse permits audited rerun.
     auth3 = LockboxAuthorization.authorize(
         "explicit audited rerun", authorized_by="qa", allow_reuse=True
     )
-    report3 = runner.run_single(
-        stub, dt.date(2025, 1, 2), dt.date(2025, 1, 2), lockbox_auth=auth3
-    )
+    report3 = runner.run_single(stub, dt.date(2025, 1, 2), dt.date(2025, 1, 2), lockbox_auth=auth3)
     assert report3.is_lockbox_2025 is True
     assert len(ledger.list_lockbox_audits(family_id="lb_family")) == 2
 

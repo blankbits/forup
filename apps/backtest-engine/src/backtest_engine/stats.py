@@ -256,9 +256,9 @@ def _hac_omega_sq(series: np.ndarray, avg_block_len: float) -> float:
     omega_sq = gamma_0
     for k in range(1, max_lag + 1):
         gamma_k = float(np.dot(centered[:-k], centered[k:])) / float(n)
-        weight = (1.0 - float(k) / float(n)) * ((1.0 - q) ** k) + (
-            float(k) / float(n)
-        ) * ((1.0 - q) ** (n - k))
+        weight = (1.0 - float(k) / float(n)) * ((1.0 - q) ** k) + (float(k) / float(n)) * (
+            (1.0 - q) ** (n - k)
+        )
         omega_sq += 2.0 * weight * gamma_k
     return max(omega_sq, 1e-18)
 

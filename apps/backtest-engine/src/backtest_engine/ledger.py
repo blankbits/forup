@@ -53,9 +53,7 @@ def generate_run_id(now_utc: dt.datetime | None = None) -> str:
 
 def compute_config_hash(payload: dict[str, Any]) -> str:
     """Deterministic 16-char SHA-256 fingerprint of strategy + execution configuration."""
-    raw = json.dumps(sanitize_json(payload), sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
+    raw = json.dumps(sanitize_json(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -83,8 +81,6 @@ def detect_git_state(cwd: Path | None = None) -> tuple[str, bool]:
         return sha, dirty
     except (OSError, subprocess.SubprocessError):
         return "unknown", False
-
-
 
 
 def _parquet_copy_options(parquet_cfg: ParquetConfig) -> str:
@@ -522,11 +518,17 @@ class ExperimentLedger:
                 trades_local = tmp / "trades.parquet"
                 daily_local = tmp / "daily_returns.parquet"
                 _write_rows_parquet(
-                    trade_rows, trades_local, self.parquet_config, TRADE_COLUMNS,
+                    trade_rows,
+                    trades_local,
+                    self.parquet_config,
+                    TRADE_COLUMNS,
                     "experiments.run_trades",
                 )
                 _write_rows_parquet(
-                    daily_return_rows, daily_local, self.parquet_config, DAILY_RETURN_COLUMNS,
+                    daily_return_rows,
+                    daily_local,
+                    self.parquet_config,
+                    DAILY_RETURN_COLUMNS,
                     "experiments.run_daily_returns",
                 )
                 self.storage.upload_file(trades_local, trades_rel)
@@ -537,7 +539,10 @@ class ExperimentLedger:
                 if cv_path_rows and cv_rel is not None:
                     cv_local = tmp / "cv_paths.parquet"
                     _write_rows_parquet(
-                        cv_path_rows, cv_local, self.parquet_config, CV_PATH_COLUMNS,
+                        cv_path_rows,
+                        cv_local,
+                        self.parquet_config,
+                        CV_PATH_COLUMNS,
                         "experiments.run_cv_paths",
                     )
                     self.storage.upload_file(cv_local, cv_rel)

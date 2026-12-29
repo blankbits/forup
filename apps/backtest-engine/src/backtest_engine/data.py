@@ -470,9 +470,7 @@ class MarketDataLoader:
                         "INSERT INTO req_tickers SELECT unnest(?::VARCHAR[])",
                         [ticker_set],
                     )
-                    ticker_join = (
-                        "SEMI JOIN req_tickers AS rt ON upper(q.ticker) = rt.ticker"
-                    )
+                    ticker_join = "SEMI JOIN req_tickers AS rt ON upper(q.ticker) = rt.ticker"
                 else:
                     ticker_join = ""
 
@@ -483,9 +481,7 @@ class MarketDataLoader:
                     ).fetchall()
                 }
                 valid_col_sql = (
-                    "COALESCE(q.is_valid_nbbo, false)"
-                    if "is_valid_nbbo" in q_cols
-                    else "true"
+                    "COALESCE(q.is_valid_nbbo, false)" if "is_valid_nbbo" in q_cols else "true"
                 )
                 where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
                 sql = f"""
@@ -541,9 +537,7 @@ class MarketDataLoader:
         """Load dense 1-second equal-weight universe benchmark (`ew_sp500_1s`)."""
         self._guard_dates([trading_date])
         sess = session_bounds(trading_date)
-        rel = ew_benchmark_rel_path(
-            trading_date, universe_id=self.config.universe.universe_id
-        )
+        rel = ew_benchmark_rel_path(trading_date, universe_id=self.config.universe.universe_id)
         if not self.derived_storage.exists(rel):
             raise FileNotFoundError(
                 f"Missing benchmark for {trading_date.isoformat()}: "
