@@ -24,11 +24,7 @@ if _PARENT_DIR not in sys.path:
 
 from checks.review.agent import VALID_LENSES, run_review, select_review_tier  # noqa: E402
 from checks.review.context import load_review_context  # noqa: E402
-from checks.review.git_tools import (  # noqa: E402
-    collect_diff_stats,
-    resolve_shas,
-    weighted_routing_churn,
-)
+from checks.review.git_tools import collect_diff_stats, resolve_shas  # noqa: E402
 from checks.review.policy import is_redacted_path, load_review_policy  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -95,12 +91,11 @@ def evaluate_case_offline(case: dict[str, Any], tmp_root: Path) -> list[str]:
     elif not stats.non_generated_files:
         actual_tier = "short_circuit_pass"
     else:
-        wchurn = weighted_routing_churn(repo, base_sha, head_sha, policy)
-        tier = select_review_tier(stats, policy, weighted_churn=wchurn)
+        tier = select_review_tier(stats, policy, weighted_churn=stats.weighted_churn)
         actual_tier = tier.name
         exp_think = case.get("expected_thinking")
-        if isinstance(exp_think, str) and tier.verdict_thinking_level != exp_think:
-            failures.append(f"{cid}: expected thinking={exp_think}, got {tier.verdict_thinking_level}")
+        if isinstance(exp_think, str) and tier.thinking_level != exp_think:
+            failures.append(f"{cid}: expected thinking={exp_think}, got {tier.thinking_level}")
         ctx = load_review_context(repo, base_sha, head_sha, stats, "origin/main", policy, attr_source=base_sha)
         checks = dict(case.get("offline_checks") or {})
         for needle in checks.get("must_contain_in_diff", []):

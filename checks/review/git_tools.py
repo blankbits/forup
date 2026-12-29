@@ -36,6 +36,7 @@ class DiffStatSummary:
     deleted_lines: int
     stat_text: str
     rename_sources: dict[str, str] = field(default_factory=dict)
+    weighted_churn: int = 0
 
 
 def run_git(repo_root: Path, args: list[str], *, timeout: int = 30, strip: bool = True) -> tuple[int, str, str]:
@@ -247,11 +248,12 @@ def tool_list_files(repo_root: Path, head_sha: str, args: dict[str, Any], policy
     return {"directory": rel or ".", "total": len(files), "truncated": len(files) > MAX_LIST_ENTRIES, "files": files[:MAX_LIST_ENTRIES]}
 
 
-def parse_numstat_z(numstat_z: str, policy: ReviewPolicy) -> tuple[list[str], int, int, dict[str, str]]:
+def parse_numstat_z(numstat_z: str, policy: ReviewPolicy) -> tuple[list[str], int, int, dict[str, str], int]:
     tokens = numstat_z.split("\x00")
     changed: list[str] = []
     rename_sources: dict[str, str] = {}
     added_total, deleted_total, idx = 0, 0, 0
+    weighted_total = 0.0
     while idx < len(tokens):
         entry = tokens[idx]
         idx += 1
@@ -269,11 +271,14 @@ def parse_numstat_z(numstat_z: str, policy: ReviewPolicy) -> tuple[list[str], in
             rename_sources[rel_path] = old_path
         changed.append(rel_path)
         if not is_generated_or_lockfile(rel_path, policy):
-            if added_raw != "-":
-                added_total += int(added_raw)
-            if deleted_raw != "-":
-                deleted_total += int(deleted_raw)
-    return changed, added_total, deleted_total, rename_sources
+            adds = int(added_raw) if added_raw != "-" else 0
+            dels = int(deleted_raw) if deleted_raw != "-" else 0
+            added_total += adds
+            deleted_total += dels
+            norm = strip_rel_prefix(rel_path)
+            is_low_weight = "/tests/" in f"/{norm}" or (norm.lower().endswith(".md") and Path(norm).name.upper() != "AGENTS.MD")
+            weighted_total += (0.25 if is_low_weight else 1.0) * (adds + 0.5 * dels)
+    return changed, added_total, deleted_total, rename_sources, int(round(weighted_total))
 
 
 def collect_diff_stats(
@@ -285,45 +290,14 @@ def collect_diff_stats(
     rc, numstat_z, stderr = run_git(repo_root, [f"--attr-source={attr_ref}", "diff", "--numstat", "-z", "-M", base_sha, head_sha, *tail], strip=False)
     if rc != 0:
         raise RuntimeError(f"git diff --numstat failed: {stderr}")
-    changed_files, added_lines, deleted_lines, rename_sources = parse_numstat_z(numstat_z, policy)
+    changed_files, added_lines, deleted_lines, rename_sources, weighted_churn = parse_numstat_z(numstat_z, policy)
     if not changed_files:
         raise RuntimeError(f"Empty diff between {base_sha[:12]} and {head_sha[:12]}.")
     rc, stat_text, stderr = run_git(repo_root, [f"--attr-source={attr_ref}", "diff", "--stat", "-M", base_sha, head_sha, *tail])
     if rc != 0:
         raise RuntimeError(f"git diff --stat failed: {stderr}")
     non_gen = [p for p in changed_files if not is_generated_or_lockfile(p, policy)]
-    return DiffStatSummary(changed_files, non_gen, added_lines, deleted_lines, stat_text, rename_sources)
-
-
-def weighted_routing_churn(repo_root: Path, base_sha: str, head_sha: str, policy: ReviewPolicy) -> int:
-    rc, numstat_z, _ = run_git(repo_root, [f"--attr-source={base_sha}", "diff", "--numstat", "-z", "-M", base_sha, head_sha], strip=False)
-    if rc != 0:
-        return 0
-    tokens = numstat_z.split("\x00")
-    total, idx = 0.0, 0
-    while idx < len(tokens):
-        entry = tokens[idx]
-        idx += 1
-        if not entry:
-            continue
-        parts = entry.split("\t", 2)
-        if len(parts) != 3:
-            continue
-        add_raw, del_raw, rel_path = parts
-        if not rel_path:
-            if idx + 1 >= len(tokens):
-                break
-            rel_path = tokens[idx + 1]
-            idx += 2
-        if is_generated_or_lockfile(rel_path, policy):
-            continue
-        norm = strip_rel_prefix(rel_path)
-        is_low_weight = "/tests/" in f"/{norm}" or (norm.lower().endswith(".md") and Path(norm).name.upper() != "AGENTS.MD")
-        weight = 0.25 if is_low_weight else 1.0
-        adds = int(add_raw) if add_raw != "-" else 0
-        dels = int(del_raw) if del_raw != "-" else 0
-        total += weight * (adds + 0.5 * dels)
-    return int(round(total))
+    return DiffStatSummary(changed_files, non_gen, added_lines, deleted_lines, stat_text, rename_sources, weighted_churn)
 
 
 def resolve_shas(repo_root: Path, base_ref: str, head_ref: str) -> tuple[str, str]:

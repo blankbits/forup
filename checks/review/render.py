@@ -36,31 +36,23 @@ def log_event(event: str, *, severity: str = "INFO", **fields: Any) -> None:
 
 def format_report(
     submission: dict[str, Any], passed: bool, blockers: list[dict[str, Any]],
-    *, tier_name: str, model: str, explore_thinking_level: str, verdict_thinking_level: str,
+    *, tier_name: str, model: str, thinking_level: str,
     max_turns: int, base_sha: str, head_sha: str, elapsed_s: float, turns_used: int,
-    delta_from_sha: str | None = None, executed_levels: list[str] | None = None,
-    scout_turns: int = 0,
+    delta_from_sha: str | None = None,
 ) -> str:
-    if executed_levels:
-        deduped = list(dict.fromkeys(executed_levels))
-        thinking_label = f"`thinkingLevel={'->'.join(deduped)}`"
-    elif explore_thinking_level == verdict_thinking_level:
-        thinking_label = f"`thinkingLevel={verdict_thinking_level}`"
-    else:
-        thinking_label = f"`thinkingLevel={explore_thinking_level}->{verdict_thinking_level}`"
+    thinking_label = f"`thinkingLevel={thinking_level}`"
     range_line = (
         f"- **Range:** `{delta_from_sha[:12]}..{head_sha[:12]}` (incremental delta; full PR `{base_sha[:12]}..{head_sha[:12]}`)"
         if delta_from_sha
         else f"- **Range:** `{base_sha[:12]}..{head_sha[:12]}`"
     )
-    turns_label = f"`{scout_turns}s+{turns_used}/{max_turns}` turns" if scout_turns else f"`{turns_used}/{max_turns}` turns"
     lines = [
         PR_COMMENT_MARKER,
         f"## `forup` Server-Side Code Review: **{'PASS' if passed else 'FAIL'}**",
         "",
         f"- **Tier:** `{tier_name}` | **Model:** `{model}` ({thinking_label})",
         range_line,
-        f"- **Telemetry:** {turns_label} in `{elapsed_s:.1f}s`",
+        f"- **Telemetry:** `{turns_used}/{max_turns}` turns in `{elapsed_s:.1f}s`",
         "",
         "### Coverage Summary",
         submission["coverage_summary"],

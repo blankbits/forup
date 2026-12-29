@@ -45,8 +45,6 @@ class DeltaReview:
     prior_blockers: list[dict[str, str]]
     delta_stats: DiffStatSummary
     cumulative_churn: int = 0
-    rebased: bool = False
-    diff_pathspecs: tuple[str, ...] = ()
 
 
 def _sign_review_state(state_body: dict[str, Any], secret: str) -> str:
@@ -257,7 +255,7 @@ def try_load_delta_review(
     *, repo_root: Path, base_sha: str, head_sha: str, rubric_sha: str,
     existing_comments: list[dict[str, Any]], github_token: str,
     policy: ReviewPolicy = DEFAULT_POLICY,
-    full_stats: DiffStatSummary | None = None, full_tier: str = "",
+    full_tier: str = "",
 ) -> DeltaReview | None:
     if not existing_comments or not github_token:
         return None
@@ -275,26 +273,10 @@ def try_load_delta_review(
     if prior_head == head_sha or not HEX_SHA_RE.match(prior_head) or not HEX_SHA_RE.match(prior_base):
         return None
     prior_files = set(prior_state["files"])
-    rebased, scope_paths = False, ()
-    if prior_base == base_sha:
-        if run_git(repo_root, ["merge-base", "--is-ancestor", prior_head, head_sha])[0] != 0:
-            return None
-    else:
-        if full_stats is None or run_git(repo_root, ["merge-base", "--is-ancestor", prior_base, base_sha])[0] != 0:
-            return None
-        rc_ov, main_diff_z, _ = run_git(repo_root, ["diff", "--no-renames", "--name-only", "-z", prior_base, base_sha], strip=False)
-        if rc_ov != 0:
-            return None
-        main_touched = {p for p in main_diff_z.split("\x00") if p}
-        pr_paths = {*full_stats.changed_files, *full_stats.rename_sources.values()}
-        if main_touched & (pr_paths | prior_files):
-            return None
-        scope_paths = tuple(sorted(pr_paths | prior_files))
-        if not scope_paths:
-            return None
-        rebased = True
+    if prior_base != base_sha or run_git(repo_root, ["merge-base", "--is-ancestor", prior_head, head_sha])[0] != 0:
+        return None
     try:
-        delta_stats = collect_diff_stats(repo_root, prior_head, head_sha, policy, pathspecs=scope_paths, attr_source=base_sha)
+        delta_stats = collect_diff_stats(repo_root, prior_head, head_sha, policy, attr_source=base_sha)
     except RuntimeError:
         return None
     delta_churn = delta_stats.added_lines + delta_stats.deleted_lines
@@ -309,7 +291,7 @@ def try_load_delta_review(
     touched_delta = [*delta_stats.non_generated_files, *(delta_stats.rename_sources[p] for p in delta_stats.non_generated_files if p in delta_stats.rename_sources)]
     if any(is_high_risk_path(p, policy) and p not in prior_files for p in touched_delta):
         return None
-    return DeltaReview(prior_head, prior_state["blockers"], delta_stats, cum_churn, rebased, scope_paths)
+    return DeltaReview(prior_head, prior_state["blockers"], delta_stats, cum_churn)
 
 
 def extract_diff_hunk_lines(repo_root: Path, base_sha: str, head_sha: str, *, attr_source: str = "") -> dict[str, list[tuple[int, int]]]:
