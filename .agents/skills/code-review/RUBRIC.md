@@ -65,7 +65,7 @@ Scope: **raw engineering practices, security, packaging parity, and data quality
 ## Negative Rules (What to Ignore)
 
 - Do **NOT** report formatting, whitespace, import order, lockfile sync, or lint/type errors already blocked by CI:
-  - Ruff (`E,F,I,W,UP,B`) on Python `src/`, `tests/`, and `checks/`.
+  - Ruff (`E,F,I,W,UP,B`) on Python `src/`, `tests/`, and `checks/` (`E501` ignored on `checks/`).
   - Pyright (`basic`) on Python `src/` and `checks/`.
   - Biome `--diagnostic-level=error` on `**/*.{ts,tsx,js,mjs}` (including vanilla static `*.js`).
   - `tsc --noEmit` (`strict`, `noUnusedLocals`, `noUnusedParameters`) on `apps/{price-chart,price-ladder-viewer}/src`.

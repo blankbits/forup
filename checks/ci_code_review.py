@@ -68,7 +68,7 @@ _METADATA_TOKEN_URL = (
 
 _CI_ENFORCED_SUMMARY = """\
 Already enforced by CI on every PR (do NOT re-report these):
-- Ruff (`E,F,I,W,UP,B`) on Python `src/`, `tests/`, and `checks/`.
+- Ruff (`E,F,I,W,UP,B`) on Python `src/`, `tests/`, and `checks/` (`E501` ignored on `checks/`).
 - Pyright (`basic`) on Python `src/` and `checks/` (Python `tests/` NOT checked).
 - Biome `--diagnostic-level=error` on `**/*.{ts,tsx,js,mjs}` (incl. vanilla static JS).
   - Still in scope: `useExhaustiveDependencies` (warn-only), disabled `a11y/*`.
@@ -366,11 +366,35 @@ def _tool_read_file(repo_root: Path, head_sha: str, args: dict[str, Any]) -> dic
     }
 
 
+def _safe_file_diff(
+    repo_root: Path, base_sha: str, head_sha: str, rel_path: str, old_path: str | None = None
+) -> tuple[str | None, str | None]:
+    targets = [old_path, rel_path] if old_path is not None else [rel_path]
+    if any(_is_redacted_path(p) for p in targets):
+        return None, "Diff redacted for secret or 2025 lockbox path."
+    lit_targets = [f":(literal){p}" for p in targets]
+    rc, names_z, stderr = _run_git(
+        repo_root, ["diff", "--name-only", "-z", "--no-renames", base_sha, head_sha, "--", *lit_targets], strip=False
+    )
+    if rc != 0:
+        return None, stderr or f"git diff failed with exit code {rc}"
+    matched = [p for p in names_z.split("\x00") if p]
+    if not matched:
+        return "", None
+    if rel_path not in matched:
+        return None, f"Path must match a single changed file, not a directory: {rel_path}"
+    target_set = set(targets)
+    extras = [f":(exclude,literal){p}" for p in matched if p not in target_set]
+    rc, diff_out, stderr = _run_git(
+        repo_root, ["diff", "-M", base_sha, head_sha, "--", *lit_targets, *extras], strip=False
+    )
+    if rc != 0:
+        return None, stderr or f"git diff failed with exit code {rc}"
+    return diff_out, None
+
+
 def _tool_get_file_diff(
-    repo_root: Path,
-    base_sha: str,
-    head_sha: str,
-    args: dict[str, Any],
+    repo_root: Path, base_sha: str, head_sha: str, args: dict[str, Any],
     rename_sources: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     raw_path = args.get("path")
@@ -380,27 +404,9 @@ def _tool_get_file_diff(
         rel_path = _normalize_repo_rel_path(raw_path)
     except ValueError as exc:
         return {"error": str(exc)}
-    rc, names_z, stderr = _run_git(
-        repo_root,
-        ["--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", base_sha, head_sha, "--", rel_path],
-        strip=False,
-    )
-    if rc != 0:
-        return {"error": stderr or f"git diff failed with exit code {rc}"}
-    matched = [p for p in names_z.split("\x00") if p]
-    if not matched:
-        return {"path": rel_path, "diff": "", "truncated": False}
-    if matched != [rel_path] or any(_is_redacted_path(p) for p in matched):
-        return {"error": f"Path must match a single non-redacted changed file: {rel_path}"}
-    old_path = (rename_sources or {}).get(rel_path)
-    if old_path is not None and _is_redacted_path(old_path):
-        return {"error": "Diff redacted because rename source is a secret or 2025 lockbox path."}
-    diff_paths = [old_path, rel_path] if old_path is not None else [rel_path]
-    rc, diff_out, stderr = _run_git(
-        repo_root, ["--literal-pathspecs", "diff", "-M", base_sha, head_sha, "--", *diff_paths], strip=False
-    )
-    if rc != 0:
-        return {"error": stderr or f"git diff failed with exit code {rc}"}
+    diff_out, err = _safe_file_diff(repo_root, base_sha, head_sha, rel_path, (rename_sources or {}).get(rel_path))
+    if err is not None or diff_out is None:
+        return {"error": err or "git diff failed"}
     if not diff_out:
         return {"path": rel_path, "diff": "", "truncated": False}
     clipped, truncated = _truncate_utf8(
@@ -770,10 +776,9 @@ def _call_vertex_ai(
     *, endpoint: str, token: str, payload: dict[str, Any],
     quota_project: str = "", allow_token_refresh: bool = False,
 ) -> tuple[dict[str, Any], str]:
-    current_token, refreshed = token, False
+    current_token, refreshed, attempt = token, False, 1
     body_bytes = json.dumps(payload).encode("utf-8")
-    last_error: Exception | None = None
-    for attempt in range(1, _MAX_API_RETRIES + 1):
+    while True:
         headers = {"Authorization": f"Bearer {current_token}", "Content-Type": "application/json"}
         if quota_project:
             headers["x-goog-user-project"] = quota_project
@@ -791,19 +796,18 @@ def _call_vertex_ai(
             if exc.code in _RETRYABLE_HTTP_STATUS and attempt < _MAX_API_RETRIES:
                 delay = _retry_sleep_seconds(attempt, exc.headers.get("Retry-After"))
                 sys.stderr.write(f"[ci-review] retryable HTTP {exc.code} (attempt {attempt}), sleeping {delay:.1f}s\n")
-                last_error = RuntimeError(f"Vertex AI HTTP {exc.code}: {err_detail}")
+                attempt += 1
                 time.sleep(delay)
                 continue
             raise RuntimeError(f"Vertex AI HTTP {exc.code}: {err_detail}") from exc
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-            last_error = exc
             if attempt < _MAX_API_RETRIES:
                 delay = _retry_sleep_seconds(attempt, None)
                 sys.stderr.write(f"[ci-review] transient API error (attempt {attempt}): {exc}, sleeping {delay:.1f}s\n")
+                attempt += 1
                 time.sleep(delay)
                 continue
             raise RuntimeError(f"Vertex AI request failed: {exc}") from exc
-    raise RuntimeError(f"Vertex AI request failed after retries: {last_error}")
 
 
 def _read_trusted_file(repo_root: Path, rubric_ref: str, rel_path: str) -> str | None:
@@ -877,13 +881,9 @@ def _load_review_context(
         used_bytes += len(header.encode("utf-8"))
 
     for path in candidates:
-        old_path = stats.rename_sources.get(path)
-        diff_paths = [old_path, path] if old_path is not None else [path]
-        rc, chunk, stderr = _run_git(
-            repo_root, ["--literal-pathspecs", "diff", "-M", base_sha, head_sha, "--", *diff_paths], strip=False
-        )
-        if rc != 0:
-            raise RuntimeError(f"git diff failed for {path}: {stderr}")
+        chunk, err = _safe_file_diff(repo_root, base_sha, head_sha, path, stats.rename_sources.get(path))
+        if err is not None or chunk is None:
+            raise RuntimeError(f"git diff failed for {path}: {err}")
         chunk_bytes = len(chunk.encode("utf-8"))
         if used_bytes + chunk_bytes <= _MAX_DIFF_BYTES:
             packed_chunks.append(chunk)
@@ -1026,29 +1026,14 @@ def _resolve_shas(repo_root: Path, base_ref: str, head_ref: str) -> tuple[str, s
 def _maybe_post_comment(repo_slug: str, pr_number: int, body: str) -> None:
     gh_token = os.environ.get("GITHUB_REVIEW_TOKEN", "").strip()
     if pr_number > 0 and gh_token:
-        _upsert_github_pr_comment(
-            repo_slug=repo_slug,
-            pr_number=pr_number,
-            body=body,
-            github_token=gh_token,
-        )
+        _upsert_github_pr_comment(repo_slug=repo_slug, pr_number=pr_number, body=body, github_token=gh_token)
 
 
 def run_review(
-    *,
-    repo_root: Path,
-    base_ref: str,
-    head_ref: str,
-    rubric_ref: str,
-    project: str,
-    location: str,
-    max_added_lines: int = _MAX_ADDED_LINES,
-    max_files: int = _MAX_CHANGED_FILES,
-    max_turns_override: int | None = None,
-    token: str | None = None,
-    quota_project: str = "",
-    pr_number: int = 0,
-    repo_slug: str = _DEFAULT_REPO_SLUG,
+    *, repo_root: Path, base_ref: str, head_ref: str, rubric_ref: str, project: str, location: str,
+    max_added_lines: int = _MAX_ADDED_LINES, max_files: int = _MAX_CHANGED_FILES,
+    max_turns_override: int | None = None, token: str | None = None, quota_project: str = "",
+    pr_number: int = 0, repo_slug: str = _DEFAULT_REPO_SLUG,
 ) -> int:
     t_start = time.monotonic()
     base_sha, head_sha = _resolve_shas(repo_root, base_ref, head_ref)
@@ -1056,34 +1041,20 @@ def run_review(
 
     if stats.added_lines > max_added_lines or len(stats.non_generated_files) > max_files:
         report = _format_size_cap_report(
-            stats,
-            base_sha=base_sha,
-            head_sha=head_sha,
-            max_added_lines=max_added_lines,
-            max_files=max_files,
+            stats, base_sha=base_sha, head_sha=head_sha, max_added_lines=max_added_lines, max_files=max_files
         )
         sys.stdout.write(report)
         _maybe_post_comment(repo_slug, pr_number, report)
         return 1
 
     base_tier = _select_review_tier(stats)
-    tier = (
-        ReviewTier(
-            name=base_tier.name,
-            model=base_tier.model,
-            thinking_level=base_tier.thinking_level,
-            max_turns=max(1, max_turns_override),
-        )
-        if max_turns_override is not None
-        else base_tier
-    )
+    tier = ReviewTier(base_tier.name, base_tier.model, base_tier.thinking_level, max(1, max_turns_override)) if max_turns_override is not None else base_tier
     system_instruction = _build_system_instruction(repo_root, rubric_ref)
     ctx = _load_review_context(repo_root, base_sha, head_sha, stats, rubric_ref)
     sys.stderr.write(
-        f"[ci-review] start tier={tier.name} model={tier.model} "
-        f"thinking={tier.thinking_level} max_turns={tier.max_turns} "
-        f"files={len(stats.non_generated_files)} +{stats.added_lines}/-{stats.deleted_lines} "
-        f"diff_bytes={ctx.diff_bytes} omitted={len(ctx.omitted_files)}\n"
+        f"[ci-review] start tier={tier.name} model={tier.model} thinking={tier.thinking_level} "
+        f"max_turns={tier.max_turns} files={len(stats.non_generated_files)} "
+        f"+{stats.added_lines}/-{stats.deleted_lines} diff_bytes={ctx.diff_bytes} omitted={len(ctx.omitted_files)}\n"
     )
 
     allow_refresh = token is None
@@ -1092,15 +1063,11 @@ def run_review(
     contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": ctx.user_prompt}]}]
     tools_payload = [{"functionDeclarations": _TOOL_DECLARATIONS}]
     read_cache: dict[tuple[str, str], dict[str, Any]] = {}
-    text_only_count = 0
-    force_submit = False
-    schema_grace_used = False
+    text_only_count, force_submit, schema_grace_used, turns_used = 0, False, False, 0
     submission: dict[str, Any] | None = None
-    turns_used = 0
 
     for turn in range(tier.max_turns + 1):
-        elapsed = time.monotonic() - t_start
-        if turn >= tier.max_turns - 1 or elapsed >= _SOFT_DEADLINE_SECONDS:
+        if turn >= tier.max_turns - 1 or (time.monotonic() - t_start) >= _SOFT_DEADLINE_SECONDS:
             force_submit = True
         if turn == tier.max_turns and not schema_grace_used:
             break
@@ -1108,25 +1075,16 @@ def run_review(
 
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_instruction}]},
-            "contents": contents,
-            "tools": tools_payload,
+            "contents": contents, "tools": tools_payload,
             "generationConfig": {"thinkingConfig": {"thinkingLevel": tier.thinking_level}},
         }
         if force_submit:
-            payload["toolConfig"] = {
-                "functionCallingConfig": {
-                    "mode": "ANY",
-                    "allowedFunctionNames": ["submit_review"],
-                }
-            }
+            payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["submit_review"]}}
 
         t_api = time.monotonic()
         response, access_token = _call_vertex_ai(
-            endpoint=endpoint,
-            token=access_token,
-            payload=payload,
-            quota_project=quota_project,
-            allow_token_refresh=allow_refresh,
+            endpoint=endpoint, token=access_token, payload=payload,
+            quota_project=quota_project, allow_token_refresh=allow_refresh,
         )
         api_s = time.monotonic() - t_api
 
@@ -1165,89 +1123,51 @@ def run_review(
         if not function_calls:
             text_only_count += 1
             if text_only_count == 1 and turn < tier.max_turns - 1:
-                msg = (
-                    "Use your read-only tools to finish inspecting the diff, "
-                    "or call `submit_review` when ready."
-                )
-                contents.append({"role": "user", "parts": [{"text": msg}]})
+                contents.append({"role": "user", "parts": [{"text": "Use your read-only tools to finish inspecting the diff, or call `submit_review` when ready."}]})
                 continue
             if not force_submit and turn < tier.max_turns - 1:
                 force_submit = True
-                msg = "Call `submit_review` now with your findings and verdict."
-                contents.append({"role": "user", "parts": [{"text": msg}]})
+                contents.append({"role": "user", "parts": [{"text": "Call `submit_review` now with your findings and verdict."}]})
                 continue
             raise RuntimeError("Reviewer model finished without calling `submit_review`.")
 
         def _fn_part(fc_obj: dict[str, Any], payload_res: dict[str, Any]) -> dict[str, Any]:
             fn_resp: dict[str, Any] = {"name": str(fc_obj.get("name") or ""), "response": payload_res}
-            fc_id = fc_obj.get("id")
-            if isinstance(fc_id, str) and fc_id:
+            if isinstance((fc_id := fc_obj.get("id")), str) and fc_id:
                 fn_resp["id"] = fc_id
             return {"functionResponse": fn_resp}
 
         has_submit = any(fc.get("name") == "submit_review" for fc in function_calls)
-        read_calls = [
-            (str(fc.get("name") or ""), fc.get("args") if isinstance(fc.get("args"), dict) else {})
-            for fc in function_calls
-            if fc.get("name") != "submit_review"
-        ]
+        read_calls = [(str(fc.get("name") or ""), fc.get("args") if isinstance(fc.get("args"), dict) else {}) for fc in function_calls if fc.get("name") != "submit_review"]
         if has_submit and read_calls:
-            # Mixed turn: execute read calls, reject premature submit_review, continue.
-            read_results = _execute_read_tools_parallel(
-                repo_root, base_sha, head_sha, read_calls, read_cache, stats.rename_sources
-            )
-            read_iter = iter(read_results)
-            mixed_err = {
-                "error": (
-                    "Cannot call `submit_review` in the same turn as read tools. "
-                    "Inspect the returned tool outputs first, then call `submit_review`."
-                )
-            }
-            resp_parts = [
-                _fn_part(fc, mixed_err if fc.get("name") == "submit_review" else next(read_iter))
-                for fc in function_calls
-            ]
-            contents.append({"role": "user", "parts": resp_parts})
+            read_iter = iter(_execute_read_tools_parallel(repo_root, base_sha, head_sha, read_calls, read_cache, stats.rename_sources))
+            mixed_err = {"error": "Cannot call `submit_review` in the same turn as read tools. Inspect the returned tool outputs first, then call `submit_review`."}
+            contents.append({"role": "user", "parts": [_fn_part(fc, mixed_err if fc.get("name") == "submit_review" else next(read_iter)) for fc in function_calls]})
             continue
 
         if has_submit:
             submit_calls = [fc for fc in function_calls if fc.get("name") == "submit_review"]
             if len(submit_calls) > 1:
-                dup_err = {"error": "Call `submit_review` only once per turn."}
-                contents.append({"role": "user", "parts": [_fn_part(fc, dup_err) for fc in submit_calls]})
+                contents.append({"role": "user", "parts": [_fn_part(fc, {"error": "Call `submit_review` only once per turn."}) for fc in submit_calls]})
                 continue
             fc = submit_calls[0]
-            fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-            res, maybe_sub = _execute_tool_call(repo_root, base_sha, head_sha, "submit_review", fc_args)
+            res, maybe_sub = _execute_tool_call(repo_root, base_sha, head_sha, "submit_review", fc.get("args") if isinstance(fc.get("args"), dict) else {})
             if maybe_sub is not None:
                 submission = maybe_sub
                 break
             if turn == tier.max_turns - 1 and not schema_grace_used:
-                schema_grace_used = True
-                force_submit = True
+                schema_grace_used, force_submit = True, True
             contents.append({"role": "user", "parts": [_fn_part(fc, res)]})
             continue
 
-        read_results = _execute_read_tools_parallel(
-            repo_root, base_sha, head_sha, read_calls, read_cache, stats.rename_sources
-        )
-        resp_parts = [_fn_part(fc, res) for fc, res in zip(function_calls, read_results, strict=True)]
-        contents.append({"role": "user", "parts": resp_parts})
+        read_results = _execute_read_tools_parallel(repo_root, base_sha, head_sha, read_calls, read_cache, stats.rename_sources)
+        contents.append({"role": "user", "parts": [_fn_part(fc, res) for fc, res in zip(function_calls, read_results, strict=True)]})
 
     if submission is None:
         raise RuntimeError(f"Reviewer did not submit a valid review within {tier.max_turns} turns.")
 
     passed, blockers = _evaluate_verdict(submission)
-    report = _format_report(
-        submission,
-        passed,
-        blockers,
-        tier=tier,
-        base_sha=base_sha,
-        head_sha=head_sha,
-        elapsed_s=time.monotonic() - t_start,
-        turns_used=turns_used,
-    )
+    report = _format_report(submission, passed, blockers, tier=tier, base_sha=base_sha, head_sha=head_sha, elapsed_s=time.monotonic() - t_start, turns_used=turns_used)
     sys.stdout.write(report)
     _maybe_post_comment(repo_slug, pr_number, report)
     return 0 if passed else 1

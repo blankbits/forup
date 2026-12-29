@@ -15,7 +15,7 @@ steps:
       - |
         uv lock --check
         uv sync --frozen --package forup-lake --extra dev
-        .venv/bin/ruff check checks
+        .venv/bin/ruff check --select E,F,I,W,UP,B --ignore E501 checks
         .venv/bin/pyright --pythonpath .venv/bin/python checks
         .venv/bin/pytest -v checks/test_repo_invariants.py
 

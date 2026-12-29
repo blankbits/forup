@@ -267,7 +267,7 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
 
     cb_root_text = (REPO_ROOT / "cloudbuild.yaml").read_text(encoding="utf-8")
     assert "ci-python:3.12" in cb_root_text
-    assert "ruff check checks" in cb_root_text
+    assert "ruff check --select E,F,I,W,UP,B --ignore E501 checks" in cb_root_text
     assert "pyright" in cb_root_text
 
     cb_path = REPO_ROOT / "cloudbuild.code-review.yaml"
@@ -384,19 +384,20 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "apps/demo/app.py" in mod._tool_list_files(repo, init_sha, {"directory": "apps/demo"})["files"]
     assert "error" in mod._tool_list_files(repo, init_sha, {"directory": ".."})
 
-    # Tier selection tests.
-    def mk_stats(files: list[str], add: int, dele: int = 0) -> object:
-        return mod.DiffStatSummary(files, files, add, dele, "")
-    t_docs = mod._select_review_tier(mk_stats(["README.md"], 10))
+    # Tier selection tests (hermetic against caller env overrides).
+    def mk_stats(files: list[str], add: int, dele: int = 0, ren: dict[str, str] | None = None) -> object:
+        return mod.DiffStatSummary(files, files, add, dele, "", ren or {})
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}):
+        t_docs = mod._select_review_tier(mk_stats(["README.md"], 10))
+        t_small = mod._select_review_tier(mk_stats(["apps/demo/app.py"], 30))
+        t_std = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(6)], 200))
+        t_deep_risk = mod._select_review_tier(mk_stats(["packages/forup-lake/x.py"], 5))
+        t_deep_big = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(21)], 100))
+        t_deep_ren = mod._select_review_tier(mk_stats(["apps/demo/foo.py"], 1, 0, {"apps/demo/foo.py": "checks/foo.py"}))
     assert (t_docs.name, t_docs.thinking_level, t_docs.model) == ("fast", "LOW", mod._FAST_MODEL)
-    t_small = mod._select_review_tier(mk_stats(["apps/demo/app.py"], 30))
     assert (t_small.name, t_small.thinking_level) == ("fast", "MEDIUM")
-    t_std = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(6)], 200))
     assert (t_std.name, t_std.thinking_level, t_std.model) == ("standard", "HIGH", mod._FAST_MODEL)
-    t_deep_risk = mod._select_review_tier(mk_stats(["packages/forup-lake/x.py"], 5))
-    assert (t_deep_risk.name, t_deep_risk.model) == ("deep", mod._DEEP_MODEL)
-    t_deep_big = mod._select_review_tier(mk_stats([f"apps/demo/f{i}.py" for i in range(21)], 100))
-    assert t_deep_big.name == "deep"
+    assert (t_deep_risk.name, t_deep_risk.model, t_deep_big.name, t_deep_ren.name) == ("deep", mod._DEEP_MODEL, "deep", "deep")
 
     # Tampered PR HEAD RUBRIC.md/AGENTS.md must be ignored when rubric_ref="origin/main".
     _git("checkout", "-b", "feat/change")
@@ -486,7 +487,6 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     sz_stats = mod._collect_diff_stats(repo, init_sha, ren_sha)
     assert sz_stats.added_lines == 0 and sz_stats.non_generated_files == ["apps/demo/long_renamed.py"]
     assert "rename from apps/demo/long.py" in mod._tool_get_file_diff(repo, init_sha, ren_sha, {"path": "apps/demo/long_renamed.py"}, sz_stats.rename_sources)["diff"]
-    assert mod._select_review_tier(mod.DiffStatSummary(["apps/demo/foo.py"], ["apps/demo/foo.py"], 1, 0, "", {"apps/demo/foo.py": "checks/foo.py"})).name == "deep"
     with patch.object(mod, "_call_vertex_ai", return_value=fail_empty_resp) as mock_v:
         assert _run(max_added_lines=5, max_files=2) == 1
         mock_v.assert_called_once()
@@ -554,6 +554,50 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
         mod._upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body=f"{mod._PR_COMMENT_MARKER}\nupd", github_token="tok")
     assert post_calls[1][0] == "POST" and post_calls[1][1].endswith("/issues/7/comments")
     assert patch_calls[1][0] == "PATCH" and patch_calls[1][1].endswith("/issues/comments/42")
+
+    # File-to-dir replacement (cfg -> cfg/.env) and rename + dir (cfg -> cfg_moved.py + cfg/.env) must not leak.
+    _git("checkout", "-b", "feat/f2d-base", "main")
+    (repo / "apps" / "demo" / "cfg").write_text("OLD_CFG=1\n", encoding="utf-8")
+    _git("add", "apps/demo/cfg")
+    _git("commit", "-m", "add cfg file")
+    f2d_base = _git("rev-parse", "HEAD")
+    (repo / "apps" / "demo" / "cfg").unlink()
+    (repo / "apps" / "demo" / "cfg").mkdir()
+    (repo / "apps" / "demo" / "cfg" / ".env").write_text("F2D_SECRET=1\n", encoding="utf-8")
+    _git("add", "-A", "-f")
+    _git("commit", "-m", "replace file with dir secret")
+    f2d_sha = _git("rev-parse", "HEAD")
+    ctx_f2d = mod._load_review_context(repo, f2d_base, f2d_sha, mod._collect_diff_stats(repo, f2d_base, f2d_sha), "origin/main")
+    assert "OLD_CFG=1" in ctx_f2d.user_prompt and "F2D_SECRET" not in ctx_f2d.user_prompt
+    d_f2d = mod._tool_get_file_diff(repo, f2d_base, f2d_sha, {"path": "apps/demo/cfg"})["diff"]
+    assert "OLD_CFG=1" in d_f2d and "F2D_SECRET" not in d_f2d
+    _git("checkout", "-b", "feat/f2d-ren", f2d_base)
+    (repo / "apps" / "demo" / "cfg").rename(repo / "apps" / "demo" / "cfg_moved.py")
+    (repo / "apps" / "demo" / "cfg").mkdir()
+    (repo / "apps" / "demo" / "cfg" / ".env").write_text("F2D_REN_SECRET=1\n", encoding="utf-8")
+    _git("add", "-A", "-f")
+    _git("commit", "-m", "rename cfg and add dir secret")
+    f2d_ren_sha = _git("rev-parse", "HEAD")
+    f2d_ren_stats = mod._collect_diff_stats(repo, f2d_base, f2d_ren_sha)
+    ctx_f2d_r = mod._load_review_context(repo, f2d_base, f2d_ren_sha, f2d_ren_stats, "origin/main")
+    assert "rename from apps/demo/cfg" in ctx_f2d_r.user_prompt and "F2D_REN_SECRET" not in ctx_f2d_r.user_prompt
+    d_f2d_r = mod._tool_get_file_diff(repo, f2d_base, f2d_ren_sha, {"path": "apps/demo/cfg_moved.py"}, f2d_ren_stats.rename_sources)["diff"]
+    assert "rename from apps/demo/cfg" in d_f2d_r and "F2D_REN_SECRET" not in d_f2d_r
+
+    # _call_vertex_ai: HTTP 401 refresh still executes after _MAX_API_RETRIES - 1 retryable 429s.
+    import urllib.error
+    from email.message import Message
+    seen_auth: list[str] = []
+    http_seq: list[int] = [429] * (mod._MAX_API_RETRIES - 1) + [401, 200]
+    def _fake_vertex_open(req: urllib.request.Request, timeout: int = 120):
+        seen_auth.append(req.get_header("Authorization") or "")
+        code = http_seq.pop(0)
+        if code != 200:
+            raise urllib.error.HTTPError(req.full_url, code, "err", Message(), io.BytesIO(b"err"))
+        return io.BytesIO(b'{"ok": true}')
+    with patch.object(urllib.request, "urlopen", side_effect=_fake_vertex_open), patch.object(mod, "_get_access_token", return_value="new-tok"), patch.object(mod.time, "sleep"):
+        res_ok, final_tok = mod._call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
+    assert res_ok == {"ok": True} and final_tok == "new-tok" and seen_auth[-1] == "Bearer new-tok"
 
     # Fail-closed CLI paths: API error, missing submit_review exhaustion, empty diff.
     cli_args = ["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]
