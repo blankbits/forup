@@ -1148,5 +1148,31 @@ describe('getSupportedAssetClassOptions', () => {
     expect(fxEngine.bestBidPrice).toBeCloseTo(1.085, 6);
     expect(fxEngine.bestAskPrice).toBeCloseTo(1.0852, 6);
   });
+
+  it('preserves FeedHub chunk listeners across unregisterLadder until explicit unsubscribe', async () => {
+    const { feedHub } = await import('../FeedHub');
+    const hub = feedHub as unknown as {
+      worker: { postMessage: () => void; onmessage: ((ev: unknown) => void) | null } | null;
+      chunkListeners: Map<string, (fromNs: string) => void>;
+    };
+    const origWorker = hub.worker;
+    const posted: unknown[] = [];
+    hub.worker = {
+      postMessage: () => {
+        posted.push(true);
+      },
+      onmessage: null,
+    };
+    try {
+      const calls: string[] = [];
+      const unsub = feedHub.subscribeHistoricalNeedChunk('L1', (ns) => calls.push(ns));
+      feedHub.unregisterLadder('L1');
+      expect(hub.chunkListeners.has('L1')).toBe(true);
+      unsub();
+      expect(hub.chunkListeners.has('L1')).toBe(false);
+    } finally {
+      hub.worker = origWorker;
+    }
+  });
 });
 

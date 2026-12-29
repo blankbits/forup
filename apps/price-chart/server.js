@@ -87,9 +87,11 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
       return;
     }
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
     try {
-      const rawHeaderKey = req.headers['x-feed-api-key'];
-      const apiKeyOverride = typeof rawHeaderKey === 'string' ? rawHeaderKey.trim() : '';
       const result = await massiveClient.fetchLiveBars({
         symbol: url.searchParams.get('symbol') || '',
         preset: url.searchParams.get('preset') || '60td',
@@ -98,10 +100,12 @@ const server = http.createServer(async (req, res) => {
         to: url.searchParams.get('to') || '',
         adjusted: url.searchParams.get('adjusted') !== '0',
         extendedHours: url.searchParams.get('extended') === '1',
-        apiKeyOverride,
+        signal: abortCtrl.signal,
       });
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       sendJson(res, result.ok ? 200 : result.status || 400, result);
     } catch (err) {
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       console.error('[live] bars error:', err?.message || err);
       sendJson(res, 502, {
         ok: false,
@@ -116,11 +120,17 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
       return;
     }
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
     try {
       const refresh = url.searchParams.get('refresh') === '1';
       const data = await historicalStore.getAvailability(refresh);
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       sendJson(res, 200, data);
     } catch (err) {
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       console.error('[historical] availability error:', err?.message || err);
       sendJson(res, 502, {
         ok: false,
@@ -135,6 +145,10 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 405, { ok: false, message: 'Method not allowed' }, { Allow: 'GET' });
       return;
     }
+    const abortCtrl = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    });
     try {
       const result = await historicalStore.getBars({
         symbol: url.searchParams.get('symbol') || '',
@@ -145,9 +159,12 @@ const server = http.createServer(async (req, res) => {
         to: url.searchParams.get('to') || '',
         adjusted: url.searchParams.get('adjusted') !== '0',
         extendedHours: url.searchParams.get('extended') === '1',
+        signal: abortCtrl.signal,
       });
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       sendJson(res, result.ok ? 200 : result.status || 400, result);
     } catch (err) {
+      if (abortCtrl.signal.aborted || res.writableEnded) return;
       console.error('[historical] bars error:', err?.message || err);
       sendJson(res, 502, {
         ok: false,

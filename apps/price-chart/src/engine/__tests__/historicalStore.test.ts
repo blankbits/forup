@@ -520,6 +520,27 @@ describe('historicalStore (Parquet V2 + HTTP Range + splits + fallback)', () => 
     expect(byDate.get('2024-01-02')).toBeCloseTo(100.0, 5);
     expect(byDate.get('2024-01-04')).toBeCloseTo(100.0, 5);
   });
+
+  it('ignores empty FORUP_MASSIVE_URI and FORUP_REFDATA_URI env strings', () => {
+    const prevMassive = process.env.FORUP_MASSIVE_URI;
+    const prevRef = process.env.FORUP_REFDATA_URI;
+    const prevRoot = process.env.FORUP_STORAGE_URI;
+    try {
+      process.env.FORUP_STORAGE_URI = 'gs://example-lake';
+      process.env.FORUP_MASSIVE_URI = '   ';
+      process.env.FORUP_REFDATA_URI = '';
+      const store = createHistoricalStore();
+      expect(store.storageUri).toBe('gs://example-lake/massive');
+      expect(store.refdataUri).toBe('gs://example-lake/refdata');
+    } finally {
+      if (prevMassive === undefined) delete process.env.FORUP_MASSIVE_URI;
+      else process.env.FORUP_MASSIVE_URI = prevMassive;
+      if (prevRef === undefined) delete process.env.FORUP_REFDATA_URI;
+      else process.env.FORUP_REFDATA_URI = prevRef;
+      if (prevRoot === undefined) delete process.env.FORUP_STORAGE_URI;
+      else process.env.FORUP_STORAGE_URI = prevRoot;
+    }
+  });
 });
 
 

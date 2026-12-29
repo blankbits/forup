@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_TIME_ZONE,
   isValidTimeZone,
@@ -134,7 +134,7 @@ function useTimeZoneMenu(btnRef: React.RefObject<HTMLButtonElement | null>) {
   const [menuPos, setMenuPos] = useState<{ top: number; left: number }>({ top: 44, left: 12 });
   const menuRef = useRef<HTMLDivElement | null>(null);
 
-  const computePos = () => {
+  const computePos = useCallback(() => {
     const btn = btnRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
@@ -143,7 +143,7 @@ function useTimeZoneMenu(btnRef: React.RefObject<HTMLButtonElement | null>) {
       top: Math.round(rect.bottom + 5),
       left: Math.round(Math.min(Math.max(8, rect.left), maxLeft)),
     });
-  };
+  }, [btnRef]);
 
   useEffect(() => {
     if (!open) return;
@@ -163,6 +163,22 @@ function useTimeZoneMenu(btnRef: React.RefObject<HTMLButtonElement | null>) {
       if (e.key === 'Escape') {
         setOpen(false);
         btnRef.current?.focus();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        const items = Array.from(
+          menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? []
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? (curIdx + 1) % items.length
+            : curIdx <= 0
+              ? items.length - 1
+              : curIdx - 1;
+        items[nextIdx]?.focus();
       }
     };
 
@@ -177,7 +193,7 @@ function useTimeZoneMenu(btnRef: React.RefObject<HTMLButtonElement | null>) {
       document.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('resize', handleResize);
     };
-  }, [open, btnRef]);
+  }, [open, btnRef, computePos]);
 
   const toggle = () => {
     if (!open) computePos();

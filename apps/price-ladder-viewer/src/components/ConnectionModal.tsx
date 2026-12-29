@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { FeedConnectionConfig, FeedSourceMode } from '../types/market';
 
 interface ConnectionModalProps {
@@ -16,6 +16,13 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
 }) => {
   const [draft, setDraft] = useState<FeedConnectionConfig>(config);
   const [urlError, setUrlError] = useState<string | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const prevFocused = document.activeElement as HTMLElement | null;
+    closeBtnRef.current?.focus();
+    return () => prevFocused?.focus();
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -46,6 +53,7 @@ export const ConnectionModal: React.FC<ConnectionModalProps> = ({
             Data Sources
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             className="btn btn-ghost btn-xs"
             onClick={onClose}

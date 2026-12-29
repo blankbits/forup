@@ -144,4 +144,30 @@ describe('massiveClient', () => {
     expect(tooGranular.status).toBe(400);
     expect(tooGranular.message).toContain('10 trading days');
   });
+
+  it('ignores apiKeyOverride and forwards caller AbortSignal to fetch', async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(init?.headers && (init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer server-key'
+      );
+      expect(init?.signal).toBeDefined();
+      expect(init?.signal?.aborted).toBe(true);
+      throw new DOMException('Aborted', 'AbortError');
+    });
+    const client = createMassiveClient({
+      apiKey: 'server-key',
+      fetchImpl: fetchMock,
+      nowImpl: () => Date.parse('2024-12-30T22:00:00Z'),
+    });
+    const ac = new AbortController();
+    ac.abort();
+    const res = await client.fetchLiveBars({
+      symbol: 'SPY',
+      preset: '5td',
+      signal: ac.signal,
+      ...({ apiKeyOverride: 'client-injected-key' } as Record<string, unknown>),
+    });
+    expect(res.ok).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

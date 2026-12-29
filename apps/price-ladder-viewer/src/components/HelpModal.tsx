@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 
 interface HelpModalProps {
   onClose: () => void;
@@ -38,6 +38,14 @@ const COLUMN_DEFS = [
 ];
 
 export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const prevFocused = document.activeElement as HTMLElement | null;
+    closeBtnRef.current?.focus();
+    return () => prevFocused?.focus();
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -64,6 +72,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({ onClose }) => {
             Price Ladder Columns &amp; Shortcuts
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             className="btn btn-ghost btn-xs"
             onClick={onClose}

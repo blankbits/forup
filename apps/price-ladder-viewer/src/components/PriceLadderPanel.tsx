@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { feedHub } from '../engine/FeedHub';
 import { LadderCanvasRenderer } from '../engine/LadderCanvasRenderer';
 import {
@@ -1024,6 +1024,11 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
 
   const isHistNoData = appMode === 'historical' && histStatus === 'no-data';
 
+  const supportedAssetOptions = useMemo(
+    () => getSupportedAssetClassOptions(appMode, feedMode),
+    [appMode, feedMode]
+  );
+
   useEffect(() => {
     if (!onBootstrapError) return;
     onBootstrapError(ladderId, bootstrapError);
@@ -1093,12 +1098,13 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
                 aria-label="Asset type"
               >
                 {(() => {
-                  const supportedOptions = getSupportedAssetClassOptions(appMode, feedMode);
-                  const hasActive = supportedOptions.some((o) => o.value === assetClassInput);
+                  const hasActive = supportedAssetOptions.some((o) => o.value === assetClassInput);
                   const fallback = !hasActive
                     ? ASSET_CLASS_OPTIONS.find((o) => o.value === assetClassInput)
                     : undefined;
-                  const options = fallback ? [...supportedOptions, fallback] : supportedOptions;
+                  const options = fallback
+                    ? [...supportedAssetOptions, fallback]
+                    : supportedAssetOptions;
                   return options.map((opt) => (
                     <option key={opt.value} value={opt.value} title={opt.label}>
                       {opt.shortLabel}
@@ -1226,6 +1232,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             type="button"
             className={`btn btn-xs ${display.autoCenter ? 'btn-toggle-on' : ''}`}
             onClick={() => setDisplay((d) => ({ ...d, autoCenter: !d.autoCenter }))}
+            aria-pressed={display.autoCenter}
             title="Auto-recenter when inside market drifts near edge"
           >
             Auto
@@ -1234,6 +1241,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             type="button"
             className={`btn btn-xs ${display.showVapCol ? 'btn-toggle-on' : ''}`}
             onClick={() => setDisplay((d) => ({ ...d, showVapCol: !d.showVapCol }))}
+            aria-pressed={display.showVapCol}
             title="Toggle session Volume-at-Price column"
           >
             VAP
@@ -1242,6 +1250,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
             type="button"
             className={`btn btn-xs ${showTape ? 'btn-toggle-on' : ''}`}
             onClick={() => setShowTape((v) => !v)}
+            aria-pressed={showTape}
             title="Toggle live Time & Sales tape"
           >
             Tape
@@ -1275,7 +1284,7 @@ export const PriceLadderPanel: React.FC<PriceLadderPanelProps> = ({
           onDoubleClick={handleDoubleClick}
           onMouseLeave={handleMouseLeave}
         >
-          <canvas ref={canvasRef} />
+          <canvas ref={canvasRef} aria-label={`${spec.symbol} order book depth ladder`} />
         </div>
 
         {showTape && (

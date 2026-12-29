@@ -135,7 +135,7 @@ export function createMassiveClient(options = {}) {
     to = '',
     adjusted = true,
     extendedHours = false,
-    apiKeyOverride = '',
+    signal,
   }) {
     const cleanSym = sanitizeSymbol(symbol);
     if (!SYMBOL_RE.test(cleanSym)) {
@@ -164,7 +164,7 @@ export function createMassiveClient(options = {}) {
       };
     }
 
-    const apiKey = String(apiKeyOverride || defaultApiKey).trim();
+    const apiKey = String(defaultApiKey).trim();
     if (!apiKey) {
       return {
         ok: false,
@@ -240,12 +240,14 @@ export function createMassiveClient(options = {}) {
     try {
       while (nextUrl && pages < MAX_PAGES) {
         pages++;
+        const timeoutSig = AbortSignal.timeout(timeoutMs);
+        const fetchSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
         const resp = await fetchImpl(nextUrl, {
           headers: {
             Authorization: `Bearer ${apiKey}`,
             Accept: 'application/json',
           },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: fetchSignal,
         });
 
         let body = null;

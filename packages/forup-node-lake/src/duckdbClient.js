@@ -318,8 +318,14 @@ export function createDuckDbLakeClient({
         return await fn(conn);
       } catch (err) {
         if (isRemoteHttp && isUnauthorizedError(err)) {
+          if (signal?.aborted) {
+            throw createAbortError(signal);
+          }
           invalidateAuthToken();
           await applyHttpSecret(conn);
+          if (signal?.aborted) {
+            throw createAbortError(signal);
+          }
           return await fn(conn);
         }
         throw err;

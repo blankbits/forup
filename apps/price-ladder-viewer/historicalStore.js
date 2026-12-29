@@ -186,7 +186,7 @@ export function createHistoricalStore(options = {}) {
     boundsCache.set(key, val);
   }
 
-  async function querySymbolBounds(avail, symbol, dateStr) {
+  async function querySymbolBounds(avail, symbol, dateStr, signal) {
     const key = `${dateStr}:${symbol}`;
     const cached = boundsCache.get(key);
     if (cached) {
@@ -257,7 +257,7 @@ export function createHistoricalStore(options = {}) {
         tradeMinNs: toBigIntOrNull(tRow.min_ts),
         tradeMaxNs: toBigIntOrNull(tRow.max_ts),
       };
-    });
+    }, { signal });
 
     cacheBounds(key, bounds);
     return bounds;
@@ -478,7 +478,7 @@ export function createHistoricalStore(options = {}) {
     };
   }
 
-  async function validate({ symbol, date, startTimeMs, assetClass = 'stocks' }) {
+  async function validate({ symbol, date, startTimeMs, assetClass = 'stocks', signal }) {
     const cleanClass = String(assetClass || 'stocks').trim().toLowerCase();
     if (cleanClass !== 'stocks') {
       return {
@@ -528,7 +528,7 @@ export function createHistoricalStore(options = {}) {
       };
     }
 
-    const bounds = await querySymbolBounds(avail, cleanSym, cleanDate);
+    const bounds = await querySymbolBounds(avail, cleanSym, cleanDate, signal);
     if (bounds.quoteCount === 0 && bounds.tradeCount === 0) {
       return {
         ok: true,
@@ -598,8 +598,8 @@ export function createHistoricalStore(options = {}) {
     };
   }
 
-  async function getSession({ symbol, date, startTimeMs, assetClass = 'stocks', windowSec = 60 }) {
-    const validation = await validate({ symbol, date, startTimeMs, assetClass });
+  async function getSession({ symbol, date, startTimeMs, assetClass = 'stocks', windowSec = 60, signal }) {
+    const validation = await validate({ symbol, date, startTimeMs, assetClass, signal });
     if (!validation.valid) {
       return validation;
     }
@@ -609,7 +609,7 @@ export function createHistoricalStore(options = {}) {
     const cleanDate = validation.date;
     const quotesUri = resolveParquetRef(avail, QUOTES_DATASET, cleanDate);
     const tradesUri = resolveParquetRef(avail, TRADES_DATASET, cleanDate);
-    const bounds = await querySymbolBounds(avail, cleanSym, cleanDate);
+    const bounds = await querySymbolBounds(avail, cleanSym, cleanDate, signal);
     const range = computeMinMaxMs(bounds);
     const startTsNs = BigInt(Math.trunc(validation.startTimeMs)) * NS_PER_MS;
 
@@ -844,7 +844,7 @@ export function createHistoricalStore(options = {}) {
         bootstrap: { sessionComplete: true, vapComplete: true, session, sessionVap, quote, trades },
         chunk: firstChunk,
       };
-    });
+    }, { signal });
 
     return {
       ok: true,
@@ -861,7 +861,7 @@ export function createHistoricalStore(options = {}) {
     };
   }
 
-  async function getChunk({ symbol, date, fromNs, windowSec = 60 }) {
+  async function getChunk({ symbol, date, fromNs, windowSec = 60, signal }) {
     const cleanSym = String(symbol || '').trim().toUpperCase();
     const cleanDate = String(date || '').trim();
     const parsedFromNs = toBigIntOrNull(fromNs);
@@ -877,7 +877,7 @@ export function createHistoricalStore(options = {}) {
       return { ok: false, status: 404, message: `No historical data for ${cleanDate}` };
     }
 
-    const bounds = await querySymbolBounds(avail, cleanSym, cleanDate);
+    const bounds = await querySymbolBounds(avail, cleanSym, cleanDate, signal);
     const range = computeMinMaxMs(bounds);
     if (!range || parsedFromNs > range.maxNs) {
       return {
@@ -889,8 +889,18 @@ export function createHistoricalStore(options = {}) {
       };
     }
 
-    const chunk = await withDuckDb((conn) =>
-      fetchMergedChunkInternal(conn, cleanSym, quotesUri, tradesUri, parsedFromNs, windowSec, range.maxNs)
+    const chunk = await withDuckDb(
+      (conn) =>
+        fetchMergedChunkInternal(
+          conn,
+          cleanSym,
+          quotesUri,
+          tradesUri,
+          parsedFromNs,
+          windowSec,
+          range.maxNs
+        ),
+      { signal }
     );
 
     return { ok: true, ...chunk };

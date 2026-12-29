@@ -113,7 +113,7 @@ export function createHistoricalStore(options = {}) {
     options.storageUri ??
       resolveLakeDomainUri(
         'massive',
-        process.env.FORUP_MASSIVE_URI ?? process.env.FORUP_HISTORICAL_STORAGE_URI,
+        process.env.FORUP_MASSIVE_URI?.trim() || process.env.FORUP_HISTORICAL_STORAGE_URI?.trim(),
         DEFAULT_HISTORICAL_STORAGE_URI
       )
   ).trim();
@@ -122,7 +122,7 @@ export function createHistoricalStore(options = {}) {
     options.refdataUri ??
       resolveLakeDomainUri(
         'refdata',
-        process.env.FORUP_REFDATA_URI ?? process.env.FORUP_REFDATA_STORAGE_URI,
+        process.env.FORUP_REFDATA_URI?.trim() || process.env.FORUP_REFDATA_STORAGE_URI?.trim(),
         DEFAULT_REFDATA_STORAGE_URI
       )
   ).trim();
@@ -498,6 +498,7 @@ export function createHistoricalStore(options = {}) {
     to = '',
     adjusted = true,
     extendedHours = false,
+    signal,
   }) {
     const cleanSym = String(symbol || '').trim().toUpperCase();
     if (!SYMBOL_RE.test(cleanSym)) {
@@ -690,7 +691,7 @@ export function createHistoricalStore(options = {}) {
             };
           })
           .filter(Boolean);
-      });
+      }, { signal });
 
     let bars = [];
     let splitsApplied = false;
@@ -763,7 +764,7 @@ export function createHistoricalStore(options = {}) {
               };
             })
             .filter(Boolean);
-        });
+        }, { signal });
       }
     } else {
       const bucketNs = BigInt(barSpec.bucketSec) * 1_000_000_000n;
@@ -822,7 +823,7 @@ export function createHistoricalStore(options = {}) {
             };
           })
           .filter(Boolean);
-      });
+      }, { signal });
     }
 
     if (adjusted && !splitsApplied && bars.length > 0) {
