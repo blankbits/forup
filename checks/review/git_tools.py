@@ -13,7 +13,7 @@ from typing import Any
 
 from checks.review.policy import (
     ReviewPolicy,
-    is_generated_or_lockfile,
+    is_generated_entry,
     is_lockbox_data_path,
     is_redacted_path,
     is_secret_path,
@@ -270,7 +270,7 @@ def parse_numstat_z(numstat_z: str, policy: ReviewPolicy) -> tuple[list[str], in
             idx += 2
             rename_sources[rel_path] = old_path
         changed.append(rel_path)
-        if not is_generated_or_lockfile(rel_path, policy):
+        if not is_generated_entry(rel_path, rename_sources, policy):
             adds = int(added_raw) if added_raw != "-" else 0
             dels = int(deleted_raw) if deleted_raw != "-" else 0
             added_total += adds
@@ -296,7 +296,7 @@ def collect_diff_stats(
     rc, stat_text, stderr = run_git(repo_root, [f"--attr-source={attr_ref}", "diff", "--stat", "-M", base_sha, head_sha, *tail])
     if rc != 0:
         raise RuntimeError(f"git diff --stat failed: {stderr}")
-    non_gen = [p for p in changed_files if not is_generated_or_lockfile(p, policy)]
+    non_gen = [p for p in changed_files if not is_generated_entry(p, rename_sources, policy)]
     return DiffStatSummary(changed_files, non_gen, added_lines, deleted_lines, stat_text, rename_sources, weighted_churn)
 
 

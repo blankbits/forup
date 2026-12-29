@@ -20,7 +20,8 @@ COPY apps/refdata/pyproject.toml apps/refdata/README.md ./apps/refdata/
 COPY apps/signals/pyproject.toml apps/signals/README.md ./apps/signals/
 COPY packages/forup-lake/src ./packages/forup-lake/src
 COPY packages/forup-web/src ./packages/forup-web/src
-COPY apps/massive-ingest ./apps/massive-ingest
+COPY apps/massive-ingest/src ./apps/massive-ingest/src
+COPY apps/massive-ingest/config ./apps/massive-ingest/config
 
 RUN uv sync --frozen --no-cache --no-dev --package forup-massive-ingest --extra gcs \
     && useradd --create-home --shell /bin/sh app

@@ -18,7 +18,8 @@ COPY apps/massive-ingest/pyproject.toml apps/massive-ingest/README.md ./apps/mas
 COPY apps/refdata/pyproject.toml apps/refdata/README.md ./apps/refdata/
 COPY apps/signals/pyproject.toml apps/signals/README.md ./apps/signals/
 COPY packages/forup-lake/src ./packages/forup-lake/src
-COPY apps/derived-market-data ./apps/derived-market-data
+COPY apps/derived-market-data/src ./apps/derived-market-data/src
+COPY apps/derived-market-data/config ./apps/derived-market-data/config
 
 RUN uv sync --frozen --no-cache --no-dev --package forup-derived-market-data --extra gcs \
     && useradd --create-home --shell /bin/sh app
