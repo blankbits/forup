@@ -170,7 +170,7 @@ def _glob_to_regex(pattern: str, *, ignore_case: bool = False) -> re.Pattern[str
             out.append(re.escape(norm[i]))
             i += 1
     out.append(r"\Z")
-    flags = re.IGNORECASE if ignore_case else 0
+    flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
     return re.compile("".join(out), flags)
 
 
@@ -1549,11 +1549,9 @@ def _load_review_context(
 
 def _execute_tool_call(
     repo_root: Path,
-    base_sha: str,
     head_sha: str,
     name: str,
     args: dict[str, Any],
-    rename_sources: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     if name == "read_file":
         return _tool_read_file(repo_root, head_sha, args), None
@@ -1571,11 +1569,9 @@ def _execute_tool_call(
 
 def _execute_read_tools_parallel(
     repo_root: Path,
-    base_sha: str,
     head_sha: str,
     calls: list[tuple[str, dict[str, Any]]],
     cache: dict[tuple[str, str], dict[str, Any]],
-    rename_sources: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any] | None] = [None] * len(calls)
     in_batch: dict[tuple[str, str], list[int]] = {}
@@ -1597,14 +1593,12 @@ def _execute_read_tools_parallel(
 
     if len(unique_runs) == 1:
         key, name, args = unique_runs[0]
-        res, _ = _execute_tool_call(repo_root, base_sha, head_sha, name, args, rename_sources)
+        res, _ = _execute_tool_call(repo_root, head_sha, name, args)
         _assign(key, res)
     elif len(unique_runs) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(unique_runs))) as pool:
             futures = {
-                pool.submit(
-                    _execute_tool_call, repo_root, base_sha, head_sha, name, args, rename_sources
-                ): key
+                pool.submit(_execute_tool_call, repo_root, head_sha, name, args): key
                 for key, name, args in unique_runs
             }
             for fut in concurrent.futures.as_completed(futures):
@@ -1835,7 +1829,7 @@ def _run_review_with_policy(
         has_submit = any(fc.get("name") == "submit_review" for fc in function_calls)
         read_calls = [(str(fc.get("name") or ""), fc.get("args") if isinstance(fc.get("args"), dict) else {}) for fc in function_calls if fc.get("name") != "submit_review"]
         if has_submit and read_calls:
-            read_iter = iter(_execute_read_tools_parallel(repo_root, ctx_base_sha, head_sha, read_calls, read_cache, ctx_stats.rename_sources))
+            read_iter = iter(_execute_read_tools_parallel(repo_root, head_sha, read_calls, read_cache))
             mixed_err = {"error": "Cannot call `submit_review` in the same turn as read tools. Inspect the returned tool outputs first, then call `submit_review`."}
             contents.append({"role": "user", "parts": [_fn_part(fc, mixed_err if fc.get("name") == "submit_review" else next(read_iter)) for fc in function_calls]})
             continue
@@ -1846,7 +1840,7 @@ def _run_review_with_policy(
                 contents.append({"role": "user", "parts": [_fn_part(fc, {"error": "Call `submit_review` only once per turn."}) for fc in submit_calls]})
                 continue
             fc = submit_calls[0]
-            res, maybe_sub = _execute_tool_call(repo_root, ctx_base_sha, head_sha, "submit_review", fc.get("args") if isinstance(fc.get("args"), dict) else {})
+            res, maybe_sub = _execute_tool_call(repo_root, head_sha, "submit_review", fc.get("args") if isinstance(fc.get("args"), dict) else {})
             if maybe_sub is not None:
                 submission = maybe_sub
                 break
@@ -1855,7 +1849,7 @@ def _run_review_with_policy(
             contents.append({"role": "user", "parts": [_fn_part(fc, res)]})
             continue
 
-        read_results = _execute_read_tools_parallel(repo_root, ctx_base_sha, head_sha, read_calls, read_cache, ctx_stats.rename_sources)
+        read_results = _execute_read_tools_parallel(repo_root, head_sha, read_calls, read_cache)
         contents.append({"role": "user", "parts": [_fn_part(fc, res) for fc, res in zip(function_calls, read_results, strict=True)]})
 
     if submission is None:

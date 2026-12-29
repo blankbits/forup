@@ -95,7 +95,6 @@ def test_policy_loading_globs_and_fail_closed(tmp_path: Path) -> None:
     mod = _load_mod()
     policy = mod._load_review_policy(REPO_ROOT, "")
     assert policy == mod._DEFAULT_POLICY
-    assert policy == mod._load_review_policy(REPO_ROOT, "origin/main")
     assert policy.fast_model == "gemini-helium" and policy.deep_model == "gemini-4-neon"
     assert policy.max_added_lines == 1200 and policy.max_files == 30
     assert mod._glob_to_regex("**/bun.lock").match("bun.lock")
@@ -103,13 +102,31 @@ def test_policy_loading_globs_and_fail_closed(tmp_path: Path) -> None:
     assert not mod._glob_to_regex("**/bun.lock").match("mybun.lock")
     assert not mod._glob_to_regex("**/bun.lock").match("bun.lock\n")
     assert mod._glob_to_regex("checks/**").match("checks/sub/a.py")
+    assert mod._glob_to_regex("checks/**").match("checks/a\nb.py")
     assert not mod._glob_to_regex("checks/**").match("checks2/a.py")
     assert mod._glob_to_regex("**/deploy/**").match("deploy/run.sh")
     assert mod._glob_to_regex("**/deploy/**").match("apps/a/deploy/run.sh")
     assert mod._is_secret_path(".env.local") and not mod._is_secret_path("apps/demo/.env.example")
+    assert mod._is_secret_path("foo\n/.env")
     assert mod._is_secret_path("apps/demo/.env.example\n")
     assert mod._is_secret_path("apps/demo/deploy.secrets.yml") and mod._is_secret_path("service-account-prod.json")
-    # Missing policy falls back to defaults; malformed/invalid policy fails closed.
+    # Hermetic origin/main loading: absent falls back to defaults; present ignores tampered PR HEAD.
+    repo, _ = _init_repo(tmp_path)
+    assert mod._load_review_policy(repo, "origin/main") == mod._DEFAULT_POLICY
+    base_raw = json.loads((REPO_ROOT / "checks" / "review_policy.json").read_text(encoding="utf-8"))
+    trusted_raw = json.loads(json.dumps(base_raw))
+    trusted_raw["size_caps"]["max_files"] = 12
+    (repo / "checks").mkdir(parents=True, exist_ok=True)
+    (repo / "checks" / "review_policy.json").write_text(json.dumps(trusted_raw), encoding="utf-8")
+    _git(repo, "add", "checks/review_policy.json")
+    _git(repo, "commit", "-m", "add trusted policy")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    _git(repo, "checkout", "-b", "feat/tamper-policy")
+    tampered_raw = json.loads(json.dumps(base_raw))
+    tampered_raw["size_caps"]["max_files"] = 999
+    (repo / "checks" / "review_policy.json").write_text(json.dumps(tampered_raw), encoding="utf-8")
+    assert mod._load_review_policy(repo, "origin/main").max_files == 12
+    # Missing local policy falls back to defaults; malformed/invalid policy fails closed.
     empty = tmp_path / "empty"
     empty.mkdir()
     assert mod._load_review_policy(empty, "") == mod._DEFAULT_POLICY
@@ -118,7 +135,6 @@ def test_policy_loading_globs_and_fail_closed(tmp_path: Path) -> None:
     (bad / "checks" / "review_policy.json").write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError):
         mod._load_review_policy(bad, "")
-    base_raw = json.loads((REPO_ROOT / "checks" / "review_policy.json").read_text(encoding="utf-8"))
     for mutate in (
         lambda r: r["lockbox_patterns"].__setitem__("path_regex", "[invalid"),
         lambda r: r.__setitem__("unknown_key", 1),
@@ -415,3 +431,74 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
         assert mod.main(cli_args) == 1
     _git(repo, "checkout", "main")
     assert mod.main(cli_args) == 1
+
+
+def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
+    mod = _load_mod()
+    repo, _ = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/caps")
+    # Lockfile, data-catalog.md, and pure rename are excluded from added lines; pure rename still counts toward files.
+    (repo / "uv.lock").write_text("\n".join(f"pkg-{i}" for i in range(50)) + "\n", encoding="utf-8")
+    (repo / "docs").mkdir(parents=True, exist_ok=True)
+    (repo / "docs" / "data-catalog.md").write_text("\n".join(f"row-{i}" for i in range(50)) + "\n", encoding="utf-8")
+    _git(repo, "mv", "apps/demo/app.py", "apps/demo/app_renamed.py")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "lockfiles and pure rename")
+    good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "done", "findings": []}}}]), "t")
+    with patch.object(mod, "_call_vertex_ai", return_value=good_sub) as mock_ai:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
+        assert mock_ai.call_count == 1
+    # Exceeding max_files (including pure rename) or max_added_lines fails closed without calling Vertex AI.
+    (repo / "apps" / "demo" / "extra.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "second file")
+    with patch.object(mod, "_call_vertex_ai") as mock_ai:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 1
+        assert mock_ai.call_count == 0
+    (repo / "apps" / "demo" / "extra.py").write_text("\n".join(f"line_{i} = {i}" for i in range(15)) + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "exceed lines")
+    with patch.object(mod, "_call_vertex_ai") as mock_ai:
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=10, token="t") == 1
+        assert mock_ai.call_count == 0
+
+    # Empty FAIL verdict fails deterministically (returns 1).
+    empty_fail = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "bad", "findings": []}}}]), "t")
+    with patch.object(mod, "_call_vertex_ai", return_value=empty_fail):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t") == 1
+
+    # Mixed [read_file, submit_review] turn rejects submit_review while preserving thoughtSignature in contents.
+    mixed_resp = (
+        _mk_resp([
+            {"functionCall": {"name": "read_file", "args": {"path": "apps/demo/extra.py"}}},
+            {"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "early", "findings": []}}, "thoughtSignature": "sig-mixed"},
+        ]),
+        "t",
+    )
+    good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "done", "findings": []}}}]), "t")
+    seen_payloads: list[dict[str, object]] = []
+    def _cap(**kw: object) -> tuple[dict[str, object], str]:
+        payload = kw["payload"]
+        assert isinstance(payload, dict)
+        seen_payloads.append(json.loads(json.dumps(payload)))
+        return mixed_resp if len(seen_payloads) == 1 else good_sub
+    with patch.object(mod, "_call_vertex_ai", side_effect=_cap):
+        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t") == 0
+    assert len(seen_payloads) == 2
+    turn2_contents = seen_payloads[1]["contents"]
+    assert isinstance(turn2_contents, list)
+    model_parts = turn2_contents[1]["parts"]
+    assert any(p.get("thoughtSignature") == "sig-mixed" for p in model_parts)
+    fn_resps = [p["functionResponse"] for p in turn2_contents[2]["parts"]]
+    assert fn_resps[0]["name"] == "read_file" and "content" in fn_resps[0]["response"]
+    assert fn_resps[1]["name"] == "submit_review" and "error" in fn_resps[1]["response"]
+
+    # _execute_read_tools_parallel deduplicates identical in-batch calls and reuses cache on repeat calls.
+    head_sha = _git(repo, "rev-parse", "HEAD")
+    cache: dict[tuple[str, str], dict[str, object]] = {}
+    calls = [("read_file", {"path": "apps/demo/extra.py"}), ("read_file", {"path": "apps/demo/extra.py"})]
+    with patch.object(mod, "_execute_tool_call", wraps=mod._execute_tool_call) as spy:
+        r1 = mod._execute_read_tools_parallel(repo, head_sha, calls, cache)
+        r2 = mod._execute_read_tools_parallel(repo, head_sha, calls[:1], cache)
+    assert spy.call_count == 1 and r1[0] == r1[1] == r2[0]
+
