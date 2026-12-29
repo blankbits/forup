@@ -459,16 +459,22 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     )
     assert "C3." in rendered and "C4." not in rendered
 
-    # Deterministic merge gate: Blocker overrides PASS; FAIL with 0 blockers fails closed.
-    blocker_resp = ({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "x", "findings": [{"severity": "Blocker", "lens": "Sec", "location": "a.py:1", "issue": "B", "fix": "F"}]}}}]}}]}, "t")
-    fail_empty_resp = ({"candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "x", "findings": []}}}]}}]}, "t")
-    with patch.object(mod, "_call_vertex_ai", return_value=blocker_resp):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
-    with patch.object(mod, "_call_vertex_ai", return_value=fail_empty_resp):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
+    # Deterministic merge gate + schema_grace_used recovery on final turn.
+    def _run(**kw: object) -> int:
+        return mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t", **kw)
 
-    # Hard PR size cap: > max_added_lines or > max_files fails fast before Vertex AI call;
-    # deletions, pure renames, uv.lock, bun.lock, docs/data-catalog.md are excluded.
+    blocker_resp = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "x", "findings": [{"severity": "Blocker", "lens": "Sec", "location": "a.py:1", "issue": "B", "fix": "F"}]}}}]), "t")
+    fail_empty_resp = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "x", "findings": []}}}]), "t")
+    bad_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "MAYBE"}}}]), "t")
+    good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]), "t")
+    with patch.object(mod, "_call_vertex_ai", return_value=blocker_resp):
+        assert _run() == 1
+    with patch.object(mod, "_call_vertex_ai", return_value=fail_empty_resp):
+        assert _run() == 1
+    with patch.object(mod, "_call_vertex_ai", side_effect=[bad_sub, good_sub]) as mock_g:
+        assert _run(max_turns_override=1) == 0 and mock_g.call_count == 2
+
+    # Hard PR size cap, high-risk rename tiering, and parallel read cache dedupe.
     _git("checkout", "-b", "feat/size", "main")
     (repo / "uv.lock").write_text("x = 1\n" * 200, encoding="utf-8")
     (repo / "docs").mkdir(exist_ok=True)
@@ -476,34 +482,55 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     _git("mv", "apps/demo/long.py", "apps/demo/long_renamed.py")
     _git("add", ".")
     _git("commit", "-m", "lockfiles and rename")
+    ren_sha = _git("rev-parse", "HEAD")
+    sz_stats = mod._collect_diff_stats(repo, init_sha, ren_sha)
+    assert sz_stats.added_lines == 0 and sz_stats.non_generated_files == ["apps/demo/long_renamed.py"]
+    assert "rename from apps/demo/long.py" in mod._tool_get_file_diff(repo, init_sha, ren_sha, {"path": "apps/demo/long_renamed.py"}, sz_stats.rename_sources)["diff"]
+    assert mod._select_review_tier(mod.DiffStatSummary(["apps/demo/foo.py"], ["apps/demo/foo.py"], 1, 0, "", {"apps/demo/foo.py": "checks/foo.py"})).name == "deep"
     with patch.object(mod, "_call_vertex_ai", return_value=fail_empty_resp) as mock_v:
-        sz_stats = mod._collect_diff_stats(repo, init_sha, _git("rev-parse", "HEAD"))
-        assert sz_stats.added_lines == 0 and sz_stats.non_generated_files == ["apps/demo/long_renamed.py"]
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=5, max_files=2, token="t") == 1
+        assert _run(max_added_lines=5, max_files=2) == 1
         mock_v.assert_called_once()
     (repo / "apps" / "demo" / "big.py").write_text("a = 1\n" * 10, encoding="utf-8")
     _git("add", "apps/demo/big.py")
     _git("commit", "-m", "exceed lines")
+    big_sha = _git("rev-parse", "HEAD")
     with patch.object(mod, "_call_vertex_ai") as mock_v2:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=5, max_files=30, token="t") == 1
+        assert _run(max_added_lines=5, max_files=30) == 1
+        assert _run(max_added_lines=100, max_files=1) == 1
         mock_v2.assert_not_called()
-    with patch.object(mod, "_call_vertex_ai") as mock_v3:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=100, max_files=1, token="t") == 1
-        mock_v3.assert_not_called()
+    with patch.object(mod, "_MAX_DIFF_BYTES", 20):
+        ctx_ov = mod._load_review_context(repo, init_sha, big_sha, mod._collect_diff_stats(repo, init_sha, big_sha), "origin/main")
+        assert "apps/demo/big.py" in ctx_ov.omitted_files and "Omitted Diff Files" in ctx_ov.user_prompt
+    cache: dict[tuple[str, str], dict[str, object]] = {}
+    with patch.object(mod, "_tool_read_file", return_value={"ok": True}) as mock_rf:
+        res_par = mod._execute_read_tools_parallel(repo, init_sha, big_sha, [("read_file", {"path": "a"}), ("read_file", {"path": "a"})], cache)
+        assert res_par == [{"ok": True}, {"ok": True}] and mock_rf.call_count == 1
+        mod._execute_read_tools_parallel(repo, init_sha, big_sha, [("read_file", {"path": "a"})], cache)
+        assert mock_rf.call_count == 1
 
-    # Non-ASCII, colon paths, and secret/lockbox redaction in diff & search/list.
+    # Non-ASCII, colon paths, get_file_diff confinement, rename-from-secret & all-redacted diffs.
     _git("checkout", "-b", "feat/paths", "main")
     cafe = repo / "apps" / "café"
     cafe.mkdir(parents=True)
     (cafe / ".env").write_text("NON_ASCII_SECRET=1\n", encoding="utf-8")
     (cafe / "trades_2025.csv").write_text("NON_ASCII_LOCKBOX=1\n", encoding="utf-8")
+    _git("add", "-f", "apps/café/.env", "apps/café/trades_2025.csv")
+    _git("commit", "-m", "all redacted")
+    all_red_sha = _git("rev-parse", "HEAD")
+    ctx_all = mod._load_review_context(repo, init_sha, all_red_sha, mod._collect_diff_stats(repo, init_sha, all_red_sha), "origin/main")
+    assert "All changed file diffs redacted." in ctx_all.user_prompt and "NON_ASCII_SECRET" not in ctx_all.user_prompt
     (cafe / "notes.py").write_text("NON_ASCII_OK = 1\n", encoding="utf-8")
     colon = repo / "apps" / "a:b"
     colon.mkdir(parents=True)
     (colon / ".env").write_text("COLON_SECRET=1\n", encoding="utf-8")
-    _git("add", "-f", "apps/café/.env", "apps/café/trades_2025.csv", "apps/café/notes.py", "apps/a:b/.env")
+    _git("add", "-f", "apps/café/notes.py", "apps/a:b/.env")
     _git("commit", "-m", "non-ascii and colon paths")
     paths_sha = _git("rev-parse", "HEAD")
+    for bad_d in ("apps/café", "apps", ":(glob)**/.env*", "apps/café/.env", "apps/café/trades_2025.csv"):
+        assert "error" in mod._tool_get_file_diff(repo, init_sha, paths_sha, {"path": bad_d}), bad_d
+    for lit_glob in ("*", "apps/café/.env*"):
+        assert mod._tool_get_file_diff(repo, init_sha, paths_sha, {"path": lit_glob})["diff"] == ""
+    assert "error" in mod._tool_get_file_diff(repo, init_sha, paths_sha, {"path": "apps/café/notes.py"}, {"apps/café/notes.py": "apps/café/.env"})
     listed = mod._tool_list_files(repo, paths_sha, {"directory": "apps"})["files"]
     assert "apps/café/notes.py" in listed and "apps/café/.env" not in listed
     assert "apps/café/trades_2025.csv" not in listed and "apps/a:b/.env" not in listed
@@ -514,26 +541,28 @@ def test_ci_code_review_script(tmp_path: Path) -> None:
     assert "DIFF REDACTED" in ctx_red.user_prompt and "NON_ASCII_OK" in ctx_red.user_prompt
 
     # Sticky PR comment upsert: POST when absent, PATCH when marker exists.
-    def _mock_urlopen_factory(existing_comments: list[dict[str, object]], calls: list[tuple[str, str]]):
+    def _mock_urlopen(existing: list[dict[str, object]], calls: list[tuple[str, str]]):
         def _fake(req: urllib.request.Request, timeout: int = 15):
             calls.append((req.get_method(), req.full_url))
-            body = json.dumps(existing_comments if req.get_method() == "GET" else {"id": 99}).encode()
-            return io.BytesIO(body)
+            return io.BytesIO(json.dumps(existing if req.get_method() == "GET" else {"id": 99}).encode())
         return _fake
 
-    post_calls: list[tuple[str, str]] = []
-    with patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen_factory([], post_calls)):
+    post_calls, patch_calls = [], []
+    with patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen([], post_calls)):
         mod._upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body=f"{mod._PR_COMMENT_MARKER}\nhi", github_token="tok")
-    assert post_calls[1][0] == "POST" and post_calls[1][1].endswith("/issues/7/comments")
-
-    patch_calls: list[tuple[str, str]] = []
-    with patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen_factory([{"id": 42, "body": mod._PR_COMMENT_MARKER}], patch_calls)):
+    with patch.object(urllib.request, "urlopen", side_effect=_mock_urlopen([{"id": 42, "body": mod._PR_COMMENT_MARKER}], patch_calls)):
         mod._upsert_github_pr_comment(repo_slug="blankbits/forup", pr_number=7, body=f"{mod._PR_COMMENT_MARKER}\nupd", github_token="tok")
+    assert post_calls[1][0] == "POST" and post_calls[1][1].endswith("/issues/7/comments")
     assert patch_calls[1][0] == "PATCH" and patch_calls[1][1].endswith("/issues/comments/42")
 
-    # Fail-closed on empty diff.
+    # Fail-closed CLI paths: API error, missing submit_review exhaustion, empty diff.
+    cli_args = ["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}), patch.object(mod, "_call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
+        assert mod.main(cli_args) == 1
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}), patch.object(mod, "_call_vertex_ai", return_value=(_mk_resp([{"text": "ok"}]), "t")):
+        assert mod.main([*cli_args, "--max-turns", "2"]) == 1
     _git("checkout", "main")
-    assert mod.main(["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]) == 1
+    assert mod.main(cli_args) == 1
 
 
 def test_shared_connection_alert_strip_contract() -> None:
