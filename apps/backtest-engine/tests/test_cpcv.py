@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -66,8 +67,7 @@ def test_select_cpcv_params_fallback_and_validation() -> None:
     assert short.n_blocks is None
     assert short.right_embargo_td == 60
     assert (
-        short.reason
-        == "No CPCV (N, k) keeps >= 55% training and >= 50% block survival "
+        short.reason == "No CPCV (N, k) keeps >= 55% training and >= 50% block survival "
         "for total_td=120, embargo+purge=60td"
     )
 
@@ -185,10 +185,10 @@ def test_cpcv_option_a_per_path_evaluation_and_artifacts(tmp_path: Path) -> None
         def params(self) -> dict[str, object]:
             return {"kind": "split_dependent"}
 
-        def fit(self, train_slices: list[DaySlice], fold_context: FoldContext) -> int:
+        def fit(self, train_slices: Sequence[DaySlice], fold_ctx: FoldContext) -> int:
             # Split 0 acts as an outlier (flips short); later splits stay long.
             assert train_slices
-            return -1 if fold_context.fold_id == 0 else 1
+            return -1 if fold_ctx.fold_id == 0 else 1
 
         def generate_intents(self, day_slice: DaySlice, state: int) -> list[OrderIntent]:
             out: list[OrderIntent] = []
@@ -312,4 +312,3 @@ def test_select_cpcv_params_embargo_covers_max_holding_td() -> None:
     )
     assert plan.left_purge_td == 10
     assert plan.right_embargo_td == 10
-

@@ -96,9 +96,7 @@ class ExecutionDayResult:
 class ExecutionHooks:
     """Typed v2 extension hooks (all no-op `None` in v1)."""
 
-    tick_replay_hook: Callable[[OrderIntent, SessionInfo], tuple[float, float] | None] | None = (
-        None
-    )
+    tick_replay_hook: Callable[[OrderIntent, SessionInfo], tuple[float, float] | None] | None = None
     depth_cap_hook: Callable[[OrderIntent, QuoteSnapshot], float] | None = None
     fee_hook: Callable[[TradeFill], float] | None = None
     borrow_cost_hook: Callable[[TradeFill], float] | None = None

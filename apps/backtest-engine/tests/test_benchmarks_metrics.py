@@ -73,8 +73,8 @@ def test_three_return_views_sign_and_values() -> None:
     assert mu == pytest.approx(0.0001)
 
     fills = [
-        _fill("L1", d1, side=1, entry_px=100.0, exit_px=102.0),   # +2.0% raw
-        _fill("S1", d1, side=-1, entry_px=100.0, exit_px=99.0),   # +1.0% raw
+        _fill("L1", d1, side=1, entry_px=100.0, exit_px=102.0),  # +2.0% raw
+        _fill("S1", d1, side=-1, entry_px=100.0, exit_px=99.0),  # +1.0% raw
     ]
     ev = attach_benchmark_returns(fills, {d1: b1}, ebta_drift_per_s=mu)
     long_t, short_t = ev[0], ev[1]
@@ -109,9 +109,7 @@ def test_ew_by_day_and_tape_correction_audit() -> None:
     assert ew_daily[0] == pytest.approx(-0.01)
     assert ew_daily[1] == pytest.approx(0.05)
 
-    tw_daily = build_daily_return_series(
-        ev, [d1, d2], view="raw", aggregation="trade_weighted"
-    )
+    tw_daily = build_daily_return_series(ev, [d1, d2], view="raw", aggregation="trade_weighted")
     # Total weight = 4 across 2 active days (avg=2/day): d1 = 3*(-0.01)/2 = -0.015, d2 = +0.05/2.
     assert tw_daily[0] == pytest.approx(-0.015)
     assert tw_daily[1] == pytest.approx(0.025)

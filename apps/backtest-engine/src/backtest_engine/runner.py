@@ -173,9 +173,7 @@ def _daily_return_rows(
     trades: Sequence[EvaluatedTrade],
     eval_dates: Sequence[dt.date],
 ) -> list[dict[str, Any]]:
-    raw_tw = build_daily_return_series(
-        trades, eval_dates, view="raw", aggregation="trade_weighted"
-    )
+    raw_tw = build_daily_return_series(trades, eval_dates, view="raw", aggregation="trade_weighted")
     ebta_tw = build_daily_return_series(
         trades, eval_dates, view="ebta_detrended", aggregation="trade_weighted"
     )
@@ -241,10 +239,7 @@ def _aggregate_counter_medians(counters: Sequence[Counter[str]]) -> dict[str, in
     if not counters:
         return {}
     keys = sorted({k for c in counters for k in c})
-    return {
-        k: int(round(float(np.median([c.get(k, 0) for c in counters]))))
-        for k in keys
-    }
+    return {k: int(round(float(np.median([c.get(k, 0) for c in counters])))) for k in keys}
 
 
 def _aggregate_daily_rows_across_paths(

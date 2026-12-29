@@ -61,6 +61,7 @@ def test_entry_hygiene_skips_locked_stale_and_wide() -> None:
     day = dt.date(2024, 1, 2)
     sess = session_info(day)
     t_open = sess.rth_open_ts_ns
+
     def _q(
         offset_s: int,
         sip_offset_s: int,
