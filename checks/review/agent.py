@@ -355,10 +355,11 @@ def _append_user_nudge(contents: list[dict[str, Any]], text: str) -> None:
         fn_resps = [p["functionResponse"] for p in parts if isinstance(p, dict) and isinstance(p.get("functionResponse"), dict)]
         if fn_resps:
             last_resp = fn_resps[-1].get("response")
-            if isinstance(last_resp, dict):
-                prev = str(last_resp.get("_review_note") or "").strip()
-                last_resp["_review_note"] = f"{prev} {text}".strip() if prev else text
-                return
+            updated = dict(last_resp) if isinstance(last_resp, dict) else {}
+            prev = str(updated.get("_review_note") or "").strip()
+            updated["_review_note"] = f"{prev} {text}".strip() if prev else text
+            fn_resps[-1]["response"] = updated
+            return
         parts.append({"text": text})
         return
     contents.append({"role": "user", "parts": [{"text": text}]})
