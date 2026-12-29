@@ -18,6 +18,16 @@ from unittest.mock import patch
 
 import pytest
 
+from checks.review.agent import (
+    evaluate_verdict,
+    execute_read_batch,
+    execute_tool_call,
+    run_review,
+    run_scout,
+    select_delta_tier,
+    select_review_tier,
+    validate_submission,
+)
 from checks.review.context import (
     CATALOG_PATH,
     build_system_instruction,
@@ -25,6 +35,7 @@ from checks.review.context import (
     prepack_changed_files,
 )
 from checks.review.git_tools import (
+    DiffStatSummary,
     collect_diff_stats,
     tool_list_files,
     tool_read_file,
@@ -56,6 +67,7 @@ from checks.review.render import estimate_cost_usd, format_report, log_event
 from checks.review.vertex import (
     MAX_API_RETRIES,
     RetryableSSEError,
+    call_vertex_ai,
     parse_sse_response,
 )
 
@@ -226,25 +238,24 @@ def test_tool_confinement_and_search_list(tmp_path: Path) -> None:
 
 
 def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
-    mod = _load_mod()
     repo, init_sha = _init_repo(tmp_path)
 
-    def mk(files: list[str], add: int, dele: int = 0, ren: dict[str, str] | None = None) -> object:
-        return mod.DiffStatSummary(files, files, add, dele, "", ren or {})
+    def mk(files: list[str], add: int, dele: int = 0, ren: dict[str, str] | None = None) -> DiffStatSummary:
+        return DiffStatSummary(files, files, add, dele, "", ren or {})
 
     with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}):
-        t_docs = mod._select_review_tier(mk(["README.md"], 10))
-        t_small = mod._select_review_tier(mk(["apps/demo/app.py"], 30))
-        t_std = mod._select_review_tier(mk([f"apps/demo/f{i}.py" for i in range(6)], 200))
-        t_small_hr = mod._select_review_tier(mk(["packages/forup-lake/x.py"], 20))
-        t_small_gate = mod._select_review_tier(mk(["cloudbuild.yaml"], 10))
-        t_deep_risk = mod._select_review_tier(mk(["packages/forup-lake/x.py"], 200))
-        t_deep_ren = mod._select_review_tier(mk(["apps/demo/foo.py"], 1, 0, {"apps/demo/foo.py": "checks/foo.py"}))
-        t_agents = mod._select_review_tier(mk(["AGENTS.md"], 5))
-        t_gitattr = mod._select_review_tier(mk([".gitattributes"], 5))
-        t_hr_to_md = mod._select_review_tier(mk(["docs/storage.md"], 200, 0, {"docs/storage.md": "packages/forup-lake/storage.py"}))
-        t_delta_app = mod._select_delta_tier(mk(["apps/demo/app.py"], 10))
-        t_delta_gate = mod._select_delta_tier(mk(["checks/foo.py"], 10))
+        t_docs = select_review_tier(mk(["README.md"], 10))
+        t_small = select_review_tier(mk(["apps/demo/app.py"], 30))
+        t_std = select_review_tier(mk([f"apps/demo/f{i}.py" for i in range(6)], 200))
+        t_small_hr = select_review_tier(mk(["packages/forup-lake/x.py"], 20))
+        t_small_gate = select_review_tier(mk(["cloudbuild.yaml"], 10))
+        t_deep_risk = select_review_tier(mk(["packages/forup-lake/x.py"], 200))
+        t_deep_ren = select_review_tier(mk(["apps/demo/foo.py"], 1, 0, {"apps/demo/foo.py": "checks/foo.py"}))
+        t_agents = select_review_tier(mk(["AGENTS.md"], 5))
+        t_gitattr = select_review_tier(mk([".gitattributes"], 5))
+        t_hr_to_md = select_review_tier(mk(["docs/storage.md"], 200, 0, {"docs/storage.md": "packages/forup-lake/storage.py"}))
+        t_delta_app = select_delta_tier(mk(["apps/demo/app.py"], 10))
+        t_delta_gate = select_delta_tier(mk(["checks/foo.py"], 10))
     assert (t_docs.name, t_docs.model, t_docs.explore_thinking_level, t_docs.verdict_thinking_level, t_docs.max_turns) == ("fast", "gemini-helium", "LOW", "LOW", 4)
     assert (t_small.name, t_small.explore_thinking_level, t_small.verdict_thinking_level, t_small.max_turns) == ("fast", "MEDIUM", "MEDIUM", 4)
     assert (t_std.name, t_std.model, t_std.explore_thinking_level, t_std.verdict_thinking_level, t_std.max_turns) == ("standard", "gemini-helium", "MEDIUM", "HIGH", 6)
@@ -269,8 +280,8 @@ def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
         assert isinstance(p, dict)
         seen_levels.append(p["generationConfig"]["thinkingConfig"]["thinkingLevel"])
         return resps[len(seen_levels) - 1], "t"
-    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}), patch.object(mod, "call_vertex_ai", side_effect=_cap):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=2, token="t") == 0
+    with patch.dict("os.environ", {"FORUP_REVIEW_MODEL": "", "FORUP_REVIEW_THINKING_LEVEL": ""}), patch("checks.review.agent.call_vertex_ai", side_effect=_cap):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=2, token="t") == 0
     assert seen_levels == ["MEDIUM", "HIGH"]
     head_sha = _git(repo, "rev-parse", "HEAD")
     rendered = format_report({"verdict": "PASS", "coverage_summary": "ok", "pre_existing_notes": [], "findings": []}, True, [], tier_name=t_std.name, model=t_std.model, explore_thinking_level=t_std.explore_thinking_level, verdict_thinking_level=t_std.verdict_thinking_level, max_turns=t_std.max_turns, base_sha=init_sha, head_sha=head_sha, elapsed_s=1.0, turns_used=1, executed_levels=["MEDIUM"])
@@ -278,7 +289,6 @@ def test_tiering_and_dynamic_thinking_levels(tmp_path: Path) -> None:
 
 
 def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Path) -> None:
-    mod = _load_mod()
     repo, init_sha = _init_repo(tmp_path)
     _git(repo, "checkout", "-b", "feat/ctx")
     (repo / ".agents" / "skills" / "code-review" / "RUBRIC.md").write_text("EVIL_RUBRIC\n", encoding="utf-8")
@@ -342,15 +352,14 @@ def test_context_trusted_ancestor_agents_and_single_diff_redaction(tmp_path: Pat
     assert "apps/café/notes.py" in tool_list_files(repo, paths_sha, {"directory": "apps"}, DEFAULT_POLICY)["files"]
     assert "apps/café/.env" not in tool_list_files(repo, paths_sha, {"directory": "apps"}, DEFAULT_POLICY)["files"]
     assert tool_search_repo(repo, paths_sha, {"pattern": "NON_ASCII_SECRET|NON_ASCII_LOCKBOX|COLON_SECRET"}, DEFAULT_POLICY)["match_count"] == 0
-    with patch.object(mod, "call_vertex_ai") as mock_v:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
+    with patch("checks.review.agent.call_vertex_ai") as mock_v:
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
         mock_v.assert_not_called()
 
 
 def test_sse_streaming_and_vertex_retries() -> None:
     import http.client
 
-    mod = _load_mod()
     sse_lines = [
         b'data: {"candidates":[{"content":{"parts":[{"text":"Think ","thought":true}]}}]}\n',
         b'data: {"candidates":[{"content":{"parts":[{"text":"hard.","thought":true}]}}]}\n',
@@ -380,7 +389,7 @@ def test_sse_streaming_and_vertex_retries() -> None:
         io.BytesIO(b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n'),
     ]
     with patch.object(urllib.request, "urlopen", side_effect=lambda *a, **k: streams.pop(0)), patch("checks.review.vertex.time.sleep"):
-        ok, _ = mod.call_vertex_ai(endpoint="https://x", token="t", payload={})
+        ok, _ = call_vertex_ai(endpoint="https://x", token="t", payload={})
     assert ok["candidates"][0]["finishReason"] == "STOP" and not streams
     bad_calls = 0
     def _bad_400(*a: object, **k: object) -> io.BytesIO:
@@ -389,7 +398,7 @@ def test_sse_streaming_and_vertex_retries() -> None:
         return io.BytesIO(b'data: {"error":{"code":400,"message":"invalid"}}\n')
     with patch.object(urllib.request, "urlopen", side_effect=_bad_400), patch("checks.review.vertex.time.sleep"):
         with pytest.raises(RuntimeError, match="invalid"):
-            mod.call_vertex_ai(endpoint="https://x", token="t", payload={})
+            call_vertex_ai(endpoint="https://x", token="t", payload={})
     assert bad_calls == 1
 
     # 401 refresh still runs after _MAX_API_RETRIES - 1 retryable 429s.
@@ -402,7 +411,7 @@ def test_sse_streaming_and_vertex_retries() -> None:
             raise urllib.error.HTTPError(req.full_url, code, "err", Message(), io.BytesIO(b"err"))
         return io.BytesIO(b'{"ok": true}')
     with patch.object(urllib.request, "urlopen", side_effect=_http), patch("checks.review.vertex.get_access_token", return_value="new-tok"), patch("checks.review.vertex.time.sleep"):
-        res_ok, final_tok = mod.call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
+        res_ok, final_tok = call_vertex_ai(endpoint="https://x", token="old-tok", payload={}, allow_token_refresh=True)
     assert res_ok == {"ok": True} and final_tok == "new-tok" and seen_auth[-1] == "Bearer new-tok"
 
 
@@ -495,28 +504,27 @@ def test_hmac_delta_sticky_comments_and_fail_closed_cli(tmp_path: Path) -> None:
         posted.append(json.loads(req.data.decode("utf-8")))
         return _Resp(b'{"id": 1}')
     good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "ok", "findings": []}}}]), "t")
-    with patch.dict("os.environ", {"GITHUB_REVIEW_TOKEN": "secret-tok"}), patch.object(urllib.request, "urlopen", side_effect=_gh), patch.object(mod, "call_vertex_ai", return_value=good_sub):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", pr_number=7, token="t") == 0
+    with patch.dict("os.environ", {"GITHUB_REVIEW_TOKEN": "secret-tok"}), patch.object(urllib.request, "urlopen", side_effect=_gh), patch("checks.review.agent.call_vertex_ai", return_value=good_sub):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", pr_number=7, token="t") == 0
     assert posted and "incremental delta" in str(posted[0]["body"])
     # Deterministic Blocker override, empty FAIL, schema grace, exhaustion, and CLI fail-closed paths.
-    blocker_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "x", "findings": [{"severity": "Blocker", "lens": "Sec", "location": "a:1", "issue": "B", "fix": "F"}]}}}]), "t")
+    blocker_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "x", "findings": [{"severity": "Blocker", "lens": "Security & Packaging", "path": "apps/demo/app.py", "start_line": 1, "issue": "B", "fix": "F"}]}}}]), "t")
     bad_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "MAYBE"}}}]), "t")
     text_only = (_mk_resp([{"text": "thinking"}]), "t")
-    with patch.object(mod, "call_vertex_ai", return_value=blocker_sub):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
-    with patch.object(mod, "call_vertex_ai", side_effect=[bad_sub, good_sub]) as mg:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0 and mg.call_count == 2
-    with pytest.raises(RuntimeError, match="submit_review"), patch.object(mod, "call_vertex_ai", return_value=text_only):
-        mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t")
+    with patch("checks.review.agent.call_vertex_ai", return_value=blocker_sub):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
+    with patch("checks.review.agent.call_vertex_ai", side_effect=[bad_sub, good_sub]) as mg:
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t") == 0 and mg.call_count == 2
+    with pytest.raises(RuntimeError, match="submit_review"), patch("checks.review.agent.call_vertex_ai", return_value=text_only):
+        run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_turns_override=1, token="t")
     cli_args = ["--base-ref", "origin/main", "--pr-sha", "HEAD", "--repo-root", str(repo)]
-    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}), patch.object(mod, "call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
+    with patch.dict("os.environ", {"FORUP_REVIEW_ACCESS_TOKEN": "fake"}), patch("checks.review.agent.call_vertex_ai", side_effect=RuntimeError("HTTP 500")):
         assert mod.main(cli_args) == 1
     _git(repo, "checkout", "main")
     assert mod.main(cli_args) == 1
 
 
 def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
-    mod = _load_mod()
     repo, _ = _init_repo(tmp_path)
     _git(repo, "checkout", "-b", "feat/genonly")
     (repo / "uv.lock").write_text("\n".join(f"pkg-{i}" for i in range(50)) + "\n", encoding="utf-8")
@@ -525,8 +533,8 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "generated only")
     # Generated-only PR deterministically PASSes with 0 LLM calls.
-    with patch.object(mod, "call_vertex_ai") as mock_ai:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
+    with patch("checks.review.agent.call_vertex_ai") as mock_ai:
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
         assert mock_ai.call_count == 0
     _git(repo, "checkout", "-b", "feat/caps")
     # Pure rename adds 0 lines and counts as 1 file.
@@ -534,27 +542,27 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "lockfiles and pure rename")
     good_sub = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "done", "findings": []}}}]), "t")
-    with patch.object(mod, "call_vertex_ai", return_value=good_sub) as mock_ai:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
+    with patch("checks.review.agent.call_vertex_ai", return_value=good_sub) as mock_ai:
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 0
         assert mock_ai.call_count == 1
     # Exceeding max_files (including pure rename) or max_added_lines fails closed without calling Vertex AI.
     (repo / "apps" / "demo" / "extra.py").write_text("x = 1\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "second file")
-    with patch.object(mod, "call_vertex_ai") as mock_ai:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 1
+    with patch("checks.review.agent.call_vertex_ai") as mock_ai:
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=1, token="t") == 1
         assert mock_ai.call_count == 0
     (repo / "apps" / "demo" / "extra.py").write_text("\n".join(f"line_{i} = {i}" for i in range(15)) + "\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "exceed lines")
-    with patch.object(mod, "call_vertex_ai") as mock_ai:
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=10, token="t") == 1
+    with patch("checks.review.agent.call_vertex_ai") as mock_ai:
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=10, max_files=10, token="t") == 1
         assert mock_ai.call_count == 0
 
     # Empty FAIL verdict fails deterministically (returns 1).
     empty_fail = (_mk_resp([{"functionCall": {"name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "bad", "findings": []}}}]), "t")
-    with patch.object(mod, "call_vertex_ai", return_value=empty_fail):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t") == 1
+    with pytest.raises(RuntimeError, match="valid review"), patch("checks.review.agent.call_vertex_ai", return_value=empty_fail):
+        run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t")
 
     # Mixed [read_file, submit_review] turn rejects submit_review while preserving thoughtSignature in contents.
     mixed_resp = (
@@ -571,8 +579,8 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
         assert isinstance(payload, dict)
         seen_payloads.append(json.loads(json.dumps(payload)))
         return mixed_resp if len(seen_payloads) == 1 else good_sub
-    with patch.object(mod, "call_vertex_ai", side_effect=_cap):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t") == 0
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_cap):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", max_added_lines=50, max_files=10, token="t") == 0
     assert len(seen_payloads) == 2
     turn2_contents = seen_payloads[1]["contents"]
     assert isinstance(turn2_contents, list)
@@ -586,16 +594,15 @@ def test_size_caps_mixed_turns_and_parallel_cache(tmp_path: Path) -> None:
     head_sha = _git(repo, "rev-parse", "HEAD")
     cache: dict[tuple[str, str], dict[str, object]] = {}
     calls = [("read_file", {"path": "apps/demo/extra.py"}), ("read_file", {"path": "apps/demo/extra.py"})]
-    with patch.object(mod, "_execute_tool_call", wraps=mod._execute_tool_call) as spy:
-        r1 = mod._execute_read_tools_parallel(repo, head_sha, calls, cache)
-        r2 = mod._execute_read_tools_parallel(repo, head_sha, calls[:1], cache)
+    with patch("checks.review.agent.execute_tool_call", wraps=execute_tool_call) as spy:
+        r1 = execute_read_batch(repo, head_sha, calls, cache)
+        r2 = execute_read_batch(repo, head_sha, calls[:1], cache)
     assert spy.call_count == 1 and r1[0] == r1[1] == r2[0]
 
 
 def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: Path) -> None:
     import time
 
-    mod = _load_mod()
     repo, init_sha = _init_repo(tmp_path)
 
     # 1. Windowed pre-packing for a file > 600 lines.
@@ -641,8 +648,8 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
         scout_calls.append(json.loads(json.dumps(p)))
         return scout_t1, "t"
 
-    with patch.object(mod, "call_vertex_ai", side_effect=_scout_ai):
-        sc_out, _, sc_turns = mod._run_scout(
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_scout_ai):
+        sc_out, _, sc_turns = run_scout(
             repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
             project="blankbits", location="global", access_token="t", quota_project="",
             allow_refresh=False, read_cache={}, deadline=time.monotonic() + 120.0, t_start=time.monotonic(),
@@ -650,8 +657,8 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
     assert sc_turns == 1 and sc_out.startswith('<untrusted_pr_data nonce="') and sc_out.endswith(">")
     assert "````text" in sc_out and "Scout-Gathered Context" in sc_out
     # Check scout failure degrades gracefully.
-    with patch.object(mod, "call_vertex_ai", side_effect=RuntimeError("scout boom")):
-        sc_fail, _, _ = mod._run_scout(
+    with patch("checks.review.agent.call_vertex_ai", side_effect=RuntimeError("scout boom")):
+        sc_fail, _, _ = run_scout(
             repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
             project="blankbits", location="global", access_token="t", quota_project="",
             allow_refresh=False, read_cache={}, deadline=time.monotonic() + 120.0, t_start=time.monotonic(),
@@ -669,8 +676,8 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
                 {"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "apps/demo/app.py"}}},
             ]), "t"
         return _mk_resp([{"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "done"}}}]), "t"
-    with patch.object(mod, "call_vertex_ai", side_effect=_scout_align):
-        mod._run_scout(
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_scout_align):
+        run_scout(
             repo_root=repo, head_sha=wc_sha, system_instruction="sys", user_prompt="pr",
             project="blankbits", location="global", access_token="t", quota_project="",
             allow_refresh=False, read_cache={}, deadline=time.monotonic() + 120.0, t_start=time.monotonic(),
@@ -693,8 +700,8 @@ def test_scout_judge_weighted_churn_windowed_prepack_and_rebase_delta(tmp_path: 
         if "helium" in ep:
             return _mk_resp([{"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "ok"}}}]), "t"
         return judge_ok, "t"
-    with patch.object(mod, "call_vertex_ai", side_effect=_sj_ai):
-        assert mod.run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 0
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_sj_ai):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 0
     assert sj_levels == ["scout:LOW", "judge:HIGH"]
 
     # 4. Rebased delta excludes unrelated main commits, and rejects overlapping main rename.
@@ -815,3 +822,95 @@ def test_inline_pr_review_json_block_and_telemetry(tmp_path: Path, capsys: pytes
     evt = json.loads(err_lines[-1])
     assert evt["severity"] == "INFO" and evt["component"] == "forup-code-review" and evt["event"] == "review_complete"
     assert estimate_cost_usd("gemini-helium", 100_000, 90_000, 500) > 0
+
+
+def test_structured_findings_grounding_contradiction_and_scout_thinking(tmp_path: Path) -> None:
+    repo, init_sha = _init_repo(tmp_path)
+    _git(repo, "checkout", "-b", "feat/grounding")
+    (repo / "AGENTS.md").write_text("# Updated\n", encoding="utf-8")
+    _git(repo, "rm", "packages/core/util.py")
+    _git(repo, "add", "AGENTS.md")
+    _git(repo, "commit", "-m", "edit AGENTS and delete util")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Deleted file passes when in valid_paths; nonexistent file & invalid lens rejected.
+    ok_del, err = validate_submission(
+        {"verdict": "FAIL", "coverage_summary": "ok", "findings": [
+            {"severity": "Blocker", "lens": "Gate Integrity & Self-Modification", "path": "packages/core/util.py", "start_line": 1, "end_line": 1, "issue": "removed", "fix": "restore"},
+        ]},
+        repo_root=repo, head_sha=head_sha, valid_paths=frozenset({"AGENTS.md", "packages/core/util.py"}),
+    )
+    assert err is None and ok_del is not None and ok_del["findings"][0]["path"] == "packages/core/util.py"
+
+    ok_pr, err_pr = validate_submission(
+        {"verdict": "PASS", "coverage_summary": "ok", "findings": [
+            {"severity": "Warning", "lens": "Security & Packaging", "path": "PR", "start_line": 0, "issue": "note", "fix": "check"},
+        ]},
+        repo_root=repo, head_sha=head_sha, valid_paths=frozenset({"AGENTS.md"}),
+    )
+    assert err_pr is None and ok_pr is not None and ok_pr["findings"][0]["end_line"] == 0
+
+    for bad_args, substr in (
+        ({"verdict": "PASS", "coverage_summary": "ok", "findings": [{"severity": "Warning", "lens": "MadeUp", "path": "AGENTS.md", "start_line": 1, "issue": "x", "fix": "y"}]}, "lens"),
+        ({"verdict": "PASS", "coverage_summary": "ok", "findings": [{"severity": "Warning", "lens": "Security & Packaging", "path": "no/such/file.py", "start_line": 1, "issue": "x", "fix": "y"}]}, "does not exist"),
+        ({"verdict": "PASS", "coverage_summary": "ok", "findings": [{"severity": "Warning", "lens": "Security & Packaging", "path": "AGENTS.md", "start_line": True, "issue": "x", "fix": "y"}]}, "integers"),
+        ({"verdict": "PASS", "coverage_summary": "ok", "findings": [{"severity": "Warning", "lens": "Security & Packaging", "path": "AGENTS.md", "start_line": 5, "end_line": 2, "issue": "x", "fix": "y"}]}, "end_line"),
+        ({"verdict": "PASS", "coverage_summary": "ok", "findings": [{"severity": "Warning", "lens": "Security & Packaging", "path": "PR", "start_line": 3, "issue": "x", "fix": "y"}]}, "start_line=0"),
+        ({"verdict": "PASS", "coverage_summary": "ok", "findings": [{"severity": "Blocker", "lens": "Security & Packaging", "path": "AGENTS.md", "start_line": 1, "issue": "x", "fix": "y"}]}, "Contradictory verdict"),
+        ({"verdict": "FAIL", "coverage_summary": "ok", "findings": []}, "Contradictory verdict"),
+    ):
+        sub_bad, err_bad = validate_submission(bad_args, repo_root=repo, head_sha=head_sha, valid_paths=frozenset({"AGENTS.md"}))
+        assert sub_bad is None and err_bad is not None and substr in err_bad, (bad_args, err_bad)
+
+    # Defensive evaluate_verdict still fails closed on contradictory payloads.
+    assert evaluate_verdict({"verdict": "PASS", "findings": [{"severity": "Blocker"}]})[0] is False
+    assert evaluate_verdict({"verdict": "FAIL", "findings": []})[0] is False
+
+    # Scout-Judge keeps verdict_thinking_level (HIGH) on ALL Judge turns (fixes PR #23/#25 Turn-2 drop to LOW),
+    # and recovers in-loop when Turn 1 emits contradictory PASS+Blocker.
+    sj_levels: list[str] = []
+    judge_turn = 0
+
+    def _sj_multi(**kw: object) -> tuple[dict[str, object], str]:
+        nonlocal judge_turn
+        p = kw["payload"]
+        assert isinstance(p, dict)
+        ep = str(kw["endpoint"])
+        lvl = str(p["generationConfig"]["thinkingConfig"]["thinkingLevel"])
+        if "helium" in ep:
+            sj_levels.append(f"scout:{lvl}")
+            return _mk_resp([{"functionCall": {"id": "f1", "name": "finish_scout", "args": {"summary": "ok"}}}]), "t"
+        judge_turn += 1
+        sj_levels.append(f"judge{judge_turn}:{lvl}")
+        if judge_turn == 1:
+            return _mk_resp([{"functionCall": {"id": "r1", "name": "read_file", "args": {"path": "AGENTS.md"}}}]), "t"
+        if judge_turn == 2:
+            return _mk_resp([{"functionCall": {"id": "s1", "name": "submit_review", "args": {"verdict": "PASS", "coverage_summary": "oops", "findings": [
+                {"severity": "Blocker", "lens": "Gate Integrity & Self-Modification", "path": "AGENTS.md", "start_line": 1, "issue": "bad", "fix": "fix"},
+            ]}}}]), "t"
+        return _mk_resp([{"functionCall": {"id": "s2", "name": "submit_review", "args": {"verdict": "FAIL", "coverage_summary": "fixed", "findings": [
+            {"severity": "Blocker", "lens": "Gate Integrity & Self-Modification", "path": "AGENTS.md", "start_line": 1, "issue": "bad", "fix": "fix"},
+        ]}}}]), "t"
+
+    with patch("checks.review.agent.call_vertex_ai", side_effect=_sj_multi):
+        assert run_review(repo_root=repo, base_ref="origin/main", head_ref="HEAD", rubric_ref="origin/main", project="blankbits", location="global", token="t") == 1
+    assert sj_levels == ["scout:LOW", "judge1:HIGH", "judge2:HIGH", "judge3:HIGH"]
+
+    # Paginated idempotency check in post_inline_pr_review catches existing review on page 2.
+    class _PageResp(io.BytesIO):
+        def __init__(self, body: bytes, link: str = "") -> None:
+            super().__init__(body)
+            self.headers: dict[str, str] = {"Link": link} if link else {}
+
+    seen_urls: list[str] = []
+
+    def _gh_pages(req: urllib.request.Request, timeout: int = 15) -> _PageResp:
+        seen_urls.append(req.full_url)
+        if "page=2" not in req.full_url:
+            return _PageResp(b"[]", link='<https://api.github.com/repos/blankbits/forup/pulls/9/reviews?page=2>; rel="next"')
+        return _PageResp(json.dumps([{"commit_id": head_sha, "body": f"{INLINE_REVIEW_MARKER}\nprev"}]).encode("utf-8"))
+
+    findings = [{"severity": "Blocker", "lens": "Gate Integrity & Self-Modification", "path": "AGENTS.md", "start_line": 1, "issue": "x", "fix": "y"}]
+    with patch.object(urllib.request, "urlopen", side_effect=_gh_pages):
+        assert post_inline_pr_review(repo_root=repo, repo_slug="blankbits/forup", pr_number=9, base_sha=init_sha, head_sha=head_sha, findings=findings, github_token="tok") is False
+    assert len(seen_urls) == 2 and "page=2" in seen_urls[1]

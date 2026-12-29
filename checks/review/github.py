@@ -388,13 +388,20 @@ def post_inline_pr_review(
     headers = _github_headers(github_token)
     reviews_url = f"https://api.github.com/repos/{repo_slug}/pulls/{pr_number}/reviews"
     try:
-        with urllib.request.urlopen(urllib.request.Request(f"{reviews_url}?per_page=100", headers=headers), timeout=15) as resp:
-            existing = json.loads(resp.read().decode("utf-8"))
-        if isinstance(existing, list) and any(
-            isinstance(r, dict) and r.get("commit_id") == head_sha and INLINE_REVIEW_MARKER in str(r.get("body") or "")
-            for r in existing
-        ):
-            return False
+        next_url: str | None = f"{reviews_url}?per_page=100"
+        for _ in range(MAX_COMMENT_PAGES):
+            if not next_url:
+                break
+            with urllib.request.urlopen(urllib.request.Request(next_url, headers=headers), timeout=15) as resp:
+                existing = json.loads(resp.read().decode("utf-8"))
+                link_hdr = resp.headers.get("Link") or "" if hasattr(resp, "headers") else ""
+            if isinstance(existing, list) and any(
+                isinstance(r, dict) and r.get("commit_id") == head_sha and INLINE_REVIEW_MARKER in str(r.get("body") or "")
+                for r in existing
+            ):
+                return False
+            m = _NEXT_LINK_RE.search(link_hdr)
+            next_url = m.group(1) if m else None
         payload = json.dumps({
             "commit_id": head_sha,
             "event": "COMMENT",
