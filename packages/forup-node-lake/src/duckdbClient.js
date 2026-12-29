@@ -47,6 +47,7 @@ export function createDuckDbLakeClient({
   let auth = null;
   let cachedToken = '';
   let cachedTokenExpiryMs = 0;
+  let tokenGeneration = 0;
   let tokenPromise = null;
 
   let instancePromise = null;
@@ -56,6 +57,7 @@ export function createDuckDbLakeClient({
   let queryChain = Promise.resolve();
 
   function invalidateAuthToken() {
+    tokenGeneration += 1;
     cachedToken = '';
     cachedTokenExpiryMs = 0;
     tokenPromise = null;
@@ -76,6 +78,7 @@ export function createDuckDbLakeClient({
       return tokenPromise;
     }
 
+    const gen = tokenGeneration;
     const p = (async () => {
       if (getBearerToken) {
         const res = await getBearerToken();
@@ -83,12 +86,15 @@ export function createDuckDbLakeClient({
         if (!token) {
           throw new Error('Bearer token provider returned an empty token');
         }
-        cachedToken = token;
-        cachedTokenExpiryMs =
+        const expiryMs =
           typeof res?.expiryMs === 'number' && Number.isFinite(res.expiryMs)
             ? res.expiryMs
             : Date.now() + TOKEN_FALLBACK_TTL_MS;
-        return cachedToken;
+        if (gen === tokenGeneration) {
+          cachedToken = token;
+          cachedTokenExpiryMs = expiryMs;
+        }
+        return token;
       }
 
       if (!GoogleAuth) {
@@ -106,13 +112,16 @@ export function createDuckDbLakeClient({
       if (!token) {
         throw new Error('Failed to acquire Google Cloud access token for historical storage');
       }
-      cachedToken = token;
       const credExpiry = client.credentials?.expiry_date;
-      cachedTokenExpiryMs =
+      const expiryMs =
         typeof credExpiry === 'number' && Number.isFinite(credExpiry)
           ? credExpiry
           : Date.now() + TOKEN_FALLBACK_TTL_MS;
-      return cachedToken;
+      if (gen === tokenGeneration) {
+        cachedToken = token;
+        cachedTokenExpiryMs = expiryMs;
+      }
+      return token;
     })();
 
     const wrapped = p.finally(() => {

@@ -365,4 +365,26 @@ describe('createDuckDbLakeClient', () => {
     assert.equal(dbAttempts, 2);
     assert.equal(tokCalls, 3);
   });
+
+  it('prevents invalidated in-flight token fetch from overwriting fresh token', async () => {
+    const mockDb = makeMockDuckDb();
+    /** @type {Array<(v: { token: string; expiryMs: number }) => void>} */
+    const resolvers = [];
+    const client = createDuckDbLakeClient({
+      DuckDBInstance: mockDb.DuckDBInstance,
+      getBearerToken: () =>
+        new Promise((resolve) => {
+          resolvers.push(resolve);
+        }),
+    });
+
+    const p1 = client.getAuthToken();
+    client.invalidateAuthToken();
+    const p2 = client.getAuthToken();
+    resolvers[1]({ token: 'fresh-tok', expiryMs: Date.now() + 600_000 });
+    assert.equal(await p2, 'fresh-tok');
+    resolvers[0]({ token: 'stale-tok', expiryMs: Date.now() + 600_000 });
+    assert.equal(await p1, 'stale-tok');
+    assert.equal(await client.getAuthToken(), 'fresh-tok');
+  });
 });

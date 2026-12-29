@@ -746,6 +746,9 @@ export function createHistoricalStore(options = {}) {
         .map((r) => [toNum(r.price), toNum(r.buy_vol), toNum(r.sell_vol)])
         .filter(([p, b, s]) => p > 0 && b + s > 0);
 
+      const validSelect = hasValidCol
+        ? 'COALESCE(is_valid_nbbo, false) AS is_valid_nbbo'
+        : 'true AS is_valid_nbbo';
       // Latest 1s NBBO snapshot at or before startTsNs (do not skip tombstones so halts block carry-forward)
       const qReader = await conn.runAndReadAll(
         `
@@ -756,7 +759,8 @@ export function createHistoricalStore(options = {}) {
           ask_price,
           ask_size,
           COALESCE(bid_exchange, 0) AS bid_exchange,
-          COALESCE(ask_exchange, 0) AS ask_exchange
+          COALESCE(ask_exchange, 0) AS ask_exchange,
+          ${validSelect}
         FROM read_parquet(${sqlString(quotesUri)})
         WHERE ticker = ${sqlString(cleanSym)}
           AND bucket_end_ts <= ${startTsNs.toString()}::BIGINT
@@ -765,12 +769,15 @@ export function createHistoricalStore(options = {}) {
         `
       );
       const qRow = qReader.getRowObjects()[0];
-      const qBidPrice = qRow ? toNum(qRow.bid_price, 0) : 0;
-      const qAskPrice = qRow ? toNum(qRow.ask_price, 0) : 0;
+      const qBidPrice = qRow ? toNum(qRow.bid_price, Number.NaN) : Number.NaN;
+      const qAskPrice = qRow ? toNum(qRow.ask_price, Number.NaN) : Number.NaN;
       const qBidSize = qRow ? toNum(qRow.bid_size, 0) : 0;
       const qAskSize = qRow ? toNum(qRow.ask_size, 0) : 0;
       const quote =
         qRow &&
+        Boolean(qRow.is_valid_nbbo) &&
+        Number.isFinite(qBidPrice) &&
+        Number.isFinite(qAskPrice) &&
         qBidPrice > 0 &&
         qAskPrice > 0 &&
         qBidPrice <= qAskPrice &&
@@ -799,9 +806,11 @@ export function createHistoricalStore(options = {}) {
         FROM read_parquet(${sqlString(tradesUri)})
         WHERE ticker = ${sqlString(cleanSym)}
           AND sip_timestamp < ${startTsNs.toString()}::BIGINT
+          AND isfinite(price)
           AND price > 0
           AND size > 0
           AND (correction IS NULL OR correction IN (0, 1))
+          ${BASE_EXCLUDED_TRADE_FILTER_SQL}
         ORDER BY sip_timestamp DESC, sequence_number DESC
         LIMIT ${BOOTSTRAP_TRADES_LIMIT}
         `

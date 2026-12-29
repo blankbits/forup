@@ -8,8 +8,8 @@ import { parseConditionList } from '../tradeConditions';
 
 const BASE_EXCLUDED_TRADE_CONDITIONS = new Set([15, 16, 38, 42, 43, 44, 46, 48, 49, 50, 51, 54]);
 const NBBO_EXCLUDED_QUOTE_CONDITIONS = new Set([
-  4, 7, 9, 11, 14, 15, 16, 17, 18, 19, 20, 21, 23, 26, 27, 28, 29, 30, 32, 40, 42, 43, 71, 81, 82,
-  84, 85,
+  -1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30,
+  31, 32, 35, 36, 37, 38, 39, 43, 71, 80, 84, 89, 90, 91, 92,
 ]);
 
 export function getMassiveWsUrl(
