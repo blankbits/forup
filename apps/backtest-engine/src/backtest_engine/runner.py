@@ -291,7 +291,9 @@ class BacktestRunner:
             config.execution
         )
         self.ledger = ledger or ExperimentLedger(
-            create_storage_backend(config.storage.resolved_experiments_uri()), config.parquet
+            create_storage_backend(config.storage.resolved_experiments_uri()),
+            config.parquet,
+            scratch_dir=config.storage.scratch_dir,
         )
 
     def _prepare_lockbox_and_loader(

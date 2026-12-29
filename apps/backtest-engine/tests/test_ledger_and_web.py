@@ -542,10 +542,22 @@ def test_ledger_claims_report_before_upload_skips_corrupt_and_options_405(
         ledger.record_run(entry, {"loser": True}, [], [])
     assert storage.read_text(report_rel) == '{"winner": true}\n'
 
-    # 2. Corrupt ledger JSON is skipped in list_runs() and count_trials().
+    # 2. Corrupt & non-object JSON are skipped in list_runs() and count_trials().
     storage.write_text("_ledger/runs/2026/01/corrupt.json", "{not-json")
+    storage.write_text("_ledger/runs/2026/01/array.json", "[]")
     assert ledger.list_runs() == []
     assert ledger.count_trials("f1") == 0
+
+    # 2b. Successful record_run creates a non-existent nested scratch_dir.
+    nested_scratch = tmp_path / "missing_scratch" / "nested"
+    ok_ledger = ExperimentLedger(storage, scratch_dir=nested_scratch)
+    ok_entry = LedgerEntry(
+        **{**entry.__dict__, "run_id": "20260101T000001Z-cafebabe"}
+    )
+    saved = ok_ledger.record_run(ok_entry, {"ok": True}, [], [])
+    assert nested_scratch.is_dir()
+    assert saved.run_id == ok_entry.run_id
+    assert [r.run_id for r in ok_ledger.list_runs()] == [ok_entry.run_id]
 
     # 3. OPTIONS returns 405 Method Not Allowed.
     server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(ledger))

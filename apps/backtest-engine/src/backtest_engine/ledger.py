@@ -432,7 +432,10 @@ class ExperimentLedger:
             if not raw:
                 return None
             try:
-                return LedgerEntry.from_dict(json.loads(raw))
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise TypeError(f"Expected JSON object, got {type(parsed).__name__}")
+                return LedgerEntry.from_dict(parsed)
             except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                 LOGGER.warning("Skipping corrupt ledger entry %s: %s", rel, exc)
                 return None
@@ -483,7 +486,10 @@ class ExperimentLedger:
             if not raw:
                 return None
             try:
-                return str(json.loads(raw).get("family_id", ""))
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise TypeError(f"Expected JSON object, got {type(parsed).__name__}")
+                return str(parsed.get("family_id", ""))
             except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
                 LOGGER.warning("Skipping corrupt ledger entry %s during count_trials: %s", rel, exc)
                 return None
@@ -563,6 +569,8 @@ class ExperimentLedger:
             )
             uploaded_rels.append(report_rel)
 
+            if self._scratch_dir is not None:
+                self._scratch_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="be_ledger_", dir=self._scratch_dir) as tmpdir:
                 tmp = Path(tmpdir)
                 duck_tmp = tmp / "ducktmp"
