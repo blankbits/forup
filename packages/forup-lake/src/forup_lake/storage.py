@@ -387,6 +387,12 @@ class GCSStorage:
             ) from exc
         return self.uri_for(relative_path)
 
+    @staticmethod
+    def _matches_prefix(blob_name: str, pfx: str) -> bool:
+        if not pfx or pfx.endswith("/"):
+            return True
+        return blob_name == pfx or blob_name.startswith(f"{pfx}/")
+
     def list_files(self, relative_prefix: str) -> list[str]:
         return sorted(self.list_files_with_sizes(relative_prefix))
 
@@ -394,6 +400,8 @@ class GCSStorage:
         pfx = self._blob_name(relative_prefix)
         out: dict[str, dict[str, str]] = {}
         for blob in self._bucket.list_blobs(prefix=pfx):
+            if not self._matches_prefix(blob.name, pfx):
+                continue
             rel = self._relative_from_blob(blob.name)
             if _is_temp_object(rel):
                 continue
@@ -404,6 +412,8 @@ class GCSStorage:
         pfx = self._blob_name(relative_prefix)
         out: dict[str, int] = {}
         for blob in self._bucket.list_blobs(prefix=pfx):
+            if not self._matches_prefix(blob.name, pfx):
+                continue
             rel = self._relative_from_blob(blob.name)
             if _is_temp_object(rel):
                 continue
@@ -421,11 +431,19 @@ class GCSStorage:
         return True
 
     def delete_prefix(self, relative_prefix: str) -> int:
+        from google.api_core.exceptions import NotFound  # pyright: ignore[reportMissingImports]
+
         pfx = self._blob_name(relative_prefix)
-        blobs = list(self._bucket.list_blobs(prefix=pfx))
-        for blob in blobs:
-            blob.delete()
-        return len(blobs)
+        deleted = 0
+        for blob in list(self._bucket.list_blobs(prefix=pfx)):
+            if not self._matches_prefix(blob.name, pfx):
+                continue
+            try:
+                blob.delete()
+                deleted += 1
+            except NotFound:
+                continue
+        return deleted
 
     def copy_file(self, src_relative_path: str, dst_relative_path: str) -> str:
         from google.api_core.exceptions import NotFound  # pyright: ignore[reportMissingImports]
@@ -525,7 +543,10 @@ def stage_local_input(
 ) -> Path:
     """Return a local path directly for `LocalStorage`, or download from GCS into `local_dir`."""
     if not storage.root_uri.startswith("gs://"):
-        return Path(storage.uri_for(relative_path))
+        local_path = Path(storage.uri_for(relative_path))
+        if not local_path.is_file():
+            raise FileNotFoundError(f"Local storage object not found: {local_path}")
+        return local_path
     target = local_dir / (filename or relative_path.replace("/", "__"))
     return _download_to_target(
         storage,

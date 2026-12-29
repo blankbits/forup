@@ -115,3 +115,36 @@ def test_head_omits_body_and_method_not_allowed() -> None:
     assert h_405.headers["X-Content-Type-Options"] == "nosniff"
     assert json.loads(h_405.wfile.getvalue().decode("utf-8")) == {"error": "Method not allowed"}
 
+
+def test_serve_http_closes_server_even_when_on_shutdown_raises() -> None:
+    import signal
+
+    import pytest
+
+    from forup_web.server import serve_http_with_graceful_shutdown
+
+    class _FakeServer:
+        def __init__(self) -> None:
+            self.closed = False
+            self.server_address = ("127.0.0.1", 0)
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def shutdown(self) -> None:
+            pass
+
+        def server_close(self) -> None:
+            self.closed = True
+
+    srv = _FakeServer()
+    prev_handler = signal.getsignal(signal.SIGTERM)
+
+    def _boom() -> None:
+        raise RuntimeError("shutdown boom")
+
+    with pytest.raises(RuntimeError, match="shutdown boom"):
+        serve_http_with_graceful_shutdown(srv, on_shutdown=_boom)  # type: ignore[arg-type]
+
+    assert srv.closed is True
+    assert signal.getsignal(signal.SIGTERM) == prev_handler

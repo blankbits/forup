@@ -387,4 +387,40 @@ describe('createDuckDbLakeClient', () => {
     assert.equal(await p1, 'stale-tok');
     assert.equal(await client.getAuthToken(), 'fresh-tok');
   });
+
+  it('sets temp_directory, honors AbortSignal, and rejects post-close calls', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fnl-tmp-'));
+    const tempDir = path.join(tmpDir, 'duckdb_spill');
+    try {
+      const mockDb = makeMockDuckDb();
+      const client = createDuckDbLakeClient({
+        DuckDBInstance: mockDb.DuckDBInstance,
+        duckdbTempDir: tempDir,
+      });
+
+      await client.withDuckDb(async () => 'ok');
+      assert.ok(fs.existsSync(tempDir));
+      assert.ok(mockDb.sqlLog.some((q) => q.includes(`SET temp_directory = '${tempDir}';`)));
+
+      const ac = new AbortController();
+      ac.abort(new Error('client gone'));
+      let ran = false;
+      await assert.rejects(
+        () =>
+          client.withDuckDb(
+            async () => {
+              ran = true;
+            },
+            { signal: ac.signal }
+          ),
+        /client gone/
+      );
+      assert.equal(ran, false);
+
+      await client.close();
+      await assert.rejects(() => client.withDuckDb(async () => 'nope'), /closed/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

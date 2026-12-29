@@ -721,3 +721,118 @@ def test_bars_scope_members_picks_earliest_warmup_interval_chronologically() -> 
     )
     assert ("BBG_INCOMING", "ZZZ") in scoped
     assert ("BBG_INCOMING", "AAA") not in scoped
+
+
+def test_gcs_prefix_boundaries_and_delete_not_found() -> None:
+    import sys
+    import types
+
+    from forup_lake.storage import GCSStorage
+
+    class _FakeNotFound(Exception):
+        pass
+
+    fake_exc_mod = types.ModuleType("google.api_core.exceptions")
+    fake_exc_mod.NotFound = _FakeNotFound  # type: ignore[attr-defined]
+    fake_core_mod = types.ModuleType("google.api_core")
+    fake_core_mod.exceptions = fake_exc_mod  # type: ignore[attr-defined]
+    orig_core = sys.modules.get("google.api_core")
+    orig_exc = sys.modules.get("google.api_core.exceptions")
+    sys.modules["google.api_core"] = fake_core_mod
+    sys.modules["google.api_core.exceptions"] = fake_exc_mod
+
+    class _FakeBlob:
+        def __init__(self, name: str, size: int = 10, missing: bool = False) -> None:
+            self.name = name
+            self.size = size
+            self.metadata = {"k": name}
+            self._missing = missing
+            self.deleted = False
+
+        def delete(self) -> None:
+            if self._missing:
+                raise _FakeNotFound(self.name)
+            self.deleted = True
+
+    class _FakeBucket:
+        def __init__(self, blobs: list[_FakeBlob]) -> None:
+            self._blobs = blobs
+
+        def list_blobs(self, prefix: str = "") -> list[_FakeBlob]:
+            return [b for b in self._blobs if b.name.startswith(prefix)]
+
+    blobs = [
+        _FakeBlob("lake/_meta/_runs/run-1/run.json"),
+        _FakeBlob("lake/_meta/_runs/run-1/gone.json", missing=True),
+        _FakeBlob("lake/_meta/_runs/run-10/run.json"),
+    ]
+    storage = GCSStorage.__new__(GCSStorage)
+    storage._root_uri = "gs://bucket/lake"
+    storage._bucket_name = "bucket"
+    storage._prefix = "lake"
+    storage._bucket = _FakeBucket(blobs)
+
+    try:
+        assert storage.list_files("_meta/_runs/run-1") == [
+            "_meta/_runs/run-1/gone.json",
+            "_meta/_runs/run-1/run.json",
+        ]
+        assert list(storage.list_metadata("_meta/_runs/run-1").keys()) == [
+            "_meta/_runs/run-1/run.json",
+            "_meta/_runs/run-1/gone.json",
+        ]
+        assert storage.delete_prefix("_meta/_runs/run-1") == 1
+        assert blobs[0].deleted is True
+        assert blobs[2].deleted is False
+    finally:
+        if orig_core is None:
+            sys.modules.pop("google.api_core", None)
+        else:
+            sys.modules["google.api_core"] = orig_core
+        if orig_exc is None:
+            sys.modules.pop("google.api_core.exceptions", None)
+        else:
+            sys.modules["google.api_core.exceptions"] = orig_exc
+
+
+def test_stage_manifest_save_receipt_does_not_mutate_on_write_error(tmp_path: Path) -> None:
+    from forup_lake.manifest import StageManifest, StageReceipt
+    from forup_lake.storage import LocalStorage
+
+    class _FailingStorage(LocalStorage):
+        def write_text(
+            self,
+            relative_path: str,
+            content: str,
+            *,
+            content_type: str = "application/json",
+            metadata: dict[str, str] | None = None,
+        ) -> str:
+            raise OSError("transient write error")
+
+    manifest = StageManifest("bars_1s", _FailingStorage(tmp_path))
+    receipt = StageReceipt(
+        stage="bars_1s",
+        trading_date="2024-01-02",
+        schema_version=1,
+        config_hash="cfg",
+        inputs_hash="inp",
+        input_fingerprints={},
+        output_uri="file:///tmp/data.parquet",
+        output_size_bytes=100,
+        row_count=10,
+        distinct_instruments=1,
+        built_at_utc="2024-01-02T21:00:00Z",
+    )
+    with pytest.raises(OSError, match="transient write error"):
+        manifest.save_receipt(receipt)
+    assert "2024-01-02" not in manifest.fingerprints
+
+
+def test_stage_local_input_raises_on_missing_local_file(tmp_path: Path) -> None:
+    from forup_lake.storage import LocalStorage, stage_local_input
+
+    storage = LocalStorage(tmp_path)
+    with pytest.raises(FileNotFoundError, match="missing.parquet"):
+        stage_local_input(storage, "silver/missing.parquet", tmp_path / "stage")
+

@@ -11,8 +11,11 @@ Callers inject `{ DuckDBInstance, GoogleAuth }` into `createDuckDbLakeClient(...
 
 ## Exports
 
-- **Lake URI & SQL/type helpers (`src/utils.js`)**: `DEFAULT_LAKE_URI`, `NS_PER_MS`, `DATE_PATH_RE`, `FORBIDDEN_ROOT_SUFFIXES`, `resolveLakeDomainUri`, `sqlString`, `sqlStringList`, `encodeObjectPath`, `parseGsUri`, `toBigIntOrNull`, `toNum`, `nsToMs`, `parseYearMonthDay`, `scanLocalParquetDates`.
-- **DuckDB + GCS client (`src/duckdbClient.js`)**: `createDuckDbLakeClient` providing `getAuthToken()`, `getHttpScope()`, `listGcsDatasetObjects(gsInfo, dataset)`, `withDuckDb(fn)`, and `close()`.
+- **Root (`.`) — `src/index.js`**:
+  - **Lake URI & SQL/type helpers (`src/utils.js`)**: `DEFAULT_LAKE_URI`, `NS_PER_MS`, `DATE_PATH_RE`, `FORBIDDEN_ROOT_SUFFIXES`, `resolveLakeDomainUri`, `resolveEnvDuckDbOptions`, `formatLakeObjectUri`, `sqlString`, `sqlStringList`, `encodeObjectPath`, `parseGsUri`, `toBigIntOrNull`, `toNum`, `nsToMs`, `parseYearMonthDay`, `scanLocalParquetDates`.
+  - **DuckDB + GCS client (`src/duckdbClient.js`)**: `createDuckDbLakeClient` (supports `duckdbTempDir`, default `/tmp/duckdb_tmp`, and `AbortSignal` in `withDuckDb(fn, { signal })`) providing `getAuthToken()`, `invalidateAuthToken()`, `getHttpScope()`, `listGcsDatasetObjects(gsInfo, dataset)`, `withDuckDb(fn, opts)`, and `close()`.
+- **Server (`./server`) — `src/httpServer.js`**: `parseRequestUrl`, `IDLE_CLOSE_MS`, `WS_HEARTBEAT_MS`, `AUTH_TIMEOUT_MS`, `MIME_TYPES`, `sendJson`, `sendErrorJson`, `handleHealthCheck`, `isOriginAllowed`, `serveStaticFile`, `startWsHeartbeat`, `installGracefulShutdown`, `createUpstreamHubFactory`, `attachRelayWebSocketServer`, `hashKey`.
+- **Browser (`./browser`) — `src/browser.js` (`src/browser.d.ts`)**: shared browser helpers including `createIdleController`, `getNyDateString`, and `formatAlertTime`.
 
 ## Testing
 

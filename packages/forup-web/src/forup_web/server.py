@@ -214,8 +214,10 @@ def serve_http_with_graceful_shutdown(
         stop_event.set()
         if watcher is not None:
             watcher.join(timeout=1.0)
-        if callable(on_shutdown):
-            on_shutdown()
-        server.server_close()
-        if in_main_thread and prev_sigterm is not None:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+        try:
+            if callable(on_shutdown):
+                on_shutdown()
+        finally:
+            server.server_close()
+            if in_main_thread and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)

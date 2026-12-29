@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,7 @@ import {
   MIME_TYPES,
   createUpstreamHubFactory,
   hashKey,
+  installGracefulShutdown,
   normalizeTopicKey,
   parseRequestUrl,
   parseTopicList,
@@ -463,5 +465,108 @@ describe('forup-node-lake extra helpers', () => {
     created[0].emit('message', Buffer.from(JSON.stringify([{ ev: 'status', status: 'auth_success' }])));
     assert.equal(h1.reconnectAttempts, 0);
     factory.destroyAllHubs();
+  });
+
+  it('calls terminate() on CONNECTING upstream sockets during destroy()', () => {
+    const events = [];
+    class ConnectingWs extends EventEmitter {
+      constructor() {
+        super();
+        this.readyState = 0; // CONNECTING
+      }
+      terminate() {
+        events.push('terminate');
+        this.readyState = 3;
+      }
+      close() {
+        events.push('close');
+        this.readyState = 3;
+      }
+    }
+    ConnectingWs.CONNECTING = 0;
+    ConnectingWs.OPEN = 1;
+    const factory = createUpstreamHubFactory({
+      WebSocket: ConnectingWs,
+      idleCloseMs: 60_000,
+      authTimeoutMs: 60_000,
+      getEventTopicKeys: () => [],
+    });
+    const hub = factory.getOrCreateHub('wss://example.test/c', 'k');
+    assert.ok(hub);
+    hub.addClient({ readyState: 1, send() {}, close() {} });
+    factory.destroyAllHubs();
+    assert.deepEqual(events, ['terminate']);
+  });
+
+  it('drains HTTP server before running onCleanup on SIGTERM', async () => {
+    const order = [];
+    const origOn = process.on.bind(process);
+    const origExit = process.exit;
+    /** @type {(() => void) | null} */
+    let sigtermHandler = null;
+    process.on = (ev, fn) => {
+      if (ev === 'SIGTERM') {
+        sigtermHandler = fn;
+        return process;
+      }
+      return origOn(ev, fn);
+    };
+    let exitCode = null;
+    /** @type {() => void} */
+    let resolveExit;
+    const exited = new Promise((r) => {
+      resolveExit = r;
+    });
+    process.exit = (code) => {
+      exitCode = code;
+      order.push('exit');
+      resolveExit();
+    };
+    const fakeServer = {
+      close(cb) {
+        order.push('server.close');
+        setTimeout(() => {
+          order.push('server.closed');
+          cb();
+        }, 10);
+      },
+      closeIdleConnections() {
+        order.push('closeIdleConnections');
+      },
+    };
+    const fakeWss = {
+      clients: [
+        {
+          close() {
+            order.push('ws.close');
+          },
+        },
+      ],
+    };
+    try {
+      installGracefulShutdown({
+        server: fakeServer,
+        wss: fakeWss,
+        onCleanup: async () => {
+          order.push('onCleanup');
+        },
+        label: 'test',
+      });
+      assert.ok(sigtermHandler);
+      sigtermHandler();
+      await exited;
+      assert.equal(exitCode, 0);
+      assert.deepEqual(order, [
+        'server.close',
+        'ws.close',
+        'closeIdleConnections',
+        'server.closed',
+        'onCleanup',
+        'exit',
+      ]);
+    } finally {
+      process.on = origOn;
+      process.exit = origExit;
+    }
   });
 });

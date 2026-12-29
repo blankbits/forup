@@ -232,10 +232,11 @@ class StageManifest:
 
     def save_receipt(self, receipt: StageReceipt) -> str:
         """Atomically persist a per-day receipt."""
-        self.fingerprints[receipt.trading_date] = receipt.to_fingerprint()
         rel = receipt_rel_path(self.stage, receipt.trading_date)
-        return self._storage.write_text(
+        uri = self._storage.write_text(
             rel,
             json.dumps(receipt.to_dict(), indent=2, sort_keys=False) + "\n",
             metadata=receipt.to_blob_metadata(),
         )
+        self.fingerprints[receipt.trading_date] = receipt.to_fingerprint()
+        return uri
