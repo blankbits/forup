@@ -175,11 +175,55 @@ def populate_synthetic_day(
 
     # 4. bars_1s/trades_1s
     if trades_1s_rows is not None:
-        t_ddl = "composite_figi VARCHAR, sec_since_open INTEGER, close DOUBLE, is_rth BOOLEAN"
-        t_types = ["VARCHAR", "INTEGER", "DOUBLE", "BOOLEAN"]
-        write_parquet(
-            derived_root / trades_1s_rel_path(trading_date), t_ddl, trades_1s_rows, t_types
+        t_ddl = (
+            "composite_figi VARCHAR, sec_since_open INTEGER, high DOUBLE, low DOUBLE, "
+            "close DOUBLE, volume BIGINT, dollar_volume DOUBLE, is_rth BOOLEAN, "
+            "settled_high_override DOUBLE, settled_low_override DOUBLE, "
+            "settled_close_override DOUBLE, settled_volume_override BIGINT, "
+            "settled_dollar_volume_override DOUBLE, has_later_corrected_trade BOOLEAN"
         )
+        t_types = [
+            "VARCHAR",
+            "INTEGER",
+            "DOUBLE",
+            "DOUBLE",
+            "DOUBLE",
+            "BIGINT",
+            "DOUBLE",
+            "BOOLEAN",
+            "DOUBLE",
+            "DOUBLE",
+            "DOUBLE",
+            "BIGINT",
+            "DOUBLE",
+            "BOOLEAN",
+        ]
+        norm_rows: list[tuple[Any, ...]] = []
+        for row in trades_1s_rows:
+            if len(row) == 4:
+                figi, sec, px, is_rth = row
+                px_f = float(px)
+                norm_rows.append(
+                    (
+                        figi,
+                        sec,
+                        px_f,
+                        px_f,
+                        px_f,
+                        100,
+                        px_f * 100.0,
+                        is_rth,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        False,
+                    )
+                )
+            else:
+                norm_rows.append(row)
+        write_parquet(derived_root / trades_1s_rel_path(trading_date), t_ddl, norm_rows, t_types)
 
     # 5. benchmarks/ew_sp500_1s
     d = sess.session_duration_s

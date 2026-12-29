@@ -119,6 +119,9 @@ describe('barScaling', () => {
     expect(count).toBeGreaterThan(2_600_000);
     expect(count).toBeLessThan(2_610_000);
     expect(elapsedMs).toBeLessThan(50);
+  });
+
+  it('handles NYSE early-close RTH bounds', () => {
     expect(isNyRthBar(Date.parse('2024-11-29T17:59:00Z'), 60)).toBe(true); // 12:59 EST early close
     expect(isNyRthBar(Date.parse('2024-11-29T18:00:00Z'), 60)).toBe(false); // 13:00 EST after early close
     expect(isNyRthBar(Date.parse('2024-11-29T19:00:00Z'), 3600)).toBe(false); // 14:00 EST hourly bar
