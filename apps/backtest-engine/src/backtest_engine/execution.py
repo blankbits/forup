@@ -516,7 +516,11 @@ class NBBOQuoteExecutionModel:
                 )
                 ref_ts_ns = (
                     int(exit_q.bucket_end_ts)
-                    if (locked_or_crossed and exit_q is not None)
+                    if (
+                        locked_or_crossed
+                        and exit_q is not None
+                        and asof_ts_ns <= int(exit_q.bucket_end_ts)
+                    )
                     else int(exit_target_ts_ns)
                 )
                 age_ns = ref_ts_ns - asof_ts_ns

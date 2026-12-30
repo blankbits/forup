@@ -78,9 +78,9 @@ def test_be1_be3_trades_1s_fallback_recency_and_no_rewind() -> None:
     # and falling back to backward asof within max_quote_age_s WITHOUT rewinding exit_ts_ns.
     fb = DayTradesClose(
         trading_date=day,
-        _secs={"FIGI_A": [50, 95, 110]},
-        _closes={"FIGI_A": [101.0, 102.0, 105.0]},
-        _corrected={"FIGI_A": [False, False, False]},
+        _secs={"FIGI_A": [50, 95, 100, 110]},
+        _closes={"FIGI_A": [101.0, 102.0, 103.0, 105.0]},
+        _corrected={"FIGI_A": [False, False, False, False]},
     )
     res_fwd = NBBOQuoteExecutionModel._resolve_trades_1s_exit_fallback(
         fb,
@@ -134,7 +134,7 @@ def test_be1_be3_trades_1s_fallback_recency_and_no_rewind() -> None:
         is None
     )
 
-    # Locked/crossed quote checks recency against exit_q.bucket_end_ts.
+    # Locked/crossed quote checks recency against exit_q.bucket_end_ts when asof <= bucket_end_ts.
     locked_q = QuoteSnapshot(
         sess.rth_open_ts_ns + 98 * NS_PER_SECOND,
         sess.rth_open_ts_ns + 98 * NS_PER_SECOND - 1000,
@@ -156,6 +156,29 @@ def test_be1_be3_trades_1s_fallback_recency_and_no_rewind() -> None:
         max_quote_age_s=5.0,
     )
     assert res_locked == (exit_target, 102.0, False)
+
+    # Locked/crossed quote older than asof_fb (90s < 95s <= 100s) uses exit_target_ts_ns.
+    older_locked_q = QuoteSnapshot(
+        sess.rth_open_ts_ns + 90 * NS_PER_SECOND,
+        sess.rth_open_ts_ns + 90 * NS_PER_SECOND - 1000,
+        102.0,
+        102.0,
+        10,
+        10,
+        True,
+        is_valid_nbbo=True,
+    )
+    res_older_locked = NBBOQuoteExecutionModel._resolve_trades_1s_exit_fallback(
+        fb_asof,
+        composite_figi="FIGI_A",
+        session=sess,
+        entry_target_ts_ns=entry_ts,
+        exit_target_ts_ns=exit_target,
+        exit_q=older_locked_q,
+        exit_q_clean=False,
+        max_quote_age_s=10.0,
+    )
+    assert res_older_locked == (exit_target, 102.0, False)
 
 
 def test_be2_benchmark_anomaly_and_tape_correction_audit() -> None:

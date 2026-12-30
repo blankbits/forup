@@ -349,13 +349,15 @@ def compute_tape_correction_audit(
     eval_dates: Sequence[dt.date],
 ) -> TapeCorrectionAudit:
     """Compute complete multi-view metrics both including and excluding corrected prints."""
-    all_report = compute_aggregation_report(trades, eval_dates)
-    clean_trade_rows = [t for t in trades if not t.fill.has_later_corrected_trade]
+    eval_date_set = set(eval_dates)
+    in_eval = [t for t in trades if t.fill.trading_date in eval_date_set]
+    all_report = compute_aggregation_report(in_eval, eval_dates)
+    clean_trade_rows = [t for t in in_eval if not t.fill.has_later_corrected_trade]
     clean_residual_rows = [t for t in clean_trade_rows if not t.bench_has_anomaly]
     excl_report = compute_aggregation_report(
         clean_trade_rows, eval_dates, residual_trades=clean_residual_rows
     )
-    n_total = len(trades)
+    n_total = len(in_eval)
     n_corr = n_total - len(clean_trade_rows)
     corr_frac = float(n_corr) / float(n_total) if n_total > 0 else 0.0
 
