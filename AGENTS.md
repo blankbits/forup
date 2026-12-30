@@ -21,6 +21,7 @@ Read deeper references on demand:
 - **Strict `2025` single-use OOS lockbox:** Research, exploration, audits, and CV use **`2021–2024` only**. Never read, inspect, summarize, or tune on `2025` candidate, NBBO, or return data. Default date ceiling in backtesting code stays `<= 2024-12-31`.
 - **Terminology:** Always use `td` for trading-day windows (`1td`, `5td`, `20td`, `60td`) and `s` for intraday seconds (`10s`, `60s`, `300s`). Use explicit execution names (`quote-based NBBO execution`, `sub-second raw tick replay`).
 - **4-layer separation:** Keep Foundational Derived Data (`apps/derived-market-data`), Signal/Candidate Generation (`apps/signals`), Backtesting & Validation (`apps/backtest-engine`, strategy-agnostic), and Strategy Definitions cleanly decoupled.
+- **Modularity & size ceilings (CI-enforced):** Target `<= 600` LOC per new production logic file (matching `checks/review_policy.json`'s `max_prepack_file_lines`) and `<= 200` lines per routine/component; split transport/I/O, domain logic, and UI rendering on day 1. Enforced via shrink-only baselines in [`checks/size_baselines.json`](checks/size_baselines.json) and `noExcessiveLinesPerFunction` in [`biome.json`](biome.json).
 
 ## Parallel Agents & Contract-PR Discipline
 

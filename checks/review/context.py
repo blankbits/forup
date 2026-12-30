@@ -286,7 +286,10 @@ def _prepack_changed_files_detailed(
             if not hunks:
                 continue
             numbered, shown = format_windowed_lines(lines, hunks)
-            header = f"#### `{rel_path}` ({shown}/{len(lines)} lines, imports + hunk windows)"
+            header = (
+                f"#### `{rel_path}` ({shown}/{len(lines)} lines, imports + hunk windows — "
+                f"exceeds {line_cap}-line prepack cap; use `read_file` if enclosing context is needed)"
+            )
         else:
             continue
         fence = fence_for_content(numbered)
