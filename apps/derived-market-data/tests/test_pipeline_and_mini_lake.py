@@ -27,7 +27,7 @@ def test_stage_config_hashes_are_stable() -> None:
     assert cfg.stage_config_hash("trades_1s") == _expected_hash(
         {
             "universe": asdict(cfg.universe),
-            "correction_mode": "hybrid_live_and_settled_v5",
+            "correction_mode": "hybrid_live_and_settled_v6",
         }
     )
     assert cfg.stage_config_hash("ew_sp500_1s") == _expected_hash(
@@ -380,3 +380,154 @@ def test_cli_returns_143_when_cancelled(monkeypatch, tmp_path: Path) -> None:
     cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
     assert dmd_cli._run_stages_cmd(["trades_1s"], args, cfg) == 143
 
+
+def test_pipeline_rebuilds_on_companion_rollup_size_mismatch(tmp_path: Path) -> None:
+    from forup_lake.manifest import StageManifest, StageReceipt, hash_input_fingerprints
+    from forup_lake.paths import (
+        massive_dataset_rel_path,
+        rth_daily_summary_rel_path,
+        tod_10s_daily_rel_path,
+        trades_1s_rel_path,
+    )
+
+    from derived_market_data.bars import (
+        RAW_TRADES_DATASET,
+        TRADES_1S_SCHEMA_VERSION,
+        TRADES_1S_STAGE,
+    )
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
+    day = dt.date(2024, 6, 14)
+
+    raw_rel = massive_dataset_rel_path(RAW_TRADES_DATASET, day)
+    raw_path = lake / "massive" / raw_rel
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_path.write_bytes(b"raw")
+
+    derived = LocalStorage(lake / "derived")
+    pipe = DerivedMarketDataPipeline(
+        cfg,
+        massive_storage=LocalStorage(lake / "massive"),
+        refdata_storage=LocalStorage(lake / "refdata"),
+        derived_storage=derived,
+    )
+    out_rel = trades_1s_rel_path(day)
+    out_size = derived.file_size(out_rel) or 0
+    rth_sz = derived.file_size(rth_daily_summary_rel_path(day)) or 0
+    tod_sz = derived.file_size(tod_10s_daily_rel_path(day)) or 0
+    inputs_hash = hash_input_fingerprints(
+        {
+            "trades_v1_size": str(raw_path.stat().st_size),
+            "memberships_sha256": pipe.refdata(require_splits=False).memberships_sha256[:16],
+        }
+    )
+    manifest = StageManifest.load(TRADES_1S_STAGE, derived)
+    manifest.save_receipt(
+        StageReceipt(
+            stage=TRADES_1S_STAGE,
+            trading_date=day.isoformat(),
+            schema_version=TRADES_1S_SCHEMA_VERSION,
+            config_hash=cfg.stage_config_hash(TRADES_1S_STAGE),
+            inputs_hash=inputs_hash,
+            input_fingerprints={},
+            output_uri=derived.uri_for(out_rel),
+            output_size_bytes=out_size,
+            row_count=12,
+            distinct_instruments=3,
+            built_at_utc="2024-06-14T20:00:00+00:00",
+            extra={
+                "rth_daily_summary_size_bytes": rth_sz,
+                "tod_10s_daily_size_bytes": tod_sz,
+            },
+        )
+    )
+    s_skip = pipe.run_stage(TRADES_1S_STAGE, [day], dry_run=True)
+    assert s_skip.built == 0
+    assert s_skip.skipped == 1
+
+    # Tamper recorded size -> mismatch triggers rebuild.
+    manifest.save_receipt(
+        StageReceipt(
+            stage=TRADES_1S_STAGE,
+            trading_date=day.isoformat(),
+            schema_version=TRADES_1S_SCHEMA_VERSION,
+            config_hash=cfg.stage_config_hash(TRADES_1S_STAGE),
+            inputs_hash=inputs_hash,
+            input_fingerprints={},
+            output_uri=derived.uri_for(out_rel),
+            output_size_bytes=out_size,
+            row_count=12,
+            distinct_instruments=3,
+            built_at_utc="2024-06-14T20:00:00+00:00",
+            extra={
+                "rth_daily_summary_size_bytes": rth_sz + 123,
+                "tod_10s_daily_size_bytes": tod_sz,
+            },
+        )
+    )
+    dry = pipe.run_stage(TRADES_1S_STAGE, [day], dry_run=True)
+    assert dry.built == 1
+    assert dry.skipped == 0
+
+
+def test_validate_catches_hardened_audit3_invariants(tmp_path: Path) -> None:
+    import duckdb
+    from forup_lake.paths import (
+        ew_benchmark_rel_path,
+        rth_daily_summary_rel_path,
+        session_levels_rel_path,
+        trades_1s_rel_path,
+    )
+
+    lake = build_mini_lake(tmp_path / "lake")
+    cfg = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(lake)))
+    day = dt.date(2024, 6, 13)
+    derived = LocalStorage(lake / "derived")
+
+    con = duckdb.connect(":memory:")
+    try:
+        # trades_1s: odd_lot_volume > volume
+        bars_path = Path(derived.uri_for(trades_1s_rel_path(day)))
+        con.execute(
+            f"COPY (SELECT * REPLACE ((volume + 1)::BIGINT AS odd_lot_volume) "
+            f"FROM read_parquet('{bars_path}', hive_partitioning=false)) "
+            f"TO '{bars_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{bars_path}.tmp").replace(bars_path)
+
+        # rth_daily_summary: empty table
+        sum_path = Path(derived.uri_for(rth_daily_summary_rel_path(day)))
+        con.execute(
+            f"COPY (SELECT * FROM read_parquet('{sum_path}', hive_partitioning=false) LIMIT 0) "
+            f"TO '{sum_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{sum_path}.tmp").replace(sum_path)
+
+        # ew_sp500_1s: inconsistent ew_ret_1s
+        bm_path = Path(derived.uri_for(ew_benchmark_rel_path(day, universe_id="SP500")))
+        con.execute(
+            f"COPY (SELECT * REPLACE (0.5::DOUBLE AS ew_ret_1s) "
+            f"FROM read_parquet('{bm_path}', hive_partitioning=false)) "
+            f"TO '{bm_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{bm_path}.tmp").replace(bm_path)
+
+        # session_levels: wrong is_early_close and out-of-window high_5td_date
+        lv_path = Path(derived.uri_for(session_levels_rel_path(day)))
+        con.execute(
+            f"COPY (SELECT * REPLACE (true AS is_early_close, DATE '2024-01-02' AS high_5td_date) "
+            f"FROM read_parquet('{lv_path}', hive_partitioning=false)) "
+            f"TO '{lv_path}.tmp' (FORMAT PARQUET)"
+        )
+        Path(f"{lv_path}.tmp").replace(lv_path)
+    finally:
+        con.close()
+
+    report = validate_derived_dates([day], config=cfg, derived_storage=derived)
+    rules = {(i.stage, i.rule) for i in report.issues}
+    assert ("trades_1s", "ohlcv_invariants") in rules
+    assert ("rth_daily_summary", "non_empty") in rules
+    assert ("ew_sp500_1s", "benchmark_value_invariants") in rules
+    assert ("session_levels", "session_metadata_bounds") in rules
+    assert ("session_levels", "strict_causality") in rules

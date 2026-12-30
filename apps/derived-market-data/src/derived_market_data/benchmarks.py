@@ -3,7 +3,7 @@
 Builds a dense RTH 1-second equal-weight basket (`sec_since_open = 1 .. session_duration_s`)
 strictly from point-in-time active universe constituents in `derived/bars/trades_1s/v=3/`:
 - Zero backward backfill: each constituent enters `active_constituents` at its first causal RTH
-  price-eligible print with fixed shares `q_i = I_{s_i - 1} / P_{i, s_i}` (zero jump).
+  price-eligible print with fixed shares `q_i = I_{s_i} / P_{i, s_i}` (zero jump).
 - Exact self-financing buy-and-hold wealth path: zero bid-ask bounce compounding and zero
   Value-Line volatility drag (`ew_ret_1s = ew_index[t] / ew_index[t-1] - 1`).
 - Self-healing symmetric `[0.5x, 2.0x]` single-tick outlier clamp relative to last clean price.
@@ -83,6 +83,7 @@ def _compute_buy_and_hold_rows(
 
     shares = [0.0] * universe_count
     eff_price = [0.0] * universe_count
+    clean_anchor = [0.0] * universe_count
     active_count = 0
     total_value = 0.0
     index_level = 1.0
@@ -104,12 +105,13 @@ def _compute_buy_and_hold_rows(
             if has_corr:
                 corrected += 1
             if shares[figi_idx] > 0.0:
-                prev_px = eff_price[figi_idx]
-                raw_abs_ret = abs((close_px / prev_px) - 1.0)
+                prev_eff = eff_price[figi_idx]
+                anchor_px = clean_anchor[figi_idx]
+                raw_abs_ret = abs((close_px / anchor_px) - 1.0)
                 if raw_abs_ret > max_abs_step:
                     max_abs_step = raw_abs_ret
-                lo = prev_px * _MIN_PRICE_STEP_MULT
-                hi = prev_px * _MAX_PRICE_STEP_MULT
+                lo = anchor_px * _MIN_PRICE_STEP_MULT
+                hi = anchor_px * _MAX_PRICE_STEP_MULT
                 if close_px < lo:
                     p_eff = lo
                     outliers += 1
@@ -118,9 +120,10 @@ def _compute_buy_and_hold_rows(
                     outliers += 1
                 else:
                     p_eff = close_px
-                total_value += shares[figi_idx] * (p_eff - prev_px)
+                    clean_anchor[figi_idx] = close_px
+                total_value += shares[figi_idx] * (p_eff - prev_eff)
                 eff_price[figi_idx] = p_eff
-            else:
+            elif close_px > 0.0 and math.isfinite(close_px):
                 new_prices.append((figi_idx, close_px))
 
         if active_count > 0:
@@ -133,6 +136,7 @@ def _compute_buy_and_hold_rows(
         for figi_idx, p_first in new_prices:
             shares[figi_idx] = index_level / p_first
             eff_price[figi_idx] = p_first
+            clean_anchor[figi_idx] = p_first
             total_value += index_level
             active_count += 1
 

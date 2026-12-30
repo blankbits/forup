@@ -217,10 +217,11 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
         ("AAPL", t0 + 5 * NS_PER_SECOND + 100, 3, "unm", 1, 101.0, 50, ""),
         # Last RTH print before close
         ("AAPL", t_close - 100, 4, "last_rth", 0, 102.0, 200, ""),
-        # Official closing auction print arriving 120s after early close (cond='8', is_rth=False)
-        ("AAPL", t_close + 120 * NS_PER_SECOND, 5, "cls_auc", 0, 103.5, 500, "8"),
-        # Late print after close + 300s must NOT override official closing auction
-        ("AAPL", t_close + 360 * NS_PER_SECOND, 6, "late_cls", 0, 120.0, 50, "8"),
+        # Official closing auction print arriving 420s after early close (cond='8', is_rth=False)
+        # Inside the widened +900s window, larger than earlier prints so it sets settled_close.
+        ("AAPL", t_close + 420 * NS_PER_SECOND, 5, "cls_auc", 0, 103.5, 500, "8"),
+        # Late print after close + 900s must NOT override official closing auction
+        ("AAPL", t_close + 960 * NS_PER_SECOND, 6, "late_cls", 0, 120.0, 50, "8"),
     ]
     _write_raw_trades(massive_storage, day, rows)
 
@@ -256,6 +257,11 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
             str(r[0])
             for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{bars_path}')").fetchall()
         }
+        unm_row = con.execute(
+            f"SELECT open, high, low, close, volume, "
+            f"settled_high_override, settled_volume_override, has_later_corrected_trade "
+            f"FROM read_parquet('{bars_path}') WHERE sec_since_open = 6"
+        ).fetchone()
         max_bin = con.execute(f"SELECT MAX(bin_idx) FROM read_parquet('{tod_path}')").fetchone()
         tod_sum = con.execute(
             f"SELECT SUM(settled_volume) FROM read_parquet('{tod_path}')"
@@ -264,6 +270,8 @@ def test_trades_1s_exact_settled_dvol_closing_auction_and_early_close(tmp_path: 
         con.close()
 
     assert "settled_dollar_volume_override" in bars_cols
+    # DMD-4: unmatched corr=1 must NOT leak settled values into live OHLCV.
+    assert unm_row == (None, None, None, None, 0, 101.0, 50, True)
     assert s_row is not None
     assert s_row[0] == pytest.approx(103.5)  # Clamped to include official closing auction!
     assert s_row[1] == pytest.approx(100.0)

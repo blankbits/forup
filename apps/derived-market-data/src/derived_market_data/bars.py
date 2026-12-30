@@ -61,6 +61,7 @@ from derived_market_data.config import DerivedMarketDataConfig
 TRADES_1S_STAGE = "trades_1s"
 TRADES_1S_SCHEMA_VERSION = 3
 TOD_10S_ROLLUP_BIN_WIDTH_S = 10
+CLOSE_AUCTION_WINDOW_S = 900
 RAW_TRADES_DATASET = "us_stocks_sip/trades_v1"
 
 # Hard-excluded from BOTH price AND volume (non-volume duplicate auction summaries,
@@ -213,12 +214,13 @@ def _build_trades_1s_sql(
     seq_expr = "COALESCE(t.sequence_number, -1::BIGINT)" if has_seq else "-1::BIGINT"
     exch_expr = "COALESCE(t.exchange::INTEGER, -1::INTEGER)" if has_exch else "-1::INTEGER"
     part_ts_expr = "t.participant_timestamp::BIGINT" if has_part_ts else "NULL::BIGINT"
-    close_auction_end_ns = rth_close_ts_ns + 300 * NS_PER_SECOND
+    close_auction_end_ns = rth_close_ts_ns + CLOSE_AUCTION_WINDOW_S * NS_PER_SECOND
 
     # Dual live + settled streams:
     # - Live stream keeps correction IN (0, 1, 7, 8) (drops late admin 10, 11, 12).
     #   For correction=1 (later corrected), replays original real-time (price, size, conditions)
-    #   from matching correction=12 row on (ticker, id, sequence_number).
+    #   from matching correction=12 row on (ticker, id, sequence_number); if unmatched, yields
+    #   NULL in live OHLCV so future settled values never leak into live bars.
     # - Settled stream keeps correction IN (0, 1) ONLY (excludes cancelled 7, 8) and uses
     #   correction=1's final corrected (raw_price, raw_size, raw_conditions).
     if has_corr and has_id:
@@ -254,18 +256,9 @@ def _build_trades_1s_sql(
              AND r.trade_id = c12.id
              AND r.seq_key = c12.seq_key
         """
-        live_price_expr = (
-            "CASE WHEN r.corr = 1 AND c12.id IS NOT NULL "
-            "THEN c12.orig_price ELSE r.raw_price END"
-        )
-        live_size_expr = (
-            "CASE WHEN r.corr = 1 AND c12.id IS NOT NULL "
-            "THEN c12.orig_size ELSE r.raw_size END"
-        )
-        live_cond_expr = (
-            "CASE WHEN r.corr = 1 AND c12.id IS NOT NULL "
-            "THEN c12.orig_conditions ELSE r.raw_conditions END"
-        )
+        live_price_expr = "CASE WHEN r.corr = 1 THEN c12.orig_price ELSE r.raw_price END"
+        live_size_expr = "CASE WHEN r.corr = 1 THEN c12.orig_size ELSE r.raw_size END"
+        live_cond_expr = "CASE WHEN r.corr = 1 THEN c12.orig_conditions ELSE r.raw_conditions END"
         unmatched_corr1_expr = "(r.corr = 1 AND c12.id IS NULL)"
     else:
         corr12_cte = ""
