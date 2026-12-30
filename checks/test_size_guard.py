@@ -164,3 +164,26 @@ def test_check_biome_grandfathered_paths(tmp_path: Path) -> None:
     missing = tmp_path / "apps/price-chart/missing.js"
     missing.write_text("// now exists\n", encoding="utf-8")
     assert check_biome_grandfathered_paths(tmp_path, cfg_path) == []
+
+    obj_cfg = {
+        "overrides": [
+            {
+                "includes": ["apps/price-chart/historicalStore.js", "**/apps/price-chart/gone.js"],
+                "linter": {
+                    "rules": {
+                        "complexity": {
+                            "noExcessiveLinesPerFunction": {
+                                "level": "warn",
+                                "options": {"maxLines": 300},
+                            }
+                        }
+                    }
+                },
+            }
+        ]
+    }
+    cfg_path.write_text(json.dumps(obj_cfg), encoding="utf-8")
+    obj_violations = check_biome_grandfathered_paths(tmp_path, cfg_path)
+    assert len(obj_violations) == 2
+    assert any("must start with '**/'" in v for v in obj_violations)
+    assert any("apps/price-chart/gone.js" in v for v in obj_violations)

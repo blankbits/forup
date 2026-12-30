@@ -269,10 +269,14 @@ def check_biome_grandfathered_paths(
             .get("complexity", {})
             .get("noExcessiveLinesPerFunction")
         )
-        if rule != "warn":
+        is_warn = rule == "warn" or (isinstance(rule, dict) and rule.get("level") == "warn")
+        if not is_warn:
             continue
         for pattern in override.get("includes", []):
             if not isinstance(pattern, str) or not pattern.startswith("**/"):
+                violations.append(
+                    f"biome.json: grandfathered size override pattern {pattern!r} must start with '**/'"
+                )
                 continue
             rel = pattern[3:]
             if not (repo_root / rel).is_file():
