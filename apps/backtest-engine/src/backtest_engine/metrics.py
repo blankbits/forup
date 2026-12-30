@@ -189,7 +189,10 @@ def compute_metric_bundle(
     side_filter: int | None = None,
 ) -> MetricBundle:
     """Compute a complete `MetricBundle` for one `(view, aggregation, side_filter)` slice."""
-    subset = _filter_by_side(trades, side_filter)
+    eval_date_set = set(eval_dates)
+    subset = [
+        t for t in _filter_by_side(trades, side_filter) if t.fill.trading_date in eval_date_set
+    ]
     n_days_total = len(eval_dates)
     if not subset:
         return MetricBundle(
@@ -263,7 +266,9 @@ def _compute_three_views(
     *,
     aggregation: str,
     side_filter: int | None,
+    residual_trades: Sequence[EvaluatedTrade] | None = None,
 ) -> ThreeViewMetrics:
+    res_pool = trades if residual_trades is None else residual_trades
     return ThreeViewMetrics(
         raw=compute_metric_bundle(
             trades, eval_dates, view="raw", aggregation=aggregation, side_filter=side_filter
@@ -276,7 +281,7 @@ def _compute_three_views(
             side_filter=side_filter,
         ),
         market_residual=compute_metric_bundle(
-            trades,
+            res_pool,
             eval_dates,
             view="market_residual",
             aggregation=aggregation,
@@ -290,26 +295,45 @@ def _compute_direction_breakdown(
     eval_dates: Sequence[dt.date],
     *,
     aggregation: str,
+    residual_trades: Sequence[EvaluatedTrade] | None = None,
 ) -> DirectionBreakdown:
     return DirectionBreakdown(
         combined=_compute_three_views(
-            trades, eval_dates, aggregation=aggregation, side_filter=None
+            trades,
+            eval_dates,
+            aggregation=aggregation,
+            side_filter=None,
+            residual_trades=residual_trades,
         ),
-        long=_compute_three_views(trades, eval_dates, aggregation=aggregation, side_filter=1),
-        short=_compute_three_views(trades, eval_dates, aggregation=aggregation, side_filter=-1),
+        long=_compute_three_views(
+            trades,
+            eval_dates,
+            aggregation=aggregation,
+            side_filter=1,
+            residual_trades=residual_trades,
+        ),
+        short=_compute_three_views(
+            trades,
+            eval_dates,
+            aggregation=aggregation,
+            side_filter=-1,
+            residual_trades=residual_trades,
+        ),
     )
 
 
 def compute_aggregation_report(
     trades: Sequence[EvaluatedTrade],
     eval_dates: Sequence[dt.date],
+    *,
+    residual_trades: Sequence[EvaluatedTrade] | None = None,
 ) -> AggregationReport:
     return AggregationReport(
         trade_weighted=_compute_direction_breakdown(
-            trades, eval_dates, aggregation="trade_weighted"
+            trades, eval_dates, aggregation="trade_weighted", residual_trades=residual_trades
         ),
         equal_weight_by_day=_compute_direction_breakdown(
-            trades, eval_dates, aggregation="equal_weight_by_day"
+            trades, eval_dates, aggregation="equal_weight_by_day", residual_trades=residual_trades
         ),
     )
 
@@ -325,13 +349,16 @@ def compute_tape_correction_audit(
     eval_dates: Sequence[dt.date],
 ) -> TapeCorrectionAudit:
     """Compute complete multi-view metrics both including and excluding corrected prints."""
-    all_report = compute_aggregation_report(trades, eval_dates)
-    clean_trades = [
-        t for t in trades if not t.fill.has_later_corrected_trade and not t.bench_has_anomaly
-    ]
-    excl_report = compute_aggregation_report(clean_trades, eval_dates)
-    n_total = len(trades)
-    n_corr = n_total - len(clean_trades)
+    eval_date_set = set(eval_dates)
+    in_eval = [t for t in trades if t.fill.trading_date in eval_date_set]
+    all_report = compute_aggregation_report(in_eval, eval_dates)
+    clean_trade_rows = [t for t in in_eval if not t.fill.has_later_corrected_trade]
+    clean_residual_rows = [t for t in clean_trade_rows if not t.bench_has_anomaly]
+    excl_report = compute_aggregation_report(
+        clean_trade_rows, eval_dates, residual_trades=clean_residual_rows
+    )
+    n_total = len(in_eval)
+    n_corr = n_total - len(clean_trade_rows)
     corr_frac = float(n_corr) / float(n_total) if n_total > 0 else 0.0
 
     all_tw = all_report.trade_weighted.combined

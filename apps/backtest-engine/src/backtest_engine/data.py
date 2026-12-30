@@ -215,15 +215,12 @@ class DayBenchmark:
         return math.exp(log_diff) - 1.0
 
     def has_interval_anomaly(self, entry_sec_since_open: int, exit_sec_since_open: int) -> bool:
-        """Return True if any constituent had a correction or outlier clamp in [entry, exit]."""
+        """Return True if any constituent triggered an outlier clamp in [entry, exit]."""
         d = self.session_duration_s
         if d <= 0:
             return False
         e_idx = max(0, min(d - 1, int(entry_sec_since_open) - 1))
         x_idx = max(e_idx, min(d - 1, int(exit_sec_since_open) - 1))
-        if self.corrected_constituents is not None and len(self.corrected_constituents) > x_idx:
-            if bool(np.any(self.corrected_constituents[e_idx : x_idx + 1] > 0)):
-                return True
         if (
             self.outlier_step_constituents is not None
             and len(self.outlier_step_constituents) > x_idx
