@@ -266,6 +266,10 @@ def test_baselines_from_daily_rollups_match_fallback_losslessly(tmp_path: Path) 
                         px + 3.0, 400 + idx * 50, "",
                     ),
                     ("NVDA", t0 + 25 * NS_PER_SECOND + 100, 4, "c", 8, 9999.0, 500, ""),
+                    (
+                        "NVDA", sess.rth_close_ts_ns + 420 * NS_PER_SECOND, 5, "cls", 0,
+                        px + 7.0, 800 + idx * 20, "8",
+                    ),
                 ],
             )
             con.execute(f"COPY t TO '{dest}' (FORMAT PARQUET)")

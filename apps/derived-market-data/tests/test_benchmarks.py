@@ -316,3 +316,41 @@ def test_ew_benchmark_zero_bid_ask_bounce_drift(tmp_path: Path) -> None:
     assert final_idx == pytest.approx(1.0, abs=1e-12)
     assert final_log == pytest.approx(0.0, abs=1e-12)
 
+
+def test_ew_benchmark_outlier_anchor_does_not_ratchet(tmp_path: Path) -> None:
+    day = dt.date(2024, 6, 14)
+    derived = LocalStorage(tmp_path / "derived")
+    config = DerivedMarketDataConfig(storage=StorageConfig(root_uri=str(tmp_path)))
+    refdata = _make_refdata(day=day, active_figis=[("FIGI_A", "AAA")])
+    _write_trades_1s(
+        derived,
+        day,
+        [
+            ("FIGI_A", "AAA", 1, True, 100.0, 1000.0, 1),
+            ("FIGI_A", "AAA", 2, True, 10_000.0, 100_000.0, 1),  # outlier #1 -> clamped to 200
+            ("FIGI_A", "AAA", 3, True, 10_000.0, 100_000.0, 1),  # outlier #2 -> stays at 200
+            ("FIGI_A", "AAA", 4, True, 100.0, 1000.0, 1),  # reverts cleanly to 100
+            ("FIGI_A", "AAA", 5, True, 10_000.0, 100_000.0, 1),  # outlier #3 -> clamped to 200
+            ("FIGI_A", "AAA", 6, True, 99.99, 999.9, 1),  # NOT clamped to 0.5*200=100!
+        ],
+    )
+    build_ew_benchmark_1s_for_date(day, config=config, derived_storage=derived, refdata=refdata)
+    out_path = derived.uri_for(ew_benchmark_rel_path(day, universe_id="SP500"))
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            f"""
+            SELECT sec_since_open, ew_index, outlier_step_constituents
+            FROM read_parquet('{out_path}')
+            WHERE sec_since_open BETWEEN 1 AND 6
+            ORDER BY sec_since_open
+            """
+        ).fetchall()
+    finally:
+        con.close()
+    assert rows[0] == pytest.approx((1, 1.0, 0))
+    assert rows[1] == pytest.approx((2, 2.0, 1))
+    assert rows[2] == pytest.approx((3, 2.0, 1))
+    assert rows[3] == pytest.approx((4, 1.0, 0))
+    assert rows[4] == pytest.approx((5, 2.0, 1))
+    assert rows[5] == pytest.approx((6, 0.9999, 0))

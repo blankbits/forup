@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import tempfile
 import threading
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from forup_lake.calendar import prior_trading_days
 from forup_lake.cli_utils import parse_trading_dates as parse_trading_dates
-from forup_lake.manifest import StageManifest, hash_input_fingerprints
+from forup_lake.manifest import StageManifest, hash_input_fingerprints, receipt_rel_path
 from forup_lake.paths import (
     ew_benchmark_rel_path,
     massive_dataset_rel_path,
@@ -304,13 +305,9 @@ class DerivedMarketDataPipeline:
                         force=False,
                     )
                     if not should_build and stage == TRADES_1S_STAGE:
-                        rth_rel = rth_daily_summary_rel_path(day)
-                        tod_rel = tod_10s_daily_rel_path(day)
-                        rth_sz = rollup_sizes.get(rth_rel, 0) if rollup_sizes is not None else 0
-                        tod_sz = rollup_sizes.get(tod_rel, 0) if rollup_sizes is not None else 0
-                        if rth_sz <= 0 or tod_sz <= 0:
-                            should_build = True
-                            reason = "missing_companion_rollup"
+                        should_build, reason = self._check_companion_rollups(
+                            stage, day, rollup_sizes
+                        )
                 if not should_build:
                     skipped += 1
                     LOGGER.debug("Skipping %s %s (%s)", stage, day.isoformat(), reason)
@@ -445,3 +442,36 @@ class DerivedMarketDataPipeline:
                     break
 
         return summaries
+
+    def _check_companion_rollups(
+        self,
+        stage: str,
+        day: dt.date,
+        rollup_sizes: dict[str, int] | None,
+    ) -> tuple[bool, str]:
+        """Verify companion rollup files exist and match receipt byte sizes when recorded."""
+        rth_rel = rth_daily_summary_rel_path(day)
+        tod_rel = tod_10s_daily_rel_path(day)
+        rth_sz = rollup_sizes.get(rth_rel, 0) if rollup_sizes is not None else 0
+        tod_sz = rollup_sizes.get(tod_rel, 0) if rollup_sizes is not None else 0
+        if rth_sz <= 0 or tod_sz <= 0:
+            return True, "missing_companion_rollup"
+
+        raw_receipt = self.derived_storage.read_text(receipt_rel_path(stage, day))
+        extra: dict[str, object] = {}
+        if raw_receipt:
+            try:
+                parsed = json.loads(raw_receipt)
+                if isinstance(parsed, dict) and isinstance(parsed.get("extra"), dict):
+                    extra = parsed["extra"]
+            except (json.JSONDecodeError, TypeError):
+                return True, "corrupted_receipt_json"
+
+        exp_rth_sz = extra.get("rth_daily_summary_size_bytes")
+        exp_tod_sz = extra.get("tod_10s_daily_size_bytes")
+        if (isinstance(exp_rth_sz, int | float) and rth_sz != int(exp_rth_sz)) or (
+            isinstance(exp_tod_sz, int | float) and tod_sz != int(exp_tod_sz)
+        ):
+            return True, "companion_rollup_size_mismatch"
+        return False, "up_to_date"
+

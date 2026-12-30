@@ -49,7 +49,7 @@ class DerivedMarketDataConfig:
         if stage == "trades_1s":
             payload = {
                 "universe": asdict(self.universe),
-                "correction_mode": "hybrid_live_and_settled_v5",
+                "correction_mode": "hybrid_live_and_settled_v6",
             }
         elif stage == "session_levels":
             payload = {

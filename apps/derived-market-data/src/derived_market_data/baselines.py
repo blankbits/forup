@@ -56,6 +56,7 @@ from forup_lake.storage import (
     verify_local_parquet,
 )
 
+from derived_market_data.bars import CLOSE_AUCTION_WINDOW_S
 from derived_market_data.config import DerivedMarketDataConfig
 
 SESSION_LEVELS_STAGE = "session_levels"
@@ -162,6 +163,88 @@ def _vol_window_exprs(tod_windows: tuple[int, ...]) -> tuple[str, str]:
             f"COALESCE(p.vol_sample_days_{w}td, 0::SMALLINT) AS vol_sample_days_{w}td"
         )
     return ",\n                        ".join(agg_parts), ",\n                    ".join(sel_parts)
+
+
+def _load_fallback_daily_rth(
+    con: duckdb.DuckDBPyConnection,
+    fallback_entries: list[tuple[dt.date, Path]],
+) -> None:
+    """Populate `daily_rth` from `trades_1s` for prior dates missing `rth_daily_summary`."""
+    for h_day, local_bar in fallback_entries:
+        h_sess = session_info(h_day)
+        close_cutoff_ns = h_sess.rth_close_ts_ns + CLOSE_AUCTION_WINDOW_S * NS_PER_SECOND
+        close_bucket_end_ns = close_cutoff_ns + NS_PER_SECOND
+        bar_sql = _quote_sql_str(str(local_bar))
+        sh_expr, sl_expr, sc_expr, sv_expr, sdv_expr = settled_bar_exprs(
+            con, bar_sql, table_alias="b"
+        )
+        post_close_ca_filter = (
+            "(b.has_closing_print AND NOT b.is_rth "
+            f"AND b.bucket_end_ts > {h_sess.rth_close_ts_ns} "
+            f"AND b.bucket_end_ts <= {close_bucket_end_ns})"
+        )
+        con.execute(
+            f"""
+            INSERT INTO daily_rth
+            WITH per_figi AS (
+                SELECT
+                    b.composite_figi,
+                    max({sh_expr}) FILTER (WHERE b.is_rth) AS raw_high,
+                    min({sl_expr}) FILTER (WHERE b.is_rth) AS raw_low,
+                    COALESCE(
+                        arg_max(
+                            {sc_expr},
+                            struct_pack(
+                                sz := COALESCE({sv_expr}, 0),
+                                ts := b.bucket_end_ts
+                            )
+                        ) FILTER (
+                            WHERE b.has_closing_print
+                              AND b.bucket_end_ts > {h_sess.rth_open_ts_ns}
+                              AND b.bucket_end_ts <= {close_bucket_end_ns}
+                              AND ({sc_expr}) IS NOT NULL
+                              AND COALESCE({sv_expr}, 0) > 0
+                        ),
+                        arg_max({sc_expr}, b.bucket_end_ts) FILTER (
+                            WHERE b.is_rth AND ({sc_expr}) IS NOT NULL
+                        )
+                    ) AS raw_close,
+                    COALESCE(
+                        SUM({sv_expr}) FILTER (
+                            WHERE b.is_rth OR {post_close_ca_filter}
+                        ),
+                        0
+                    )::DOUBLE AS raw_vol,
+                    COALESCE(
+                        SUM({sdv_expr}) FILTER (
+                            WHERE b.is_rth OR {post_close_ca_filter}
+                        ),
+                        0.0
+                    )::DOUBLE AS dollar_vol
+                FROM read_parquet({bar_sql}) AS b
+                SEMI JOIN active_members AS am
+                  ON b.composite_figi = am.composite_figi
+                GROUP BY b.composite_figi
+                HAVING max({sh_expr}) FILTER (WHERE b.is_rth) IS NOT NULL
+                   AND min({sl_expr}) FILTER (WHERE b.is_rth) IS NOT NULL
+            )
+            SELECT
+                p.composite_figi,
+                DATE '{h_day.isoformat()}' AS hist_date,
+                GREATEST(p.raw_high, COALESCE(p.raw_close, p.raw_high))
+                    * COALESCE(sf.price_adj, 1.0) AS adj_high,
+                LEAST(p.raw_low, COALESCE(p.raw_close, p.raw_low))
+                    * COALESCE(sf.price_adj, 1.0) AS adj_low,
+                p.raw_close * COALESCE(sf.price_adj, 1.0) AS adj_close,
+                p.raw_vol * COALESCE(sf.vol_adj, 1.0) AS adj_vol,
+                p.dollar_vol,
+                COALESCE(sf.split_adjusted, false) AS split_adjusted
+            FROM per_figi AS p
+            LEFT JOIN split_factors AS sf
+              ON p.composite_figi = sf.composite_figi
+             AND sf.hist_date = DATE '{h_day.isoformat()}'
+            """
+        )
 
 
 def build_session_levels_for_date(
@@ -356,61 +439,7 @@ def build_session_levels_for_date(
                         )
 
                 # Fallback for any prior date built without rth_daily_summary rollups.
-                for h_day, local_bar in fallback_entries:
-                    h_sess = session_info(h_day)
-                    close_cutoff_ns = h_sess.rth_close_ts_ns + 300 * NS_PER_SECOND
-                    bar_sql = _quote_sql_str(str(local_bar))
-                    sh_expr, sl_expr, sc_expr, sv_expr, sdv_expr = settled_bar_exprs(
-                        con, bar_sql, table_alias="b"
-                    )
-                    con.execute(
-                        f"""
-                        INSERT INTO daily_rth
-                        WITH per_figi AS (
-                            SELECT
-                                b.composite_figi,
-                                max({sh_expr}) FILTER (WHERE b.is_rth) AS raw_high,
-                                min({sl_expr}) FILTER (WHERE b.is_rth) AS raw_low,
-                                COALESCE(
-                                    arg_max({sc_expr}, b.bucket_end_ts) FILTER (
-                                        WHERE b.has_closing_print
-                                          AND b.bucket_end_ts > {h_sess.rth_open_ts_ns}
-                                          AND b.bucket_end_ts <= {close_cutoff_ns}
-                                          AND ({sc_expr}) IS NOT NULL
-                                          AND COALESCE({sv_expr}, 0) > 0
-                                    ),
-                                    arg_max({sc_expr}, b.bucket_end_ts) FILTER (
-                                        WHERE b.is_rth AND ({sc_expr}) IS NOT NULL
-                                    )
-                                ) AS raw_close,
-                                COALESCE(SUM({sv_expr}) FILTER (WHERE b.is_rth), 0)::DOUBLE
-                                    AS raw_vol,
-                                COALESCE(SUM({sdv_expr}) FILTER (WHERE b.is_rth), 0.0)::DOUBLE
-                                    AS dollar_vol
-                            FROM read_parquet({bar_sql}) AS b
-                            SEMI JOIN active_members AS am
-                              ON b.composite_figi = am.composite_figi
-                            GROUP BY b.composite_figi
-                            HAVING max({sh_expr}) FILTER (WHERE b.is_rth) IS NOT NULL
-                               AND min({sl_expr}) FILTER (WHERE b.is_rth) IS NOT NULL
-                        )
-                        SELECT
-                            p.composite_figi,
-                            DATE '{h_day.isoformat()}' AS hist_date,
-                            GREATEST(p.raw_high, COALESCE(p.raw_close, p.raw_high))
-                                * COALESCE(sf.price_adj, 1.0) AS adj_high,
-                            LEAST(p.raw_low, COALESCE(p.raw_close, p.raw_low))
-                                * COALESCE(sf.price_adj, 1.0) AS adj_low,
-                            p.raw_close * COALESCE(sf.price_adj, 1.0) AS adj_close,
-                            p.raw_vol * COALESCE(sf.vol_adj, 1.0) AS adj_vol,
-                            p.dollar_vol,
-                            COALESCE(sf.split_adjusted, false) AS split_adjusted
-                        FROM per_figi AS p
-                        LEFT JOIN split_factors AS sf
-                          ON p.composite_figi = sf.composite_figi
-                         AND sf.hist_date = DATE '{h_day.isoformat()}'
-                        """
-                    )
+                _load_fallback_daily_rth(con, fallback_entries)
 
             select_sql = f"""
                 WITH windowed AS (
