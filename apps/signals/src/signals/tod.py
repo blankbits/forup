@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import datetime as dt
 import tempfile
-from collections.abc import Callable
 from pathlib import Path
 
 import duckdb
@@ -29,16 +28,19 @@ from forup_lake.duckdb_utils import (
 )
 from forup_lake.duckdb_utils import quote_sql_str as _quote_sql_str
 from forup_lake.duckdb_utils import sql_path_list as _sql_path_list
-from forup_lake.paths import tod_10s_daily_rel_path, trades_1s_rel_path
+from forup_lake.paths import tod_10s_daily_rel_path
 from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import (
     StorageBackend,
-    discover_prior_date_inputs,
     prune_staging_cache,
     stage_local_inputs_parallel,
 )
 
 from signals.config import SignalsConfig
+from signals.tod_helpers import (
+    discover_prior_tod_inputs as discover_prior_tod_inputs,
+)
+from signals.tod_helpers import validate_tod_bin_width
 
 TOD_10S_ROLLUP_BIN_WIDTH_S = 10
 _TOD_INSTRUMENT_BATCH_SIZE = 100
@@ -105,31 +107,6 @@ def _tod_metric_stats_sql(
             """
         )
     return ",\n".join(parts)
-
-
-def discover_prior_tod_inputs(
-    trading_date: dt.date,
-    max_window_td: int,
-    derived_storage: StorageBackend,
-    *,
-    exclude_early_close: bool = False,
-    preferred_rel_fn: Callable[[dt.date], str] | None = tod_10s_daily_rel_path,
-    known_file_sizes: dict[str, int] | None = None,
-) -> list[tuple[dt.date, str, int, bool]]:
-    """Return `(hist_date, rel_path, size_bytes, is_rollup)` strictly `< trading_date`.
-
-    Strict rolling `td` scoring passes `exclude_early_close=False` and censors early closes
-    inside `[T - max_window_td, T - 1]` rather than stretching past `T - max_window_td`.
-    """
-    return discover_prior_date_inputs(
-        trading_date,
-        max_window_td,
-        derived_storage,
-        exclude_early_close=exclude_early_close,
-        preferred_rel_fn=preferred_rel_fn,
-        fallback_rel_fn=trades_1s_rel_path,
-        known_file_sizes=known_file_sizes,
-    )
 
 
 def _map_rate_bin_blend(
@@ -233,13 +210,7 @@ def compute_tod_baselines_for_points(
 
     sess = session_info(trading_date)
     bin_width_s = int(config.tod.tod_bin_width_s)
-    if STANDARD_RTH_DURATION_S % bin_width_s != 0:
-        raise ValueError(f"tod_bin_width_s ({bin_width_s}) must divide {STANDARD_RTH_DURATION_S}")
-    if sess.session_duration_s % bin_width_s != 0:
-        raise ValueError(
-            f"tod_bin_width_s ({bin_width_s}) must divide session duration "
-            f"{sess.session_duration_s}"
-        )
+    validate_tod_bin_width(bin_width_s, sess.session_duration_s)
 
     full_num_bins = STANDARD_RTH_DURATION_S // bin_width_s
     target_num_bins = sess.session_duration_s // bin_width_s
