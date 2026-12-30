@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   classifyConnectionError,
   getNyDateString,
@@ -28,7 +28,6 @@ export interface LiveBackfillQuery {
   extendedHours: boolean;
   customFrom: string;
   customTo: string;
-  pauseReason: FeedPauseReason | null;
 }
 
 export interface LiveBarTarget {
@@ -38,68 +37,93 @@ export interface LiveBarTarget {
   extendedHours: boolean;
 }
 
+export interface LiveBackfillSuccess {
+  meta: Omit<BarsResponse, 'bars'>;
+  bars: OhlcvBar[];
+  viewRange: ViewRange;
+}
+
+interface RefLike<T> {
+  current: T;
+}
+
+export interface LiveBackfillControllerDeps {
+  queryRef: RefLike<LiveBackfillQuery>;
+  pauseReasonRef: RefLike<FeedPauseReason | null>;
+  barsRef: RefLike<OhlcvBar[]>;
+  viewRangeRef: RefLike<ViewRange>;
+  followTailRef: RefLike<boolean>;
+  metaRef: RefLike<LiveBarTarget | null>;
+  onSuccessRef: RefLike<(result: LiveBackfillSuccess) => void>;
+  onErrorRef: RefLike<(alert: ConnectionAlert) => void>;
+  fetchImpl?: typeof fetch;
+  nowImpl?: () => number;
+}
+
 interface UseLiveBackfillOptions {
-  queryRef: React.MutableRefObject<LiveBackfillQuery>;
-  barsRef: React.MutableRefObject<OhlcvBar[]>;
-  viewRangeRef: React.MutableRefObject<ViewRange>;
-  followTailRef: React.MutableRefObject<boolean>;
-  metaRef: React.MutableRefObject<LiveBarTarget | null>;
-  onSuccess: (result: {
-    meta: Omit<BarsResponse, 'bars'>;
-    bars: OhlcvBar[];
-    viewRange: ViewRange;
-  }) => void;
+  queryRef: RefLike<LiveBackfillQuery>;
+  pauseReasonRef: RefLike<FeedPauseReason | null>;
+  barsRef: RefLike<OhlcvBar[]>;
+  viewRangeRef: RefLike<ViewRange>;
+  followTailRef: RefLike<boolean>;
+  metaRef: RefLike<LiveBarTarget | null>;
+  onSuccess: (result: LiveBackfillSuccess) => void;
   onError: (alert: ConnectionAlert) => void;
 }
 
 const MAX_BUFFERED_EVENTS = 5_000;
 
-export function useLiveBackfill({
+/**
+ * React-independent controller for silent live REST backfills.
+ * Reads `pauseReasonRef.current` directly as the single source of truth so
+ * synchronous pause -> resume transitions trigger backfill immediately without
+ * waiting for an async React render.
+ */
+export function createLiveBackfillController({
   queryRef,
+  pauseReasonRef,
   barsRef,
   viewRangeRef,
   followTailRef,
   metaRef,
-  onSuccess,
-  onError,
-}: UseLiveBackfillOptions) {
-  const controllerRef = useRef<AbortController | null>(null);
-  const bufferRef = useRef<MassiveLiveEvent[] | null>(null);
-  const onSuccessRef = useRef(onSuccess);
-  const onErrorRef = useRef(onError);
-  onSuccessRef.current = onSuccess;
-  onErrorRef.current = onError;
+  onSuccessRef,
+  onErrorRef,
+  fetchImpl = globalThis.fetch,
+  nowImpl = () => Date.now(),
+}: LiveBackfillControllerDeps) {
+  let activeController: AbortController | null = null;
+  let activeBuffer: MassiveLiveEvent[] | null = null;
 
-  const cancelBackfill = useCallback(() => {
-    if (controllerRef.current) {
-      controllerRef.current.abort();
-      controllerRef.current = null;
+  const cancelBackfill = () => {
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
     }
-    bufferRef.current = null;
-  }, []);
+    activeBuffer = null;
+  };
 
-  const bufferLiveEvent = useCallback((event: MassiveLiveEvent) => {
-    if (bufferRef.current !== null && bufferRef.current.length < MAX_BUFFERED_EVENTS) {
-      bufferRef.current.push(event);
+  const bufferLiveEvent = (event: MassiveLiveEvent) => {
+    if (activeBuffer !== null && activeBuffer.length < MAX_BUFFERED_EVENTS) {
+      activeBuffer.push(event);
     }
-  }, []);
+  };
 
-  const triggerBackfill = useCallback(() => {
+  const triggerBackfill = () => {
     const q = queryRef.current;
-    if (q.mode !== 'live' || q.pauseReason !== null) return;
+    if (q.mode !== 'live' || pauseReasonRef.current !== null) return;
     if (q.preset === 'custom' && (!q.customFrom || !q.customTo || q.customFrom > q.customTo)) {
       return;
     }
-    if (q.preset === 'custom' && q.customTo < getNyDateString(Date.now())) {
+    if (q.preset === 'custom' && q.customTo < getNyDateString(nowImpl())) {
       return;
     }
 
     cancelBackfill();
     const controller = new AbortController();
-    controllerRef.current = controller;
-    const backfillStartedAt = Date.now();
+    activeController = controller;
+    const backfillStartedAt = nowImpl();
     const buffer: MassiveLiveEvent[] = [];
-    bufferRef.current = buffer;
+    activeBuffer = buffer;
 
     const params = new URLSearchParams({
       symbol: q.symbol,
@@ -113,7 +137,7 @@ export function useLiveBackfill({
       params.set('to', q.customTo);
     }
 
-    fetch(`/api/live/bars?${params.toString()}`, { signal: controller.signal })
+    fetchImpl(`/api/live/bars?${params.toString()}`, { signal: controller.signal })
       .then(async (res) => {
         const data = (await res.json()) as BarsResponse;
         if (!res.ok || !data.ok) {
@@ -127,7 +151,7 @@ export function useLiveBackfill({
       })
       .then((data) => {
         if (controller.signal.aborted) return;
-        if (bufferRef.current === buffer) bufferRef.current = null;
+        if (activeBuffer === buffer) activeBuffer = null;
         const { bars: fetchedBars, ...meta } = data;
         const target: LiveBarTarget = {
           symbol: meta.symbol,
@@ -147,20 +171,53 @@ export function useLiveBackfill({
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted) return;
-        if (bufferRef.current === buffer) bufferRef.current = null;
+        if (activeBuffer === buffer) activeBuffer = null;
         const rawMsg = err instanceof Error ? err.message : String(err);
         const status = (err as { status?: number })?.status ?? null;
         onErrorRef.current({
           ...classifyConnectionError({ source: 'MASSIVE', status, message: rawMsg }),
-          occurredAt: Date.now(),
+          occurredAt: nowImpl(),
         });
       })
       .finally(() => {
-        if (controllerRef.current === controller) controllerRef.current = null;
+        if (activeController === controller) activeController = null;
       });
-  }, [cancelBackfill, queryRef, barsRef, viewRangeRef, followTailRef, metaRef]);
-
-  useEffect(() => cancelBackfill, [cancelBackfill]);
+  };
 
   return { triggerBackfill, cancelBackfill, bufferLiveEvent };
+}
+
+export function useLiveBackfill({
+  queryRef,
+  pauseReasonRef,
+  barsRef,
+  viewRangeRef,
+  followTailRef,
+  metaRef,
+  onSuccess,
+  onError,
+}: UseLiveBackfillOptions) {
+  const onSuccessRef = useRef(onSuccess);
+  const onErrorRef = useRef(onError);
+  onSuccessRef.current = onSuccess;
+  onErrorRef.current = onError;
+
+  const controllerRef = useRef<ReturnType<typeof createLiveBackfillController> | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = createLiveBackfillController({
+      queryRef,
+      pauseReasonRef,
+      barsRef,
+      viewRangeRef,
+      followTailRef,
+      metaRef,
+      onSuccessRef,
+      onErrorRef,
+    });
+  }
+
+  const controller = controllerRef.current;
+  useEffect(() => controller.cancelBackfill, [controller]);
+
+  return controller;
 }

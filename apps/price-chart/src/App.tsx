@@ -116,11 +116,12 @@ export const App: React.FC = () => {
   barsRef.current = bars;
   const viewRangeRef = useRef<ViewRange>(viewRange);
   viewRangeRef.current = viewRange;
-  const liveQueryRef = useRef({ mode, symbol, preset, barSize, adjusted, extendedHours, customFrom, customTo, pauseReason });
-  liveQueryRef.current = { mode, symbol, preset, barSize, adjusted, extendedHours, customFrom, customTo, pauseReason };
+  const liveQueryRef = useRef({ mode, symbol, preset, barSize, adjusted, extendedHours, customFrom, customTo });
+  liveQueryRef.current = { mode, symbol, preset, barSize, adjusted, extendedHours, customFrom, customTo };
 
   const { triggerBackfill, cancelBackfill, bufferLiveEvent } = useLiveBackfill({
     queryRef: liveQueryRef,
+    pauseReasonRef,
     barsRef,
     viewRangeRef,
     followTailRef,
@@ -147,8 +148,9 @@ export const App: React.FC = () => {
   const pauseFeed = useCallback((reason: FeedPauseReason) => {
     if (pauseReasonRef.current === reason) return;
     pauseReasonRef.current = reason;
+    cancelBackfill();
     setPauseReason(reason);
-  }, []);
+  }, [cancelBackfill]);
 
   const idleCtrlRef = useRef<ReturnType<typeof createIdleController> | null>(null);
 

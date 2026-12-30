@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { OhlcvBar } from '../../types/chart';
+import type { ConnectionAlert } from 'forup-node-lake/browser';
+import type { BarsResponse, OhlcvBar, ViewRange } from '../../types/chart';
+import {
+  createLiveBackfillController,
+  type LiveBackfillQuery,
+  type LiveBackfillSuccess,
+  type LiveBarTarget,
+} from '../../hooks/useLiveBackfill';
+import type { FeedPauseReason } from '../idlePolicy';
 import {
   applyLiveEventToBars,
   mergeBackfillBars,
@@ -235,5 +243,149 @@ describe('reconcileViewRangeAfterBackfill', () => {
       startIndex: 0,
       endIndex: 1,
     });
+  });
+});
+
+describe('createLiveBackfillController', () => {
+  function setupController(fetchImpl: typeof fetch, nowMs: number) {
+    const initialBars = [
+      makeBar(T_10_00, 500, 500.5, 499.5, 500.2, 100, 2),
+      makeBar(T_10_00 + MIN, 500.2, 500.8, 500.0, 500.6, 120, 3),
+    ];
+    const queryRef: { current: LiveBackfillQuery } = {
+      current: {
+        mode: 'live',
+        symbol: 'SPY',
+        preset: '1td',
+        barSize: '1m',
+        adjusted: true,
+        extendedHours: false,
+        customFrom: '2026-12-28',
+        customTo: '2026-12-28',
+      },
+    };
+    const pauseReasonRef: { current: FeedPauseReason | null } = { current: 'hidden' };
+    const barsRef = { current: initialBars };
+    const viewRangeRef: { current: ViewRange } = { current: { startIndex: 0, endIndex: 1 } };
+    const followTailRef = { current: false };
+    const metaRef: { current: LiveBarTarget | null } = { current: OPTS_1M };
+    const successes: LiveBackfillSuccess[] = [];
+    const errors: ConnectionAlert[] = [];
+    const onSuccessRef = { current: (res: LiveBackfillSuccess) => successes.push(res) };
+    const onErrorRef = { current: (alert: ConnectionAlert) => errors.push(alert) };
+
+    const ctrl = createLiveBackfillController({
+      queryRef,
+      pauseReasonRef,
+      barsRef,
+      viewRangeRef,
+      followTailRef,
+      metaRef,
+      onSuccessRef,
+      onErrorRef,
+      fetchImpl,
+      nowImpl: () => nowMs,
+    });
+
+    return { ctrl, pauseReasonRef, barsRef, viewRangeRef, successes, errors };
+  }
+
+  it('skips fetch while paused and triggers immediately upon synchronous resume with WS buffering and zoom preservation', async () => {
+    const backfillStartedAt = T_10_00 + 2 * MIN + 10_000;
+    let resolveFetch!: (resp: Response) => void;
+    let calls = 0;
+    const fetchImpl: typeof fetch = () => {
+      calls += 1;
+      return new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      });
+    };
+
+    const { ctrl, pauseReasonRef, successes, errors } = setupController(fetchImpl, backfillStartedAt);
+
+    // Paused -> no-op
+    ctrl.triggerBackfill();
+    expect(calls).toBe(0);
+
+    // Synchronously clear pauseReasonRef (mirroring resumeFeed before React re-renders)
+    pauseReasonRef.current = null;
+    ctrl.triggerBackfill();
+    expect(calls).toBe(1);
+
+    // Buffer live events arriving while REST backfill is in flight
+    ctrl.bufferLiveEvent({
+      ev: 'AM',
+      sym: 'SPY',
+      s: T_10_00 + MIN,
+      o: 500.2,
+      h: 500.9,
+      l: 500.0,
+      c: 500.65,
+      v: 180,
+    });
+    ctrl.bufferLiveEvent({
+      ev: 'T',
+      sym: 'SPY',
+      p: 501.4,
+      s: 30,
+      t: backfillStartedAt + 500,
+    });
+
+    const payload: BarsResponse = {
+      ok: true,
+      mode: 'live',
+      symbol: 'SPY',
+      preset: '1td',
+      barSize: '1m',
+      timespan: 'minute',
+      bucketSec: 60,
+      multiplier: 1,
+      fromDate: '2026-12-28',
+      toDate: '2026-12-28',
+      tradingDays: 1,
+      adjusted: true,
+      extendedHours: false,
+      extendedFallback: false,
+      fallbackToDaily: false,
+      periodHigh: 501.0,
+      periodLow: 499.5,
+      totalVolume: 300,
+      bars: [
+        makeBar(T_10_00, 500, 500.5, 499.5, 500.2, 100, 2),
+        makeBar(T_10_00 + MIN, 500.2, 500.8, 500.0, 500.6, 150, 3),
+        makeBar(T_10_00 + 2 * MIN, 500.6, 501.0, 500.5, 500.9, 50, 2),
+      ],
+    };
+
+    resolveFetch(new Response(JSON.stringify(payload), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(errors).toHaveLength(0);
+    expect(successes).toHaveLength(1);
+    expect(successes[0].bars).toHaveLength(3);
+    expect(successes[0].bars[1]).toMatchObject({ h: 500.9, c: 500.65, v: 180 });
+    expect(successes[0].bars[2]).toMatchObject({ h: 501.4, c: 501.4, v: 80 });
+    // Zoomed onto [10:00, 10:01] (indices 0..1) stays anchored even though 10:02 was appended
+    expect(successes[0].viewRange).toEqual({ startIndex: 0, endIndex: 1 });
+  });
+
+  it('surfaces classified MASSIVE error without wiping existing bars', async () => {
+    const fetchImpl: typeof fetch = async () =>
+      new Response(JSON.stringify({ ok: false, message: 'Rate limited' }), { status: 429 });
+
+    const { ctrl, pauseReasonRef, barsRef, successes, errors } = setupController(
+      fetchImpl,
+      T_10_00 + 2 * MIN
+    );
+    pauseReasonRef.current = null;
+    ctrl.triggerBackfill();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(successes).toHaveLength(0);
+    expect(barsRef.current).toHaveLength(2);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatchObject({ source: 'MASSIVE', severity: 'warn' });
   });
 });
