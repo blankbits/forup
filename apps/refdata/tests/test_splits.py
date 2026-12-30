@@ -813,3 +813,98 @@ def test_audit3_refdata_warmup_veto_dedup_and_small_ratio(tmp_path: Path) -> Non
     assert doc_vals[0].composite_figi is None
     assert doc_vals[0].validation_status == "out_of_scope"
 
+
+def test_bronze_cik_namespace_veto() -> None:
+    from refdata.splits import _MembershipResolver
+
+    # 1. Same-issuer delisted warmup (RAI pattern): BBG in memberships, CIK-only in Bronze
+    #    with delisted_utc AFTER valid_from -> must NOT veto warmup attribution.
+    memberships_rai = [
+        ("SP500", "RAI", dt.date(2015, 12, 29), dt.date(2017, 7, 25), "BBG000BBB3K1", None),
+    ]
+    bronze_rai = {
+        "RAI": [
+            {
+                "ticker": "RAI",
+                "cik": "0001275283",
+                "active": False,
+                "delisted_utc": "2017-07-26T04:00:00Z",
+            }
+        ]
+    }
+    res_rai = _MembershipResolver(memberships_rai, universe_id="SP500")
+    figi, src = res_rai.resolve("RAI", dt.date(2015, 9, 1), bronze_tickers_index=bronze_rai)
+    assert figi == "BBG000BBB3K1"
+    assert src == "universe_memberships_warmup"
+
+    # 2. Prior-delisted recycled ticker with CIK-only Bronze record (delisted_utc < valid_from)
+    #    must STILL veto warmup attribution to the newer SP500 member.
+    memberships_rec = [
+        ("SP500", "NEWX", dt.date(2022, 4, 1), None, "BBG_NEWX", "0000000002"),
+    ]
+    bronze_rec = {
+        "NEWX": [
+            {
+                "ticker": "NEWX",
+                "cik": "0000000001",
+                "active": False,
+                "delisted_utc": "2022-02-01T00:00:00Z",
+            }
+        ]
+    }
+    res_rec = _MembershipResolver(memberships_rec, universe_id="SP500")
+    figi2, src2 = res_rec.resolve("NEWX", dt.date(2022, 1, 15), bronze_tickers_index=bronze_rec)
+    assert figi2 == "CIK:0000000001:NEWX"
+    assert src2 == "massive_bronze_tickers"
+
+    # 3. Same-issuer CIK mismatch (when membership key HAS known CIKs) vetoes even if not delisted.
+    bronze_cik_mismatch = {
+        "RAI": [
+            {
+                "ticker": "RAI",
+                "cik": "0009999999",
+                "active": False,
+                "delisted_utc": "2018-01-01T00:00:00Z",
+            }
+        ]
+    }
+    res_rai_cik = _MembershipResolver(
+        [
+            (
+                "SP500",
+                "RAI",
+                dt.date(2015, 12, 29),
+                dt.date(2017, 7, 25),
+                "BBG000BBB3K1",
+                "0001275283",
+            )
+        ],
+        universe_id="SP500",
+    )
+    figi3, src3 = res_rai_cik.resolve(
+        "RAI", dt.date(2015, 9, 1), bronze_tickers_index=bronze_cik_mismatch
+    )
+    assert figi3 == "CIK:0009999999:RAI"
+    assert src3 == "massive_bronze_tickers"
+
+    # 4. Active other-ticker sibling with CIK-only Bronze record still vetoes sibling attribution.
+    memberships_sib = [
+        ("SP500", "OLDT", dt.date(2020, 1, 1), dt.date(2024, 3, 4), "BBG_SIB", None),
+        ("SP500", "NEWT", dt.date(2024, 3, 4), None, "BBG_SIB", None),
+    ]
+    bronze_sib = {
+        "NEWT": [
+            {
+                "ticker": "NEWT",
+                "cik": "0001111111",
+                "active": False,
+                "delisted_utc": "2024-03-04T04:00:00Z",
+            }
+        ]
+    }
+    res_sib = _MembershipResolver(memberships_sib, universe_id="SP500")
+    figi4, src4 = res_sib.resolve("NEWT", dt.date(2024, 1, 15), bronze_tickers_index=bronze_sib)
+    assert figi4 == "CIK:0001111111:NEWT"
+    assert src4 == "massive_bronze_tickers"
+
+
