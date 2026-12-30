@@ -403,3 +403,66 @@ def test_match_bronze_ticker_rejects_single_low_similarity_or_unbounded_empty_na
     assert hit is not None and hit["composite_figi"] == "BBG00YG9XLK3"
 
 
+def test_match_bronze_ticker_blank_list_date_requires_prior_delisted() -> None:
+    # Prior delisted before as_of_iso -> active blank-list_date successor matches.
+    with_prior = {
+        "SNDK": [
+            {
+                "ticker": "SNDK",
+                "name": "Old SanDisk",
+                "composite_figi": "BBG_OLD",
+                "cik": "0001000180",
+                "active": False,
+                "delisted_utc": "2016-05-12T04:00:00Z",
+            },
+            {
+                "ticker": "SNDK",
+                "name": "New SanDisk",
+                "composite_figi": "BBG_NEW",
+                "cik": "0002023554",
+                "active": True,
+            },
+        ]
+    }
+    hit = match_bronze_ticker("SNDK", dt.date(2024, 2, 1), "", with_prior)
+    assert hit is not None and hit["composite_figi"] == "BBG_NEW"
+
+    # Duplicate active record or future-listed candidate only -> must still return None.
+    with_dup_only = {
+        "PARA": [
+            {
+                "ticker": "PARA",
+                "composite_figi": "BBG_PARA",
+                "cik": "0001800000",
+                "active": True,
+            },
+            {
+                "ticker": "PARA",
+                "composite_figi": "BBG_PARA",
+                "cik": "0001800000",
+                "active": True,
+            },
+        ]
+    }
+    assert match_bronze_ticker("PARA", dt.date(2023, 1, 1), "", with_dup_only) is None
+
+    with_future_only = {
+        "PARA": [
+            {
+                "ticker": "PARA",
+                "composite_figi": "BBG_PARA",
+                "cik": "0001800000",
+                "active": True,
+            },
+            {
+                "ticker": "PARA",
+                "composite_figi": "BBG_FUTURE",
+                "cik": "0001999999",
+                "active": False,
+                "list_date": "2024-06-01",
+            },
+        ]
+    }
+    assert match_bronze_ticker("PARA", dt.date(2023, 1, 1), "", with_future_only) is None
+
+

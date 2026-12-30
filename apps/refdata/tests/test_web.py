@@ -435,3 +435,23 @@ def test_compute_pit_summary_excludes_mismatch() -> None:
     assert summary["cumulative_price_factor"] == pytest.approx(0.5)
     assert summary["cumulative_volume_factor"] == pytest.approx(2.0)
 
+
+def test_canonical_keys_from_intervals_scopes_cik_by_ticker() -> None:
+    from refdata.web import _canonical_keys_from_intervals
+
+    keys = _canonical_keys_from_intervals(
+        [
+            {"symbol": "FOX", "composite_figi": None, "cik": "0001308161"},
+            {"symbol": "FOXA", "composite_figi": None, "cik": "0001308161"},
+            {"symbol": "AAPL", "composite_figi": "BBG000B9XRY4", "cik": "0000320193"},
+            {"symbol": None, "composite_figi": None, "cik": "0009999999"},
+        ]
+    )
+    assert keys == [
+        "BBG000B9XRY4",
+        "CIK:0000320193:AAPL",
+        "CIK:0001308161:FOX",
+        "CIK:0001308161:FOXA",
+        "CIK:0009999999",
+    ]
+

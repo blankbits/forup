@@ -426,11 +426,17 @@ def match_bronze_ticker(
                 != (best_figi, best_cik)
                 for r in ranked
             )
+        has_prior_delisted = any(
+            str(r.get("delisted_utc") or "").strip()[:10]
+            and str(r.get("delisted_utc") or "").strip()[:10] < as_of_iso
+            for r in ranked
+            if r is not best
+        )
         if (
             bool(best.get("active", False))
             and not best_list_date
             and not best_delisted
-            and (len(ranked) == 1 or other_alive)
+            and (not has_prior_delisted or other_alive)
         ):
             return None
 

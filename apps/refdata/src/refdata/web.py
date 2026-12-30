@@ -110,10 +110,11 @@ def _canonical_keys_from_intervals(intervals: list[dict[str, str | None]]) -> li
     for iv in intervals:
         iid = iv.get("composite_figi")
         cik = iv.get("cik")
+        sym = (iv.get("symbol") or iv.get("ticker") or "").strip().upper()
         if iid:
             keys.add(iid)
         if cik:
-            keys.add(f"CIK:{cik}")
+            keys.add(f"CIK:{cik}:{sym}" if sym else f"CIK:{cik}")
     return sorted(keys)
 
 

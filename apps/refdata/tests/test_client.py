@@ -442,4 +442,37 @@ def test_universe_changes_and_export_tsv(built_refdata: Path) -> None:
     )
 
 
+def test_instrument_history_by_figi_matches_ticker_scoped_cik_key(tmp_path: Path) -> None:
+    import duckdb
+
+    mem_path = tmp_path / "silver" / "universe_memberships.parquet"
+    mem_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE m (
+                universe_id VARCHAR, ticker VARCHAR, valid_from DATE, valid_to DATE,
+                name VARCHAR, composite_figi VARCHAR, share_class_figi VARCHAR, cik VARCHAR
+            );
+            INSERT INTO m VALUES
+              ('SP500', 'FOX',  DATE '2015-12-29', DATE '2019-03-19',
+               '21CF B', NULL, NULL, '0001308161'),
+              ('SP500', 'FOXA', DATE '2015-12-29', DATE '2019-03-19',
+               '21CF A', NULL, NULL, '0001308161');
+            """
+        )
+        con.execute(f"COPY m TO '{mem_path}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    meta = RefdataClient(tmp_path)
+    fox_rows = meta.instrument_history_by_figi("CIK:0001308161:FOX")
+    assert [r["symbol"] for r in fox_rows] == ["FOX"]
+    foxa_rows = meta.instrument_history_by_figi("CIK:0001308161:FOXA")
+    assert [r["symbol"] for r in foxa_rows] == ["FOXA"]
+    both_rows = meta.instrument_history_by_figi("CIK:0001308161")
+    assert sorted(r["symbol"] or "" for r in both_rows) == ["FOX", "FOXA"]
+
+
 
