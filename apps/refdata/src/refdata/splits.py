@@ -274,6 +274,10 @@ def _canonical_key(composite_figi: str | None, cik: str | None, ticker: str) -> 
     return None
 
 
+_SymList = list[tuple[dt.date, dt.date | None, str | None]]
+_SpanList = list[tuple[dt.date, dt.date | None]]
+
+
 class _MembershipResolver:
     """Resolve `(ticker, execution_date)` to `composite_figi` and universe scope."""
 
@@ -286,19 +290,15 @@ class _MembershipResolver:
     ) -> None:
         self.universe_id = universe_id.upper()
         self.warmup_delta = dt.timedelta(days=warmup_calendar_days)
-        self._by_symbol: dict[str, list[tuple[dt.date, dt.date | None, str | None]]] = defaultdict(
-            list
-        )
-        self._by_symbol_all: dict[str, list[tuple[dt.date, dt.date | None, str | None]]] = (
-            defaultdict(list)
-        )
-        self._by_key: dict[str, list[tuple[dt.date, dt.date | None]]] = defaultdict(list)
-        self._by_key_all: dict[str, list[tuple[dt.date, dt.date | None]]] = defaultdict(list)
+        self._by_symbol: dict[str, _SymList] = defaultdict(list)
+        self._by_symbol_all: dict[str, _SymList] = defaultdict(list)
+        self._by_key: dict[str, _SpanList] = defaultdict(list)
+        self._by_key_all: dict[str, _SpanList] = defaultdict(list)
         self._by_key_tickers: dict[str, list[tuple[dt.date, dt.date | None, str]]] = defaultdict(
             list
         )
+        self._key_ciks: dict[str, set[str]] = defaultdict(set)
         self._unambiguous: dict[str, str] = {}
-
         sym_keys: dict[str, set[str]] = defaultdict(set)
         for uid, sym, vf, vt, iid, cik in rows:
             key = _canonical_key(iid, cik, sym)
@@ -311,6 +311,8 @@ class _MembershipResolver:
                 sym_keys[sym].add(key)
                 self._by_key_all[key].append((vf, vt))
                 self._by_key_tickers[key].append((vf, vt, sym))
+                if cik:
+                    self._key_ciks[key].add(cik)
 
         for sym, keys in sym_keys.items():
             if len(keys) == 1:
@@ -361,6 +363,9 @@ class _MembershipResolver:
                 return True
         return False
 
+    def _in_warmup(self, vf: dt.date, vt: dt.date | None, d: dt.date) -> bool:
+        return (vf - self.warmup_delta) <= d and (vt is None or d < vt)
+
     def is_in_scope(
         self,
         ticker: str,
@@ -369,23 +374,13 @@ class _MembershipResolver:
         resolved_figi: str | None = None,
     ) -> bool:
         """True if `ticker` (or its unambiguous sibling FIGI) is active or in warm-up."""
-        if resolved_figi:
-            for vf, vt in self._by_key.get(resolved_figi, ()):
-                if (vf - self.warmup_delta) <= execution_date and (
-                    vt is None or execution_date < vt
-                ):
-                    return True
-        if self.is_ticker_in_scope(ticker, execution_date, resolved_figi=resolved_figi):
+        d, key = execution_date, resolved_figi
+        if key and any(self._in_warmup(vf, vt, d) for vf, vt in self._by_key.get(key, ())):
             return True
-        if not resolved_figi:
-            key = self._sibling_figi(ticker, execution_date)
-            if key:
-                for vf, vt in self._by_key.get(key, ()):
-                    if (vf - self.warmup_delta) <= execution_date and (
-                        vt is None or execution_date < vt
-                    ):
-                        return True
-        return False
+        if self.is_ticker_in_scope(ticker, d, resolved_figi=key):
+            return True
+        sib = None if key else self._sibling_figi(ticker, d)
+        return bool(sib and any(self._in_warmup(vf, vt, d) for vf, vt in self._by_key.get(sib, ())))
 
     def is_in_any_universe_scope(
         self,
@@ -395,12 +390,11 @@ class _MembershipResolver:
         resolved_figi: str | None = None,
     ) -> bool:
         """True if `ticker` (or its unambiguous sibling FIGI) belongs to any loaded universe."""
-        if resolved_figi:
-            for vf, vt in self._by_key_all.get(resolved_figi, ()):
-                if (vf - self.warmup_delta) <= execution_date and (
-                    vt is None or execution_date < vt
-                ):
-                    return True
+        if resolved_figi and any(
+            self._in_warmup(vf, vt, execution_date)
+            for vf, vt in self._by_key_all.get(resolved_figi, ())
+        ):
+            return True
         for vf, vt, key in self._by_symbol_all.get(ticker, ()):
             if resolved_figi and key and key != resolved_figi:
                 continue
@@ -408,38 +402,50 @@ class _MembershipResolver:
                 active_tkr = self.active_ticker_for_key(key, execution_date)
                 if active_tkr is not None and active_tkr != ticker:
                     continue
-            lo = vf - self.warmup_delta
-            if lo <= execution_date and (vt is None or execution_date < vt):
+            if self._in_warmup(vf, vt, execution_date):
                 return True
-        if not resolved_figi:
-            return self._sibling_figi(ticker, execution_date) is not None
-        return False
+        return (not resolved_figi) and self._sibling_figi(ticker, execution_date) is not None
 
     def is_active_member(self, ticker: str, execution_date: dt.date) -> bool:
-        for vf, vt, _key in self._by_symbol.get(ticker, ()):
-            if vf <= execution_date and (vt is None or execution_date < vt):
-                return True
-        return False
+        return any(
+            vf <= execution_date and (vt is None or execution_date < vt)
+            for vf, vt, _key in self._by_symbol.get(ticker, ())
+        )
 
-    def _bronze_lookup_key(
+    def _bronze_lookup(
         self,
         ticker: str,
         execution_date: dt.date,
-        bronze_tickers_index: dict[str, list[dict[str, Any]]] | None,
-    ) -> str | None:
-        if bronze_tickers_index is None:
-            return None
-        match = match_bronze_ticker(
-            ticker,
-            execution_date.isoformat(),
-            "",
-            bronze_tickers_index,
-        )
-        if not match:
-            return None
-        return match.get("composite_figi") or (
-            f"CIK:{match['cik']}:{ticker.upper()}" if match.get("cik") else None
-        )
+        b_idx: dict[str, list[dict[str, Any]]] | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if b_idx is None:
+            return None, None
+        m = match_bronze_ticker(ticker, execution_date.isoformat(), "", b_idx)
+        if not m:
+            return None, None
+        cik = m.get("cik")
+        k = m.get("composite_figi") or (f"CIK:{cik}:{ticker.upper()}" if cik else None)
+        return k, m
+
+    def _bronze_conflicts(
+        self,
+        key: str,
+        m_key: str,
+        match: dict[str, Any] | None,
+        *,
+        valid_from: dt.date | None = None,
+        other_ticker: bool = False,
+    ) -> bool:
+        if m_key == key:
+            return False
+        if m_key.startswith("CIK:") == key.startswith("CIK:") or other_ticker:
+            return True
+        m_cik = str((match or {}).get("cik") or "").strip()
+        known_ciks = self._key_ciks.get(key)
+        if m_cik and known_ciks and m_cik not in known_ciks:
+            return True
+        delisted = str((match or {}).get("delisted_utc") or "").strip()[:10]
+        return bool(valid_from and len(delisted) == 10 and delisted < valid_from.isoformat())
 
     def resolve(
         self,
@@ -449,43 +455,37 @@ class _MembershipResolver:
         bronze_tickers_index: dict[str, list[dict[str, Any]]] | None = None,
     ) -> tuple[str | None, str]:
         """Return `(composite_figi, resolution_source)`."""
-        # 1. Exact PIT interval match across universe memberships.
+        b_idx = bronze_tickers_index
         for vf, vt, key in self._by_symbol.get(ticker, ()):
-            if vf <= execution_date and (vt is None or execution_date < vt):
-                if key:
-                    return key, "universe_memberships"
+            if key and vf <= execution_date and (vt is None or execution_date < vt):
+                return key, "universe_memberships"
         for vf, vt, key in self._by_symbol_all.get(ticker, ()):
-            if vf <= execution_date and (vt is None or execution_date < vt):
-                if key:
-                    return key, "universe_memberships"
-
-        # 2. Warm-up / unambiguous sibling-FIGI or ticker match (never guesses on reused tickers).
+            if key and vf <= execution_date and (vt is None or execution_date < vt):
+                return key, "universe_memberships"
         if ticker in self._unambiguous:
             for vf, _vt, key in self._by_symbol.get(ticker, ()):
                 if key and (vf - self.warmup_delta) <= execution_date < vf:
                     active_tkr = self.active_ticker_for_key(key, execution_date)
                     if active_tkr is not None and active_tkr != ticker:
-                        # Issuer already trades under its pre-rename ticker; do NOT treat as warmup.
                         continue
-                    m_figi = self._bronze_lookup_key(ticker, execution_date, bronze_tickers_index)
-                    if m_figi and m_figi != key:
+                    m_figi, m_rec = self._bronze_lookup(ticker, execution_date, b_idx)
+                    if m_figi and self._bronze_conflicts(key, m_figi, m_rec, valid_from=vf):
                         return m_figi, "massive_bronze_tickers"
                     return key, "universe_memberships_warmup"
-            m_figi = self._bronze_lookup_key(ticker, execution_date, bronze_tickers_index)
-            if m_figi and m_figi != self._unambiguous[ticker]:
+            unamb_key = self._unambiguous[ticker]
+            other_tkr = self.active_ticker_for_key(unamb_key, execution_date) not in (None, ticker)
+            m_figi, m_rec = self._bronze_lookup(ticker, execution_date, b_idx)
+            if m_figi and self._bronze_conflicts(unamb_key, m_figi, m_rec, other_ticker=other_tkr):
                 return m_figi, "massive_bronze_tickers"
             sib = self._sibling_figi(ticker, execution_date)
             if sib is not None:
                 return sib, "universe_memberships_figi"
             if self.is_in_scope(ticker, execution_date):
-                return self._unambiguous[ticker], "universe_memberships_ticker"
-
-        # 3. Offline Bronze Massive tickers reference fallback (for in-scope symbols only).
-        if bronze_tickers_index is not None and self.is_in_scope(ticker, execution_date):
-            m_figi = self._bronze_lookup_key(ticker, execution_date, bronze_tickers_index)
+                return unamb_key, "universe_memberships_ticker"
+        if b_idx is not None and self.is_in_scope(ticker, execution_date):
+            m_figi, _m_rec = self._bronze_lookup(ticker, execution_date, b_idx)
             if m_figi:
                 return m_figi, "massive_bronze_tickers"
-
         return None, "unresolved"
 
 
