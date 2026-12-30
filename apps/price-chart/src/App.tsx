@@ -14,7 +14,6 @@ import {
   computeNiceTicks,
   computeVisibleExtents,
   computeVolumeProfile,
-  DEFAULT_TIME_ZONE,
   DEFAULT_VAP_BINS,
   defaultBarSizeForPeriod,
   estimatePeriodTradingDays,
@@ -26,7 +25,6 @@ import {
   inferPriceDecimals,
   isBarSizeAllowed,
   isIntradayBarSize,
-  isValidTimeZone,
 } from './engine/chartMath';
 import {
   type FeedPauseReason,
@@ -36,10 +34,10 @@ import {
   pauseMessageForReason,
 } from './engine/idlePolicy';
 import { applyLiveEventToBars, type MassiveLiveEvent } from './engine/liveBarUpdater';
+import { loadPrefs, savePrefs } from './engine/prefs';
+import { useLiveBackfill } from './hooks/useLiveBackfill';
 import {
   BAR_SIZE_OPTIONS,
-  DEFAULT_PRESET,
-  DEFAULT_SYMBOL,
   PERIOD_PRESETS,
   POPULAR_SYMBOLS,
   type AppMode,
@@ -52,84 +50,6 @@ import {
   type PeriodPresetId,
   type ViewRange,
 } from './types/chart';
-
-const STORAGE_KEY = 'forup-price-chart-prefs-v2';
-const LEGACY_STORAGE_KEY = 'forup-price-chart-prefs-v1';
-
-interface SavedPrefs {
-  mode: AppMode;
-  symbol: string;
-  preset: PeriodPresetId;
-  barSize: BarSizeId;
-  chartType: ChartType;
-  showHighLow: boolean;
-  showVolumeProfile: boolean;
-  adjusted: boolean;
-  extendedHours: boolean;
-  timeZone: string;
-}
-
-const DEFAULT_PREFS: SavedPrefs = {
-  mode: 'live',
-  symbol: DEFAULT_SYMBOL,
-  preset: DEFAULT_PRESET,
-  barSize: defaultBarSizeForPeriod(DEFAULT_PRESET),
-  chartType: 'candlestick',
-  showHighLow: true,
-  showVolumeProfile: false,
-  adjusted: true,
-  extendedHours: false,
-  timeZone: DEFAULT_TIME_ZONE,
-};
-
-function loadPrefs(): SavedPrefs {
-  try {
-    const rawV2 = window.localStorage.getItem(STORAGE_KEY);
-    const isLegacyMigration = !rawV2;
-    const raw = rawV2 ?? window.localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (!raw) return DEFAULT_PREFS;
-    const p = JSON.parse(raw) as Partial<SavedPrefs>;
-    const mode: AppMode = p.mode === 'historical' || p.mode === 'live' ? p.mode : DEFAULT_PREFS.mode;
-    const rawPreset: PeriodPresetId = PERIOD_PRESETS.some((o) => o.id === p.preset)
-      ? (p.preset as PeriodPresetId)
-      : DEFAULT_PREFS.preset;
-    const preset: PeriodPresetId = mode === 'historical' && rawPreset === 'today' ? '1td' : rawPreset;
-    const barSize: BarSizeId = BAR_SIZE_OPTIONS.some((o) => o.id === p.barSize)
-      ? (p.barSize as BarSizeId)
-      : defaultBarSizeForPeriod(preset);
-    const safeBarSize: BarSizeId =
-      preset !== 'custom' && !isBarSizeAllowed(barSize, mode, estimatePeriodTradingDays(preset, '', ''))
-        ? defaultBarSizeForPeriod(preset)
-        : barSize;
-    return {
-      mode,
-      symbol:
-        typeof p.symbol === 'string' && p.symbol.trim()
-          ? p.symbol.trim().toUpperCase().slice(0, 20)
-          : DEFAULT_PREFS.symbol,
-      preset,
-      barSize: safeBarSize,
-      chartType:
-        !isLegacyMigration && (p.chartType === 'candlestick' || p.chartType === 'line')
-          ? p.chartType
-          : DEFAULT_PREFS.chartType,
-      showHighLow: typeof p.showHighLow === 'boolean' ? p.showHighLow : DEFAULT_PREFS.showHighLow,
-      showVolumeProfile:
-        typeof p.showVolumeProfile === 'boolean'
-          ? p.showVolumeProfile
-          : DEFAULT_PREFS.showVolumeProfile,
-      adjusted: typeof p.adjusted === 'boolean' ? p.adjusted : DEFAULT_PREFS.adjusted,
-      extendedHours:
-        typeof p.extendedHours === 'boolean' ? p.extendedHours : DEFAULT_PREFS.extendedHours,
-      timeZone:
-        typeof p.timeZone === 'string' && isValidTimeZone(p.timeZone)
-          ? p.timeZone
-          : DEFAULT_PREFS.timeZone,
-    };
-  } catch {
-    return DEFAULT_PREFS;
-  }
-}
 
 const shiftDateDays = addCalendarDays;
 
@@ -175,7 +95,6 @@ export const App: React.FC = () => {
   const [liveReconnectNonce, setLiveReconnectNonce] = useState<number>(0);
   const [barsRetryNonce, setBarsRetryNonce] = useState<number>(0);
   const [histAvailRetryNonce, setHistAvailRetryNonce] = useState<number>(0);
-  const [resumeEpoch, setResumeEpoch] = useState<number>(0);
   const modeRef = useRef<AppMode>(mode);
   modeRef.current = mode;
 
@@ -184,68 +103,65 @@ export const App: React.FC = () => {
   const pauseReasonRef = useRef<FeedPauseReason | null>(null);
   pauseReasonRef.current = pauseReason;
 
-  // Keep refs of live WS bar options so socket handler always folds into current bar size
+  // Keep refs of live WS bar options & backfill state
   const metaRef = useRef<{
     symbol: string;
     timespan: BarsResponse['timespan'];
     bucketSec: number;
     extendedHours: boolean;
   } | null>(null);
-
   const followTailRef = useRef<boolean>(true);
   const histDefaultsAppliedRef = useRef<boolean>(false);
+  const barsRef = useRef<OhlcvBar[]>(bars);
+  barsRef.current = bars;
+  const viewRangeRef = useRef<ViewRange>(viewRange);
+  viewRangeRef.current = viewRange;
+  const liveQueryRef = useRef({ mode, symbol, preset, barSize, adjusted, extendedHours, customFrom, customTo });
+  liveQueryRef.current = { mode, symbol, preset, barSize, adjusted, extendedHours, customFrom, customTo };
+
+  const { triggerBackfill, cancelBackfill, bufferLiveEvent } = useLiveBackfill({
+    queryRef: liveQueryRef,
+    pauseReasonRef,
+    barsRef,
+    viewRangeRef,
+    followTailRef,
+    metaRef,
+    onSuccess: ({ meta, bars: merged, viewRange: nextRange }) => {
+      setResponseMeta(meta);
+      setBarsErrorAlert(null);
+      setErrorMsg(null);
+      setBars(merged);
+      setViewRange(nextRange);
+    },
+    onError: (alert) => {
+      setDismissedAlertKey(null);
+      setBarsErrorAlert(alert);
+    },
+  });
 
   // Persist user preferences
   useEffect(() => {
-    try {
-      const payload: SavedPrefs = {
-        mode,
-        symbol,
-        preset,
-        barSize,
-        chartType,
-        showHighLow,
-        showVolumeProfile,
-        adjusted,
-        extendedHours,
-        timeZone,
-      };
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // ignore storage errors
-    }
-  }, [
-    mode,
-    symbol,
-    preset,
-    barSize,
-    chartType,
-    showHighLow,
-    showVolumeProfile,
-    adjusted,
-    extendedHours,
-    timeZone,
-  ]);
+    savePrefs({ mode, symbol, preset, barSize, chartType, showHighLow, showVolumeProfile, adjusted, extendedHours, timeZone });
+  }, [mode, symbol, preset, barSize, chartType, showHighLow, showVolumeProfile, adjusted, extendedHours, timeZone]);
 
   // Scale-to-zero visibility & inactivity lifecycle
   const pauseFeed = useCallback((reason: FeedPauseReason) => {
     if (pauseReasonRef.current === reason) return;
     pauseReasonRef.current = reason;
+    cancelBackfill();
     setPauseReason(reason);
-  }, []);
+  }, [cancelBackfill]);
 
   const idleCtrlRef = useRef<ReturnType<typeof createIdleController> | null>(null);
 
-  const resumeFeed = useCallback(() => {
+  const resumeFeed = useCallback((options?: { skipBackfill?: boolean }) => {
     if (pauseReasonRef.current !== null) {
       pauseReasonRef.current = null;
       setPauseReason(null);
-      if (modeRef.current === 'live') {
-        setResumeEpoch((n) => n + 1);
-      }
       idleCtrlRef.current?.manualResume();
+      if (!options?.skipBackfill && modeRef.current === 'live') triggerBackfill();
     }
-  }, []);
+  }, [triggerBackfill]);
 
   useEffect(() => {
     const ctrl = createIdleController({
@@ -327,7 +243,7 @@ export const App: React.FC = () => {
   // Adjust custom date bounds & snap incompatible barSize when switching between modes
   const handleModeChange = (nextMode: AppMode) => {
     if (nextMode === mode) return;
-    resumeFeed();
+    resumeFeed({ skipBackfill: true });
     setErrorMsg(null);
     setBarsErrorAlert(null);
     setLiveWsAlert(null);
@@ -366,6 +282,7 @@ export const App: React.FC = () => {
 
   // Load OHLCV bars whenever query parameters change
   useEffect(() => {
+    cancelBackfill();
     if (mode === 'historical' && !histAvailability) {
       return;
     }
@@ -463,7 +380,10 @@ export const App: React.FC = () => {
         if (!controller.signal.aborted) setLoading(false);
       });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      cancelBackfill();
+    };
   }, [
     mode,
     symbol,
@@ -475,8 +395,8 @@ export const App: React.FC = () => {
     customTo,
     histAsOf,
     histAvailability,
-    resumeEpoch,
     barsRetryNonce,
+    cancelBackfill,
   ]);
 
   // Live WebSocket stream (only in Live mode, when matching metadata loaded, range includes today, and not paused)
@@ -498,6 +418,7 @@ export const App: React.FC = () => {
     const wsUrl = `${proto}//${window.location.host}/ws/live`;
     let closed = false;
     let wasLive = false;
+    let needsReconnectBackfill = false;
     let errorReported = false;
     let reconnectAttempt = 0;
     let ws: WebSocket | null = null;
@@ -615,6 +536,10 @@ export const App: React.FC = () => {
                     : `T.${target.symbol}`;
                 sock.send(JSON.stringify({ action: 'subscribe', params: subscribedTopic }));
               }
+              if (needsReconnectBackfill) {
+                needsReconnectBackfill = false;
+                triggerBackfill();
+              }
               setLiveWsAlert(null);
               setLiveSocketState('live');
             } else if (msg.status === 'auth_failed') {
@@ -630,6 +555,7 @@ export const App: React.FC = () => {
             } else if (msg.status === 'error') {
               reportError(wasLive ? 'lost' : 'connect_failed');
             } else if (msg.status === 'disconnected') {
+              needsReconnectBackfill = true;
               setLiveSocketState('connecting');
               if (disconnectTimer === null) {
                 disconnectTimer = window.setTimeout(() => {
@@ -644,6 +570,7 @@ export const App: React.FC = () => {
           const target = metaRef.current;
           if (!target) continue;
           if (msg.ev === 'T' || msg.ev === 'AM') {
+            bufferLiveEvent(msg);
             setBars((prevBars) => applyLiveEventToBars(prevBars, msg, target));
           }
         }
@@ -665,6 +592,7 @@ export const App: React.FC = () => {
           disconnectTimer = null;
         }
         if (!closed) {
+          if (wasLive) needsReconnectBackfill = true;
           reportError(wasLive ? 'lost' : 'connect_failed');
           scheduleReconnect();
         }
@@ -705,6 +633,8 @@ export const App: React.FC = () => {
     responseMeta?.extendedHours,
     responseMeta?.extendedFallback,
     liveReconnectNonce,
+    triggerBackfill,
+    bufferLiveEvent,
   ]);
 
   // Keep view range anchored to latest bar when follow-tail is active
@@ -721,7 +651,7 @@ export const App: React.FC = () => {
     e.preventDefault();
     const cleaned = symbolInput.trim().toUpperCase();
     if (!cleaned) return;
-    resumeFeed();
+    resumeFeed({ skipBackfill: cleaned !== symbol });
     setSymbolInput(cleaned);
     setSymbol(cleaned);
   };
@@ -859,7 +789,7 @@ export const App: React.FC = () => {
             value={preset}
             onChange={(e) => {
               const nextPreset = e.target.value as PeriodPresetId;
-              resumeFeed();
+              resumeFeed({ skipBackfill: true });
               setPreset(nextPreset);
               setBarSize(defaultBarSizeForPeriod(nextPreset, customFrom, customTo));
             }}
@@ -880,7 +810,7 @@ export const App: React.FC = () => {
             title="Bar interval (auto-snaps when changing time period)"
             value={barSize}
             onChange={(e) => {
-              resumeFeed();
+              resumeFeed({ skipBackfill: true });
               setBarSize(e.target.value as BarSizeId);
             }}
           >
@@ -1033,7 +963,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="btn btn-xs btn-paused-pill"
-              onClick={resumeFeed}
+              onClick={() => resumeFeed()}
               title={pauseMessageForReason(pauseReason)}
             >
               PAUSED · Resume
@@ -1066,8 +996,9 @@ export const App: React.FC = () => {
         const handleRetry = () => {
           setDismissedAlertKey(null);
           if (liveWsAlert) {
-            resumeFeed();
+            resumeFeed({ skipBackfill: true });
             setLiveReconnectNonce((n) => n + 1);
+            triggerBackfill();
           } else if (mode === 'historical' && !histAvailability) {
             setHistAvailRetryNonce((n) => n + 1);
           } else if (barsErrorAlert) {
