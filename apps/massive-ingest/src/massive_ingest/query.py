@@ -47,7 +47,7 @@ def query_ticker_ticks(
     return con.sql(
         """
         SELECT *
-        FROM read_parquet($glob, hive_partitioning=true)
+        FROM read_parquet($glob, hive_partitioning=true, union_by_name=true)
         WHERE date BETWEEN $start_date AND $end_date
           AND ticker = $ticker
         """,
@@ -80,7 +80,7 @@ def query_universe_ticks(
     return con.sql(
         """
         SELECT t.*
-        FROM read_parquet($glob, hive_partitioning=true) AS t
+        FROM read_parquet($glob, hive_partitioning=true, union_by_name=true) AS t
         SEMI JOIN (
             SELECT ticker, valid_from, valid_to
             FROM read_parquet($memberships_path)
@@ -111,11 +111,15 @@ def asof_join_trades_to_quotes(
     quotes_dataset: str = "us_stocks_sip/quotes_v1",
 ) -> duckdb.DuckDBPyRelation:
     """Align each trade causally with the latest completed 1s NBBO snapshot."""
-    trades_glob = silver_glob(storage_root, trades_dataset)
-    quotes_glob = silver_glob(storage_root, quotes_dataset)
+    root = str(storage_root).rstrip("/")
+    clean_trades = trades_dataset.strip("/")
     clean_quotes = quotes_dataset.strip("/")
+    day_trades_glob = (
+        f"{root}/silver/{clean_trades}/"
+        f"year={trading_date:%Y}/month={trading_date:%m}/date={trading_date:%Y-%m-%d}/*.parquet"
+    )
     day_quotes_glob = (
-        f"{str(storage_root).rstrip('/')}/silver/{clean_quotes}/"
+        f"{root}/silver/{clean_quotes}/"
         f"year={trading_date:%Y}/month={trading_date:%m}/date={trading_date:%Y-%m-%d}/*.parquet"
     )
     try:
@@ -133,8 +137,8 @@ def asof_join_trades_to_quotes(
         WITH t AS (
             SELECT ticker, sip_timestamp, participant_timestamp, price, size,
                    exchange, conditions, correction
-            FROM read_parquet($trades_glob, hive_partitioning=true)
-            WHERE date = $trading_date AND ticker = $ticker
+            FROM read_parquet($day_trades_glob, hive_partitioning=true)
+            WHERE ticker = $ticker
         ),
         q AS (
             SELECT ticker,
@@ -142,8 +146,8 @@ def asof_join_trades_to_quotes(
                    last_sip_timestamp AS quote_sip_timestamp,
                    bid_price, bid_size, ask_price, ask_size,
                    quote_updates, is_locked, {valid_col}
-            FROM read_parquet($quotes_glob, hive_partitioning=true)
-            WHERE date = $trading_date AND ticker = $ticker
+            FROM read_parquet($day_quotes_glob, hive_partitioning=true)
+            WHERE ticker = $ticker
         )
         SELECT
             t.*,
@@ -164,9 +168,8 @@ def asof_join_trades_to_quotes(
         ORDER BY t.sip_timestamp
         """,
         params={
-            "trades_glob": trades_glob,
-            "quotes_glob": quotes_glob,
-            "trading_date": trading_date,
+            "day_trades_glob": day_trades_glob,
+            "day_quotes_glob": day_quotes_glob,
             "ticker": ticker,
         },
     )

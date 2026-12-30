@@ -721,3 +721,95 @@ def test_recycled_ticker_warmup_respects_resolved_figi(tmp_path: Path) -> None:
     assert validated[0].validation_status == "out_of_scope"
     assert validated[0].composite_figi == "BBG_A"
 
+
+def test_audit3_refdata_warmup_veto_dedup_and_small_ratio(tmp_path: Path) -> None:
+    from forup_lake.storage import LocalStorage
+
+    from refdata.splits import _MembershipResolver, validate_splits_against_day_aggs
+
+    memberships = [
+        ("SP500", "PEAK", dt.date(2015, 12, 29), dt.date(2024, 3, 4), "BBG_PEAK", None),
+        ("SP500", "DOC", dt.date(2024, 3, 4), None, "BBG_PEAK", None),
+        ("SP500", "AAPL", dt.date(2015, 12, 29), None, "BBG_AAPL", None),
+    ]
+    resolver = _MembershipResolver(memberships, universe_id="SP500")
+    # REF-1: DOC during 120d pre-rename window while BBG_PEAK is active under PEAK.
+    assert resolver.is_ticker_in_scope("DOC", dt.date(2024, 1, 15)) is False
+    figi_doc, src_doc = resolver.resolve("DOC", dt.date(2024, 1, 15))
+    assert figi_doc == "BBG_PEAK"
+    assert src_doc == "universe_memberships_figi"  # NOT universe_memberships_warmup!
+
+    # REF-2: Bronze tickers veto prevents attaching unrelated delisted entity to BBG_PEAK.
+    bronze_veto = {
+        "DOC": [
+            {
+                "ticker": "DOC",
+                "composite_figi": "BBG_OLD_DOC",
+                "cik": "0001574540",
+                "active": False,
+                "list_date": "2013-07-19",
+                "delisted_utc": "2024-03-04T04:00:00Z",
+            }
+        ]
+    }
+    v_figi, v_src = resolver.resolve(
+        "DOC", dt.date(2024, 1, 15), bronze_tickers_index=bronze_veto
+    )
+    assert v_figi == "BBG_OLD_DOC"
+    assert v_src == "massive_bronze_tickers"
+
+    # REF-2: Small-ratio recycled split where DOC jumped ~0.85 while PEAK stayed ~1.00.
+    raw = [
+        {
+            "id": "doc-small-dup-1",
+            "ticker": "DOC",
+            "execution_date": "2024-01-15",
+            "split_from": 1.0,
+            "split_to": 1.18,
+            "adjustment_type": "stock_dividend",
+        },
+        {
+            "id": "doc-small-dup-2",
+            "ticker": "DOC",
+            "execution_date": "2024-01-15",
+            "split_from": 1.0,
+            "split_to": 1.19,
+            "adjustment_type": "stock_dividend",
+        },
+        # REF-4: Exact same ratio under two different adjustment_types -> deduplicated.
+        {
+            "id": "aapl-xtype-1",
+            "ticker": "AAPL",
+            "execution_date": "2024-06-10",
+            "split_from": 1.0,
+            "split_to": 2.0,
+            "adjustment_type": "forward_split",
+        },
+        {
+            "id": "aapl-xtype-2",
+            "ticker": "AAPL",
+            "execution_date": "2024-06-10",
+            "split_from": 1.0,
+            "split_to": 2.0,
+            "adjustment_type": "stock_dividend",
+        },
+    ]
+    records, unresolved = normalize_and_resolve_splits(raw, memberships, universe_id="SP500")
+    assert not unresolved
+    aapl_recs = [r for r in records if r.composite_figi == "BBG_AAPL"]
+    assert len(aapl_recs) == 1
+
+    massive_dir = tmp_path / "massive"
+    _write_day_agg(massive_dir, dt.date(2024, 1, 12), [("PEAK", 20.0, 20.0), ("DOC", 10.0, 10.0)])
+    _write_day_agg(massive_dir, dt.date(2024, 1, 15), [("PEAK", 20.02, 20.1), ("DOC", 8.45, 8.5)])
+    _write_day_agg(massive_dir, dt.date(2024, 6, 7), [("AAPL", 200.0, 200.0)])
+    _write_day_agg(massive_dir, dt.date(2024, 6, 10), [("AAPL", 100.2, 101.0)])
+    validated, report = validate_splits_against_day_aggs(
+        records, memberships, LocalStorage(massive_dir), universe_id="SP500"
+    )
+    assert report.ok is True
+    doc_vals = [s for s in validated if s.ticker == "DOC"]
+    assert len(doc_vals) == 1
+    assert doc_vals[0].composite_figi is None
+    assert doc_vals[0].validation_status == "out_of_scope"
+

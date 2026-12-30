@@ -105,8 +105,9 @@ def validate_no_overlaps(intervals: list[MembershipInterval]) -> None:
     by_figi: dict[tuple[str, str], list[MembershipInterval]] = defaultdict(list)
     for iv in intervals:
         figi = (iv.composite_figi or "").strip()
-        if figi:
-            by_figi[(iv.universe_id, figi)].append(iv)
+        cik = (iv.cik or "").strip()
+        key = figi or (f"CIK:{cik}:{iv.symbol.upper()}" if cik else f"TICKER:{iv.symbol.upper()}")
+        by_figi[(iv.universe_id, key)].append(iv)
 
     for (universe_id, figi), group in by_figi.items():
         ordered = sorted(group, key=lambda x: x.valid_from)

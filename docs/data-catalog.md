@@ -32,7 +32,7 @@ All apps resolve `FORUP_STORAGE_URI` to the **lake root** (e.g., `gs://blankbits
 | `experiments.ledger_runs` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/runs/{year}/{month}/{run_id}.json` | `(run_id)` | append_only_immutable |
 | `experiments.lockbox_2025` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/_ledger/lockbox_2025/{run_id}.json` | `(run_id)` | append_only_immutable |
 | `experiments.run_artifacts` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/{filename}` | `(run_id, filename)` | append_only_immutable |
-| `experiments.run_trades` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/trades.parquet` | `(run_id, event_id, exit_label)` | append_only_immutable |
+| `experiments.run_trades` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/trades.parquet` | `(run_id, path_id, event_id, exit_label)  # path_id nullable in single-pass mode` | append_only_immutable |
 | `experiments.run_daily_returns` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/daily_returns.parquet` | `(run_id, trading_date)` | append_only_immutable |
 | `experiments.run_cv_paths` | `experiments` | `apps/backtest-engine` | `v=1` | `experiments/runs/{run_id}/cv_paths.parquet` | `(run_id, path_id, trading_date)` | append_only_immutable |
 
@@ -271,8 +271,8 @@ Lightweight settled RTH daily OHLCV rollup emitted alongside trades_1s for fast 
 | `settled_close` | `DOUBLE` | Settled RTH close |
 | `settled_rth_volume` | `BIGINT` | Settled RTH share volume including official closing-auction prints (SUM(tod_10s_daily.settled_volume) == settled_rth_volume - settled_closing_auction_volume) |
 | `settled_rth_dollar_volume` | `DOUBLE` | Settled RTH dollar volume including official closing-auction prints |
-| `settled_closing_auction_volume` | `BIGINT` | Settled post-close official closing-auction share volume in (rth_close, rth_close + 300s] (already included in settled_rth_volume) |
-| `settled_closing_auction_dollar_volume` | `DOUBLE` | Settled post-close official closing-auction dollar volume in (rth_close, rth_close + 300s] (already included in settled_rth_dollar_volume) |
+| `settled_closing_auction_volume` | `BIGINT` | Settled post-close official closing-auction share volume in (rth_close, rth_close + 900s] (already included in settled_rth_volume) |
+| `settled_closing_auction_dollar_volume` | `DOUBLE` | Settled post-close official closing-auction dollar volume in (rth_close, rth_close + 900s] (already included in settled_rth_dollar_volume) |
 
 ### `derived.rollups.tod_10s_daily`
 
@@ -315,7 +315,7 @@ Dense RTH 1-second causal intraday buy-and-hold equal-weight SP500 basket index 
 | `outlier_step_constituents` | `UINTEGER` | Constituents whose 1s print hit the self-healing symmetric [0.5x, 2.0x] outlier clamp |
 | `max_constituent_abs_ret_1s` | `DOUBLE` | Maximum absolute constituent 1s step return observed in second |
 | `ew_ret_1s` | `DOUBLE` | 1s simple return of the causal intraday buy-and-hold equal-weight basket: ew_index[t] / ew_index[t-1] - 1 |
-| `ew_index` | `DOUBLE` | Cumulative intraday buy-and-hold basket level starting at 1.0 (fixed shares q_i = I_{s_i-1} / P_{i,s_i} on first RTH print) |
+| `ew_index` | `DOUBLE` | Cumulative intraday buy-and-hold basket level starting at 1.0 (fixed shares q_i = I_{s_i} / P_{i,s_i} on first RTH print) |
 | `ew_cum_log_ret` | `DOUBLE` | Cumulative intraday log return: ln(ew_index) |
 | `ew_dollar_volume_1s` | `DOUBLE` | Aggregate RTH constituent dollar volume in second (odd-lot inclusive) |
 
@@ -544,7 +544,7 @@ Per-run simulated trade log (ZSTD Parquet V2).
 - **Path:** `experiments/runs/{run_id}/trades.parquet`
 - **Owner:** `apps/backtest-engine`
 - **Tier:** `experiments` | **Format:** `parquet` | **Version:** `v=1`
-- **Partitioning:** `run_id` | **Grain:** `(run_id, event_id, exit_label)`
+- **Partitioning:** `run_id` | **Grain:** `(run_id, path_id, event_id, exit_label)  # path_id nullable in single-pass mode`
 - **Causality:** append_only_immutable
 - **Upstream:** none
 

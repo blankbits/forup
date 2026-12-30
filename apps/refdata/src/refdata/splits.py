@@ -266,11 +266,11 @@ def _load_memberships_for_resolution(
     ]
 
 
-def _canonical_key(composite_figi: str | None, cik: str | None) -> str | None:
+def _canonical_key(composite_figi: str | None, cik: str | None, ticker: str) -> str | None:
     if composite_figi:
         return composite_figi
     if cik:
-        return f"CIK:{cik}"
+        return f"CIK:{cik}:{ticker.upper()}"
     return None
 
 
@@ -301,7 +301,7 @@ class _MembershipResolver:
 
         sym_keys: dict[str, set[str]] = defaultdict(set)
         for uid, sym, vf, vt, iid, cik in rows:
-            key = _canonical_key(iid, cik)
+            key = _canonical_key(iid, cik, sym)
             self._by_symbol_all[sym].append((vf, vt, key))
             if uid == self.universe_id:
                 self._by_symbol[sym].append((vf, vt, key))
@@ -352,6 +352,10 @@ class _MembershipResolver:
         for vf, vt, key in self._by_symbol.get(ticker, ()):
             if resolved_figi and key and key != resolved_figi:
                 continue
+            if execution_date < vf and key:
+                active_tkr = self.active_ticker_for_key(key, execution_date)
+                if active_tkr is not None and active_tkr != ticker:
+                    continue
             lo = vf - self.warmup_delta
             if lo <= execution_date and (vt is None or execution_date < vt):
                 return True
@@ -400,6 +404,10 @@ class _MembershipResolver:
         for vf, vt, key in self._by_symbol_all.get(ticker, ()):
             if resolved_figi and key and key != resolved_figi:
                 continue
+            if execution_date < vf and key:
+                active_tkr = self.active_ticker_for_key(key, execution_date)
+                if active_tkr is not None and active_tkr != ticker:
+                    continue
             lo = vf - self.warmup_delta
             if lo <= execution_date and (vt is None or execution_date < vt):
                 return True
@@ -412,6 +420,26 @@ class _MembershipResolver:
             if vf <= execution_date and (vt is None or execution_date < vt):
                 return True
         return False
+
+    def _bronze_lookup_key(
+        self,
+        ticker: str,
+        execution_date: dt.date,
+        bronze_tickers_index: dict[str, list[dict[str, Any]]] | None,
+    ) -> str | None:
+        if bronze_tickers_index is None:
+            return None
+        match = match_bronze_ticker(
+            ticker,
+            execution_date.isoformat(),
+            "",
+            bronze_tickers_index,
+        )
+        if not match:
+            return None
+        return match.get("composite_figi") or (
+            f"CIK:{match['cik']}:{ticker.upper()}" if match.get("cik") else None
+        )
 
     def resolve(
         self,
@@ -435,20 +463,17 @@ class _MembershipResolver:
         if ticker in self._unambiguous:
             for vf, _vt, key in self._by_symbol.get(ticker, ()):
                 if key and (vf - self.warmup_delta) <= execution_date < vf:
-                    if bronze_tickers_index is not None:
-                        match = match_bronze_ticker(
-                            ticker,
-                            execution_date.isoformat(),
-                            "",
-                            bronze_tickers_index,
-                        )
-                        if match:
-                            m_figi = match.get("composite_figi") or (
-                                f"CIK:{match['cik']}" if match.get("cik") else None
-                            )
-                            if m_figi and m_figi != key:
-                                return m_figi, "massive_bronze_tickers"
+                    active_tkr = self.active_ticker_for_key(key, execution_date)
+                    if active_tkr is not None and active_tkr != ticker:
+                        # Issuer already trades under its pre-rename ticker; do NOT treat as warmup.
+                        continue
+                    m_figi = self._bronze_lookup_key(ticker, execution_date, bronze_tickers_index)
+                    if m_figi and m_figi != key:
+                        return m_figi, "massive_bronze_tickers"
                     return key, "universe_memberships_warmup"
+            m_figi = self._bronze_lookup_key(ticker, execution_date, bronze_tickers_index)
+            if m_figi and m_figi != self._unambiguous[ticker]:
+                return m_figi, "massive_bronze_tickers"
             sib = self._sibling_figi(ticker, execution_date)
             if sib is not None:
                 return sib, "universe_memberships_figi"
@@ -457,18 +482,9 @@ class _MembershipResolver:
 
         # 3. Offline Bronze Massive tickers reference fallback (for in-scope symbols only).
         if bronze_tickers_index is not None and self.is_in_scope(ticker, execution_date):
-            match = match_bronze_ticker(
-                ticker,
-                execution_date.isoformat(),
-                "",
-                bronze_tickers_index,
-            )
-            if match:
-                figi = match.get("composite_figi") or (
-                    f"CIK:{match['cik']}" if match.get("cik") else None
-                )
-                if figi:
-                    return figi, "massive_bronze_tickers"
+            m_figi = self._bronze_lookup_key(ticker, execution_date, bronze_tickers_index)
+            if m_figi:
+                return m_figi, "massive_bronze_tickers"
 
         return None, "unresolved"
 
@@ -485,7 +501,7 @@ def normalize_and_resolve_splits(
     resolver = _MembershipResolver(membership_rows, universe_id=universe_id)
 
     seen_ids: set[str] = set()
-    seen_figi_splits: set[tuple[str, dt.date, float, str]] = set()
+    seen_figi_splits: set[tuple[str, dt.date, float]] = set()
     records: list[NormalizedSplit] = []
     unresolved_in_scope: list[SplitValidationFinding] = []
 
@@ -552,7 +568,7 @@ def normalize_and_resolve_splits(
                 )
             )
         if figi is not None:
-            fg_key = (figi, exec_date, round(price_factor, 10), adj_type)
+            fg_key = (figi, exec_date, round(price_factor, 10))
             if fg_key in seen_figi_splits:
                 LOGGER.warning(
                     "Skipping duplicate split record %s for %s (%s) on %s (%s, %.6g)",
@@ -596,6 +612,63 @@ def normalize_and_resolve_splits(
     return records, unresolved_in_scope
 
 
+def _dedup_conflicting_splits(
+    splits: list[NormalizedSplit],
+    resolver: _MembershipResolver,
+    jump_ratio_map: dict[tuple[str, dt.date], float],
+) -> list[NormalizedSplit]:
+    """Deduplicate conflicting vendor rows sharing `(composite_figi, execution_date, adj_type)`."""
+    dup_groups: dict[tuple[str, dt.date, str], list[NormalizedSplit]] = defaultdict(list)
+    for sp in splits:
+        if sp.composite_figi is None and sp.validation_status == "out_of_scope":
+            continue
+        if sp.composite_figi is not None and resolver.is_in_scope(
+            sp.ticker, sp.execution_date, resolved_figi=sp.composite_figi
+        ):
+            dup_groups[(sp.composite_figi, sp.execution_date, sp.adjustment_type)].append(sp)
+    dropped_split_ids: set[str] = set()
+    for (figi, exec_d, adj_t), grp in dup_groups.items():
+        if len(grp) <= 1:
+            continue
+        obs = None
+        active_tkr = resolver.active_ticker_for_key(figi, exec_d)
+        probe_tkrs = ([active_tkr] if active_tkr else []) + [s.ticker for s in grp]
+        for probe_tkr in probe_tkrs:
+            cand = jump_ratio_map.get((probe_tkr, exec_d))
+            if cand is not None and cand > 0:
+                obs = cand
+                break
+        if obs is not None and obs > 0:
+            obs_val = obs
+            winner = min(
+                grp,
+                key=lambda s: (abs(math.log(obs_val / s.price_factor)), s.split_id),
+            )
+        else:
+            winner = min(
+                grp,
+                key=lambda s: (-abs(math.log(s.price_factor)), s.split_id),
+            )
+        for s in grp:
+            if s.split_id != winner.split_id:
+                dropped_split_ids.add(s.split_id)
+                LOGGER.warning(
+                    "Dropping conflicting duplicate split %s for %s (%s) on %s (%s, %.6g); "
+                    "keeping %s (%.6g)",
+                    s.split_id,
+                    s.ticker,
+                    figi,
+                    exec_d.isoformat(),
+                    adj_t,
+                    s.price_factor,
+                    winner.split_id,
+                    winner.price_factor,
+                )
+    if dropped_split_ids:
+        return [sp for sp in splits if sp.split_id not in dropped_split_ids]
+    return splits
+
+
 def validate_splits_against_day_aggs(
     splits: list[NormalizedSplit],
     membership_rows: list[tuple[str, str, dt.date, dt.date | None, str | None, str | None]],
@@ -624,6 +697,7 @@ def validate_splits_against_day_aggs(
     day_files = _list_day_aggs_files(massive_storage, start_date=start_date, end_date=end_date)
 
     if not day_files:
+        splits = _dedup_conflicting_splits(splits, resolver, {})
         in_scope_count = sum(
             1
             for s in splits
@@ -712,11 +786,17 @@ def validate_splits_against_day_aggs(
                 if prev_close > 0:
                     jump_ratio_map[(ticker, day)] = open_px / prev_close
 
+    # Deduplicate vendor duplicate rows sharing (composite_figi, execution_date) with slightly
+    # different ratios BEFORE demotion (so duplicate recycled-ticker rows collapse first and
+    # split_factors() never double-multiplies them). Distinct same-day corporate actions with
+    # different adjustment types are retained unless ratios conflict within the same type.
+    splits = _dedup_conflicting_splits(splits, resolver, jump_ratio_map)
+
     log_tol = math.log(jump_tolerance)
 
     # Demote speculative sibling-FIGI matches (e.g. recycled ticker FI 2021-10-04 vs FISV)
-    # when the active PIT ticker's unadjusted bar clearly contradicts the split ratio and
-    # neither adjacent trading day matches it either.
+    # when the active PIT ticker's unadjusted bar clearly contradicts the split ratio (or when
+    # a small-ratio split matches the recycled ticker's jump while active_tkr stayed flat).
     figi_date_counts: dict[tuple[str, dt.date], int] = defaultdict(int)
     for sp in splits:
         if sp.composite_figi is not None and sp.validation_status != "out_of_scope":
@@ -732,15 +812,25 @@ def validate_splits_against_day_aggs(
             active_tkr = resolver.active_ticker_for_key(sp.composite_figi, sp.execution_date)
             if active_tkr is not None and active_tkr != sp.ticker:
                 obs = jump_ratio_map.get((active_tkr, sp.execution_date))
-                if (
+                recycled_obs = jump_ratio_map.get((sp.ticker, sp.execution_date))
+                recycled_better = (
+                    obs is not None
+                    and obs > 0
+                    and recycled_obs is not None
+                    and recycled_obs > 0
+                    and abs(math.log(recycled_obs / sp.price_factor)) <= log_tol
+                    and abs(math.log(obs)) < abs(math.log(obs / sp.price_factor))
+                )
+                ratio_contradicted = (
                     obs is not None
                     and obs > 0
                     and abs(math.log(obs / sp.price_factor)) > log_tol
-                ):
+                )
+                if ratio_contradicted or recycled_better:
                     prev_d, next_d = date_neighbors.get(
                         (active_tkr, sp.execution_date), (None, None)
                     )
-                    adj_match = any(
+                    adj_match = ratio_contradicted and any(
                         (adj_obs := jump_ratio_map.get((active_tkr, adj_day))) is not None
                         and adj_obs > 0
                         and abs(math.log(adj_obs / sp.price_factor)) <= log_tol
@@ -750,14 +840,15 @@ def validate_splits_against_day_aggs(
                     if not adj_match:
                         LOGGER.warning(
                             "Demoting recycled-ticker sibling-FIGI split %s (%s on %s, "
-                            "expected=%.6g) from %s/%s: observed=%.6g contradicts ratio",
+                            "expected=%.6g) from %s/%s: observed=%.6g (recycled_obs=%s)",
                             sp.split_id,
                             sp.ticker,
                             sp.execution_date.isoformat(),
                             sp.price_factor,
                             sp.composite_figi,
                             active_tkr,
-                            obs,
+                            obs if obs is not None else float("nan"),
+                            f"{recycled_obs:.6g}" if recycled_obs is not None else "None",
                         )
                         demoted_splits.append(
                             NormalizedSplit(
@@ -773,58 +864,6 @@ def validate_splits_against_day_aggs(
                         continue
         demoted_splits.append(sp)
     splits = demoted_splits
-
-    # Deduplicate vendor duplicate rows sharing (composite_figi, execution_date, adjustment_type)
-    # with slightly different ratios (e.g., SLG 2020-12-14 stock_dividend 1.0343 vs 1.0279) so
-    # split_factors() never double-multiplies them.
-    dup_groups: dict[tuple[str, dt.date, str], list[NormalizedSplit]] = defaultdict(list)
-    for sp in splits:
-        if sp.composite_figi is None and sp.validation_status == "out_of_scope":
-            continue
-        if sp.composite_figi is not None and resolver.is_in_scope(
-            sp.ticker, sp.execution_date, resolved_figi=sp.composite_figi
-        ):
-            dup_groups[(sp.composite_figi, sp.execution_date, sp.adjustment_type)].append(sp)
-    dropped_split_ids: set[str] = set()
-    for (figi, exec_d, adj_t), grp in dup_groups.items():
-        if len(grp) <= 1:
-            continue
-        obs = None
-        active_tkr = resolver.active_ticker_for_key(figi, exec_d)
-        probe_tkrs = ([active_tkr] if active_tkr else []) + [s.ticker for s in grp]
-        for probe_tkr in probe_tkrs:
-            cand = jump_ratio_map.get((probe_tkr, exec_d))
-            if cand is not None and cand > 0:
-                obs = cand
-                break
-        if obs is not None and obs > 0:
-            obs_val = obs
-            winner = min(
-                grp,
-                key=lambda s: (abs(math.log(obs_val / s.price_factor)), s.split_id),
-            )
-        else:
-            winner = min(
-                grp,
-                key=lambda s: (-abs(math.log(s.price_factor)), s.split_id),
-            )
-        for s in grp:
-            if s.split_id != winner.split_id:
-                dropped_split_ids.add(s.split_id)
-                LOGGER.warning(
-                    "Dropping conflicting duplicate split %s for %s (%s) on %s (%s, %.6g); "
-                    "keeping %s (%.6g)",
-                    s.split_id,
-                    s.ticker,
-                    figi,
-                    exec_d.isoformat(),
-                    adj_t,
-                    s.price_factor,
-                    winner.split_id,
-                    winner.price_factor,
-                )
-    if dropped_split_ids:
-        splits = [sp for sp in splits if sp.split_id not in dropped_split_ids]
 
     splits_by_ticker_date: dict[tuple[str, dt.date], list[NormalizedSplit]] = defaultdict(list)
     combined_factor_by_td: dict[tuple[str, dt.date], float] = defaultdict(lambda: 1.0)
@@ -1179,6 +1218,7 @@ def sync_splits(
         strict_in_scope_figi=True,
     )
 
+    resolver = _MembershipResolver(membership_rows, universe_id=universe_id)
     validation: SplitsValidationReport | None = None
     if validate_bars:
         records, validation = validate_splits_against_day_aggs(
@@ -1189,8 +1229,9 @@ def sync_splits(
             start_date=start_date,
             end_date=end_date,
         )
+    else:
+        records = _dedup_conflicting_splits(records, resolver, {})
 
-    resolver = _MembershipResolver(membership_rows, universe_id=universe_id)
     in_scope_count = sum(
         1
         for r in records

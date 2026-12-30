@@ -442,6 +442,7 @@ class RefdataClient:
             self.universe_coverage(uid)
             params["memberships_path"] = self._local_table_path("universe_memberships")
             params["universe_id"] = uid
+            clauses.append("COALESCE(s.validation_status, '') != 'out_of_scope'")
             clauses.append(
                 """
                 EXISTS (
@@ -609,7 +610,7 @@ class RefdataClient:
         return [_row_to_split_dict(row) for row in fetched]
 
     def instrument_history_by_figi(self, composite_figi: str) -> list[dict[str, str | None]]:
-        """Return membership intervals matching `composite_figi` (or `CIK:<cik>`)."""
+        """Return membership intervals matching `composite_figi` (or `CIK:<cik>[:<ticker>]`)."""
         key = composite_figi.strip()
         if not key:
             return []
@@ -623,10 +624,11 @@ class RefdataClient:
                        valid_from, valid_to
                 FROM read_parquet(?)
                 WHERE composite_figi = ?
+                   OR ('CIK:' || coalesce(cik, '') || ':' || upper(ticker)) = ?
                    OR ('CIK:' || coalesce(cik, '')) = ?
                 ORDER BY universe_id, valid_from
                 """,
-                [memberships_path, key, key],
+                [memberships_path, key, key, key],
             ).fetchall()
         finally:
             con.close()

@@ -836,3 +836,37 @@ def test_stage_local_input_raises_on_missing_local_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="missing.parquet"):
         stage_local_input(storage, "silver/missing.parquet", tmp_path / "stage")
 
+
+def test_refdata_dual_class_cik_fallback_preserves_both_tickers(tmp_path: Path) -> None:
+    import duckdb
+
+    from forup_lake.refdata import RefdataSnapshot
+    from forup_lake.storage import LocalStorage
+
+    ref_root = tmp_path / "refdata"
+    mem_path = ref_root / "silver" / "universe_memberships.parquet"
+    mem_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE m (
+                universe_id VARCHAR, ticker VARCHAR, valid_from DATE, valid_to DATE,
+                name VARCHAR, composite_figi VARCHAR, share_class_figi VARCHAR, cik VARCHAR
+            );
+            INSERT INTO m VALUES
+              ('SP500', 'FOX',  DATE '2015-12-29', DATE '2019-03-19',
+               '21CF B', NULL, NULL, '0001308161'),
+              ('SP500', 'FOXA', DATE '2015-12-29', DATE '2019-03-19',
+               '21CF A', NULL, NULL, '0001308161');
+            """
+        )
+        con.execute(f"COPY m TO '{mem_path}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    snap = RefdataSnapshot.load(LocalStorage(ref_root), universe_id="SP500", require_splits=False)
+    active = snap.active_members(dt.date(2016, 1, 4))
+    assert sorted(tkr for _k, tkr in active) == ["FOX", "FOXA"]
+    assert len({k for k, _tkr in active}) == 2
+

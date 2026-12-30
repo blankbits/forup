@@ -406,8 +406,7 @@ def match_bronze_ticker(
     else:
         best_list_date = str(best.get("list_date") or "").strip()
         best_delisted = str(best.get("delisted_utc") or "").strip()
-        if bool(best.get("active", False)) and not best_list_date and not best_delisted:
-            return None
+        other_alive = False
         if len(ranked) > 1:
             alive_ids = {
                 (str(r.get("composite_figi") or "").strip(), str(r.get("cik") or "").strip())
@@ -417,6 +416,29 @@ def match_bronze_ticker(
             }
             if len(alive_ids) > 1:
                 return None
+            other_alive = any(
+                r is not best
+                and _rank(r)[0] == top_rank[0]
+                and (
+                    str(r.get("composite_figi") or "").strip(),
+                    str(r.get("cik") or "").strip(),
+                )
+                != (best_figi, best_cik)
+                for r in ranked
+            )
+        has_prior_delisted = any(
+            str(r.get("delisted_utc") or "").strip()[:10]
+            and str(r.get("delisted_utc") or "").strip()[:10] < as_of_iso
+            for r in ranked
+            if r is not best
+        )
+        if (
+            bool(best.get("active", False))
+            and not best_list_date
+            and not best_delisted
+            and (not has_prior_delisted or other_alive)
+        ):
+            return None
 
     return {
         "composite_figi": best_figi,
