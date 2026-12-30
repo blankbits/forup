@@ -18,6 +18,7 @@ Follow this runbook whenever creating or deploying an app under `apps/` in `blan
 3. Use `<kebab-case-name>` for `apps/<kebab-case-name>/` and `<snake_case>` for its Python package (`src/<snake_case>/`).
 4. Reuse [`packages/forup-lake`](../../../packages/forup-lake) (`storage`, `paths`, `catalog`, `duckdb_utils`, `manifest`, `refdata`, `testing`) and [`packages/forup-web`](../../../packages/forup-web) (`theme.css`, `favicon.svg`, `compose_app_css`, `serve_http_with_graceful_shutdown`). **Do not** copy `storage.py`, `:root` CSS tokens, or `favicon.svg` into a new app.
 5. Land any new GCS dataset or shared contract change in `packages/forup-lake/src/forup_lake/catalog/datasets.yaml` first (and regenerate `docs/data-catalog.md`).
+6. Keep new production logic files `<= 600` LOC and routines/components `<= 200` lines from commit 1 (enforced across all apps by `checks/size_baselines.json` and `biome.json` in `forup-pr-invariants`).
 
 ## 2. Standard Directory Skeleton
 

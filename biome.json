@@ -28,7 +28,58 @@
       },
       "correctness": {
         "useExhaustiveDependencies": "warn"
+      },
+      "complexity": {
+        "noExcessiveLinesPerFunction": {
+          "level": "error",
+          "options": {
+            "maxLines": 200,
+            "skipBlankLines": true,
+            "skipIifes": true
+          }
+        }
       }
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": [
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/__tests__/**",
+        "**/test/**",
+        "**/tests/**"
+      ],
+      "linter": {
+        "rules": {
+          "complexity": {
+            "noExcessiveLinesPerFunction": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "**/apps/price-chart/historicalStore.js",
+        "**/apps/price-chart/src/App.tsx",
+        "**/apps/price-chart/src/engine/ChartCanvasRenderer.ts",
+        "**/apps/price-ladder-viewer/historicalStore.js",
+        "**/apps/price-ladder-viewer/liveVapBackfill.js",
+        "**/apps/price-ladder-viewer/server.js",
+        "**/apps/price-ladder-viewer/src/App.tsx",
+        "**/apps/price-ladder-viewer/src/components/PriceLadderPanel.tsx",
+        "**/apps/price-ladder-viewer/src/engine/LadderCanvasRenderer.ts",
+        "**/apps/price-ladder-viewer/src/workers/feedWorker.ts",
+        "**/packages/forup-node-lake/src/duckdbClient.js",
+        "**/packages/forup-node-lake/src/httpServer.js"
+      ],
+      "linter": {
+        "rules": {
+          "complexity": {
+            "noExcessiveLinesPerFunction": "warn"
+          }
+        }
+      }
+    }
+  ]
 }

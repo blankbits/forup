@@ -560,3 +560,32 @@ def test_web_servers_install_graceful_sigterm_shutdown() -> None:
         if "installGracefulShutdown(" not in server_js.read_text(encoding="utf-8"):
             missing.append(str(server_js.relative_to(REPO_ROOT)))
     assert not missing, f"Web servers missing graceful SIGTERM shutdown helper: {missing}"
+
+
+def test_prod_file_and_python_function_size_ratchets() -> None:
+    from checks.review.policy import load_review_policy
+    from checks.size_guard import (
+        BASELINE_FILENAME,
+        check_file_size_ratchet,
+        check_python_function_size_ratchet,
+        load_size_baselines,
+    )
+
+    baselines = load_size_baselines(REPO_ROOT / BASELINE_FILENAME)
+    policy = load_review_policy(REPO_ROOT, "")
+    assert baselines["max_file_lines"] == policy.max_prepack_file_lines, (
+        f"{BASELINE_FILENAME} max_file_lines ({baselines['max_file_lines']}) must match "
+        f"checks/review_policy.json max_prepack_file_lines ({policy.max_prepack_file_lines})"
+    )
+    file_violations = check_file_size_ratchet(REPO_ROOT, baselines)
+    assert not file_violations, "Production file size ratchet failed:\n" + "\n".join(file_violations)
+    fn_violations = check_python_function_size_ratchet(REPO_ROOT, baselines)
+    assert not fn_violations, "Python function size ratchet failed:\n" + "\n".join(fn_violations)
+
+
+def test_biome_size_override_paths_exist() -> None:
+    from checks.size_guard import check_biome_grandfathered_paths
+
+    violations = check_biome_grandfathered_paths(REPO_ROOT)
+    assert not violations, "Stale biome.json size override path(s):\n" + "\n".join(violations)
+
