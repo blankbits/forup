@@ -50,6 +50,7 @@ from forup_lake.refdata import RefdataSnapshot
 from forup_lake.storage import StorageBackend, stage_local_input, verify_local_parquet
 
 from signals.config import SignalsConfig
+from signals.detectors.level_touches_validate import validate_level_touches_date
 from signals.registry import DetectorBuildResult, DetectorContext, ValidationIssue
 from signals.tod import (
     TOD_10S_ROLLUP_BIN_WIDTH_S,
@@ -848,9 +849,9 @@ def _compute_first_touch_events(
                     if armed[key] or key in touched_this_bar:
                         continue
                     if l_px <= 0 or (b_low <= l_px <= b_high):
-                        dist_away = 0.0
-                    else:
-                        dist_away = min(abs(b_low - l_px), abs(b_high - l_px)) / l_px
+                        away_since[key] = away_side[key] = None
+                        continue
+                    dist_away = min(abs(b_low - l_px), abs(b_high - l_px)) / l_px
                     if dist_away >= excursion_frac:
                         cur_side = "above" if b_low > l_px else "below"
                         started = away_since[key]
@@ -1355,6 +1356,21 @@ def detect_level_touches_for_date(
     cooldown_s = int(config.level_touches.retouch_cooldown_s)
     z_eps = float(config.level_touches.z_eps)
     bin_width_s = int(config.tod.tod_bin_width_s)
+    if bin_width_s != TOD_10S_ROLLUP_BIN_WIDTH_S:
+        raise ValueError(
+            f"level_touches requires tod_bin_width_s={TOD_10S_ROLLUP_BIN_WIDTH_S}, "
+            f"got {bin_width_s}."
+        )
+    if tuple(int(w) for w in config.tod.level_windows_td) != _LEVEL_WINDOWS:
+        raise ValueError(
+            f"level_touches requires level_windows_td={_LEVEL_WINDOWS}, "
+            f"got {config.tod.level_windows_td!r}."
+        )
+    if tuple(int(w) for w in config.tod.tod_windows_td) != _TOD_WINDOWS:
+        raise ValueError(
+            f"level_touches requires tod_windows_td={_TOD_WINDOWS}, "
+            f"got {config.tod.tod_windows_td!r}."
+        )
 
     base_scratch = scratch_root or (
         Path(config.storage.scratch_dir) if config.storage.scratch_dir else None
@@ -1504,83 +1520,12 @@ class LevelTouchesDetector:
         con: duckdb.DuckDBPyConnection,
         tmp_dir: Path,
     ) -> list[ValidationIssue]:
-        issues: list[ValidationIssue] = []
-        day_iso = trading_date.isoformat()
-        rel = self.output_rel_path(trading_date, config)
-        local = stage_local_input(signals_storage, rel, tmp_dir)
-        schema_errs = validate_parquet_schema(local, self.dataset_id)
-        if schema_errs:
-            issues.append(
-                ValidationIssue(
-                    self.name,
-                    day_iso,
-                    "catalog_schema",
-                    f"Catalog schema drift: {'; '.join(schema_errs)}",
-                )
-            )
-            if any(err.startswith("missing column ") for err in schema_errs):
-                return issues
-        sql_path = _quote_sql_str(str(local))
-
-        dup_row = con.execute(
-            f"SELECT COUNT(*) - COUNT(DISTINCT event_id) FROM read_parquet({sql_path})"
-        ).fetchone()
-        assert dup_row is not None
-        (dup_ev,) = dup_row
-        if dup_ev > 0:
-            issues.append(
-                ValidationIssue(
-                    self.name,
-                    day_iso,
-                    "unique_event_id",
-                    f"Found {dup_ev} duplicate event_id rows.",
-                )
-            )
-
-        sess = session_info(trading_date)
-        desc_rows = con.execute(f"DESCRIBE SELECT * FROM read_parquet({sql_path})").fetchall()
-        cols_types = {str(r[0]): str(r[1]).upper() for r in desc_rows}
-        finite_preds = [
-            f"({col} IS NOT NULL AND NOT isfinite({col}))"
-            for col, dtype in cols_types.items()
-            if "DOUBLE" in dtype or "FLOAT" in dtype
-        ]
-        frac_preds = [
-            f"({col} IS NOT NULL AND ({col} < 0.0 OR {col} > 1.0 + 1e-9))"
-            for col in ("iso_vol_frac_60s", "odd_lot_vol_frac_60s")
-            if col in cols_types
-        ]
-        extra_preds = [*finite_preds, *frac_preds]
-        extra_sql = ("OR " + " OR ".join(extra_preds)) if extra_preds else ""
-
-        bad_row = con.execute(
-            f"""
-            SELECT COUNT(*)
-            FROM read_parquet({sql_path})
-            WHERE primary_level_date >= trading_date
-               OR sec_since_open < 1
-               OR sec_since_open > {sess.session_duration_s}
-               OR signal_ts_ns <= {sess.rth_open_ts_ns}
-               OR signal_ts_ns > {sess.rth_close_ts_ns}
-               OR vol_10s > vol_60s
-               OR vol_60s > vol_300s
-               OR vol_300s > cum_vol
-               OR level_count_touched != len(levels_touched)
-               OR approach_side NOT IN ('from_below', 'from_above', 'gapped_beyond')
-               OR level_side NOT IN ('high', 'low')
-               {extra_sql}
-            """
-        ).fetchone()
-        assert bad_row is not None
-        (bad_cand,) = bad_row
-        if bad_cand > 0:
-            issues.append(
-                ValidationIssue(
-                    self.name,
-                    day_iso,
-                    "structural_invariants",
-                    f"Found {bad_cand} candidate rows failing causality/RTH/volume/finite/"
-                    "schema checks.",
-                )
-            )
-        return issues
+        return validate_level_touches_date(
+            self.name,
+            self.dataset_id,
+            trading_date,
+            config=config,
+            signals_storage=signals_storage,
+            con=con,
+            tmp_dir=tmp_dir,
+        )

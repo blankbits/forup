@@ -46,7 +46,6 @@
     "apps/refdata/src/refdata/splits.py::validate_splits_against_day_aggs": 423,
     "apps/signals/src/signals/detectors/level_touches.py::_compute_first_touch_events": 232,
     "apps/signals/src/signals/detectors/level_touches.py::_load_candidate_bars": 349,
-    "apps/signals/src/signals/detectors/level_touches_nbbo.py::enrich_level_touches_nbbo_for_date": 233,
     "apps/signals/src/signals/tod.py::compute_tod_baselines_for_points": 554,
     "checks/review/agent.py::run_review": 248,
     "packages/forup-lake/src/forup_lake/testing.py::build_mini_lake": 355
