@@ -4,6 +4,7 @@ import type {
   NormalizedDepthLevel,
   NormalizedMarketEvent,
 } from '../../types/market';
+import { isCrossedOrStubQuote } from '../quoteSanitizer';
 import { parseConditionList } from '../tradeConditions';
 
 const BASE_EXCLUDED_TRADE_CONDITIONS = new Set([15, 16, 38, 42, 43, 44, 46, 48, 49, 50, 51, 54]);
@@ -142,9 +143,8 @@ export function parseMassivePayload(
       const qExcluded =
         assetClass === 'stocks' &&
         Boolean(rawQConds?.some((c) => NBBO_EXCLUDED_QUOTE_CONDITIONS.has(Number(c))));
-      const crossed =
-        assetClass === 'stocks' && bp !== null && ap !== null && bp > 0 && ap > 0 && bp > ap;
-      if (qExcluded || crossed) {
+      const crossedOrStub = isCrossedOrStubQuote(bp, ap);
+      if (qExcluded || crossedOrStub) {
         out.push({
           kind: 'quote',
           symbol: sym,
@@ -183,6 +183,7 @@ export function parseMassivePayload(
       const bp = toFiniteNumber(msg.bp);
       const ap = toFiniteNumber(msg.ap);
       const t = toFiniteNumber(msg.t) ?? receivedAtMs;
+      if (isCrossedOrStubQuote(bp, ap)) continue;
       out.push({
         kind: 'quote',
         symbol: sym,
@@ -207,6 +208,7 @@ export function parseMassivePayload(
       const bp = toFiniteNumber(msg.b);
       const ap = toFiniteNumber(msg.a);
       const t = toFiniteNumber(msg.t) ?? receivedAtMs;
+      if (isCrossedOrStubQuote(bp, ap)) continue;
       out.push({
         kind: 'quote',
         symbol: sym,

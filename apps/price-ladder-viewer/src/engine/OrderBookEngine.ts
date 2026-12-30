@@ -15,6 +15,7 @@ import {
   type VapTuple,
 } from '../types/market';
 import { priceToTick, tickToPrice } from './priceUtils';
+import { isCrossedOrStubQuote, isPriceExcludedTrade } from './quoteSanitizer';
 
 interface DepthEntry {
   size: number;
@@ -334,6 +335,7 @@ export class OrderBookEngine {
 
   /** Apply an L1 NBBO / BBO quote. */
   applyQuote(q: NormalizedQuote): void {
+    const badPair = isCrossedOrStubQuote(q.bidPrice, q.askPrice);
     this.seq++;
     this.isL1Only = true;
     const now = q.receivedAtMs;
@@ -347,54 +349,34 @@ export class OrderBookEngine {
     const prevBestAsk = this.bestAskTick;
 
     const allowZeroSize = this.spec.assetClass === 'forex';
-    if (
-      q.bidPrice !== null &&
-      q.bidPrice > 0 &&
-      (allowZeroSize ? q.bidSize >= 0 : q.bidSize > 0)
-    ) {
+    const bOk =
+      !badPair && q.bidPrice !== null && q.bidPrice > 0 && (allowZeroSize ? q.bidSize >= 0 : q.bidSize > 0);
+    if (bOk && q.bidPrice !== null) {
       const bTick = priceToTick(q.bidPrice, this.spec.tickSize);
-      if (prevBestBid >= 0 && prevBestBid !== bTick) {
-        this.bids.delete(prevBestBid);
-      }
-      this.bids.set(bTick, {
-        size: q.bidSize,
-        orderCount: 1,
-        exchange: q.bidExchange,
-        updatedMs: now,
-      });
+      if (prevBestBid >= 0 && prevBestBid !== bTick) this.bids.delete(prevBestBid);
+      this.bids.set(bTick, { size: q.bidSize, orderCount: 1, exchange: q.bidExchange, updatedMs: now });
       this.bestBidTick = bTick;
       this.bestBidPrice = q.bidPrice;
       this.bestBidExchange = q.bidExchange;
     } else if (prevBestBid >= 0) {
       this.bids.delete(prevBestBid);
       this.bestBidTick = -1;
-      this.bestBidPrice = 0;
-      this.bestBidExchange = 0;
+      this.bestBidPrice = this.bestBidExchange = 0;
     }
 
-    if (
-      q.askPrice !== null &&
-      q.askPrice > 0 &&
-      (allowZeroSize ? q.askSize >= 0 : q.askSize > 0)
-    ) {
+    const aOk =
+      !badPair && q.askPrice !== null && q.askPrice > 0 && (allowZeroSize ? q.askSize >= 0 : q.askSize > 0);
+    if (aOk && q.askPrice !== null) {
       const aTick = priceToTick(q.askPrice, this.spec.tickSize);
-      if (prevBestAsk >= 0 && prevBestAsk !== aTick) {
-        this.asks.delete(prevBestAsk);
-      }
-      this.asks.set(aTick, {
-        size: q.askSize,
-        orderCount: 1,
-        exchange: q.askExchange,
-        updatedMs: now,
-      });
+      if (prevBestAsk >= 0 && prevBestAsk !== aTick) this.asks.delete(prevBestAsk);
+      this.asks.set(aTick, { size: q.askSize, orderCount: 1, exchange: q.askExchange, updatedMs: now });
       this.bestAskTick = aTick;
       this.bestAskPrice = q.askPrice;
       this.bestAskExchange = q.askExchange;
     } else if (prevBestAsk >= 0) {
       this.asks.delete(prevBestAsk);
       this.bestAskTick = -1;
-      this.bestAskPrice = 0;
-      this.bestAskExchange = 0;
+      this.bestAskPrice = this.bestAskExchange = 0;
     }
   }
 
@@ -480,9 +462,17 @@ export class OrderBookEngine {
     // sub-penny midpoint trades are not misclassified by priceToTick rounding.
     let side: -1 | 0 | 1 = tr.sideHint;
     if (side === 0) {
-      if (this.bestAskPrice > 0 && tr.price >= this.bestAskPrice) {
+      if (
+        this.bestAskPrice > 0 &&
+        (tr.price > this.bestAskPrice ||
+          (tr.price === this.bestAskPrice && this.bestBidPrice !== this.bestAskPrice))
+      ) {
         side = 1; // Lifted the ask
-      } else if (this.bestBidPrice > 0 && tr.price <= this.bestBidPrice) {
+      } else if (
+        this.bestBidPrice > 0 &&
+        (tr.price < this.bestBidPrice ||
+          (tr.price === this.bestBidPrice && this.bestBidPrice !== this.bestAskPrice))
+      ) {
         side = -1; // Hit the bid
       } else if (
         this.bestBidPrice > 0 &&
@@ -490,19 +480,13 @@ export class OrderBookEngine {
         this.bestBidPrice < this.bestAskPrice
       ) {
         const midPrice = (this.bestBidPrice + this.bestAskPrice) / 2;
-        if (tr.price > midPrice) {
-          side = 1;
-        } else if (tr.price < midPrice) {
-          side = -1;
-        } else if (this.lastPrice > 0) {
-          if (tr.price > this.lastPrice) side = 1;
-          else if (tr.price < this.lastPrice) side = -1;
-          else side = this.lastSide;
+        if (tr.price > midPrice) side = 1;
+        else if (tr.price < midPrice) side = -1;
+        else if (this.lastPrice > 0) {
+          side = tr.price > this.lastPrice ? 1 : tr.price < this.lastPrice ? -1 : this.lastSide;
         }
       } else if (this.lastPrice > 0) {
-        if (tr.price > this.lastPrice) side = 1;
-        else if (tr.price < this.lastPrice) side = -1;
-        else side = this.lastSide;
+        side = tr.price > this.lastPrice ? 1 : tr.price < this.lastPrice ? -1 : this.lastSide;
       }
     }
 
@@ -511,9 +495,11 @@ export class OrderBookEngine {
     this.lastSize = tr.size;
     this.lastSide = side;
 
-    if (this.openPrice === 0) this.openPrice = tr.price;
-    if (this.highPrice === 0 || tr.price > this.highPrice) this.highPrice = tr.price;
-    if (this.lowPrice === 0 || tr.price < this.lowPrice) this.lowPrice = tr.price;
+    if (!isPriceExcludedTrade(tr.conditions)) {
+      if (this.openPrice === 0) this.openPrice = tr.price;
+      if (this.highPrice === 0 || tr.price > this.highPrice) this.highPrice = tr.price;
+      if (this.lowPrice === 0 || tr.price < this.lowPrice) this.lowPrice = tr.price;
+    }
 
     this.totalVolume += tr.size;
     this.notionalSum += tr.price * tr.size;

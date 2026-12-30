@@ -212,6 +212,33 @@ describe('createDuckDbLakeClient', () => {
     assert.deepEqual(scopesSeen, ['https://www.googleapis.com/auth/devstorage.read_only']);
   });
 
+  it('re-initializes GoogleAuth after invalidateAuthToken (NL-1)', async () => {
+    const mockDb = makeMockDuckDb();
+    let ctorCalls = 0;
+    class MockGoogleAuth {
+      constructor() {
+        ctorCalls += 1;
+      }
+      async getClient() {
+        return {
+          credentials: { expiry_date: Date.now() + 600_000 },
+          async getAccessToken() {
+            return { token: `tok-${ctorCalls}` };
+          },
+        };
+      }
+    }
+    const client = createDuckDbLakeClient({
+      DuckDBInstance: mockDb.DuckDBInstance,
+      GoogleAuth: MockGoogleAuth,
+    });
+    assert.equal(await client.getAuthToken(), 'tok-1');
+    assert.equal(ctorCalls, 1);
+    client.invalidateAuthToken();
+    assert.equal(await client.getAuthToken(), 'tok-2');
+    assert.equal(ctorCalls, 2);
+  });
+
   it('paginates listGcsDatasetObjects with Bearer auth', async () => {
     const mockDb = makeMockDuckDb();
     const seenUrls = [];

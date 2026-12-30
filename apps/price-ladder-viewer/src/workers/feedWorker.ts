@@ -462,6 +462,9 @@ function openClusterSocket(assetClass: AssetClass, attempt = 0): void {
         if (vp.spec.assetClass !== assetClass) continue;
         if (vp.spec.symbol.toUpperCase() !== ev.symbol) continue;
         if (ev.kind === 'quote') {
+          if (vp.lastQuoteTimestampMs > 0 && ev.timestampMs < vp.lastQuoteTimestampMs) {
+            continue;
+          }
           if (ev.timestampMs > vp.lastQuoteTimestampMs) {
             vp.lastQuoteTimestampMs = ev.timestampMs;
           }
@@ -605,6 +608,8 @@ function setPaused(paused: boolean, reason?: string): void {
 
   if (appMode === 'live') {
     for (const vp of ladders.values()) {
+      vp.engine.resetBook();
+      vp.lastQuoteTimestampMs = 0;
       vp.liveBootstrapDone = currentConfig.mode === 'custom-ws';
       vp.lastBootstrapTradeMs = 0;
       vp.preBootstrapTrades = [];
@@ -874,25 +879,19 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
       const vp = ladders.get(msg.ladderId);
       if (!vp) return;
       vp.engine.resetSession();
-      const payloadToApply =
-        msg.payload.quote &&
-        vp.lastQuoteTimestampMs > 0 &&
-        msg.payload.quote.timestampMs < vp.lastQuoteTimestampMs
-          ? { ...msg.payload, quote: null }
-          : msg.payload;
+      const q = msg.payload.quote;
+      const staleQ = q && vp.lastQuoteTimestampMs > 0 && q.timestampMs < vp.lastQuoteTimestampMs;
+      const payloadToApply = staleQ ? { ...msg.payload, quote: null } : msg.payload;
       vp.engine.applyBootstrap(payloadToApply);
+      const nextQTs = payloadToApply.quote?.timestampMs ?? 0;
+      if (nextQTs > vp.lastQuoteTimestampMs) vp.lastQuoteTimestampMs = nextQTs;
       vp.liveBootstrapDone = true;
       vp.lastBootstrapTradeMs = msg.payload.lastTradeMs ?? 0;
-      if (vp.preBootstrapTrades.length > 0) {
-        const cutoff = vp.lastBootstrapTradeMs;
-        for (let i = 0; i < vp.preBootstrapTrades.length; i++) {
-          const tr = vp.preBootstrapTrades[i];
-          if (cutoff <= 0 || tr.timestampMs > cutoff) {
-            vp.engine.applyTrade(tr);
-          }
-        }
-        vp.preBootstrapTrades = [];
+      const cutoff = vp.lastBootstrapTradeMs;
+      for (const tr of vp.preBootstrapTrades) {
+        if (cutoff <= 0 || tr.timestampMs > cutoff) vp.engine.applyTrade(tr);
       }
+      vp.preBootstrapTrades = [];
       vp.centerTick = vp.engine.getMidTick();
       vp.initializedCenter = vp.engine.bestBidTick >= 0 || vp.engine.lastTick >= 0;
       vp.dirty = true;

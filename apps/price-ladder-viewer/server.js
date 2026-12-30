@@ -20,6 +20,7 @@ import {
   computeSessionStartNs,
   createLiveVapBackfiller,
 } from './liveVapBackfill.js';
+import { isValidQuotePair } from './quoteSanitizer.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -292,8 +293,7 @@ async function handleBootstrap(req, res, url) {
         const qCondExcluded =
           Array.isArray(qRow.conditions) &&
           qRow.conditions.some((c) => NBBO_EXCLUDED_QUOTE_CONDITIONS.has(Number(c)));
-        const crossed = Number.isFinite(bp) && Number.isFinite(ap) && bp > 0 && ap > 0 && bp > ap;
-        if (!qCondExcluded && !crossed && (bp > 0 || ap > 0)) {
+        if (!qCondExcluded && isValidQuotePair(bp, ap)) {
           // US equities SIP quotes report sizes in round lots (100 shares); trades are exact shares.
           quote = {
             bidPrice: Number.isFinite(bp) && bp > 0 ? bp : null,
@@ -305,21 +305,18 @@ async function handleBootstrap(req, res, url) {
             timestampMs: toEpochMs(qRow.sip_timestamp || qRow.participant_timestamp),
           };
         }
-      } else if (ticker?.lastQuote && (ticker.lastQuote.p > 0 || ticker.lastQuote.P > 0)) {
+      } else if (ticker?.lastQuote && isValidQuotePair(Number(ticker.lastQuote.p), Number(ticker.lastQuote.P))) {
         const bp = Number(ticker.lastQuote.p);
         const ap = Number(ticker.lastQuote.P);
-        const crossed = Number.isFinite(bp) && Number.isFinite(ap) && bp > 0 && ap > 0 && bp > ap;
-        if (!crossed) {
-          quote = {
-            bidPrice: Number.isFinite(bp) && bp > 0 ? bp : null,
-            bidSize: (Number(ticker.lastQuote.s) || 0) * US_EQUITY_ROUND_LOT_SIZE,
-            askPrice: Number.isFinite(ap) && ap > 0 ? ap : null,
-            askSize: (Number(ticker.lastQuote.S) || 0) * US_EQUITY_ROUND_LOT_SIZE,
-            bidExchange: 0,
-            askExchange: 0,
-            timestampMs: toEpochMs(ticker.lastQuote.t),
-          };
-        }
+        quote = {
+          bidPrice: Number.isFinite(bp) && bp > 0 ? bp : null,
+          bidSize: (Number(ticker.lastQuote.s) || 0) * US_EQUITY_ROUND_LOT_SIZE,
+          askPrice: Number.isFinite(ap) && ap > 0 ? ap : null,
+          askSize: (Number(ticker.lastQuote.S) || 0) * US_EQUITY_ROUND_LOT_SIZE,
+          bidExchange: 0,
+          askExchange: 0,
+          timestampMs: toEpochMs(ticker.lastQuote.t),
+        };
       }
 
       const toBootstrapTrade = ({ price, size, exchange, timestampMs, conditions }) =>
@@ -496,7 +493,7 @@ async function handleBootstrap(req, res, url) {
       const qRow =
         quoteRes.ok && Array.isArray(quoteRes.body?.results) ? quoteRes.body.results[0] : null;
       const quote =
-        qRow && (qRow.bid_price > 0 || qRow.ask_price > 0)
+        qRow && isValidQuotePair(Number(qRow.bid_price), Number(qRow.ask_price))
           ? {
               bidPrice: Number(qRow.bid_price) > 0 ? Number(qRow.bid_price) : null,
               bidSize: Number(qRow.bid_size) || 0,

@@ -30,6 +30,7 @@ import {
   isValidPreset,
   resolveBarSpec,
 } from './barScaling.js';
+import { applySplitsForSymbol } from './splitResolution.js';
 
 export { DEFAULT_LAKE_URI };
 export const DEFAULT_HISTORICAL_STORAGE_URI = `${DEFAULT_LAKE_URI}/massive`;
@@ -267,7 +268,7 @@ export function createHistoricalStore(options = {}) {
         hasFigi = cols.has('composite_figi');
         const figiSelect = hasFigi ? 'composite_figi' : 'NULL::VARCHAR AS composite_figi';
         const statusFilter = hasStatus
-          ? "AND COALESCE(validation_status, '') NOT IN ('mismatch', 'out_of_scope')"
+          ? "AND COALESCE(validation_status, '') != 'mismatch'"
           : '';
         const reader = await conn.runAndReadAll(
           `
@@ -297,7 +298,7 @@ export function createHistoricalStore(options = {}) {
           if (!ticker || !isValidDateString(executionDate) || priceFactor <= 0 || volumeFactor <= 0) {
             continue;
           }
-          const rec = { executionDate, priceFactor, volumeFactor };
+          const rec = { executionDate, priceFactor, volumeFactor, compositeFigi: figi || null };
           let list = byTicker.get(ticker);
           if (!list) {
             list = [];
@@ -373,83 +374,6 @@ export function createHistoricalStore(options = {}) {
       degraded: false,
     };
     return { byTicker, byFigi, membershipsByTicker, hasFigi, degraded: false };
-  }
-
-  function resolveMemberFigiAtDate(intervals, dateStr, allowFallback = true) {
-    if (!intervals || intervals.length === 0) return null;
-    for (let i = 0; i < intervals.length; i++) {
-      const iv = intervals[i];
-      if (iv.validFrom <= dateStr && (iv.validTo === null || dateStr < iv.validTo)) {
-        return iv.figi;
-      }
-    }
-    if (!allowFallback) return null;
-    let fallback = null;
-    for (let i = 0; i < intervals.length; i++) {
-      const iv = intervals[i];
-      if (iv.validFrom <= dateStr) {
-        fallback = iv.figi;
-      }
-    }
-    return fallback;
-  }
-
-  function applySplitsForSymbol(bars, symbol, windowEndDate, splitsResult) {
-    if (!bars || bars.length === 0) return bars;
-    const intervals = splitsResult.membershipsByTicker.get(symbol);
-    if (splitsResult.hasFigi && intervals && intervals.length > 0) {
-      const distinctFigis = new Set(intervals.map((iv) => iv.figi));
-      const isReused = distinctFigis.size > 1;
-      const targetFigi = resolveMemberFigiAtDate(intervals, windowEndDate, !isReused);
-      if (!targetFigi) {
-        // Pre-valid_from or inter-membership gap for a known symbol: never leak byTicker splits.
-        return bars;
-      }
-      const figiSplits = splitsResult.byFigi.get(targetFigi);
-      if (!figiSplits || figiSplits.length === 0) return bars;
-      if (!isReused) {
-        return applySplitAdjustments(bars, figiSplits, windowEndDate);
-      }
-      // Reused ticker: strict [validFrom, validTo) matching so gaps never inherit prior issuer splits.
-      const relevant = figiSplits.filter((s) => s.executionDate <= windowEndDate);
-      if (relevant.length === 0) return bars;
-      return bars.map((bar) => {
-        const barFigi = resolveMemberFigiAtDate(intervals, bar.tradingDate, false);
-        if (barFigi !== targetFigi) return bar;
-        return adjustBarWithRelevantSplits(bar, relevant);
-      });
-    }
-    const tickerSplits = splitsResult.byTicker.get(symbol);
-    return tickerSplits ? applySplitAdjustments(bars, tickerSplits, windowEndDate) : bars;
-  }
-
-  function adjustBarWithRelevantSplits(bar, relevant) {
-    let priceMult = 1;
-    let volMult = 1;
-    for (let i = 0; i < relevant.length; i++) {
-      const sp = relevant[i];
-      if (bar.tradingDate < sp.executionDate) {
-        priceMult *= sp.priceFactor;
-        volMult *= sp.volumeFactor;
-      }
-    }
-    if (priceMult === 1 && volMult === 1) return bar;
-    return {
-      ...bar,
-      o: bar.o * priceMult,
-      h: bar.h * priceMult,
-      l: bar.l * priceMult,
-      c: bar.c * priceMult,
-      v: Math.round(bar.v * volMult),
-    };
-  }
-
-  function applySplitAdjustments(bars, splitsForTicker, windowEndDate) {
-    if (!splitsForTicker || splitsForTicker.length === 0 || bars.length === 0) return bars;
-    const relevant = splitsForTicker.filter((s) => s.executionDate <= windowEndDate);
-    if (relevant.length === 0) return bars;
-
-    return bars.map((bar) => adjustBarWithRelevantSplits(bar, relevant));
   }
 
   function cacheGet(key) {

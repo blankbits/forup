@@ -33,6 +33,7 @@ COPY --from=builder /workspace/apps/price-chart/dist apps/price-chart/dist
 COPY --from=builder \
   /workspace/apps/price-chart/server.js \
   /workspace/apps/price-chart/historicalStore.js \
+  /workspace/apps/price-chart/splitResolution.js \
   /workspace/apps/price-chart/barScaling.js \
   /workspace/apps/price-chart/massiveClient.js \
   apps/price-chart/
