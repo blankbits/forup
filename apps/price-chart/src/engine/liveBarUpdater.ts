@@ -1,4 +1,4 @@
-import type { BarTimespan, OhlcvBar } from '../types/chart';
+import type { BarTimespan, OhlcvBar, ViewRange } from '../types/chart';
 import { isNyRthBar } from '../../barScaling.js';
 import { getIsoMondayDate, getNyDateString } from 'forup-node-lake/browser';
 
@@ -229,44 +229,110 @@ export function applyLiveEventToBars(
       n: 1,
     };
     const next = bars.slice();
-    const scanStart = Math.max(0, next.length - 10);
-    for (let i = next.length - 1; i >= scanStart; i--) {
-      if (next[i].t === bucketStart) {
-        next[i] = {
-          ...newBar,
-          n: next[i].n > 0 ? next[i].n : newBar.n,
-        };
-        return next;
-      }
-      if (next[i].t < bucketStart) {
-        next.splice(i + 1, 0, newBar);
-        return next;
-      }
-    }
     const last = next[next.length - 1];
     if (!last || bucketStart > last.t) {
       next.push(newBar);
       return next;
     }
-    // Older than the last 10 bars (or older than bars[0] when length <= 10).
-    let insertIdx = 0;
-    for (let i = scanStart - 1; i >= 0; i--) {
-      if (next[i].t === bucketStart) {
-        next[i] = {
-          ...newBar,
-          n: next[i].n > 0 ? next[i].n : newBar.n,
-        };
-        return next;
-      }
-      if (next[i].t < bucketStart) {
-        insertIdx = i + 1;
-        break;
-      }
-      insertIdx = i;
+    if (last.t === bucketStart) {
+      next[next.length - 1] = {
+        ...newBar,
+        n: last.n > 0 ? last.n : newBar.n,
+      };
+      return next;
     }
-    next.splice(insertIdx, 0, newBar);
+    let i = next.length - 2;
+    while (i >= 0 && next[i].t > bucketStart) {
+      i -= 1;
+    }
+    if (i >= 0 && next[i].t === bucketStart) {
+      next[i] = {
+        ...newBar,
+        n: next[i].n > 0 ? next[i].n : newBar.n,
+      };
+      return next;
+    }
+    next.splice(i + 1, 0, newBar);
     return next;
   }
 
   return bars as OhlcvBar[];
+}
+
+/**
+ * Merge a silent REST backfill snapshot with live WS events buffered while
+ * the request was in flight. Completed `AM` bars are always reconciled (since
+ * they are authoritative and idempotent); raw `T` trades are only replayed if
+ * they arrived at or after `backfillStartedAtMs` to avoid double-counting.
+ */
+export function mergeBackfillBars(
+  fetchedBars: ReadonlyArray<OhlcvBar>,
+  bufferedEvents: ReadonlyArray<MassiveLiveEvent>,
+  options: {
+    symbol: string;
+    timespan: BarTimespan;
+    bucketSec: number;
+    extendedHours: boolean;
+  },
+  backfillStartedAtMs: number
+): OhlcvBar[] {
+  let merged: OhlcvBar[] = fetchedBars.slice();
+  for (let i = 0; i < bufferedEvents.length; i++) {
+    const ev = bufferedEvents[i];
+    const evType = typeof ev?.ev === 'string' ? ev.ev.toUpperCase() : '';
+    if (evType === 'AM') {
+      merged = applyLiveEventToBars(merged, ev, options);
+    } else if (evType === 'T') {
+      const ts = Number(ev.t);
+      if (Number.isFinite(ts) && ts >= backfillStartedAtMs) {
+        merged = applyLiveEventToBars(merged, ev, options);
+      }
+    }
+  }
+  return merged;
+}
+
+/**
+ * Recompute the visible index range after a backfill replaces `bars`.
+ * When `followTail` is active, expand to the full bar range; when zoomed,
+ * anchor to the previous visible timestamp window so the viewport stays put.
+ */
+export function reconcileViewRangeAfterBackfill(
+  prevBars: ReadonlyArray<OhlcvBar>,
+  nextBars: ReadonlyArray<OhlcvBar>,
+  prevRange: ViewRange,
+  followTail: boolean
+): ViewRange {
+  if (nextBars.length === 0) {
+    return { startIndex: 0, endIndex: 0 };
+  }
+  if (followTail || prevBars.length === 0) {
+    return { startIndex: 0, endIndex: nextBars.length - 1 };
+  }
+
+  const prevStartIdx = Math.max(0, Math.min(prevRange.startIndex, prevBars.length - 1));
+  const prevEndIdx = Math.max(prevStartIdx, Math.min(prevRange.endIndex, prevBars.length - 1));
+  const prevStartT = prevBars[prevStartIdx].t;
+  const prevEndT = prevBars[prevEndIdx].t;
+
+  let startIndex = nextBars.findIndex((b) => b.t >= prevStartT);
+  if (startIndex === -1) {
+    startIndex = nextBars.length - 1;
+  }
+
+  let endIndex = -1;
+  for (let i = nextBars.length - 1; i >= 0; i--) {
+    if (nextBars[i].t <= prevEndT) {
+      endIndex = i;
+      break;
+    }
+  }
+  if (endIndex === -1) {
+    endIndex = 0;
+  }
+
+  if (startIndex > endIndex) {
+    startIndex = endIndex;
+  }
+  return { startIndex, endIndex };
 }
