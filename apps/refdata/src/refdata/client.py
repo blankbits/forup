@@ -442,6 +442,7 @@ class RefdataClient:
             self.universe_coverage(uid)
             params["memberships_path"] = self._local_table_path("universe_memberships")
             params["universe_id"] = uid
+            clauses.append("COALESCE(s.validation_status, '') != 'out_of_scope'")
             clauses.append(
                 """
                 EXISTS (

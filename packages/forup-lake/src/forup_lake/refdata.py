@@ -126,7 +126,7 @@ class RefdataSnapshot:
                     cik = str(r[5]).strip() if r[5] else ""
                     if not iid:
                         fallback_key_count += 1
-                    key = iid or (f"CIK:{cik}" if cik else f"TICKER:{tkr}")
+                    key = iid or (f"CIK:{cik}:{tkr}" if cik else f"TICKER:{tkr}")
                     memberships.append(
                         MembershipInterval(
                             universe_id=uid,

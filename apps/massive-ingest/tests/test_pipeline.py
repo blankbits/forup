@@ -681,3 +681,86 @@ def test_staggered_shards_never_skip_or_duplicate_work(tmp_path: Path) -> None:
         for d in (d1, d2):
             assert storage.exists(silver_relative_path(ds, d))
 
+
+def test_asof_join_trades_to_quotes_handles_mixed_v3_v4_lake(tmp_path: Path) -> None:
+    import duckdb
+
+    from massive_ingest.query import asof_join_trades_to_quotes
+
+    # Day 1 (alphabetically first): legacy v3 quotes_v1 WITHOUT is_valid_nbbo.
+    q_v3 = (
+        tmp_path
+        / "silver"
+        / "us_stocks_sip"
+        / "quotes_v1"
+        / "year=2023"
+        / "month=01"
+        / "date=2023-01-03"
+        / "data.parquet"
+    )
+    q_v3.parent.mkdir(parents=True, exist_ok=True)
+    # Day 2: v4 quotes_v1 WITH is_valid_nbbo + matching trades_v1.
+    q_v4 = (
+        tmp_path
+        / "silver"
+        / "us_stocks_sip"
+        / "quotes_v1"
+        / "year=2024"
+        / "month=06"
+        / "date=2024-06-14"
+        / "data.parquet"
+    )
+    q_v4.parent.mkdir(parents=True, exist_ok=True)
+    t_v4 = (
+        tmp_path
+        / "silver"
+        / "us_stocks_sip"
+        / "trades_v1"
+        / "year=2024"
+        / "month=06"
+        / "date=2024-06-14"
+        / "data.parquet"
+    )
+    t_v4.parent.mkdir(parents=True, exist_ok=True)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            f"""
+            COPY (
+                SELECT 'AAPL'::VARCHAR AS ticker, 100::BIGINT AS bucket_end_ts,
+                       90::BIGINT AS last_sip_timestamp, 100.0::DOUBLE AS bid_price,
+                       10::UINTEGER AS bid_size, 100.1::DOUBLE AS ask_price,
+                       10::UINTEGER AS ask_size, 1::UINTEGER AS quote_updates,
+                       false AS is_locked
+            ) TO '{q_v3}' (FORMAT PARQUET)
+            """
+        )
+        con.execute(
+            f"""
+            COPY (
+                SELECT 'AAPL'::VARCHAR AS ticker, 1000::BIGINT AS bucket_end_ts,
+                       990::BIGINT AS last_sip_timestamp, 200.0::DOUBLE AS bid_price,
+                       10::UINTEGER AS bid_size, 200.1::DOUBLE AS ask_price,
+                       10::UINTEGER AS ask_size, 1::UINTEGER AS quote_updates,
+                       false AS is_locked, true AS is_valid_nbbo
+            ) TO '{q_v4}' (FORMAT PARQUET)
+            """
+        )
+        con.execute(
+            f"""
+            COPY (
+                SELECT 'AAPL'::VARCHAR AS ticker, 1050::BIGINT AS sip_timestamp,
+                       1045::BIGINT AS participant_timestamp, 200.05::DOUBLE AS price,
+                       100::DOUBLE AS size, 1::SMALLINT AS exchange,
+                       ''::VARCHAR AS conditions, 0::SMALLINT AS correction
+            ) TO '{t_v4}' (FORMAT PARQUET)
+            """
+        )
+        rows = asof_join_trades_to_quotes(
+            con, tmp_path, "AAPL", dt.date(2024, 6, 14)
+        ).fetchall()
+        assert len(rows) == 1
+        assert rows[0][-1] is True
+    finally:
+        con.close()

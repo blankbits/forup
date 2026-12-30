@@ -257,8 +257,8 @@ datasets:
       - {name: settled_close, type: DOUBLE, description: Settled RTH close}
       - {name: settled_rth_volume, type: BIGINT, description: "Settled RTH share volume including official closing-auction prints (SUM(tod_10s_daily.settled_volume) == settled_rth_volume - settled_closing_auction_volume)"}
       - {name: settled_rth_dollar_volume, type: DOUBLE, description: "Settled RTH dollar volume including official closing-auction prints"}
-      - {name: settled_closing_auction_volume, type: BIGINT, description: "Settled post-close official closing-auction share volume in (rth_close, rth_close + 300s] (already included in settled_rth_volume)"}
-      - {name: settled_closing_auction_dollar_volume, type: DOUBLE, description: "Settled post-close official closing-auction dollar volume in (rth_close, rth_close + 300s] (already included in settled_rth_dollar_volume)"}
+      - {name: settled_closing_auction_volume, type: BIGINT, description: "Settled post-close official closing-auction share volume in (rth_close, rth_close + 900s] (already included in settled_rth_volume)"}
+      - {name: settled_closing_auction_dollar_volume, type: DOUBLE, description: "Settled post-close official closing-auction dollar volume in (rth_close, rth_close + 900s] (already included in settled_rth_dollar_volume)"}
 
   - id: derived.rollups.tod_10s_daily
     tier: derived_core
@@ -304,7 +304,7 @@ datasets:
       - {name: outlier_step_constituents, type: UINTEGER, description: "Constituents whose 1s print hit the self-healing symmetric [0.5x, 2.0x] outlier clamp"}
       - {name: max_constituent_abs_ret_1s, type: DOUBLE, description: Maximum absolute constituent 1s step return observed in second}
       - {name: ew_ret_1s, type: DOUBLE, description: "1s simple return of the causal intraday buy-and-hold equal-weight basket: ew_index[t] / ew_index[t-1] - 1"}
-      - {name: ew_index, type: DOUBLE, description: "Cumulative intraday buy-and-hold basket level starting at 1.0 (fixed shares q_i = I_{s_i-1} / P_{i,s_i} on first RTH print)"}
+      - {name: ew_index, type: DOUBLE, description: "Cumulative intraday buy-and-hold basket level starting at 1.0 (fixed shares q_i = I_{s_i} / P_{i,s_i} on first RTH print)"}
       - {name: ew_cum_log_ret, type: DOUBLE, description: "Cumulative intraday log return: ln(ew_index)"}
       - {name: ew_dollar_volume_1s, type: DOUBLE, description: "Aggregate RTH constituent dollar volume in second (odd-lot inclusive)"}
 
@@ -553,7 +553,7 @@ datasets:
     schema_version: 1
     format: parquet
     partitioning: run_id
-    grain: (run_id, event_id, exit_label)
+    grain: "(run_id, path_id, event_id, exit_label)  # path_id nullable in single-pass mode"
     causality: append_only_immutable
     upstream: []
     description: Per-run simulated trade log (ZSTD Parquet V2).
