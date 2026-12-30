@@ -33,6 +33,7 @@ COPY --from=builder /workspace/apps/price-ladder-viewer/dist apps/price-ladder-v
 COPY --from=builder \
   /workspace/apps/price-ladder-viewer/server.js \
   /workspace/apps/price-ladder-viewer/historicalStore.js \
+  /workspace/apps/price-ladder-viewer/quoteSanitizer.js \
   /workspace/apps/price-ladder-viewer/liveVapBackfill.js \
   apps/price-ladder-viewer/
 

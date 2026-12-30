@@ -32,7 +32,8 @@ const FORM_T_CONDITION = 12;
 
 function classifyTradeCondition(
   event: MassiveLiveEvent,
-  extendedHours: boolean
+  extendedHours: boolean,
+  inRth: boolean
 ): 'eligible' | 'odd_lot' | 'skip' {
   if (!Array.isArray(event.c)) return 'eligible';
   let volumeOnly = false;
@@ -42,8 +43,7 @@ function classifyTradeCondition(
       return 'skip';
     }
     if (code === FORM_T_CONDITION) {
-      if (!extendedHours) return 'skip';
-      volumeOnly = true;
+      if (inRth || !extendedHours) return 'skip';
     } else if (code === 37) {
       volumeOnly = true;
     } else if (PRICE_EXCLUDED_TRADE_CONDITIONS.has(code)) {
@@ -81,10 +81,11 @@ export function applyLiveEventToBars(
     if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(ts) || ts <= 0) {
       return bars as OhlcvBar[];
     }
-    if (!options.extendedHours && !isNyRth(ts, 60)) {
+    const inRth = isNyRth(ts, 60);
+    if (!options.extendedHours && !inRth) {
       return bars as OhlcvBar[];
     }
-    const tradeKind = classifyTradeCondition(event, options.extendedHours);
+    const tradeKind = classifyTradeCondition(event, options.extendedHours, inRth);
     if (tradeKind === 'skip') {
       return bars as OhlcvBar[];
     }

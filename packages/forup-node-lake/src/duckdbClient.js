@@ -70,6 +70,7 @@ export function createDuckDbLakeClient({
 
   function invalidateAuthToken() {
     tokenGeneration += 1;
+    auth = null;
     cachedToken = '';
     cachedTokenExpiryMs = 0;
     tokenPromise = null;

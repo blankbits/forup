@@ -510,13 +510,24 @@ describe('inferPriceDecimals & formatPrice', () => {
       );
       expect(next).toBe(baseBars);
     }
-    // Extended-hours Form T (12) contributes volume without mutating OHLC.
-    const formTExt = applyLiveEventToBars(
+    // Form T (12) is skipped during RTH even when extendedHours is enabled (PC-1).
+    const formTRth = applyLiveEventToBars(
       baseBars,
       { ev: 'T', sym: 'SPY', p: 150, s: 10, t: t0 + 5_000, c: [12] },
       { ...opts, extendedHours: true }
     );
-    expect(formTExt[0]).toMatchObject({ o: 100, h: 101, l: 99, c: 100.5, v: 510, n: 13 });
+    expect(formTRth).toBe(baseBars);
+    // Outside RTH with extendedHours enabled, Form T (12) updates OHLC and volume.
+    const tAfter = Date.parse('2024-06-14T21:30:00Z');
+    const afterBase: OhlcvBar[] = [
+      { t: tAfter, tradingDate: '2024-06-14', o: 100, h: 101, l: 99, c: 100.5, v: 500, n: 12 },
+    ];
+    const formTExt = applyLiveEventToBars(
+      afterBase,
+      { ev: 'T', sym: 'SPY', p: 102, s: 10, t: tAfter + 5_000, c: [12] },
+      { ...opts, extendedHours: true }
+    );
+    expect(formTExt[0]).toMatchObject({ o: 100, h: 102, l: 99, c: 102, v: 510, n: 13 });
     // Odd-lot 37 updates volume and count on the active bar without changing OHLC.
     const oddLot = applyLiveEventToBars(
       baseBars,

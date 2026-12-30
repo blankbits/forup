@@ -16,6 +16,12 @@ import {
   toBigIntOrNull,
   toNum,
 } from 'forup-node-lake';
+import {
+  BASE_EXCLUDED_TRADE_FILTER_SQL,
+  IS_PRICE_ELIGIBLE_SQL,
+  VALID_NBBO_STUB_SQL,
+  isValidQuotePair,
+} from './quoteSanitizer.js';
 
 export { DEFAULT_LAKE_URI };
 export const DEFAULT_HISTORICAL_STORAGE_URI = `${DEFAULT_LAKE_URI}/massive`;
@@ -29,20 +35,6 @@ const AVAILABILITY_CACHE_MS = 5 * 60 * 1000;
 const MAX_BOUNDS_CACHE_SIZE = 256;
 // US equities SIP quotes report sizes in round lots (100 shares); trade prints are in exact shares.
 const US_EQUITY_ROUND_LOT_SIZE = 100;
-const BASE_EXCLUDED_TRADE_COND_LIST =
-  "'15','16','38','42','43','44','46','48','49','50','51','54'";
-const BASE_EXCLUDED_TRADE_FILTER_SQL = `
-  AND (
-    conditions IS NULL
-    OR trim(CAST(conditions AS VARCHAR)) = ''
-    OR NOT list_bool_or(
-      list_transform(
-        string_split(trim(CAST(conditions AS VARCHAR)), ','),
-        lambda c: trim(c, ' []') IN (${BASE_EXCLUDED_TRADE_COND_LIST})
-      )
-    )
-  )
-`;
 
 /**
  * Provider-backed historical market data store reading `massive-ingest` Silver Parquet V2
@@ -226,6 +218,7 @@ export function createHistoricalStore(options = {}) {
           AND bid_price <= ask_price
           AND bid_size > 0
           AND ask_size > 0
+          ${VALID_NBBO_STUB_SQL}
           ${validPred}
         `
       );
@@ -346,11 +339,9 @@ export function createHistoricalStore(options = {}) {
         const as = toNum(r.ask_size, 0);
         const valid =
           Boolean(r.is_valid_nbbo) &&
-          Number.isFinite(bp) &&
-          Number.isFinite(ap) &&
+          isValidQuotePair(bp, ap) &&
           bp > 0 &&
           ap > 0 &&
-          bp <= ap &&
           bs > 0 &&
           as > 0;
         merged.push({
@@ -620,9 +611,10 @@ export function createHistoricalStore(options = {}) {
       const sReader = await conn.runAndReadAll(
         `
         SELECT
-          ARG_MIN(price, struct_pack(ts := sip_timestamp, seq := COALESCE(sequence_number, 0))) AS open_price,
-          MAX(price) AS high_price,
-          MIN(price) AS low_price,
+          ARG_MIN(price, struct_pack(ts := sip_timestamp, seq := COALESCE(sequence_number, 0)))
+            FILTER (WHERE ${IS_PRICE_ELIGIBLE_SQL}) AS open_price,
+          MAX(price) FILTER (WHERE ${IS_PRICE_ELIGIBLE_SQL}) AS high_price,
+          MIN(price) FILTER (WHERE ${IS_PRICE_ELIGIBLE_SQL}) AS low_price,
           SUM(size)::BIGINT AS total_volume,
           SUM(price * size) / NULLIF(SUM(size), 0) AS vwap
         FROM read_parquet(${sqlString(tradesUri)})
@@ -674,6 +666,7 @@ export function createHistoricalStore(options = {}) {
               WHEN isfinite(bid_price) AND isfinite(ask_price)
                AND bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
                AND bid_size > 0 AND ask_size > 0
+               ${VALID_NBBO_STUB_SQL}
                ${validPred}
               THEN bid_price
               ELSE NULL
@@ -682,6 +675,7 @@ export function createHistoricalStore(options = {}) {
               WHEN isfinite(bid_price) AND isfinite(ask_price)
                AND bid_price > 0 AND ask_price > 0 AND bid_price <= ask_price
                AND bid_size > 0 AND ask_size > 0
+               ${VALID_NBBO_STUB_SQL}
                ${validPred}
               THEN ask_price
               ELSE NULL
@@ -709,8 +703,8 @@ export function createHistoricalStore(options = {}) {
             price,
             sz,
             CASE
-              WHEN ask_price IS NOT NULL AND price >= ask_price THEN 1
-              WHEN bid_price IS NOT NULL AND price <= bid_price THEN -1
+              WHEN ask_price IS NOT NULL AND (price > ask_price OR (price = ask_price AND (bid_price IS NULL OR bid_price != ask_price))) THEN 1
+              WHEN bid_price IS NOT NULL AND (price < bid_price OR (price = bid_price AND (ask_price IS NULL OR bid_price != ask_price))) THEN -1
               WHEN ask_price IS NOT NULL AND bid_price IS NOT NULL AND price > (bid_price + ask_price) / 2.0 THEN 1
               WHEN ask_price IS NOT NULL AND bid_price IS NOT NULL AND price < (bid_price + ask_price) / 2.0 THEN -1
               WHEN prev_price IS NOT NULL AND price > prev_price THEN 1
@@ -776,11 +770,9 @@ export function createHistoricalStore(options = {}) {
       const quote =
         qRow &&
         Boolean(qRow.is_valid_nbbo) &&
-        Number.isFinite(qBidPrice) &&
-        Number.isFinite(qAskPrice) &&
+        isValidQuotePair(qBidPrice, qAskPrice) &&
         qBidPrice > 0 &&
         qAskPrice > 0 &&
-        qBidPrice <= qAskPrice &&
         qBidSize > 0 &&
         qAskSize > 0
           ? {
