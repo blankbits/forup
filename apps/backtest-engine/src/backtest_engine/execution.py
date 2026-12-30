@@ -374,32 +374,19 @@ class NBBOQuoteExecutionModel:
                     if not fallback_loaded and trades_close_loader is not None:
                         resolved_fallback = trades_close_loader()
                         fallback_loaded = True
-                    if resolved_fallback is not None:
-                        raw_e_sec = session.sec_since_open(entry_target_ts_ns)
-                        min_entry_sec = max(1, min(session.session_duration_s, raw_e_sec))
-                        raw_max_sec = session.sec_since_open(exit_target_ts_ns)
-                        max_sec = max(min_entry_sec, min(session.session_duration_s, raw_max_sec))
-                        fb = resolved_fallback.next_close_after_with_flag(
-                            intent.composite_figi, max_sec, session.session_duration_s
-                        )
-                        if fb is None:
-                            asof_fb = resolved_fallback.asof_close_with_flag(
-                                intent.composite_figi, max_sec
-                            )
-                            if asof_fb is not None and asof_fb[0] > min_entry_sec:
-                                asof_ts_ns = session.rth_open_ts_ns + asof_fb[0] * NS_PER_SECOND
-                                if (
-                                    exit_q is None
-                                    or asof_ts_ns > int(exit_q.bucket_end_ts)
-                                    or (exit_q.is_valid_nbbo and not exit_q_clean)
-                                ):
-                                    fb = asof_fb
-                        if fb is not None:
-                            fb_sec, fb_close, fb_corr = fb
-                            exit_ts_ns = session.rth_open_ts_ns + fb_sec * NS_PER_SECOND
-                            exit_price = float(fb_close)
-                            fb_has_corrected = bool(fb_corr)
-                            exit_anomalies.append("exit_fallback_trades_1s")
+                    fb_res = self._resolve_trades_1s_exit_fallback(
+                        resolved_fallback,
+                        composite_figi=intent.composite_figi,
+                        session=session,
+                        entry_target_ts_ns=entry_target_ts_ns,
+                        exit_target_ts_ns=exit_target_ts_ns,
+                        exit_q=exit_q,
+                        exit_q_clean=exit_q_clean,
+                        max_quote_age_s=h.max_quote_age_s,
+                    )
+                    if fb_res is not None:
+                        exit_ts_ns, exit_price, fb_has_corrected = fb_res
+                        exit_anomalies.append("exit_fallback_trades_1s")
                     if (
                         exit_price is None
                         and exit_q_clean
@@ -495,3 +482,57 @@ class NBBOQuoteExecutionModel:
             skip_counts=dict(skip_counter),
             exit_anomaly_counts=dict(anomaly_counter),
         )
+
+    @staticmethod
+    def _resolve_trades_1s_exit_fallback(
+        resolved_fallback: DayTradesClose | None,
+        *,
+        composite_figi: str,
+        session: SessionInfo,
+        entry_target_ts_ns: int,
+        exit_target_ts_ns: int,
+        exit_q: QuoteSnapshot | None,
+        exit_q_clean: bool,
+        max_quote_age_s: float,
+    ) -> tuple[int, float, bool] | None:
+        """Resolve exit fill from `trades_1s` closes without rewinding or stale lookups."""
+        if resolved_fallback is None:
+            return None
+        raw_e_sec = session.sec_since_open(entry_target_ts_ns)
+        min_entry_sec = max(1, min(session.session_duration_s, raw_e_sec))
+        raw_max_sec = session.sec_since_open(exit_target_ts_ns)
+        max_sec = max(min_entry_sec, min(session.session_duration_s, raw_max_sec))
+        fb: tuple[int, float, bool] | None = None
+        if max_sec < session.session_duration_s:
+            fb = resolved_fallback.next_close_after_with_flag(
+                composite_figi, max_sec + 1, session.session_duration_s
+            )
+        if fb is None:
+            asof_fb = resolved_fallback.asof_close_with_flag(composite_figi, max_sec)
+            if asof_fb is not None and asof_fb[0] > min_entry_sec:
+                asof_ts_ns = session.rth_open_ts_ns + asof_fb[0] * NS_PER_SECOND
+                locked_or_crossed = (
+                    exit_q is not None and exit_q.is_valid_nbbo and not exit_q_clean
+                )
+                ref_ts_ns = (
+                    int(exit_q.bucket_end_ts)
+                    if (locked_or_crossed and exit_q is not None)
+                    else int(exit_target_ts_ns)
+                )
+                age_ns = ref_ts_ns - asof_ts_ns
+                within_age = 0 <= age_ns <= int(max_quote_age_s * NS_PER_SECOND)
+                if within_age and (
+                    exit_q is None
+                    or asof_ts_ns > int(exit_q.bucket_end_ts)
+                    or locked_or_crossed
+                ):
+                    fb = asof_fb
+        if fb is None:
+            return None
+        fb_sec, fb_close, fb_corr = fb
+        exit_ts_ns = max(
+            int(exit_target_ts_ns),
+            session.rth_open_ts_ns + fb_sec * NS_PER_SECOND,
+        )
+        return exit_ts_ns, float(fb_close), bool(fb_corr)
+

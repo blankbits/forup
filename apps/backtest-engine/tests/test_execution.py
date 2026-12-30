@@ -750,8 +750,9 @@ def test_audit2_weight_stale_exit_tombstone_benchmark_and_wf_scaling(tmp_path: P
     evals = attach_benchmark_returns([unflagged_fill], {day: bm}, ebta_drift_per_s=0.0)
     assert evals[0].bench_has_anomaly is True
     audit = compute_tape_correction_audit(evals, [day])
-    assert audit.corrected_trade_count == 1
-    assert audit.excl_corrected.trade_weighted.combined.raw.n_trades == 0
+    assert audit.corrected_trade_count == 0
+    assert audit.excl_corrected.trade_weighted.combined.raw.n_trades == 1
+    assert audit.excl_corrected.trade_weighted.combined.market_residual.n_trades == 0
 
     # 4. load_day_benchmark rejects incomplete (< d seconds) parquet.
     lake = build_mini_lake(tmp_path / "lake")
