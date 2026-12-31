@@ -78,182 +78,19 @@ Additional required slices:
 
 Support both **Chronological Walk-Forward** and **Combinatorial Purged Cross-Validation (CPCV)**.
 
-For CPCV, derive `(N, k)` dynamically from dataset length (`total_td`), maximum indicator lookback (`max_lookback_td`), and maximum holding period (`max_holding_td`, `0` for intraday-only exits) using the reference implementation below:
+For CPCV, derive `(N, k)` dynamically from dataset length (`total_td`), maximum indicator lookback (`max_lookback_td`), and maximum holding period (`max_holding_td`, `0` for intraday-only exits) via the canonical implementation in [`apps/backtest-engine/src/backtest_engine/cv.py`](../apps/backtest-engine/src/backtest_engine/cv.py) (`CPCVPlan`, `select_cpcv_params`):
 
-```python
-from __future__ import annotations
-
-import math
-from dataclasses import dataclass
-
-MIN_CPCV_BLOCKS = 4
-MAX_CPCV_BLOCKS = 16
-
-# Per-mode defaults: (max_splits, min_train_frac)
-_MODE_DEFAULTS: dict[str, tuple[int, float]] = {
-    "rules": (150, 0.55),
-    "ml": (50, 0.62),
-}
-
-
-@dataclass(frozen=True)
-class CPCVPlan:
-    """Resolved cross-validation schedule returned by `select_cpcv_params`."""
-
-    method: str  # "cpcv" | "chronological_walk_forward"
-    n_blocks: int | None
-    k_test: int | None
-    right_embargo_td: int
-    left_purge_td: int
-    block_td: float | None
-    splits: int | None
-    oos_paths: int | None
-    min_train_td: float | None
-    min_train_frac: float | None
-    block_survival: float | None
-    reason: str
-
-    @classmethod
-    def walk_forward(
-        cls,
-        *,
-        right_embargo_td: int,
-        left_purge_td: int,
-        reason: str,
-    ) -> CPCVPlan:
-        """Build a chronological walk-forward fallback plan with cleared CPCV fields."""
-        return cls(
-            method="chronological_walk_forward",
-            n_blocks=None,
-            k_test=None,
-            right_embargo_td=right_embargo_td,
-            left_purge_td=left_purge_td,
-            block_td=None,
-            splits=None,
-            oos_paths=None,
-            min_train_td=None,
-            min_train_frac=None,
-            block_survival=None,
-            reason=reason,
-        )
-
-
-def _evaluate_candidate(
-    *,
-    total_td: int,
-    n_blocks: int,
-    k_test: int,
-    embargo_td: int,
-    purge_td: int,
-    splits_cap: int,
-    min_train_frac_req: float,
-) -> tuple[tuple[int, float, int], CPCVPlan] | None:
-    """Score one `(n_blocks, k_test)` CPCV choice, or return `None` if infeasible."""
-    splits = math.comb(n_blocks, k_test)
-    if splits > splits_cap:
-        return None
-
-    seam_loss = embargo_td + purge_td
-    block_td = total_td / n_blocks
-    block_survival = 1.0 - (seam_loss / block_td)
-
-    # Worst-case alternating train/test boundaries across all C(N, k) splits.
-    max_seams = min(k_test, n_blocks - k_test)
-    min_train_td = (n_blocks - k_test) * block_td - max_seams * seam_loss
-    train_frac = min_train_td / total_td
-    if train_frac < min_train_frac_req:
-        return None
-
-    oos_paths = math.comb(n_blocks - 1, k_test - 1)
-    plan = CPCVPlan(
-        method="cpcv",
-        n_blocks=n_blocks,
-        k_test=k_test,
-        right_embargo_td=embargo_td,
-        left_purge_td=purge_td,
-        block_td=round(block_td, 1),
-        splits=splits,
-        oos_paths=oos_paths,
-        min_train_td=round(min_train_td, 1),
-        min_train_frac=round(train_frac, 3),
-        block_survival=round(block_survival, 3),
-        reason="feasible_max_paths",
-    )
-    # Maximize stitched OOS paths, then worst-case train fraction, then larger blocks (smaller N).
-    rank_key = (oos_paths, round(train_frac, 4), -n_blocks)
-    return rank_key, plan
-
-
-def select_cpcv_params(
-    total_td: int,
-    max_lookback_td: int,
-    *,
-    max_holding_td: int = 0,
-    mode: str = "rules",  # "rules" | "ml"
-    min_block_td: int = 60,
-    min_block_survival: float = 0.50,
-    vol_embargo_floor_td: int = 5,
-    max_splits: int | None = None,
-    min_train_frac: float | None = None,
-) -> CPCVPlan:
-    """Select optimal leak-free CPCV `(N, k)` for arbitrary dataset length and lookback.
-
-    Falls back to `chronological_walk_forward` when no `(N, k)` satisfies the
-    split-count cap, minimum training fraction, and per-block survival constraints.
-    """
-    if total_td <= 0:
-        raise ValueError("total_td must be positive")
-    if not (0.0 <= min_block_survival < 1.0):
-        raise ValueError("min_block_survival must be in [0, 1)")
-    if mode not in _MODE_DEFAULTS:
-        raise ValueError(f"Unknown mode {mode!r}; expected one of {sorted(_MODE_DEFAULTS)}")
-
-    # Right embargo clears indicator lookback and short-horizon volatility clustering after test;
-    # left purge clears open training holds before test (0 for intraday-only exits).
-    purge_td = max(0, int(max_holding_td))
-    embargo_td = max(int(max_lookback_td), int(vol_embargo_floor_td), purge_td)
-    seam_loss = embargo_td + purge_td
-
-    default_max_splits, default_min_train_frac = _MODE_DEFAULTS[mode]
-    splits_cap = max_splits if max_splits is not None else default_max_splits
-    min_train_frac_req = min_train_frac if min_train_frac is not None else default_min_train_frac
-
-    # Each block must be large enough that losing one seam leaves >= min_block_survival intact.
-    eff_min_block = max(float(min_block_td), seam_loss / (1.0 - min_block_survival))
-    max_n = min(MAX_CPCV_BLOCKS, int(total_td // eff_min_block))
-
-    candidates = (
-        result
-        for n in range(MIN_CPCV_BLOCKS, max_n + 1)
-        if 1.0 - (seam_loss / (total_td / n)) >= min_block_survival
-        for k in range(2, n - 1)
-        if (
-            result := _evaluate_candidate(
-                total_td=total_td,
-                n_blocks=n,
-                k_test=k,
-                embargo_td=embargo_td,
-                purge_td=purge_td,
-                splits_cap=splits_cap,
-                min_train_frac_req=min_train_frac_req,
-            )
-        )
-        is not None
-    )
-    best = max(candidates, key=lambda item: item[0], default=None)
-    if best is not None:
-        return best[1]
-
-    return CPCVPlan.walk_forward(
-        right_embargo_td=embargo_td,
-        left_purge_td=purge_td,
-        reason=(
-            f"No CPCV (N, k) keeps >= {min_train_frac_req:.0%} training and "
-            f">= {min_block_survival:.0%} block survival "
-            f"for total_td={total_td}, embargo+purge={seam_loss}td"
-        ),
-    )
-```
+- **Search bounds:** `N ∈ [4, 16]` (`MIN_CPCV_BLOCKS`, `MAX_CPCV_BLOCKS`), `k ∈ [2, N - 2]`.
+- **Mode defaults `(max_splits, min_train_frac)`:**
+  - `rules`: `(150, 0.55)`
+  - `ml`: `(50, 0.62)`
+- **Purge & embargo seams:** `left_purge_td = max(0, max_holding_td)` (`0` for intraday-only exits), `right_embargo_td = max(max_lookback_td, vol_embargo_floor_td, left_purge_td)` with `vol_embargo_floor_td = 5`, and `seam_loss = right_embargo_td + left_purge_td`.
+- **Feasibility constraints:**
+  - Split cap: `C(N, k) <= max_splits`
+  - Block size & survival: `block_td = total_td / N >= max(min_block_td, seam_loss / (1 - min_block_survival))` (`min_block_td = 60`, `min_block_survival = 0.50`)
+  - Worst-case training fraction across alternating boundaries: `((N - k) * block_td - min(k, N - k) * seam_loss) / total_td >= min_train_frac`
+- **Selection & tie-break:** Maximize stitched OOS paths `C(N - 1, k - 1)`, then `round(train_frac, 4)`, then prefer larger blocks (smaller `N`).
+- **Fallback:** Return `CPCVPlan.walk_forward(...)` (`chronological_walk_forward`) with the same `right_embargo_td` and `left_purge_td` when no `(N, k)` is feasible.
 
 ### CPCV Path Aggregation Policy (`apps/backtest-engine`)
 
